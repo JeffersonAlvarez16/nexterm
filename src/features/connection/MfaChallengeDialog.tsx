@@ -32,9 +32,17 @@ export function MfaChallengeDialog({
 
   if (!challenge || !open) return null;
 
+  // SECURITY: answers are often passwords/OTP secrets — wipe on every exit
+  // path so a later challenge never re-renders stale secrets.
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     onSubmit(answers);
+    setAnswers([]);
+  }
+
+  function handleCancel() {
+    setAnswers([]);
+    onCancel();
   }
 
   function setAnswer(index: number, value: string) {
@@ -48,7 +56,7 @@ export function MfaChallengeDialog({
   const titleId = "mfa-dialog-title";
 
   return (
-    <div className="hk-overlay" onClick={onCancel}>
+    <div className="hk-overlay" onClick={handleCancel}>
       <div
         className="hk-modal"
         role="dialog"
@@ -97,7 +105,7 @@ export function MfaChallengeDialog({
             <button
               type="button"
               className="hk-btn hk-btn-ghost"
-              onClick={onCancel}
+              onClick={handleCancel}
             >
               {t("mfa.cancel")}
             </button>

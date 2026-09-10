@@ -1,7 +1,7 @@
 // features/proxmox/ProxmoxPanel.test.tsx — TDD: ProxmoxPanel rendering
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 
 // ── i18n mock ─────────────────────────────────────────────────────────────────
 
@@ -28,6 +28,8 @@ vi.mock("../../lib/i18n", () => ({
         "proxmox.snapshot.rollback.arm": "Rollback",
         "proxmox.snapshot.rollback.confirm": "Confirm Rollback",
         "proxmox.snapshot.rollback.cancel": "Cancel",
+        "proxmox.stop.confirm": "Confirm Stop",
+        "proxmox.reboot.confirm": "Confirm Reboot",
         "proxmox.snapshot.rollback.warning":
           "Warning: rollback discards current guest state",
         "proxmox.snapshot.delete.arm": "Delete",
@@ -411,5 +413,103 @@ describe("ProxmoxPanel shell action uses vmid (not name)", () => {
       expect(text).not.toContain("should-not-appear-in-cmd");
       expect(text).toContain("100");
     }
+  });
+});
+
+// ── Confirmation gates for destructive lifecycle actions ────────────────────
+// SECURITY: stop/reboot are remote-exec equivalents — they must not fire on a
+// single click. stop/reboot arm an inline confirm (mirrors SnapshotConfirmDialog
+// two-step precedent); start is non-destructive and stays direct.
+
+describe("ProxmoxPanel lifecycle confirmation gates", () => {
+  const GUEST_ID = "sess-lifecycle";
+
+  function seedLxc(status: string) {
+    useProxmoxStore.setState({
+      containers: new Map([
+        [GUEST_ID, [{ vmid: 100, status, name: "debian-dev" }]],
+      ]),
+      vms: new Map([[GUEST_ID, []]]),
+      snapshots: new Map(),
+      availability: new Map([[GUEST_ID, true]]),
+      vmAvailability: new Map([[GUEST_ID, true]]),
+      loading: new Map([[GUEST_ID, false]]),
+    });
+  }
+
+  function lifecycleCalls() {
+    return mockTauriInvoke.mock.calls.filter(
+      (c: unknown[]) => c[0] === "proxmox_lifecycle_action",
+    );
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resetProxmoxStore();
+    mockTauriInvoke.mockResolvedValue({ snapshots: [] });
+  });
+
+  it("does NOT invoke proxmox_lifecycle_action on the first Stop click (arms confirm)", () => {
+    seedLxc("running");
+    render(<ProxmoxPanel sessionId={GUEST_ID} />);
+    fireEvent.click(screen.getByRole("button", { name: /Stop debian-dev/i }));
+    expect(lifecycleCalls()).toHaveLength(0);
+    expect(
+      screen.getByRole("button", { name: /Confirm Stop debian-dev/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("invokes stop only after the armed confirm is clicked", async () => {
+    seedLxc("running");
+    render(<ProxmoxPanel sessionId={GUEST_ID} />);
+    fireEvent.click(screen.getByRole("button", { name: /Stop debian-dev/i }));
+    fireEvent.click(
+      screen.getByRole("button", { name: /Confirm Stop debian-dev/i }),
+    );
+    await waitFor(() =>
+      expect(mockTauriInvoke).toHaveBeenCalledWith(
+        "proxmox_lifecycle_action",
+        { sessionId: GUEST_ID, vmid: "100", action: "stop", kind: "lxc" },
+      ),
+    );
+  });
+
+  it("canceling the armed stop never invokes the action", () => {
+    seedLxc("running");
+    render(<ProxmoxPanel sessionId={GUEST_ID} />);
+    fireEvent.click(screen.getByRole("button", { name: /Stop debian-dev/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(lifecycleCalls()).toHaveLength(0);
+    expect(
+      screen.queryByRole("button", { name: /Confirm Stop debian-dev/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("reboot also requires an armed confirm before invoking", async () => {
+    seedLxc("running");
+    render(<ProxmoxPanel sessionId={GUEST_ID} />);
+    fireEvent.click(screen.getByRole("button", { name: /Reboot debian-dev/i }));
+    expect(lifecycleCalls()).toHaveLength(0);
+    fireEvent.click(
+      screen.getByRole("button", { name: /Confirm Reboot debian-dev/i }),
+    );
+    await waitFor(() =>
+      expect(mockTauriInvoke).toHaveBeenCalledWith(
+        "proxmox_lifecycle_action",
+        { sessionId: GUEST_ID, vmid: "100", action: "reboot", kind: "lxc" },
+      ),
+    );
+  });
+
+  it("start stays direct (non-destructive, no confirmation)", async () => {
+    seedLxc("stopped");
+    render(<ProxmoxPanel sessionId={GUEST_ID} />);
+    fireEvent.click(screen.getByRole("button", { name: /Start debian-dev/i }));
+    await waitFor(() =>
+      expect(mockTauriInvoke).toHaveBeenCalledWith(
+        "proxmox_lifecycle_action",
+        { sessionId: GUEST_ID, vmid: "100", action: "start", kind: "lxc" },
+      ),
+    );
   });
 });

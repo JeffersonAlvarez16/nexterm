@@ -306,6 +306,19 @@ interface GuestTableProps {
   showShell: boolean;
   expandedVmid: number | null;
   onLifecycle: (vmid: number, action: "start" | "stop" | "reboot", kind: GuestKind) => void;
+  /** Armed destructive action (stop/reboot need a second click to execute). */
+  pendingLifecycle: {
+    vmid: number;
+    kind: GuestKind;
+    action: "stop" | "reboot";
+  } | null;
+  onArmLifecycle: (
+    vmid: number,
+    action: "stop" | "reboot",
+    kind: GuestKind,
+  ) => void;
+  onConfirmLifecycle: () => void;
+  onCancelLifecycle: () => void;
   onShell: (guest: GuestRow) => void;
   onSnapshotsToggle: (guest: GuestRow, kind: GuestKind) => void;
   onSnapshotClose: () => void;
@@ -318,11 +331,26 @@ function GuestTable({
   showShell,
   expandedVmid,
   onLifecycle,
+  pendingLifecycle,
+  onArmLifecycle,
+  onConfirmLifecycle,
+  onCancelLifecycle,
   onShell,
   onSnapshotsToggle,
   onSnapshotClose,
 }: GuestTableProps) {
   const { t } = useI18n();
+
+  // Arm-confirm gate (same contract as DockerPanel): stop/reboot execute only
+  // from the armed state. The (vmid, kind) pair scopes the gate so LXC 100 and
+  // VM 100 never share an armed confirm.
+  function isArmed(vmid: number, action: "stop" | "reboot"): boolean {
+    return (
+      pendingLifecycle?.vmid === vmid &&
+      pendingLifecycle?.kind === kind &&
+      pendingLifecycle?.action === action
+    );
+  }
   return (
     <table className="proxmox-container-table">
       <thead>
@@ -356,24 +384,63 @@ function GuestTable({
                       {t("proxmox.action.start")}
                     </button>
                   )}
-                  {g.status === "running" && (
+                  {g.status === "running" &&
+                    (isArmed(g.vmid, "stop") ? (
+                      <>
+                        <button
+                          type="button"
+                          className="proxmox-action-btn proxmox-action-btn--danger"
+                          onClick={onConfirmLifecycle}
+                          aria-label={`${t("proxmox.stop.confirm")} ${g.name}`}
+                        >
+                          {t("proxmox.stop.confirm")}
+                        </button>
+                        <button
+                          type="button"
+                          className="proxmox-action-btn"
+                          onClick={onCancelLifecycle}
+                        >
+                          {t("proxmox.snapshot.rollback.cancel")}
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="proxmox-action-btn"
+                        onClick={() => onArmLifecycle(g.vmid, "stop", kind)}
+                        aria-label={`${t("proxmox.action.stop")} ${g.name}`}
+                      >
+                        {t("proxmox.action.stop")}
+                      </button>
+                    ))}
+                  {isArmed(g.vmid, "reboot") ? (
+                    <>
+                      <button
+                        type="button"
+                        className="proxmox-action-btn proxmox-action-btn--danger"
+                        onClick={onConfirmLifecycle}
+                        aria-label={`${t("proxmox.reboot.confirm")} ${g.name}`}
+                      >
+                        {t("proxmox.reboot.confirm")}
+                      </button>
+                      <button
+                        type="button"
+                        className="proxmox-action-btn"
+                        onClick={onCancelLifecycle}
+                      >
+                        {t("proxmox.snapshot.rollback.cancel")}
+                      </button>
+                    </>
+                  ) : (
                     <button
                       type="button"
                       className="proxmox-action-btn"
-                      onClick={() => onLifecycle(g.vmid, "stop", kind)}
-                      aria-label={`${t("proxmox.action.stop")} ${g.name}`}
+                      onClick={() => onArmLifecycle(g.vmid, "reboot", kind)}
+                      aria-label={`${t("proxmox.action.reboot")} ${g.name}`}
                     >
-                      {t("proxmox.action.stop")}
+                      {t("proxmox.action.reboot")}
                     </button>
                   )}
-                  <button
-                    type="button"
-                    className="proxmox-action-btn"
-                    onClick={() => onLifecycle(g.vmid, "reboot", kind)}
-                    aria-label={`${t("proxmox.action.reboot")} ${g.name}`}
-                  >
-                    {t("proxmox.action.reboot")}
-                  </button>
                   {showShell && g.status === "running" && (
                     <button
                       type="button"
@@ -427,6 +494,16 @@ export function ProxmoxPanel({ sessionId }: ProxmoxPanelProps) {
   // don't collide if a Proxmox host has both with the same VMID.
   const [expandedVmid, setExpandedVmid] = useState<number | null>(null);
   const [expandedKind, setExpandedKind] = useState<GuestKind | null>(null);
+  // ── Arm-confirm gate for destructive lifecycle actions ────────────────────
+  // SECURITY (frontend gate): stop/reboot run remote commands with visible
+  // side effects — first click arms, armed Confirm executes. Start stays
+  // direct. NOTE: frontend gates are bypassable by a compromised renderer —
+  // backend confirmation tokens remain follow-up work.
+  const [pendingLifecycle, setPendingLifecycle] = useState<{
+    vmid: number;
+    kind: GuestKind;
+    action: "stop" | "reboot";
+  } | null>(null);
 
   const containersOrUndef = useProxmoxStore((s) => s.containers.get(sessionId));
   const containers: LxcRow[] = containersOrUndef ?? [];
@@ -463,6 +540,7 @@ export function ProxmoxPanel({ sessionId }: ProxmoxPanelProps) {
     action: "start" | "stop" | "reboot",
     kind: GuestKind,
   ) {
+    setPendingLifecycle(null);
     setActionError(null);
     try {
       await tauriInvoke("proxmox_lifecycle_action", {
@@ -476,6 +554,29 @@ export function ProxmoxPanel({ sessionId }: ProxmoxPanelProps) {
       console.error(`[ProxmoxPanel] ${action} failed:`, err);
       setActionError(typeof err === "string" ? err : String(err));
     }
+  }
+
+  // ── Armed-confirm handlers (delegate to handleLifecycle) ─────────────────
+
+  function handleArmLifecycle(
+    vmid: number,
+    action: "stop" | "reboot",
+    kind: GuestKind,
+  ) {
+    setPendingLifecycle({ vmid, action, kind });
+  }
+
+  function handleConfirmLifecycle() {
+    if (!pendingLifecycle) return;
+    void handleLifecycle(
+      pendingLifecycle.vmid,
+      pendingLifecycle.action,
+      pendingLifecycle.kind,
+    );
+  }
+
+  function handleCancelLifecycle() {
+    setPendingLifecycle(null);
   }
 
   // ── Interactive shell handler (LXC only) — mirrors DockerPanel.handleShell ─
@@ -589,6 +690,10 @@ export function ProxmoxPanel({ sessionId }: ProxmoxPanelProps) {
             showShell={true}
             expandedVmid={expandedKind === "lxc" ? expandedVmid : null}
             onLifecycle={handleLifecycle}
+            pendingLifecycle={pendingLifecycle}
+            onArmLifecycle={handleArmLifecycle}
+            onConfirmLifecycle={handleConfirmLifecycle}
+            onCancelLifecycle={handleCancelLifecycle}
             onShell={handleShell}
             onSnapshotsToggle={handleSnapshotsToggle}
             onSnapshotClose={handleSnapshotClose}
@@ -610,6 +715,10 @@ export function ProxmoxPanel({ sessionId }: ProxmoxPanelProps) {
             showShell={false}
             expandedVmid={expandedKind === "vm" ? expandedVmid : null}
             onLifecycle={handleLifecycle}
+            pendingLifecycle={pendingLifecycle}
+            onArmLifecycle={handleArmLifecycle}
+            onConfirmLifecycle={handleConfirmLifecycle}
+            onCancelLifecycle={handleCancelLifecycle}
             onShell={handleShell}
             onSnapshotsToggle={handleSnapshotsToggle}
             onSnapshotClose={handleSnapshotClose}

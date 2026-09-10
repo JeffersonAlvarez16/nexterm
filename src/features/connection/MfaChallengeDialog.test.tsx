@@ -163,3 +163,62 @@ describe("MfaChallengeDialog", () => {
     expect(onSubmit).toHaveBeenCalledWith([]);
   });
 });
+
+// ── Secret hygiene ──────────────────────────────────────────────────────────
+// SECURITY: keyboard-interactive answers are often passwords/OTP secrets. They
+// must be wiped on submit and on cancel so a later challenge never re-renders
+// stale secrets.
+
+describe("MfaChallengeDialog secret hygiene", () => {
+  it("wipes answers after submit", () => {
+    const onSubmit = vi.fn();
+    render(
+      <MfaChallengeDialog
+        open={true}
+        challenge={singlePrompt}
+        onSubmit={onSubmit}
+        onCancel={vi.fn()}
+      />,
+    );
+    const input = document.querySelector(
+      'input[type="password"]',
+    ) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "s3cret" } });
+    fireEvent.click(screen.getByRole("button", { name: "mfa.submit" }));
+    expect(onSubmit).toHaveBeenCalledWith(["s3cret"]);
+    expect(
+      (document.querySelector('input[type="password"]') as HTMLInputElement)
+        .value,
+    ).toBe("");
+  });
+
+  it("wipes answers on cancel so reopening reveals nothing", () => {
+    const onCancel = vi.fn();
+    const { rerender } = render(
+      <MfaChallengeDialog
+        open={true}
+        challenge={singlePrompt}
+        onSubmit={vi.fn()}
+        onCancel={onCancel}
+      />,
+    );
+    const input = document.querySelector(
+      'input[type="password"]',
+    ) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "s3cret" } });
+    fireEvent.click(screen.getByRole("button", { name: "mfa.cancel" }));
+    expect(onCancel).toHaveBeenCalled();
+    rerender(
+      <MfaChallengeDialog
+        open={true}
+        challenge={singlePrompt}
+        onSubmit={vi.fn()}
+        onCancel={onCancel}
+      />,
+    );
+    expect(
+      (document.querySelector('input[type="password"]') as HTMLInputElement)
+        .value,
+    ).toBe("");
+  });
+});

@@ -19,9 +19,17 @@
 # HOW IT WORKS:
 #   - On tag push (v*), this workflow builds for all platforms.
 #   - macOS builds a universal binary (arm64 + x86_64 in one DMG).
-#   - Releases are published immediately (not draft).
+#   - Releases are created as DRAFTS first (releaseDraft: true): a human must
+#     review the artifacts/notes and publish explicitly. Immediate publishing
+#     risks shipping a bad auto-updater payload to every client.
 #   - tauri-action uploads latest.json automatically when
 #     bundle.createUpdaterArtifacts is true in tauri.conf.json.
+#
+# FOLLOW-UP (not wired yet — do NOT add `environment:` until it exists):
+#   Create a protected GitHub environment (e.g. "release") with required
+#   reviewers, then reference it from the build job so releases also need an
+#   explicit approval. Adding `environment: <name>` before the environment
+#   exists would break this workflow.
 # ============================================================================
 
 name: Release NexTerm
@@ -185,6 +193,8 @@ jobs:
           tagName: ${{ steps.release_notes.outputs.tag_name }}
           releaseName: "NexTerm ${{ steps.release_notes.outputs.tag_name }}"
           releaseBody: ${{ steps.release_notes.outputs.body }}
-          releaseDraft: false
+          # Draft-first publishing: a human reviews and publishes explicitly.
+          # See the header comment for the protected-environment follow-up.
+          releaseDraft: true
           prerelease: false
           args: --target ${{ matrix.target }}

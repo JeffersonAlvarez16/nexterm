@@ -93,6 +93,21 @@ pub(crate) async fn ssh_exec_inner(
 /// * `NotConnected` — session exists but is not in Connected state.
 /// * `ExecTimeout` — command did not complete within the timeout.
 /// * `Ssh` — russh channel error.
+///
+/// # Security — frontend confirmation gate (frontend-enforced)
+/// This command executes an arbitrary string on the remote host, so every
+/// frontend caller MUST show a user-visible preview + confirm step first
+/// (precedent: StartupCommandsDialog preview-before-execute; Docker/Proxmox
+/// panels use an inline arm-confirm for their lifecycle actions, and SFTP
+/// delete/vault_reset use modal confirms). There are currently no direct
+/// frontend callers of `ssh_exec` — Docker/Proxmox/monitoring go through
+/// dedicated backend commands — and any future caller must reuse one of those
+/// confirmation patterns.
+///
+/// NOTE: frontend gates are bypassable by a compromised renderer. Backend
+/// confirmation tokens (e.g. a one-time token minted by an explicit user
+/// gesture and verified here) remain follow-up work — this was deliberately
+/// NOT redesigned here to keep the IPC layer untouched.
 #[tauri::command]
 pub async fn ssh_exec(
     state: State<'_, AppState>,

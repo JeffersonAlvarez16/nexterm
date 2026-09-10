@@ -2,7 +2,7 @@
 //
 // Premium redesign: icon header, toggle switch, consistent layout
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Dialog } from "../../components/ui/Dialog";
 import { Input } from "../../components/ui/Input";
 import { Button } from "../../components/ui/Button";
@@ -43,9 +43,19 @@ export function AuthPrompt({
 	onSubmit,
 	onCancel,
 }: AuthPromptProps) {
-	const { t } = useI18n();
-	const [password, setPassword] = useState("");
-	const [rememberPassword, setRememberPassword] = useState(false);
+  const { t } = useI18n();
+  const [password, setPassword] = useState("");
+  const [rememberPassword, setRememberPassword] = useState(false);
+
+  // SECURITY: wipe the secret whenever the dialog closes — including external
+  // closes (open flips false without handleCancel, e.g. the connect flow is
+  // canceled elsewhere). Mirrors PasswordSecretDialog's wipe-on-close rule.
+  useEffect(() => {
+    if (!open) {
+      setPassword("");
+      setRememberPassword(false);
+    }
+  }, [open]);
 
 	function handleSubmit(e: React.FormEvent) {
 		e.preventDefault();

@@ -683,6 +683,12 @@ export const en = {
   "docker.rm.confirm": "Confirm Remove",
   "docker.rm.cancel": "Cancel",
   "docker.rm.container": "Container",
+  // Inline arm-confirm gates for destructive lifecycle actions. Stop/restart
+  // run remote commands with visible side effects, so the first click only
+  // arms; the second (this label) executes. Start is non-destructive and
+  // needs no gate.
+  "docker.stop.confirm": "Confirm Stop",
+  "docker.restart.confirm": "Confirm Restart",
   "docker.logs.title": "Logs",
   "docker.logs.close": "Close",
   "docker.logs.truncated": "Output truncated (size limit reached)",
@@ -706,6 +712,11 @@ export const en = {
   "proxmox.action.start": "Start",
   "proxmox.action.stop": "Stop",
   "proxmox.action.reboot": "Reboot",
+  // Same arm-confirm contract as the Docker panel: stop/reboot execute only
+  // from the armed state. Start stays direct. Cancel reuses the existing
+  // proxmox.snapshot.rollback.cancel label.
+  "proxmox.stop.confirm": "Confirm Stop",
+  "proxmox.reboot.confirm": "Confirm Reboot",
   "proxmox.action.shell": "Shell",
   "proxmox.action.snapshots": "Snapshots",
   "proxmox.snapshot.title": "Snapshots",

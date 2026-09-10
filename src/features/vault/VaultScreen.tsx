@@ -57,6 +57,9 @@ export function VaultScreen({ vaultExists, onUnlocked, onVaultReset }: VaultScre
     setLoading(true);
     try {
       await tauriInvoke("vault_create", { masterPassword: password });
+      // SECURITY: wipe the secret from React state on success.
+      setPassword("");
+      setConfirmPassword("");
       onUnlocked();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -76,6 +79,8 @@ export function VaultScreen({ vaultExists, onUnlocked, onVaultReset }: VaultScre
     setLoading(true);
     try {
       await tauriInvoke("vault_unlock", { masterPassword: password });
+      // SECURITY: wipe the secret from React state on success.
+      setPassword("");
       onUnlocked();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -95,6 +100,7 @@ export function VaultScreen({ vaultExists, onUnlocked, onVaultReset }: VaultScre
       await tauriInvoke("vault_reset");
       setShowResetDialog(false);
       setPassword("");
+      setConfirmPassword("");
       setError(null);
       // Notify parent that vault was reset so it re-checks vault status
       onVaultReset?.();

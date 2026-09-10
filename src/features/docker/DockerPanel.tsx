@@ -109,6 +109,29 @@ export function DockerPanel({ sessionId }: DockerPanelProps) {
   const [logsLoading, setLogsLoading] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
+  // ── Arm-confirm gate for destructive lifecycle actions ────────────────────
+  // SECURITY (frontend gate): stop/restart run remote commands with visible
+  // side effects, so a single click must never fire them. The first click only
+  // arms an inline confirm (same two-step UX as RmConfirmDialog); the armed
+  // Confirm executes. Start is non-destructive and stays direct.
+  // NOTE: frontend gates are bypassable by a compromised renderer — backend
+  // confirmation tokens remain follow-up work.
+  type DestructiveLifecycleAction = "stop" | "restart";
+  const [pendingLifecycle, setPendingLifecycle] = useState<{
+    containerId: string;
+    action: DestructiveLifecycleAction;
+  } | null>(null);
+
+  function isLifecycleArmed(
+    containerId: string,
+    action: DestructiveLifecycleAction,
+  ): boolean {
+    return (
+      pendingLifecycle?.containerId === containerId &&
+      pendingLifecycle?.action === action
+    );
+  }
+
   const containersOrUndef = useDockerStore((s) => s.containers.get(sessionId));
   const containers = containersOrUndef ?? [];
   const availability = useDockerStore((s) => s.availability.get(sessionId));
@@ -140,6 +163,7 @@ export function DockerPanel({ sessionId }: DockerPanelProps) {
     containerId: string,
     action: "start" | "stop" | "restart",
   ) {
+    setPendingLifecycle(null);
     setActionError(null);
     try {
       await tauriInvoke("docker_lifecycle_action", {
@@ -307,26 +331,75 @@ export function DockerPanel({ sessionId }: DockerPanelProps) {
                             {t("docker.action.start")}
                           </button>
                         )}
-                        {/* Stop — only for running containers */}
-                        {c.state === "running" && (
+                        {/* Stop — only for running containers (armed confirm) */}
+                        {c.state === "running" &&
+                          (isLifecycleArmed(c.id, "stop") ? (
+                            <>
+                              <button
+                                type="button"
+                                className="docker-action-btn docker-action-btn--rm"
+                                onClick={() => handleLifecycle(c.id, "stop")}
+                                aria-label={`${t("docker.stop.confirm")} ${c.names}`}
+                              >
+                                {t("docker.stop.confirm")}
+                              </button>
+                              <button
+                                type="button"
+                                className="docker-action-btn"
+                                onClick={() => setPendingLifecycle(null)}
+                              >
+                                {t("docker.rm.cancel")}
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="docker-action-btn"
+                              onClick={() =>
+                                setPendingLifecycle({
+                                  containerId: c.id,
+                                  action: "stop",
+                                })
+                              }
+                              aria-label={`${t("docker.action.stop")} ${c.names}`}
+                            >
+                              {t("docker.action.stop")}
+                            </button>
+                          ))}
+                        {/* Restart — always shown (armed confirm) */}
+                        {isLifecycleArmed(c.id, "restart") ? (
+                          <>
+                            <button
+                              type="button"
+                              className="docker-action-btn docker-action-btn--rm"
+                              onClick={() => handleLifecycle(c.id, "restart")}
+                              aria-label={`${t("docker.restart.confirm")} ${c.names}`}
+                            >
+                              {t("docker.restart.confirm")}
+                            </button>
+                            <button
+                              type="button"
+                              className="docker-action-btn"
+                              onClick={() => setPendingLifecycle(null)}
+                            >
+                              {t("docker.rm.cancel")}
+                            </button>
+                          </>
+                        ) : (
                           <button
                             type="button"
                             className="docker-action-btn"
-                            onClick={() => handleLifecycle(c.id, "stop")}
-                            aria-label={`${t("docker.action.stop")} ${c.names}`}
+                            onClick={() =>
+                              setPendingLifecycle({
+                                containerId: c.id,
+                                action: "restart",
+                              })
+                            }
+                            aria-label={`${t("docker.action.restart")} ${c.names}`}
                           >
-                            {t("docker.action.stop")}
+                            {t("docker.action.restart")}
                           </button>
                         )}
-                        {/* Restart — always shown */}
-                        <button
-                          type="button"
-                          className="docker-action-btn"
-                          onClick={() => handleLifecycle(c.id, "restart")}
-                          aria-label={`${t("docker.action.restart")} ${c.names}`}
-                        >
-                          {t("docker.action.restart")}
-                        </button>
                         {/* Logs */}
                         <button
                           type="button"

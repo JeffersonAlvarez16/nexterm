@@ -8,6 +8,12 @@
 //
 // Local arbitrary read/write IPC is intentionally not exposed to the renderer.
 //
+// Frontend confirmation gate for remote writes (frontend-enforced): saving is
+// always an explicit user gesture (Save button), and uploading locally edited
+// content back to the server additionally passes through the remoteEdit
+// confirm dialog. NOTE: like all frontend gates this is bypassable by a
+// compromised renderer — backend confirmation tokens remain follow-up work.
+//
 // All I/O goes through the editorStore — components just dispatch store actions
 // and read stable primitives. This hook is the only place that touches Tauri.
 

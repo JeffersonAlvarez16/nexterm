@@ -700,6 +700,9 @@ export const es: Record<TranslationKey, string> = {
   "docker.rm.confirm": "Confirmar",
   "docker.rm.cancel": "Cancelar",
   "docker.rm.container": "Contenedor",
+  // Puertas de confirmación armada para acciones destructivas del ciclo de vida.
+  "docker.stop.confirm": "Confirmar detención",
+  "docker.restart.confirm": "Confirmar reinicio",
   "docker.logs.title": "Logs",
   "docker.logs.close": "Cerrar",
   "docker.logs.truncated": "Salida truncada (límite de tamaño alcanzado)",
@@ -723,6 +726,9 @@ export const es: Record<TranslationKey, string> = {
   "proxmox.action.start": "Iniciar",
   "proxmox.action.stop": "Detener",
   "proxmox.action.reboot": "Reiniciar",
+  // Mismo contrato de confirmación armada que el panel Docker.
+  "proxmox.stop.confirm": "Confirmar detención",
+  "proxmox.reboot.confirm": "Confirmar reinicio",
   "proxmox.action.shell": "Shell",
   "proxmox.action.snapshots": "Snapshots",
   "proxmox.snapshot.title": "Snapshots",

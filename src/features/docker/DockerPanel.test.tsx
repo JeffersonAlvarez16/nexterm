@@ -1,7 +1,7 @@
 // features/docker/DockerPanel.test.tsx — TDD: DockerPanel rendering
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 
 // ── i18n mock ─────────────────────────────────────────────────────────────────
 
@@ -28,6 +28,8 @@ vi.mock("../../lib/i18n", () => ({
         "docker.rm.confirm": "Confirm Remove",
         "docker.rm.cancel": "Cancel",
         "docker.rm.container": "Container",
+        "docker.stop.confirm": "Confirm Stop",
+        "docker.restart.confirm": "Confirm Restart",
         "docker.logs.title": "Logs",
         "docker.logs.close": "Close",
         "docker.logs.truncated": "Output truncated",
@@ -230,8 +232,7 @@ describe("buildDockerExecCommand", () => {
   });
 });
 
-describe("DockerPanel shell action uses container.id", () => {
-  beforeEach(() => {
+describe("DockerPanel shell action uses container.id", () => {  beforeEach(() => {
     vi.clearAllMocks();
     useDockerStore.setState({
       containers: new Map([
@@ -278,5 +279,135 @@ describe("DockerPanel shell action uses container.id", () => {
       expect(text).not.toContain("should-not-appear-in-cmd");
       expect(text).toContain("deadbeef1234");
     }
+  });
+});
+
+// ── Confirmation gates for destructive lifecycle actions ────────────────────
+// SECURITY: stop/restart/rm are remote-exec equivalents — they must not fire on
+// a single click. stop/restart arm an inline confirm (mirrors RmConfirmDialog);
+// start is non-destructive and stays direct.
+
+describe("DockerPanel lifecycle confirmation gates", () => {
+  const RUNNING_ID = "sess-lifecycle";
+
+  function seedRunning() {
+    useDockerStore.setState({
+      containers: new Map([
+        [
+          RUNNING_ID,
+          [
+            {
+              id: "abc123",
+              names: "myapp",
+              image: "nginx:latest",
+              state: "running",
+              status: "Up 2h",
+              ports: "",
+            },
+          ],
+        ],
+      ]),
+      availability: new Map([[RUNNING_ID, true]]),
+      loading: new Map([[RUNNING_ID, false]]),
+    });
+  }
+
+  function seedExited() {
+    useDockerStore.setState({
+      containers: new Map([
+        [
+          RUNNING_ID,
+          [
+            {
+              id: "abc123",
+              names: "myapp",
+              image: "nginx:latest",
+              state: "exited",
+              status: "Exited(0)",
+              ports: "",
+            },
+          ],
+        ],
+      ]),
+      availability: new Map([[RUNNING_ID, true]]),
+      loading: new Map([[RUNNING_ID, false]]),
+    });
+  }
+
+  function lifecycleCalls() {
+    return mockTauriInvoke.mock.calls.filter(
+      (c: unknown[]) => c[0] === "docker_lifecycle_action",
+    );
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resetDockerStore();
+    mockTauriInvoke.mockResolvedValue(undefined);
+  });
+
+  it("does NOT invoke docker_lifecycle_action on the first Stop click (arms confirm)", () => {
+    seedRunning();
+    render(<DockerPanel sessionId={RUNNING_ID} />);
+    fireEvent.click(screen.getByRole("button", { name: /Stop myapp/i }));
+    expect(lifecycleCalls()).toHaveLength(0);
+    expect(
+      screen.getByRole("button", { name: /Confirm Stop myapp/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("invokes stop only after the armed confirm is clicked", async () => {
+    seedRunning();
+    render(<DockerPanel sessionId={RUNNING_ID} />);
+    fireEvent.click(screen.getByRole("button", { name: /Stop myapp/i }));
+    fireEvent.click(
+      screen.getByRole("button", { name: /Confirm Stop myapp/i }),
+    );
+    await waitFor(() =>
+      expect(mockTauriInvoke).toHaveBeenCalledWith(
+        "docker_lifecycle_action",
+        { sessionId: RUNNING_ID, containerId: "abc123", action: "stop" },
+      ),
+    );
+  });
+
+  it("canceling the armed stop never invokes the action", () => {
+    seedRunning();
+    render(<DockerPanel sessionId={RUNNING_ID} />);
+    fireEvent.click(screen.getByRole("button", { name: /Stop myapp/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(lifecycleCalls()).toHaveLength(0);
+    expect(
+      screen.queryByRole("button", { name: /Confirm Stop myapp/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("restart also requires an armed confirm before invoking", async () => {
+    seedRunning();
+    render(<DockerPanel sessionId={RUNNING_ID} />);
+    fireEvent.click(screen.getByRole("button", { name: /Restart myapp/i }));
+    expect(lifecycleCalls()).toHaveLength(0);
+    fireEvent.click(
+      screen.getByRole("button", { name: /Confirm Restart myapp/i }),
+    );
+    await waitFor(() =>
+      expect(mockTauriInvoke).toHaveBeenCalledWith(
+        "docker_lifecycle_action",
+        { sessionId: RUNNING_ID, containerId: "abc123", action: "restart" },
+      ),
+    );
+  });
+
+  it("start stays direct (non-destructive, no confirmation)", async () => {
+    seedExited();
+    render(<DockerPanel sessionId={RUNNING_ID} />);
+    // Exact name: /Start myapp/i would also match "Restart myapp".
+    fireEvent.click(screen.getByRole("button", { name: "Start myapp" }));
+    await waitFor(() =>
+      expect(mockTauriInvoke).toHaveBeenCalledWith(
+        "docker_lifecycle_action",
+        { sessionId: RUNNING_ID, containerId: "abc123", action: "start" },
+      ),
+    );
   });
 });
