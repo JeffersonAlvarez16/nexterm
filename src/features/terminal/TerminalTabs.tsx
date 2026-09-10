@@ -17,20 +17,38 @@
 //     When slots drop below 2, view returns to single-pane automatically.
 //   - Close PANE (× on each pane): removes slot only (tab stays alive). Non-destructive.
 
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import { useSessionStore, type TerminalTab } from "../../stores/sessionStore";
-import { usePaneLayoutStore, MAX_PANE_COUNT } from "../../stores/paneLayoutStore";
+import {
+  usePaneLayoutStore,
+  MAX_PANE_COUNT,
+} from "../../stores/paneLayoutStore";
 import { PaneSplitView } from "./PaneSplitView";
 import { TerminalView } from "./TerminalView";
-import { useTerminal } from "./useTerminal";
+import { useTerminal, clearTerminal } from "./useTerminal";
 import { useI18n } from "../../lib/i18n";
 import type { SessionId } from "../../lib/types";
-
 
 interface TerminalTabsProps {
   sessionId: SessionId;
   onOpenSnippets?: () => void;
+  /** Rendered at the far left of the unified chrome bar (session view switch). */
+  viewSwitch?: ReactNode;
+  /** Hides the terminal viewport while keeping the chrome bar visible, so the
+   *  bar can stay mounted above the files/editor views. */
+  viewsHidden?: boolean;
 }
+
+/** How long the host chip shows the "copied" confirmation label. */
+const COPY_FEEDBACK_MS = 1500;
 
 /** Format elapsed time since a timestamp into a human-readable string */
 function formatElapsed(connectedAt: number): string {
@@ -42,10 +60,21 @@ function formatElapsed(connectedAt: number): string {
   return m > 0 ? `${h}h ${m}m` : `${h}h`;
 }
 
-export function TerminalTabs({ sessionId, onOpenSnippets }: TerminalTabsProps) {
+export function TerminalTabs({
+  sessionId,
+  onOpenSnippets,
+  viewSwitch,
+  viewsHidden = false,
+}: TerminalTabsProps) {
   const { t } = useI18n();
-  const { sessions, addTerminalTab, removeTerminalTab, replaceTerminalTab, setActiveTerminal } =
-    useSessionStore();
+  const {
+    sessions,
+    addTerminalTab,
+    removeTerminalTab,
+    replaceTerminalTab,
+    renameTerminalTab,
+    setActiveTerminal,
+  } = useSessionStore();
   const { closeTerminal } = useTerminal();
   const {
     openLayout,
@@ -83,6 +112,58 @@ export function TerminalTabs({ sessionId, onOpenSnippets }: TerminalTabsProps) {
     return () => clearInterval(interval);
   }, []);
   const elapsed = session ? formatElapsed(session.connectedAt) : "";
+
+  // Overflow menu holding the secondary bar actions.
+  const [overflowOpen, setOverflowOpen] = useState(false);
+  const overflowRef = useRef<HTMLDivElement>(null);
+  const overflowTriggerRef = useRef<HTMLButtonElement>(null);
+
+  // Host chip: copies user@host and swaps its label to a confirmation for a moment.
+  const [hostCopied, setHostCopied] = useState(false);
+  const copyFeedbackTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (copyFeedbackTimer.current) clearTimeout(copyFeedbackTimer.current);
+    };
+  }, []);
+
+  const handleCopyHost = useCallback(() => {
+    if (!hostLabel) return;
+    void navigator.clipboard.writeText(hostLabel);
+    setHostCopied(true);
+    if (copyFeedbackTimer.current) clearTimeout(copyFeedbackTimer.current);
+    copyFeedbackTimer.current = setTimeout(
+      () => setHostCopied(false),
+      COPY_FEEDBACK_MS,
+    );
+  }, [hostLabel]);
+
+  const handleClearTerminal = useCallback(() => {
+    if (!activeTerminalId || activeTerminalId.startsWith("pending-")) return;
+    clearTerminal(activeTerminalId);
+  }, [activeTerminalId]);
+
+  // Overflow menu dismissal — mirrors the sidebar's menu pattern.
+  useEffect(() => {
+    if (!overflowOpen) return;
+    function onPointerDown(e: MouseEvent) {
+      if (!overflowRef.current?.contains(e.target as Node)) {
+        setOverflowOpen(false);
+      }
+    }
+    function onKeyDown(e: globalThis.KeyboardEvent) {
+      if (e.key === "Escape") {
+        setOverflowOpen(false);
+        overflowTriggerRef.current?.focus();
+      }
+    }
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [overflowOpen]);
 
   // Derive next label number from existing labels to avoid gaps
   const getNextTerminalNumber = useCallback((): number => {
@@ -127,7 +208,9 @@ export function TerminalTabs({ sessionId, onOpenSnippets }: TerminalTabsProps) {
 
     // Use the current terminalId (or null for pending tabs — assignTerminal
     // will update it when the xterm opens via the onTerminalOpened callback).
-    const initialTerminalId = firstTab.id.startsWith("pending-") ? null : firstTab.id;
+    const initialTerminalId = firstTab.id.startsWith("pending-")
+      ? null
+      : firstTab.id;
     openLayout(sessionId, initialTerminalId ?? firstTab.id);
   }, [session, terminals, sessionId, paneLayouts, openLayout]);
 
@@ -161,7 +244,9 @@ export function TerminalTabs({ sessionId, onOpenSnippets }: TerminalTabsProps) {
       // When slots drop below 2 the view returns to single-pane mode automatically.
       const currentLayout = usePaneLayoutStore.getState().layouts[sessionId];
       if (currentLayout) {
-        const matchingSlot = currentLayout.slots.find((s) => s.terminalId === tab.id);
+        const matchingSlot = currentLayout.slots.find(
+          (s) => s.terminalId === tab.id,
+        );
         if (matchingSlot && currentLayout.slots.length > 1) {
           closeSlot(sessionId, matchingSlot.id);
         }
@@ -204,7 +289,13 @@ export function TerminalTabs({ sessionId, onOpenSnippets }: TerminalTabsProps) {
         assignTerminal(sessionId, lastSlot.id, pendingId);
       }
     }
-  }, [sessionId, addTerminalTab, splitSlot, assignTerminal, getNextTerminalNumber]);
+  }, [
+    sessionId,
+    addTerminalTab,
+    splitSlot,
+    assignTerminal,
+    getNextTerminalNumber,
+  ]);
 
   // Close a pane slot (non-destructive: removes the slot from the split view,
   // keeps the terminal tab alive and reachable from the tab bar).
@@ -223,7 +314,8 @@ export function TerminalTabs({ sessionId, onOpenSnippets }: TerminalTabsProps) {
   const handleDirectionToggle = useCallback(() => {
     const currentLayout = usePaneLayoutStore.getState().layouts[sessionId];
     if (!currentLayout) return;
-    const next = currentLayout.direction === "horizontal" ? "vertical" : "horizontal";
+    const next =
+      currentLayout.direction === "horizontal" ? "vertical" : "horizontal";
     setDirection(sessionId, next);
   }, [sessionId, setDirection]);
 
@@ -240,7 +332,8 @@ export function TerminalTabs({ sessionId, onOpenSnippets }: TerminalTabsProps) {
           label:
             sessions
               .get(sessionId)
-              ?.terminals.find((t) => t.id === slot.terminalId)?.label ?? `Terminal`,
+              ?.terminals.find((t) => t.id === slot.terminalId)?.label ??
+            `Terminal`,
           sessionId,
           reactKey: slot.terminalId.replace("pending-", ""),
         });
@@ -249,6 +342,34 @@ export function TerminalTabs({ sessionId, onOpenSnippets }: TerminalTabsProps) {
     },
     [sessionId, replaceTerminalTab, assignTerminal, sessions],
   );
+
+  // Inline tab rename: `editingTabId` is the tab currently shown as a text input.
+  const [editingTabId, setEditingTabId] = useState<string | null>(null);
+  const [draftLabel, setDraftLabel] = useState("");
+  // Escape unmounts the input, which can still emit a blur — this flag makes the
+  // resulting commit a no-op so cancelling never writes the discarded draft.
+  const cancelledRenameRef = useRef(false);
+
+  const startRename = useCallback((tab: TerminalTab) => {
+    cancelledRenameRef.current = false;
+    setEditingTabId(tab.id);
+    setDraftLabel(tab.label);
+  }, []);
+
+  const commitRename = useCallback(() => {
+    if (cancelledRenameRef.current) {
+      cancelledRenameRef.current = false;
+      return;
+    }
+    if (!editingTabId) return;
+    renameTerminalTab(sessionId, editingTabId, draftLabel);
+    setEditingTabId(null);
+  }, [editingTabId, draftLabel, sessionId, renameTerminalTab]);
+
+  const cancelRename = useCallback(() => {
+    cancelledRenameRef.current = true;
+    setEditingTabId(null);
+  }, []);
 
   const tabBarRef = useRef<HTMLDivElement>(null);
   // Roving-tabindex refs so keyboard navigation can move DOM focus.
@@ -290,8 +411,11 @@ export function TerminalTabs({ sessionId, onOpenSnippets }: TerminalTabsProps) {
 
   return (
     <div className="terminal-tabs">
-      {/* Tab bar */}
+      {/* Unified chrome bar: view switch + tabs + connection info + actions */}
       <div className="terminal-tabbar" ref={tabBarRef}>
+        {viewSwitch && (
+          <div className="terminal-tabbar-viewswitch">{viewSwitch}</div>
+        )}
         <div className="terminal-tabbar-scroll" role="tablist">
           {terminals.map((tab, i) => {
             const isActive = tab.id === activeTerminalId;
@@ -309,9 +433,34 @@ export function TerminalTabs({ sessionId, onOpenSnippets }: TerminalTabsProps) {
                 onClick={() => setActiveTerminal(sessionId, tab.id)}
                 onKeyDown={(e) => handleTabKeyDown(e, i)}
               >
-                <span className="terminal-tab-label">{tab.label}</span>
+                {editingTabId === tab.id ? (
+                  <input
+                    className="terminal-tab-rename"
+                    aria-label={t("terminal.renameTab")}
+                    value={draftLabel}
+                    autoFocus
+                    onFocus={(e) => e.currentTarget.select()}
+                    onChange={(e) => setDraftLabel(e.target.value)}
+                    onBlur={commitRename}
+                    onClick={(e) => e.stopPropagation()}
+                    onKeyDown={(e) => {
+                      e.stopPropagation();
+                      if (e.key === "Enter") commitRename();
+                      else if (e.key === "Escape") cancelRename();
+                    }}
+                  />
+                ) : (
+                  <span
+                    className="terminal-tab-label"
+                    onDoubleClick={() => startRename(tab)}
+                  >
+                    {tab.label}
+                  </span>
+                )}
                 <button
+                  type="button"
                   className="terminal-tab-close"
+                  aria-label={t("terminal.closeTab")}
                   onClick={(e) => {
                     e.stopPropagation();
                     void handleCloseTab(tab);
@@ -324,85 +473,127 @@ export function TerminalTabs({ sessionId, onOpenSnippets }: TerminalTabsProps) {
             );
           })}
         </div>
-        <button
-          className="terminal-tab-new"
-          onClick={() => void handleNewTab()}
-          title={t("terminal.newTab")}
-        >
-          +
-        </button>
-        <button
-          className="terminal-tab-split"
-          onClick={() => void handleSplit()}
-          title={t("terminal.splitHorizontal")}
-          disabled={paneCount >= MAX_PANE_COUNT}
-          aria-label={t("terminal.splitHorizontal")}
-        >
-          ⊟
-        </button>
-        {paneCount >= 2 && (
+        <div className="terminal-tabbar-actions">
           <button
-            className="terminal-tab-split-direction"
-            onClick={handleDirectionToggle}
-            title={
-              paneLayout?.direction === "horizontal"
-                ? t("terminal.splitVertical")
-                : t("terminal.splitHorizontal")
-            }
-            aria-label={
-              paneLayout?.direction === "horizontal"
-                ? t("terminal.splitVertical")
-                : t("terminal.splitHorizontal")
-            }
+            type="button"
+            className="terminal-tab-new"
+            onClick={() => void handleNewTab()}
+            title={t("terminal.newTab")}
+            aria-label={t("terminal.newTab")}
           >
-            {paneLayout?.direction === "horizontal" ? "⊠" : "⊟"}
+            +
           </button>
-        )}
-        {paneCount >= 2 && (
           <button
-            className="terminal-tab-broadcast"
-            onClick={() => toggleBroadcast(sessionId)}
-            aria-pressed={paneLayout?.broadcastEnabled ?? false}
-            title={
-              paneLayout?.broadcastEnabled
-                ? t("terminal.broadcastAriaOn")
-                : t("terminal.broadcastAriaOff")
-            }
-            aria-label={
-              paneLayout?.broadcastEnabled
-                ? t("terminal.broadcastAriaOn")
-                : t("terminal.broadcastAriaOff")
-            }
+            type="button"
+            className="terminal-tab-split"
+            onClick={() => void handleSplit()}
+            title={t("terminal.splitHorizontal")}
+            disabled={paneCount >= MAX_PANE_COUNT}
+            aria-label={t("terminal.splitHorizontal")}
           >
-            {paneLayout?.broadcastEnabled
-              ? t("terminal.broadcastToggleOn")
-              : t("terminal.broadcastToggleOff")}
+            ⊟
           </button>
-        )}
-        {onOpenSnippets && (
-          <button
-            className="terminal-tab-snippets"
-            onClick={onOpenSnippets}
-            title={t("snippets.openSnippets")}
-            aria-label={t("snippets.openSnippets")}
-          >
-            §
-          </button>
-        )}
-      </div>
+          {paneCount >= 2 && (
+            <button
+              type="button"
+              className="terminal-tab-split-direction"
+              onClick={handleDirectionToggle}
+              title={
+                paneLayout?.direction === "horizontal"
+                  ? t("terminal.splitVertical")
+                  : t("terminal.splitHorizontal")
+              }
+              aria-label={
+                paneLayout?.direction === "horizontal"
+                  ? t("terminal.splitVertical")
+                  : t("terminal.splitHorizontal")
+              }
+            >
+              {paneLayout?.direction === "horizontal" ? "⊠" : "⊟"}
+            </button>
+          )}
+          {paneCount >= 2 && (
+            <button
+              type="button"
+              className="terminal-tab-broadcast"
+              onClick={() => toggleBroadcast(sessionId)}
+              aria-pressed={paneLayout?.broadcastEnabled ?? false}
+              title={
+                paneLayout?.broadcastEnabled
+                  ? t("terminal.broadcastAriaOn")
+                  : t("terminal.broadcastAriaOff")
+              }
+              aria-label={
+                paneLayout?.broadcastEnabled
+                  ? t("terminal.broadcastAriaOn")
+                  : t("terminal.broadcastAriaOff")
+              }
+            >
+              {paneLayout?.broadcastEnabled
+                ? t("terminal.broadcastToggleOn")
+                : t("terminal.broadcastToggleOff")}
+            </button>
+          )}
+        </div>
 
-      {/* Connection info bar */}
-      <div className="terminal-infobar">
-        <span className="terminal-infobar-dot" />
-        <span className="terminal-infobar-host">{hostLabel}</span>
-        <span className="terminal-infobar-sep">&middot;</span>
-        <span className="terminal-infobar-elapsed">
-          {t("terminal.connected")} {elapsed}
-        </span>
-        <span className="terminal-infobar-sep">&middot;</span>
-        <span className="terminal-infobar-id" title={sessionId}>
-          {sessionId.slice(0, 8)}
-        </span>
+        {/* Connection info + secondary actions, right-aligned in the same bar */}
+        <div className="terminal-tabbar-info">
+          <button
+            type="button"
+            className="terminal-infobar-chip"
+            onClick={handleCopyHost}
+            title={`${hostLabel}\n${sessionId}`}
+            aria-label={t("terminal.copyHost")}
+          >
+            <span className="terminal-infobar-dot" />
+            <span className="terminal-infobar-host">
+              {hostCopied ? t("terminal.copied") : hostLabel}
+            </span>
+          </button>
+          <span className="terminal-infobar-elapsed">{elapsed}</span>
+          <div className="terminal-tabbar-overflow" ref={overflowRef}>
+            <button
+              type="button"
+              ref={overflowTriggerRef}
+              className="terminal-infobar-action"
+              onClick={() => setOverflowOpen((v) => !v)}
+              aria-haspopup="menu"
+              aria-expanded={overflowOpen}
+              title={t("terminal.moreActions")}
+              aria-label={t("terminal.moreActions")}
+            >
+              ⋯
+            </button>
+            {overflowOpen && (
+              <div className="terminal-tabbar-menu" role="menu">
+                {onOpenSnippets && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="terminal-tabbar-menu-item"
+                    onClick={() => {
+                      setOverflowOpen(false);
+                      onOpenSnippets();
+                    }}
+                  >
+                    {t("snippets.openSnippets")}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="terminal-tabbar-menu-item"
+                  onClick={() => {
+                    setOverflowOpen(false);
+                    handleClearTerminal();
+                  }}
+                >
+                  {t("terminal.clearTerminal")}
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
       </div>
 
       {/* Terminal views — rendering mode depends on split state:
@@ -411,7 +602,10 @@ export function TerminalTabs({ sessionId, onOpenSnippets }: TerminalTabsProps) {
             This is IDENTICAL to pre-split behavior. The pane layout is IGNORED.
           - Multi-pane (slots >= 2): render PaneSplitView over the slots.
             Each slot maps to one TerminalView with isSplitPane=true. */}
-      <div className="terminal-views">
+      <div
+        className="terminal-views"
+        style={viewsHidden ? { display: "none" } : undefined}
+      >
         {terminals.length === 0 ? (
           <div className="terminal-empty">
             <span className="terminal-empty-icon">&#9002;</span>
@@ -445,7 +639,8 @@ export function TerminalTabs({ sessionId, onOpenSnippets }: TerminalTabsProps) {
                     });
                   }
                   // Keep the pane layout slot[0] in sync with the first real terminal
-                  const currentLayout = usePaneLayoutStore.getState().layouts[sessionId];
+                  const currentLayout =
+                    usePaneLayoutStore.getState().layouts[sessionId];
                   if (currentLayout) {
                     const pendingSlot = currentLayout.slots.find(
                       (s) => s.terminalId === tab.id || s.terminalId === null,

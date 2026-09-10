@@ -137,9 +137,33 @@ function MonitoringIcon() {
         strokeWidth="1.2"
         fill="none"
       />
-      <line x1="6" y1="11" x2="6" y2="14" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
-      <line x1="10" y1="11" x2="10" y2="14" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
-      <line x1="4.5" y1="14" x2="11.5" y2="14" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+      <line
+        x1="6"
+        y1="11"
+        x2="6"
+        y2="14"
+        stroke="currentColor"
+        strokeWidth="1.2"
+        strokeLinecap="round"
+      />
+      <line
+        x1="10"
+        y1="11"
+        x2="10"
+        y2="14"
+        stroke="currentColor"
+        strokeWidth="1.2"
+        strokeLinecap="round"
+      />
+      <line
+        x1="4.5"
+        y1="14"
+        x2="11.5"
+        y2="14"
+        stroke="currentColor"
+        strokeWidth="1.2"
+        strokeLinecap="round"
+      />
     </svg>
   );
 }
@@ -154,10 +178,46 @@ function DockerIcon() {
       aria-hidden="true"
     >
       {/* Docker whale body */}
-      <rect x="1" y="8" width="3" height="2" rx="0.5" stroke="currentColor" strokeWidth="1.1" fill="none" />
-      <rect x="5" y="6" width="3" height="2" rx="0.5" stroke="currentColor" strokeWidth="1.1" fill="none" />
-      <rect x="9" y="8" width="3" height="2" rx="0.5" stroke="currentColor" strokeWidth="1.1" fill="none" />
-      <rect x="5" y="8" width="3" height="2" rx="0.5" stroke="currentColor" strokeWidth="1.1" fill="none" />
+      <rect
+        x="1"
+        y="8"
+        width="3"
+        height="2"
+        rx="0.5"
+        stroke="currentColor"
+        strokeWidth="1.1"
+        fill="none"
+      />
+      <rect
+        x="5"
+        y="6"
+        width="3"
+        height="2"
+        rx="0.5"
+        stroke="currentColor"
+        strokeWidth="1.1"
+        fill="none"
+      />
+      <rect
+        x="9"
+        y="8"
+        width="3"
+        height="2"
+        rx="0.5"
+        stroke="currentColor"
+        strokeWidth="1.1"
+        fill="none"
+      />
+      <rect
+        x="5"
+        y="8"
+        width="3"
+        height="2"
+        rx="0.5"
+        stroke="currentColor"
+        strokeWidth="1.1"
+        fill="none"
+      />
       <path
         d="M1 10.5c1 1.5 3 2 5.5 1.5s5 0 6.5-2"
         stroke="currentColor"
@@ -270,10 +330,9 @@ export function SidePanel() {
     ? sessions.get(activeSessionId)
     : undefined;
 
-  const workspaceKey =
-    activeSession
-      ? buildWorkspaceKey(activeSession.profileId, activeSession.userId)
-      : null;
+  const workspaceKey = activeSession
+    ? buildWorkspaceKey(activeSession.profileId, activeSession.userId)
+    : null;
 
   // Selector: subscribe only to the fields we actually render (panelOpen,
   // panelSection, setters). This avoids re-renders on unrelated store changes
@@ -346,7 +405,9 @@ export function SidePanel() {
     [],
   );
 
-  function handleToggle(section: "tunnel" | "history" | "monitoring" | "docker" | "proxmox") {
+  function handleToggle(
+    section: "tunnel" | "history" | "monitoring" | "docker" | "proxmox",
+  ) {
     if (!workspaceKey) return;
     const isActive = panelOpen && panelSection === section;
     if (isActive) {
@@ -372,77 +433,133 @@ export function SidePanel() {
 
   return (
     <div className="side-panel-wrapper" data-open={contentOpen}>
-      {/* Icon rail — always visible */}
-      <div
-        role="toolbar"
-        aria-label={t("panel.sections")}
-        className="side-panel-rail"
-      >
-        <button
-          type="button"
-          aria-pressed={false}
-          aria-label={t("panel.sftp")}
-          className="side-panel-rail-btn"
-          onClick={handleFilesToggle}
-          title={t("panel.sftp")}
+      {/* The fixed slot reserves space; the rail expands over the terminal. */}
+      <div className="side-panel-rail-slot">
+        <div
+          role="toolbar"
+          aria-label={t("panel.sections")}
+          className="side-panel-rail"
         >
-          <FolderIcon />
-        </button>
+          <div
+            className="side-panel-rail-group"
+            role="group"
+            aria-label={t("panel.group.workspace")}
+          >
+            <span className="side-panel-rail-heading" aria-hidden="true">
+              {t("panel.group.workspace")}
+            </span>
+            <button
+              type="button"
+              aria-pressed={false}
+              aria-label={t("panel.sftp")}
+              className="side-panel-rail-btn"
+              onClick={handleFilesToggle}
+              title={t("panel.sftp")}
+            >
+              <FolderIcon />
+              <span className="side-panel-rail-label" aria-hidden="true">
+                {t("panel.sftp")}
+              </span>
+            </button>
+          </div>
+          <div
+            className="side-panel-rail-group"
+            role="group"
+            aria-label={t("panel.group.session")}
+          >
+            <span className="side-panel-rail-heading" aria-hidden="true">
+              {t("panel.group.session")}
+            </span>
 
-        <button
-          type="button"
-          aria-pressed={sshSectionActive && panelSection === "tunnel"}
-          aria-label={t("panel.tunnels")}
-          className={`side-panel-rail-btn${sshSectionActive && panelSection === "tunnel" ? " side-panel-rail-btn-active" : ""}`}
-          onClick={() => handleToggle("tunnel")}
-          title={t("panel.tunnels")}
-        >
-          <TunnelIcon />
-        </button>
+            <button
+              type="button"
+              aria-pressed={sshSectionActive && panelSection === "tunnel"}
+              aria-label={t("panel.tunnels")}
+              className={`side-panel-rail-btn${sshSectionActive && panelSection === "tunnel" ? " side-panel-rail-btn-active" : ""}`}
+              onClick={() => handleToggle("tunnel")}
+              title={t("panel.tunnels")}
+            >
+              <TunnelIcon />
+              <span className="side-panel-rail-label" aria-hidden="true">
+                {t("panel.tunnels")}
+              </span>
+            </button>
 
-        <button
-          type="button"
-          aria-pressed={sshSectionActive && panelSection === "history"}
-          aria-label={t("panel.history")}
-          className={`side-panel-rail-btn${sshSectionActive && panelSection === "history" ? " side-panel-rail-btn-active" : ""}`}
-          onClick={() => handleToggle("history")}
-          title={t("panel.history")}
-        >
-          <HistoryIcon />
-        </button>
+            <button
+              type="button"
+              aria-pressed={sshSectionActive && panelSection === "history"}
+              aria-label={t("panel.history")}
+              className={`side-panel-rail-btn${sshSectionActive && panelSection === "history" ? " side-panel-rail-btn-active" : ""}`}
+              onClick={() => handleToggle("history")}
+              title={t("panel.history")}
+            >
+              <HistoryIcon />
+              <span className="side-panel-rail-label" aria-hidden="true">
+                {t("panel.history")}
+              </span>
+            </button>
+          </div>
+          <div
+            className="side-panel-rail-group"
+            role="group"
+            aria-label={t("panel.group.observability")}
+          >
+            <span className="side-panel-rail-heading" aria-hidden="true">
+              {t("panel.group.observability")}
+            </span>
 
-        <button
-          type="button"
-          aria-pressed={sshSectionActive && panelSection === "monitoring"}
-          aria-label={t("panel.monitoring")}
-          className={`side-panel-rail-btn${sshSectionActive && panelSection === "monitoring" ? " side-panel-rail-btn-active" : ""}`}
-          onClick={() => handleToggle("monitoring")}
-          title={t("panel.monitoring")}
-        >
-          <MonitoringIcon />
-        </button>
+            <button
+              type="button"
+              aria-pressed={sshSectionActive && panelSection === "monitoring"}
+              aria-label={t("panel.monitoring")}
+              className={`side-panel-rail-btn${sshSectionActive && panelSection === "monitoring" ? " side-panel-rail-btn-active" : ""}`}
+              onClick={() => handleToggle("monitoring")}
+              title={t("panel.monitoring")}
+            >
+              <MonitoringIcon />
+              <span className="side-panel-rail-label" aria-hidden="true">
+                {t("panel.monitoring")}
+              </span>
+            </button>
+          </div>
+          <div
+            className="side-panel-rail-group"
+            role="group"
+            aria-label={t("panel.group.infrastructure")}
+          >
+            <span className="side-panel-rail-heading" aria-hidden="true">
+              {t("panel.group.infrastructure")}
+            </span>
 
-        <button
-          type="button"
-          aria-pressed={sshSectionActive && panelSection === "docker"}
-          aria-label={t("panel.docker")}
-          className={`side-panel-rail-btn${sshSectionActive && panelSection === "docker" ? " side-panel-rail-btn-active" : ""}`}
-          onClick={() => handleToggle("docker")}
-          title={t("panel.docker")}
-        >
-          <DockerIcon />
-        </button>
+            <button
+              type="button"
+              aria-pressed={sshSectionActive && panelSection === "docker"}
+              aria-label={t("panel.docker")}
+              className={`side-panel-rail-btn${sshSectionActive && panelSection === "docker" ? " side-panel-rail-btn-active" : ""}`}
+              onClick={() => handleToggle("docker")}
+              title={t("panel.docker")}
+            >
+              <DockerIcon />
+              <span className="side-panel-rail-label" aria-hidden="true">
+                {t("panel.docker")}
+              </span>
+            </button>
 
-        <button
-          type="button"
-          aria-pressed={sshSectionActive && panelSection === "proxmox"}
-          aria-label={t("panel.proxmox")}
-          className={`side-panel-rail-btn${sshSectionActive && panelSection === "proxmox" ? " side-panel-rail-btn-active" : ""}`}
-          onClick={() => handleToggle("proxmox")}
-          title={t("panel.proxmox")}
-        >
-          <ProxmoxIcon />
-        </button>
+            <button
+              type="button"
+              aria-pressed={sshSectionActive && panelSection === "proxmox"}
+              aria-label={t("panel.proxmox")}
+              className={`side-panel-rail-btn${sshSectionActive && panelSection === "proxmox" ? " side-panel-rail-btn-active" : ""}`}
+              onClick={() => handleToggle("proxmox")}
+              title={t("panel.proxmox")}
+            >
+              <ProxmoxIcon />
+              <span className="side-panel-rail-label" aria-hidden="true">
+                {t("panel.proxmox")}
+              </span>
+            </button>
+          </div>
+        </div>
       </div>
 
       {/* Collapsible content pane */}

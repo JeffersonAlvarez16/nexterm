@@ -19,31 +19,37 @@ export const es: Record<TranslationKey, string> = {
   "sidebar.delete": "Eliminar",
   "sidebar.deleteConfirm": "Clic otra vez para confirmar",
   "sidebar.deleteConfirmTitle": "Eliminar Perfil",
-  "sidebar.deleteConfirmMessage": "¿Estás seguro de eliminar '{name}'? Esta acción no se puede deshacer.",
-  "sidebar.deleteConfirmActiveSession": "'{name}' tiene una conexión activa. Desconectá la sesión antes de eliminar.",
+  "sidebar.deleteConfirmMessage":
+    "¿Estás seguro de eliminar '{name}'? Esta acción no se puede deshacer.",
+  "sidebar.deleteConfirmActiveSession":
+    "'{name}' tiene una conexión activa. Desconectá la sesión antes de eliminar.",
   "sidebar.deleteConfirmDelete": "Eliminar",
   "sidebar.deleteConfirmDisconnectDelete": "Desconectar y Eliminar",
   "sidebar.deleteConfirmDeleting": "Eliminando...",
   "sidebar.export": "Exportar Perfiles",
   "sidebar.import": "Importar Perfiles",
-  "sidebar.exportShort": "Exportar",
-  "sidebar.importShort": "Importar",
   "sidebar.newProfileShort": "Nuevo",
   "sidebar.exportSuccess": "{count} perfiles exportados",
-  "sidebar.importSuccess": "{imported} perfiles importados ({skipped} omitidos)",
+  "sidebar.importSuccess":
+    "{imported} perfiles importados ({skipped} omitidos)",
   "sidebar.importError": "Error al importar perfiles",
   "sidebar.noProfilesToExport": "No hay perfiles para exportar",
   "sidebar.exportDialog.title": "Exportar Perfiles",
-  "sidebar.exportDialog.subtitle": "Exporta tus perfiles de conexión a un archivo",
+  "sidebar.exportDialog.subtitle":
+    "Exporta tus perfiles de conexión a un archivo",
   "sidebar.exportDialog.includePasswords": "Incluir contraseñas guardadas",
   "sidebar.exportDialog.exportPassword": "Contraseña de Exportación",
   "sidebar.exportDialog.confirmPassword": "Confirmar Contraseña",
-  "sidebar.exportDialog.exportPasswordHint": "Esta contraseña será necesaria para importar en otro dispositivo",
-  "sidebar.exportDialog.passwordRequired": "La contraseña de exportación es requerida",
+  "sidebar.exportDialog.exportPasswordHint":
+    "Esta contraseña será necesaria para importar en otro dispositivo",
+  "sidebar.exportDialog.passwordRequired":
+    "La contraseña de exportación es requerida",
   "sidebar.exportDialog.passwordMismatch": "Las contraseñas no coinciden",
   "sidebar.importPassword.title": "Exportación Encriptada",
-  "sidebar.importPassword.message": "Esta exportación está encriptada. Ingresá la contraseña de exportación para importar.",
-  "sidebar.importPassword.wrongPassword": "Contraseña de exportación incorrecta",
+  "sidebar.importPassword.message":
+    "Esta exportación está encriptada. Ingresá la contraseña de exportación para importar.",
+  "sidebar.importPassword.wrongPassword":
+    "Contraseña de exportación incorrecta",
   "sidebar.newSession": "Nueva conexión",
   "sidebar.collapse": "Colapsar sidebar",
   "sidebar.expand": "Expandir sidebar",
@@ -54,8 +60,13 @@ export const es: Record<TranslationKey, string> = {
   "session.authenticating": "Autenticando...",
   "session.disconnected": "Desconectado",
   "session.error": "Error",
+  "session.disconnectedHint": "Se cerró la conexión con {host}.",
+  "session.reconnect": "Reconectar",
+  "session.close": "Cerrar sesión",
 
   // Connection dialog
+  "connection.errorProfileNotFound": "Perfil no encontrado",
+  "connection.errorUserNotFound": "Usuario no encontrado en el perfil",
   "connection.newTitle": "Nueva Conexión",
   "connection.editTitle": "Editar Perfil",
   "connection.name": "Nombre",
@@ -84,12 +95,14 @@ export const es: Record<TranslationKey, string> = {
   "connection.defaultUser": "Predeterminado",
   "connection.userCount": "{count} usuarios",
   "connection.atLeastOneUser": "Se requiere al menos un usuario",
-  "connection.usernameRequired": "El nombre de usuario es obligatorio para cada usuario",
+  "connection.usernameRequired":
+    "El nombre de usuario es obligatorio para cada usuario",
   "connection.selectUser": "Seleccionar usuario",
   "connection.keyboardInteractive": "Interactivo por Teclado",
   "connection.agent": "Agente SSH",
   "connection.agentHint": "Usando agente SSH",
-  "connection.keyboardInteractiveHint": "El servidor solicitará credenciales al conectar",
+  "connection.keyboardInteractiveHint":
+    "El servidor solicitará credenciales al conectar",
   "connection.testUser": "Probar conexi\u00f3n",
   "connection.testingUser": "Probando\u2026",
   "connection.testSuccess": "Conexi\u00f3n exitosa",
@@ -98,15 +111,23 @@ export const es: Record<TranslationKey, string> = {
   "connection.testUntrusted": "Clave de host no confiable",
   "connection.testMitm": "Clave de host cambiada o revocada",
   "connection.sectionStartup": "Comandos de Inicio",
-  "connection.startupPlaceholder": "Un comando por línea — se ejecutan al conectar",
+  "connection.startupPlaceholder":
+    "Un comando por línea — se ejecutan al conectar",
   "connection.keygen.hint": "Generar nueva clave",
+  "connection.nameRequired": "El nombre es obligatorio",
+  "connection.hostRequired": "El host es obligatorio",
+  "connection.portRange": "El puerto debe estar entre 1 y 65535",
+  "connection.keyPathRequired": "La ruta de la clave privada es obligatoria",
+  "connection.authMethod": "Método de autenticación",
 
   // Host key dialog
   "hostKey.unknownTitle": "Host Nuevo",
   "hostKey.changedTitle": "Clave de Host Modificada",
   "hostKey.unknownMessage": "Es la primera vez que te conectás a {host}.",
-  "hostKey.changedWarning": "La clave del host {host} CAMBIÓ desde tu última conexión. Esto podría indicar un ataque man-in-the-middle.",
-  "hostKey.changedAdvice": "Si no esperabas este cambio, desconectate inmediatamente y verificá el servidor.",
+  "hostKey.changedWarning":
+    "La clave del host {host} CAMBIÓ desde tu última conexión. Esto podría indicar un ataque man-in-the-middle.",
+  "hostKey.changedAdvice":
+    "Si no esperabas este cambio, desconectate inmediatamente y verificá el servidor.",
   "hostKey.keyType": "Tipo de clave",
   "hostKey.fingerprint": "Huella digital",
   "hostKey.oldFingerprint": "Anterior",
@@ -118,8 +139,10 @@ export const es: Record<TranslationKey, string> = {
   "hostKey.acceptNewKey": "Aceptar Nueva Clave",
   "hostKey.disconnect": "Desconectar",
   "hostKey.keyTypeChangedTitle": "Algoritmo de Clave Modificado",
-  "hostKey.keyTypeChangedWarning": "La clave del host {host} CAMBIÓ y ahora usa un algoritmo diferente. Esto puede indicar un ataque man-in-the-middle.",
-  "hostKey.keyTypeChangedAdvice": "No aceptes a menos que hayas verificado la nueva huella digital por un canal seguro y de confianza. Ante la duda, desconectate.",
+  "hostKey.keyTypeChangedWarning":
+    "La clave del host {host} CAMBIÓ y ahora usa un algoritmo diferente. Esto puede indicar un ataque man-in-the-middle.",
+  "hostKey.keyTypeChangedAdvice":
+    "No aceptes a menos que hayas verificado la nueva huella digital por un canal seguro y de confianza. Ante la duda, desconectate.",
   "hostKey.oldKeyType": "Algoritmo anterior",
   "hostKey.newKeyType": "Algoritmo actual",
   "hostKey.cancel": "Cancelar",
@@ -157,6 +180,10 @@ export const es: Record<TranslationKey, string> = {
   // Sidebar credentials label
   "sidebar.credentials": "{n} credenciales",
   "sidebar.overflow": "Más acciones",
+  "sidebar.moreActions": "Más opciones",
+  "sidebar.collapseGroup": "Contraer grupo",
+  "sidebar.expandGroup": "Expandir grupo",
+  "sidebar.groupDragHint": "grupo ordenable, arrastrar para reordenar",
 
   // Side panel
   "panel.sftp": "Archivos",
@@ -166,6 +193,10 @@ export const es: Record<TranslationKey, string> = {
   "panel.close": "Cerrar panel",
   "panel.region": "Panel de sesión",
   "panel.sections": "Secciones del panel",
+  "panel.group.workspace": "Espacio de trabajo",
+  "panel.group.session": "Sesión",
+  "panel.group.observability": "Observabilidad",
+  "panel.group.infrastructure": "Infraestructura",
 
   // Monitoring panel
   "monitoring.title": "Monitor del Sistema",
@@ -175,7 +206,8 @@ export const es: Record<TranslationKey, string> = {
   "monitoring.net.rx": "Red RX",
   "monitoring.net.tx": "Red TX",
   "monitoring.processes": "Procesos",
-  "monitoring.unsupported": "El monitoreo no está disponible en este host (requiere Linux /proc)",
+  "monitoring.unsupported":
+    "El monitoreo no está disponible en este host (requiere Linux /proc)",
   "monitoring.loading": "Iniciando monitor...",
   "monitoring.col.pid": "PID",
   "monitoring.col.user": "Usuario",
@@ -191,7 +223,8 @@ export const es: Record<TranslationKey, string> = {
   // Command history panel
   "history.empty": "Aún no hay comandos registrados",
   "history.captureOff": "La captura de comandos está desactivada",
-  "history.enableCapture": "Activá la captura para empezar a registrar comandos",
+  "history.enableCapture":
+    "Activá la captura para empezar a registrar comandos",
   "history.filter": "Filtrar comandos...",
   "history.filterByHost": "Filtrar por host actual",
   "history.copy": "Copiar",
@@ -199,12 +232,20 @@ export const es: Record<TranslationKey, string> = {
   "history.execute": "Ejecutar",
   "history.delete": "Eliminar comando",
   "history.clearAll": "Limpiar todo",
+  "history.clearAllConfirmTitle": "¿Limpiar el historial de comandos?",
+  "history.clearAllConfirmMessage":
+    "Se eliminarán de forma permanente todos los comandos registrados. Esta acción no se puede deshacer.",
+  "history.clearAllConfirm": "Limpiar historial",
+  "history.clearAllCancel": "Cancelar",
   "history.captureToggleLabel": "Capturar comandos",
   "history.noticeTitle": "Aviso de privacidad",
-  "history.noticeMessage": "El historial captura todo lo que escribís. Las contraseñas ingresadas en prompts pueden quedar registradas. Podés desactivar la captura o limpiar el historial en cualquier momento.",
+  "history.noticeMessage":
+    "El historial captura todo lo que escribís. Las contraseñas ingresadas en prompts pueden quedar registradas. Podés desactivar la captura o limpiar el historial en cualquier momento.",
   "history.noticeDismiss": "Entendido",
 
   // View toggle
+  "view.label": "Vista de la sesión",
+  "terminal.moreActions": "Acciones de terminal",
   "view.terminal": "Terminal",
   "view.files": "Archivos",
   "view.editor": "Editor",
@@ -215,14 +256,19 @@ export const es: Record<TranslationKey, string> = {
   "editor.saving": "Guardando...",
   "editor.unsaved": "Cambios sin guardar",
   "editor.empty": "Abrí un archivo desde Archivos para editarlo",
-  "editor.binaryHint": "Los archivos binarios no se pueden editar en la app. Usá \"Abrir con App del sistema\" en su lugar.",
+  "editor.binaryHint":
+    'Los archivos binarios no se pueden editar en la app. Usá "Abrir con App del sistema" en su lugar.',
   "editor.close": "Cerrar editor",
   "editor.tabClose": "Cerrar pestaña",
 
   // Terminal
   "terminal.newTab": "Nueva terminal",
   "terminal.closeTab": "Cerrar terminal",
+  "terminal.renameTab": "Renombrar terminal",
   "terminal.connected": "Conectado",
+  "terminal.copyHost": "Copiar usuario@host",
+  "terminal.copied": "Copiado",
+  "terminal.clearTerminal": "Limpiar terminal",
   "terminal.noTerminal": "Sin terminal abierta. Hacé clic en + para crear una.",
   "terminal.splitHorizontal": "Dividir panel horizontalmente",
   "terminal.splitVertical": "Dividir panel verticalmente",
@@ -230,7 +276,8 @@ export const es: Record<TranslationKey, string> = {
   "terminal.broadcastToggle": "Difundir",
   "terminal.broadcastToggleOn": "Difusión ACTIVA",
   "terminal.broadcastToggleOff": "Difusión inactiva",
-  "terminal.broadcastBanner": "Difusión ACTIVA — teclas enviadas a todos los paneles",
+  "terminal.broadcastBanner":
+    "Difusión ACTIVA — teclas enviadas a todos los paneles",
   "terminal.broadcastAriaOn": "Desactivar difusión de teclado",
   "terminal.broadcastAriaOff": "Activar difusión de teclado",
 
@@ -253,7 +300,8 @@ export const es: Record<TranslationKey, string> = {
 
   // Terminal paste guard (pastejacking protection)
   "terminal.paste.confirmTitle": "¿Pegar varias líneas?",
-  "terminal.paste.confirmMessage": "Este pegado contiene {count} líneas y se ejecutará como comandos separados. Pegá solo si confiás en el origen.",
+  "terminal.paste.confirmMessage":
+    "Este pegado contiene {count} líneas y se ejecutará como comandos separados. Pegá solo si confiás en el origen.",
   "terminal.paste.cancel": "Cancelar",
   "terminal.paste.confirm": "Pegar de todos modos",
 
@@ -308,11 +356,13 @@ export const es: Record<TranslationKey, string> = {
   "sftp.newName": "Nuevo nombre",
   "sftp.rename": "Renombrar",
   "sftp.deleteTitle": "Eliminar",
-  "sftp.deleteDir": "¿Eliminar directorio \"{name}\" y todo su contenido?",
-  "sftp.deleteFile": "¿Eliminar \"{name}\"?",
-  "sftp.deleteRecursiveWarning": "Esto eliminará recursivamente todos los archivos y subdirectorios.",
+  "sftp.deleteDir": '¿Eliminar directorio "{name}" y todo su contenido?',
+  "sftp.deleteFile": '¿Eliminar "{name}"?',
+  "sftp.deleteRecursiveWarning":
+    "Esto eliminará recursivamente todos los archivos y subdirectorios.",
   "sftp.largeFileTitle": "Archivo Grande",
-  "sftp.largeFileMessage": "Este archivo pesa {size}. Cargar archivos grandes puede tomar un momento y usar mucha memoria.",
+  "sftp.largeFileMessage":
+    "Este archivo pesa {size}. Cargar archivos grandes puede tomar un momento y usar mucha memoria.",
   "sftp.openAnyway": "Abrir de Todos Modos",
   "sftp.openExternal": "Abrir con App del Sistema",
   "sftp.openWith": "Abrir con...",
@@ -321,8 +371,10 @@ export const es: Record<TranslationKey, string> = {
   "sftp.savingAs": "Guardando {name}...",
   "sftp.chooseApp": "Elegí la aplicación",
   "sftp.remoteEdit.title": "Guardar cambios en el servidor",
-  "sftp.remoteEdit.message": "El archivo \"{name}\" fue guardado localmente. ¿Querés subir esos cambios al servidor?",
-  "sftp.remoteEdit.closeMessage": "Hay cambios pendientes en archivos remotos. ¿Querés subirlos antes de cerrar?",
+  "sftp.remoteEdit.message":
+    'El archivo "{name}" fue guardado localmente. ¿Querés subir esos cambios al servidor?',
+  "sftp.remoteEdit.closeMessage":
+    "Hay cambios pendientes en archivos remotos. ¿Querés subirlos antes de cerrar?",
   "sftp.remoteEdit.upload": "Subir cambios",
   "sftp.remoteEdit.discard": "Descartar",
   "sftp.remoteEdit.cancel": "Cancelar",
@@ -350,9 +402,11 @@ export const es: Record<TranslationKey, string> = {
   "viewer.copyAll": "Copiar Todo",
   "viewer.copied": "¡Copiado!",
   "viewer.loadFull": "Cargar Archivo Completo",
-  "viewer.truncatedBanner": "Mostrando las primeras {lines} líneas (el archivo puede tener más).",
+  "viewer.truncatedBanner":
+    "Mostrando las primeras {lines} líneas (el archivo puede tener más).",
   "viewer.binary": "Archivo binario — no se puede previsualizar",
-  "viewer.tooLarge": "Archivo demasiado grande ({size}) — descárgalo para verlo",
+  "viewer.tooLarge":
+    "Archivo demasiado grande ({size}) — descárgalo para verlo",
   "viewer.searchPlaceholder": "Buscar...",
   "viewer.matchCount": "{current} de {total} coincidencias",
   "viewer.noMatches": "Sin coincidencias",
@@ -366,7 +420,8 @@ export const es: Record<TranslationKey, string> = {
   "tunnel.refreshTitle": "Actualizar lista de túneles",
   "tunnel.loading": "Cargando túneles...",
   "tunnel.empty": "Sin túneles configurados",
-  "tunnel.emptyHint": "Crea un reenvío local (-L) o remoto (-R) para tunelizar conexiones a través de esta sesión SSH.",
+  "tunnel.emptyHint":
+    "Crea un reenvío local (-L) o remoto (-R) para tunelizar conexiones a través de esta sesión SSH.",
   "tunnel.localForward": "Reenvío Local (-L)",
   "tunnel.remoteForward": "Reenvío Remoto (-R)",
   "tunnel.dynamicForward": "Reenvío Dinámico (-D / SOCKS5)",
@@ -389,9 +444,12 @@ export const es: Record<TranslationKey, string> = {
   "tunnelForm.listenDynamic": "Escuchar (proxy SOCKS5)",
   "tunnelForm.destRemote": "Destino (remoto)",
   "tunnelForm.destLocal": "Destino (local)",
-  "tunnelForm.descLocal": "Reenviar conexiones desde un puerto local a través del túnel SSH hacia un destino remoto.",
-  "tunnelForm.descRemote": "Solicitar al servidor que escuche en un puerto y reenvíe conexiones de vuelta a través del túnel.",
-  "tunnelForm.descDynamic": "Inicia un proxy SOCKS5 local. Cada conexión se reenvía a través del túnel SSH hacia su destino. Usa 127.0.0.1 para restringir el acceso a esta máquina.",
+  "tunnelForm.descLocal":
+    "Reenviar conexiones desde un puerto local a través del túnel SSH hacia un destino remoto.",
+  "tunnelForm.descRemote":
+    "Solicitar al servidor que escuche en un puerto y reenvíe conexiones de vuelta a través del túnel.",
+  "tunnelForm.descDynamic":
+    "Inicia un proxy SOCKS5 local. Cada conexión se reenvía a través del túnel SSH hacia su destino. Usa 127.0.0.1 para restringir el acceso a esta máquina.",
   "tunnelForm.host": "Host",
   "tunnelForm.port": "Puerto",
   "tunnelForm.sshEquiv": "Equivalente SSH:",
@@ -419,8 +477,39 @@ export const es: Record<TranslationKey, string> = {
   "settings.en": "EN",
   "settings.es": "ES",
 
+  // Settings dialog
+  "settings.title": "Ajustes",
+  "settings.open": "Ajustes",
+  "settings.theme": "Tema",
+  "settings.themeHint":
+    "Se aplica a la interfaz y a todas las terminales abiertas.",
+  "settings.themeLabel": "Tema de color",
+  "settings.languageHint":
+    "Idioma de la interfaz. Se guarda en este dispositivo.",
+  "settings.fontSize": "Tamaño de fuente de la terminal",
+  "settings.fontSizeHint": "Afecta a todas las terminales abiertas.",
+  "settings.fontSizeValue": "{size} px",
+  "settings.fontSizeIncrease": "Aumentar el tamaño de fuente",
+  "settings.fontSizeDecrease": "Reducir el tamaño de fuente",
+  "settings.fontSizeReset": "Restablecer",
+  "settings.mouse": "Ratón de la terminal",
+  "settings.mouseHint": "Se aplica a todas las terminales abiertas.",
+  "settings.copyOnSelect": "Copiar al seleccionar",
+  "settings.copyOnSelectHint":
+    "Seleccionar texto con el ratón lo copia al portapapeles.",
+  "settings.rightClickPaste": "Pegar con clic derecho",
+  "settings.rightClickPasteHint":
+    "El clic derecho pega el portapapeles en lugar de abrir el menú contextual.",
+  "settings.autoLock": "Bloqueo automático del gestor de contraseñas",
+  "settings.autoLockHint":
+    "Se configura desde el gestor de contraseñas, que debe estar desbloqueado para cambiarlo.",
+  "settings.autoLockCurrent": "Se bloquea tras {minutes} min de inactividad",
+  "settings.autoLockUnavailable":
+    "Desbloquea el gestor de contraseñas para ver este ajuste.",
+
   // Vault
-  "vault.createMessage": "Creá una contraseña maestra para proteger tus credenciales",
+  "vault.createMessage":
+    "Creá una contraseña maestra para proteger tus credenciales",
   "vault.enterPassword": "Ingresá tu contraseña maestra para desbloquear",
   "vault.masterPassword": "Contraseña Maestra",
   "vault.newPassword": "Contraseña Maestra",
@@ -436,10 +525,12 @@ export const es: Record<TranslationKey, string> = {
   "vault.wrongPassword": "Contraseña maestra incorrecta",
   "vault.forgotPassword": "¿Olvidaste tu contraseña?",
   "vault.reset.title": "Restablecer Bóveda",
-  "vault.reset.warning": "Si restablecés la bóveda, TODAS las contraseñas guardadas se eliminarán permanentemente. Tus perfiles de conexión se mantienen, pero vas a tener que volver a ingresar las contraseñas de cada uno.",
+  "vault.reset.warning":
+    "Si restablecés la bóveda, TODAS las contraseñas guardadas se eliminarán permanentemente. Tus perfiles de conexión se mantienen, pero vas a tener que volver a ingresar las contraseñas de cada uno.",
   "vault.reset.irreversible": "Esta acción no se puede deshacer.",
   "vault.reset.confirm": "Restablecer Bóveda",
-  "vault.reset.success": "La bóveda fue restablecida. Creá una nueva contraseña maestra.",
+  "vault.reset.success":
+    "La bóveda fue restablecida. Creá una nueva contraseña maestra.",
   "vault.strength.label": "Fortaleza de la contraseña",
   "vault.strength.weak": "Débil",
   "vault.strength.fair": "Aceptable",
@@ -447,11 +538,14 @@ export const es: Record<TranslationKey, string> = {
   "vault.revealPassword": "Mostrar contraseña",
   "vault.hidePassword": "Ocultar contraseña",
   "vault.capsLockOn": "Bloq Mayús está activado",
+  "vault.storeCredentialFailed":
+    "No se pudo guardar la contraseña en la bóveda. No quedó almacenada.",
 
   // About dialog
   "about.button": "Acerca de NexTerm",
   "about.title": "Acerca de NexTerm",
-  "about.description": "Cliente SSH multiplataforma con terminal, SFTP, tunelización y más.",
+  "about.description":
+    "Cliente SSH multiplataforma con terminal, SFTP, tunelización y más.",
   "about.version": "Versión {version}",
   "about.viewOnGitHub": "Ver proyecto en GitHub",
   "about.checkUpdates": "Buscar actualizaciones",
@@ -470,24 +564,32 @@ export const es: Record<TranslationKey, string> = {
   "update.error": "Error en la actualización",
   "update.retry": "Reintentar",
   "update.critical": "Actualización Crítica Requerida",
-  "update.criticalMessage": "Se debe instalar una actualización de seguridad crítica antes de continuar",
+  "update.criticalMessage":
+    "Se debe instalar una actualización de seguridad crítica antes de continuar",
   "update.statusBadge": "Actualización disponible",
 
   // Onboarding Tour
   "tour.welcome.title": "Bienvenido a NexTerm",
-  "tour.welcome.description": "Tu cliente SSH de terminal. Vamos a hacer un recorrido rápido por la interfaz.",
+  "tour.welcome.description":
+    "Tu cliente SSH de terminal. Vamos a hacer un recorrido rápido por la interfaz.",
   "tour.profiles.title": "Perfiles de Conexión",
-  "tour.profiles.description": "Tus servidores guardados aparecen aquí. Cada perfil puede tener múltiples usuarios con distintas credenciales.",
+  "tour.profiles.description":
+    "Tus servidores guardados aparecen aquí. Cada perfil puede tener múltiples usuarios con distintas credenciales.",
   "tour.newProfile.title": "Crear un Perfil",
-  "tour.newProfile.description": "Hacé clic aquí para agregar un nuevo servidor. Podés configurar host, puerto y múltiples usuarios.",
+  "tour.newProfile.description":
+    "Hacé clic aquí para agregar un nuevo servidor. Podés configurar host, puerto y múltiples usuarios.",
   "tour.importExport.title": "Importar y Exportar",
-  "tour.importExport.description": "Hacé backup de tus perfiles o importalos desde otro dispositivo.",
+  "tour.importExport.description":
+    "Hacé backup de tus perfiles o importalos desde otro dispositivo.",
   "tour.search.title": "Búsqueda Rápida",
-  "tour.search.description": "Escribí para filtrar perfiles por nombre, host o usuario.",
+  "tour.search.description":
+    "Escribí para filtrar perfiles por nombre, host o usuario.",
   "tour.workspace.title": "Tu Espacio de Trabajo",
-  "tour.workspace.description": "Una vez conectado, tu terminal, explorador SFTP y túneles aparecen aquí.",
+  "tour.workspace.description":
+    "Una vez conectado, tu terminal, explorador SFTP y túneles aparecen aquí.",
   "tour.statusBar.title": "Barra de Estado",
-  "tour.statusBar.description": "Muestra conexiones activas y configuración de idioma. Hacé clic en '?' en cualquier momento para repetir este tour.",
+  "tour.statusBar.description":
+    "Muestra conexiones activas y configuración de idioma. Hacé clic en '?' en cualquier momento para repetir este tour.",
   "tour.next": "Siguiente",
   "tour.back": "Atrás",
   "tour.skip": "Omitir",
@@ -497,7 +599,8 @@ export const es: Record<TranslationKey, string> = {
 
   // Startup commands preview dialog
   "startup.title": "¿Ejecutar comandos de inicio?",
-  "startup.subtitle": "Estos comandos se ejecutarán en la nueva sesión. Revísalos antes de confirmar.",
+  "startup.subtitle":
+    "Estos comandos se ejecutarán en la nueva sesión. Revísalos antes de confirmar.",
   "startup.run": "Ejecutar",
   "startup.cancel": "Omitir",
 
@@ -533,7 +636,8 @@ export const es: Record<TranslationKey, string> = {
 
   // SFTP conflict resolution
   "sftp.conflict.title": "El archivo ya existe",
-  "sftp.conflict.subtitle": "Ya existe un archivo con ese nombre en el destino.",
+  "sftp.conflict.subtitle":
+    "Ya existe un archivo con ese nombre en el destino.",
   "sftp.conflict.fileName": "Archivo",
   "sftp.conflict.existingSize": "Tamaño existente",
   "sftp.conflict.incomingSize": "Tamaño entrante",
@@ -563,7 +667,8 @@ export const es: Record<TranslationKey, string> = {
   "keygen.generate": "Generar",
   "keygen.generating": "Generando…",
   "keygen.cancel": "Cancelar",
-  "keygen.publicKeyLabel": "Clave pública — agregá esto al ~/.ssh/authorized_keys de tu servidor",
+  "keygen.publicKeyLabel":
+    "Clave pública — agregá esto al ~/.ssh/authorized_keys de tu servidor",
   "keygen.copyPublicKey": "Copiar",
   "keygen.copied": "Copiado!",
   "keygen.useThisKey": "Usar esta clave",
@@ -575,7 +680,8 @@ export const es: Record<TranslationKey, string> = {
   "panel.docker": "Docker",
 
   // Docker panel
-  "docker.unavailable": "Docker no está disponible en este host (no instalado o sin permisos)",
+  "docker.unavailable":
+    "Docker no está disponible en este host (no instalado o sin permisos)",
   "docker.loading": "Cargando contenedores...",
   "docker.empty": "No se encontraron contenedores",
   "docker.refresh": "Actualizar",
@@ -640,8 +746,10 @@ export const es: Record<TranslationKey, string> = {
 
   // Password manager (independent second vault)
   "passwords.title": "Gestor de Contraseñas",
-  "passwords.createMessage": "Creá una contraseña maestra separada para proteger tus contraseñas guardadas",
-  "passwords.unlockMessage": "Ingresá la contraseña maestra del gestor para desbloquear",
+  "passwords.createMessage":
+    "Creá una contraseña maestra separada para proteger tus contraseñas guardadas",
+  "passwords.unlockMessage":
+    "Ingresá la contraseña maestra del gestor para desbloquear",
   "passwords.masterPassword": "Contraseña Maestra",
   "passwords.newPassword": "Contraseña Maestra",
   "passwords.confirmPassword": "Confirmar Contraseña",
@@ -659,7 +767,8 @@ export const es: Record<TranslationKey, string> = {
   "passwords.delete": "Eliminar",
   "passwords.deleteConfirm": "Confirmar eliminación",
   "passwords.empty": "Aún no hay contraseñas guardadas",
-  "passwords.emptyHint": "Hacé clic en Agregar Contraseña para guardar la primera",
+  "passwords.emptyHint":
+    "Hacé clic en Agregar Contraseña para guardar la primera",
   "passwords.search": "Buscar contraseñas",
   "passwords.noResults": "Ninguna contraseña coincide con la búsqueda",
   "passwords.passwordRequired": "La contraseña es requerida",
@@ -671,14 +780,17 @@ export const es: Record<TranslationKey, string> = {
 
   // Password manager — re-auth (reveal gate)
   "passwords.reauth.title": "Confirmar Contraseña Maestra",
-  "passwords.reauth.message": "Volvé a ingresar tu contraseña maestra para mostrar o copiar esta contraseña.",
+  "passwords.reauth.message":
+    "Volvé a ingresar tu contraseña maestra para mostrar o copiar esta contraseña.",
   "passwords.reauth.confirm": "Confirmar",
 
   // Password manager — reset (erase) flow
   "passwords.reset.title": "Borrar Todas las Contraseñas",
-  "passwords.reset.warning": "Si restablecés el gestor de contraseñas, TODAS las contraseñas guardadas se eliminarán permanentemente. Tu bóveda SSH y tus perfiles de conexión NO se ven afectados.",
+  "passwords.reset.warning":
+    "Si restablecés el gestor de contraseñas, TODAS las contraseñas guardadas se eliminarán permanentemente. Tu bóveda SSH y tus perfiles de conexión NO se ven afectados.",
   "passwords.reset.irreversible": "Esta acción no se puede deshacer.",
-  "passwords.reset.confirmCheck": "Entiendo que todas las contraseñas guardadas se borrarán",
+  "passwords.reset.confirmCheck":
+    "Entiendo que todas las contraseñas guardadas se borrarán",
   "passwords.reset.confirm": "Borrar Todo",
 
   // Password manager — entry add/edit dialog
@@ -695,7 +807,8 @@ export const es: Record<TranslationKey, string> = {
   "passwords.entry.urlPlaceholder": "ej. https://github.com",
   "passwords.entry.categoryPlaceholder": "ej. Trabajo",
   "passwords.entry.passwordPlaceholder": "Ingresá o generá una contraseña",
-  "passwords.entry.passwordEditPlaceholder": "Ingresá una nueva contraseña para reemplazar la actual",
+  "passwords.entry.passwordEditPlaceholder":
+    "Ingresá una nueva contraseña para reemplazar la actual",
   "passwords.entry.notesPlaceholder": "Notas opcionales",
   "passwords.entry.generate": "Generar",
   "passwords.generator.title": "Opciones del generador",
@@ -703,7 +816,8 @@ export const es: Record<TranslationKey, string> = {
   "passwords.generator.symbols": "Símbolos",
   "passwords.generator.digits": "Dígitos",
   "passwords.generator.uppercase": "Mayúsculas",
-  "passwords.generator.lowercaseNote": "Las letras minúsculas siempre se incluyen.",
+  "passwords.generator.lowercaseNote":
+    "Las letras minúsculas siempre se incluyen.",
   "passwords.generator.open": "Opciones del generador",
   "passwords.generator.generate": "Generar contraseña",
   "passwords.entry.titleRequired": "El título es requerido",
@@ -754,4 +868,23 @@ export const es: Record<TranslationKey, string> = {
   "passwords.settings.idleMinutes": "{minutes} min",
   "passwords.settings.idleAction": "Guardar tiempo",
   "passwords.settings.idleSuccess": "Tiempo de bloqueo automático guardado.",
+
+  // ── Notificaciones ──
+  "toast.region": "Notificaciones",
+  "toast.dismiss": "Descartar notificación",
+
+  // ── Selector rápido (Cmd/Ctrl+P) ──
+  "quickSwitcher.title": "Selector rápido",
+  "quickSwitcher.placeholder": "Buscar sesiones y perfiles...",
+  "quickSwitcher.sessions": "Sesiones abiertas",
+  "quickSwitcher.profiles": "Perfiles",
+  "quickSwitcher.empty": "Sin coincidencias",
+  "quickSwitcher.statusConnected": "Conectado",
+  "quickSwitcher.statusConnecting": "Conectando",
+  "quickSwitcher.statusDisconnected": "Desconectado",
+
+  // ── Restauración de sesiones ──
+  "restore.starting": "Restaurando {count} sesiones...",
+  "restore.done": "Se restauraron {count} sesiones",
+  "restore.partial": "No se pudieron reconectar {failed} de {total} sesiones",
 };

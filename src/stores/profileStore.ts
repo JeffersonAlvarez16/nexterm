@@ -5,6 +5,19 @@
 import { create } from "zustand";
 import type { ConnectionProfile } from "../lib/types";
 import { tauriInvoke } from "../lib/tauri";
+import { useToastStore } from "./toastStore";
+import { en } from "../lib/i18n/en";
+import { es } from "../lib/i18n/es";
+import type { TranslationKey } from "../lib/i18n/en";
+
+// Stores live outside the React tree, so the i18n context hook is unavailable.
+// Mirrors the provider's locale detection: explicit choice, then browser language.
+function translate(key: TranslationKey): string {
+  const stored = localStorage.getItem("locale");
+  if (stored === "es") return es[key];
+  if (stored === "en") return en[key];
+  return navigator.language?.split("-")[0] === "es" ? es[key] : en[key];
+}
 
 export interface ImportResult {
   imported: number;
@@ -20,10 +33,21 @@ interface ProfileStoreState {
   loadProfiles: () => Promise<void>;
   saveProfile: (profile: ConnectionProfile) => Promise<string>;
   deleteProfile: (id: string) => Promise<void>;
-  storeCredential: (profileId: string, userId: string, password: string) => Promise<void>;
+  storeCredential: (
+    profileId: string,
+    userId: string,
+    password: string,
+  ) => Promise<void>;
   reorderProfiles: (ids: string[]) => Promise<void>;
-  exportProfiles: (exportPath: string, includeCredentials: boolean, exportPassword?: string) => Promise<number>;
-  importProfiles: (importPath: string, importPassword?: string) => Promise<ImportResult>;
+  exportProfiles: (
+    exportPath: string,
+    includeCredentials: boolean,
+    exportPassword?: string,
+  ) => Promise<number>;
+  importProfiles: (
+    importPath: string,
+    importPassword?: string,
+  ) => Promise<ImportResult>;
   clearError: () => void;
 }
 
@@ -35,8 +59,7 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
   loadProfiles: async () => {
     set({ loading: true, error: null });
     try {
-      const profiles =
-        await tauriInvoke<ConnectionProfile[]>("load_profiles");
+      const profiles = await tauriInvoke<ConnectionProfile[]>("load_profiles");
       set({ profiles, loading: false });
     } catch (err) {
       set({ loading: false, error: String(err) });
@@ -50,8 +73,7 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
         profileData: profile,
       });
       // Reload profiles to sync state
-      const profiles =
-        await tauriInvoke<ConnectionProfile[]>("load_profiles");
+      const profiles = await tauriInvoke<ConnectionProfile[]>("load_profiles");
       set({ profiles });
       return id;
     } catch (err) {
@@ -65,8 +87,7 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
     try {
       await tauriInvoke<void>("delete_profile", { profileId: id });
       // Reload profiles to sync state
-      const profiles =
-        await tauriInvoke<ConnectionProfile[]>("load_profiles");
+      const profiles = await tauriInvoke<ConnectionProfile[]>("load_profiles");
       set({ profiles });
     } catch (err) {
       set({ error: String(err) });
@@ -74,7 +95,11 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
     }
   },
 
-  storeCredential: async (profileId: string, userId: string, password: string) => {
+  storeCredential: async (
+    profileId: string,
+    userId: string,
+    password: string,
+  ) => {
     try {
       await tauriInvoke<void>("store_credential", {
         profileId,
@@ -83,9 +108,13 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
         value: password,
       });
     } catch (err) {
-      // Non-blocking — log but don't prevent connection
+      // Non-blocking for the connection, but the user must know the password was
+      // NOT persisted — otherwise they trust a save that silently failed.
       console.error("Failed to store credential:", err);
       set({ error: `Vault error: ${String(err)}` });
+      useToastStore
+        .getState()
+        .showToast("error", translate("vault.storeCredentialFailed"));
     }
   },
 
@@ -105,13 +134,20 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
       set({ error: String(err) });
       // Reload from backend on error to restore correct order
       try {
-        const profiles = await tauriInvoke<ConnectionProfile[]>("load_profiles");
+        const profiles =
+          await tauriInvoke<ConnectionProfile[]>("load_profiles");
         set({ profiles });
-      } catch { /* ignore reload error */ }
+      } catch {
+        /* ignore reload error */
+      }
     }
   },
 
-  exportProfiles: async (exportPath: string, includeCredentials: boolean, exportPassword?: string) => {
+  exportProfiles: async (
+    exportPath: string,
+    includeCredentials: boolean,
+    exportPassword?: string,
+  ) => {
     set({ error: null });
     try {
       return await tauriInvoke<number>("export_profiles", {
@@ -133,8 +169,7 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
         importPassword: importPassword ?? null,
       });
       // Reload profiles to sync state after import
-      const profiles =
-        await tauriInvoke<ConnectionProfile[]>("load_profiles");
+      const profiles = await tauriInvoke<ConnectionProfile[]>("load_profiles");
       set({ profiles });
       return result;
     } catch (err) {

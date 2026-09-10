@@ -37,6 +37,11 @@ vi.mock("../../lib/i18n", () => ({
         "history.execute": "Execute",
         "history.delete": "Delete command",
         "history.clearAll": "Clear all",
+        "history.clearAllConfirmTitle": "Clear command history?",
+        "history.clearAllConfirmMessage":
+          "This permanently deletes every recorded command. This action cannot be undone.",
+        "history.clearAllConfirm": "Clear history",
+        "history.clearAllCancel": "Cancel",
         "history.captureToggleLabel": "Capture commands",
         "history.noticeTitle": "Privacy notice",
         "history.noticeMessage":
@@ -79,6 +84,26 @@ vi.mock("../../stores/commandHistoryStore", () => ({
     }
     return _historyStoreState;
   }),
+}));
+
+// ── Dialog mock ───────────────────────────────────────────────────────────────
+vi.mock("../../components/ui/Dialog", () => ({
+  Dialog: ({
+    open,
+    title,
+    children,
+  }: {
+    open: boolean;
+    onClose: () => void;
+    title: string;
+    children: React.ReactNode;
+  }) =>
+    open ? (
+      <div role="dialog" aria-label={title}>
+        <h3>{title}</h3>
+        {children}
+      </div>
+    ) : null,
 }));
 
 // ── injectSnippet mock ────────────────────────────────────────────────────────
@@ -141,13 +166,17 @@ beforeEach(() => {
 
 describe("HistoryPanel — empty state", () => {
   it("shows disabled-state message when captureEnabled is false and entries empty", () => {
-    render(<HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />);
+    render(
+      <HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />,
+    );
     expect(screen.getByText("Command capture is disabled")).toBeInTheDocument();
   });
 
   it("shows empty-list message when captureEnabled=true and entries empty", () => {
     _historyStoreState = makeStoreState({ captureEnabled: true, entries: [] });
-    render(<HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />);
+    render(
+      <HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />,
+    );
     expect(screen.getByText("No commands recorded yet")).toBeInTheDocument();
   });
 });
@@ -160,7 +189,9 @@ describe("HistoryPanel — entry list", () => {
       captureEnabled: true,
       entries: [makeEntry("e1", "ls -la"), makeEntry("e2", "git status")],
     });
-    render(<HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />);
+    render(
+      <HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />,
+    );
     expect(screen.getByText("ls -la")).toBeInTheDocument();
     expect(screen.getByText("git status")).toBeInTheDocument();
   });
@@ -174,8 +205,12 @@ describe("HistoryPanel — filter input", () => {
       captureEnabled: true,
       entries: [makeEntry("e1", "ls -la"), makeEntry("e2", "git status")],
     });
-    render(<HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />);
-    expect(screen.getByPlaceholderText("Filter commands...")).toBeInTheDocument();
+    render(
+      <HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />,
+    );
+    expect(
+      screen.getByPlaceholderText("Filter commands..."),
+    ).toBeInTheDocument();
   });
 
   it("filters entries by command text", () => {
@@ -183,7 +218,9 @@ describe("HistoryPanel — filter input", () => {
       captureEnabled: true,
       entries: [makeEntry("e1", "ls -la"), makeEntry("e2", "git status")],
     });
-    render(<HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />);
+    render(
+      <HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />,
+    );
     fireEvent.change(screen.getByPlaceholderText("Filter commands..."), {
       target: { value: "git" },
     });
@@ -203,7 +240,9 @@ describe("HistoryPanel — filter by current host", () => {
         makeEntry("e2", "pwd", "10.0.0.2"),
       ],
     });
-    render(<HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />);
+    render(
+      <HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />,
+    );
     expect(
       screen.getByRole("checkbox", { name: "Filter to current host" }),
     ).toBeInTheDocument();
@@ -217,7 +256,9 @@ describe("HistoryPanel — filter by current host", () => {
         makeEntry("e2", "pwd", "10.0.0.2"),
       ],
     });
-    render(<HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />);
+    render(
+      <HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />,
+    );
     fireEvent.click(
       screen.getByRole("checkbox", { name: "Filter to current host" }),
     );
@@ -234,7 +275,9 @@ describe("HistoryPanel — copy button", () => {
       captureEnabled: true,
       entries: [makeEntry("e1", "ls -la")],
     });
-    render(<HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />);
+    render(
+      <HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />,
+    );
     fireEvent.click(screen.getByRole("button", { name: "Copy" }));
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith("ls -la");
   });
@@ -248,7 +291,9 @@ describe("HistoryPanel — insert button", () => {
       captureEnabled: true,
       entries: [makeEntry("e1", "git pull")],
     });
-    render(<HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />);
+    render(
+      <HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />,
+    );
     fireEvent.click(screen.getByRole("button", { name: "Insert" }));
     expect(mockInjectSnippet).toHaveBeenCalledWith(
       "sess-1",
@@ -267,7 +312,9 @@ describe("HistoryPanel — execute button", () => {
       captureEnabled: true,
       entries: [makeEntry("e1", "make build")],
     });
-    render(<HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />);
+    render(
+      <HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />,
+    );
     fireEvent.click(screen.getByRole("button", { name: "Execute" }));
     expect(mockInjectSnippet).toHaveBeenCalledWith(
       "sess-1",
@@ -286,7 +333,9 @@ describe("HistoryPanel — delete button", () => {
       captureEnabled: true,
       entries: [makeEntry("entry-xyz", "rm -rf /tmp/test")],
     });
-    render(<HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />);
+    render(
+      <HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />,
+    );
     fireEvent.click(screen.getByRole("button", { name: "Delete command" }));
     expect(mockDeleteCommand).toHaveBeenCalledWith("entry-xyz");
   });
@@ -300,33 +349,60 @@ describe("HistoryPanel — clear all button", () => {
       captureEnabled: true,
       entries: [makeEntry("e1", "ls")],
     });
-    render(<HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />);
-    expect(screen.getByRole("button", { name: "Clear all" })).toBeInTheDocument();
+    render(
+      <HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />,
+    );
+    expect(
+      screen.getByRole("button", { name: "Clear all" }),
+    ).toBeInTheDocument();
   });
 
-  it("calls store.clearAll() when clear-all button is clicked and confirmed", () => {
+  it("opens the confirmation dialog instead of clearing immediately", () => {
     _historyStoreState = makeStoreState({
       captureEnabled: true,
       entries: [makeEntry("e1", "ls")],
     });
-    // Use window.confirm mock
-    vi.spyOn(window, "confirm").mockReturnValue(true);
-    render(<HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />);
-    fireEvent.click(screen.getByRole("button", { name: "Clear all" }));
-    expect(mockClearAll).toHaveBeenCalledOnce();
-    vi.restoreAllMocks();
-  });
+    render(
+      <HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />,
+    );
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 
-  it("does NOT call clearAll when confirmation is cancelled", () => {
-    _historyStoreState = makeStoreState({
-      captureEnabled: true,
-      entries: [makeEntry("e1", "ls")],
-    });
-    vi.spyOn(window, "confirm").mockReturnValue(false);
-    render(<HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />);
     fireEvent.click(screen.getByRole("button", { name: "Clear all" }));
+
+    expect(
+      screen.getByRole("dialog", { name: "Clear command history?" }),
+    ).toBeInTheDocument();
     expect(mockClearAll).not.toHaveBeenCalled();
-    vi.restoreAllMocks();
+  });
+
+  it("calls store.clearAll() when the dialog confirm button is clicked", () => {
+    _historyStoreState = makeStoreState({
+      captureEnabled: true,
+      entries: [makeEntry("e1", "ls")],
+    });
+    render(
+      <HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Clear all" }));
+    fireEvent.click(screen.getByRole("button", { name: "Clear history" }));
+
+    expect(mockClearAll).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("does NOT call clearAll when the dialog is cancelled", () => {
+    _historyStoreState = makeStoreState({
+      captureEnabled: true,
+      entries: [makeEntry("e1", "ls")],
+    });
+    render(
+      <HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Clear all" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+    expect(mockClearAll).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 });
 
@@ -334,27 +410,35 @@ describe("HistoryPanel — clear all button", () => {
 
 describe("HistoryPanel — capture toggle", () => {
   it("renders a capture toggle switch", () => {
-    render(<HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />);
+    render(
+      <HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />,
+    );
     expect(
       screen.getByRole("checkbox", { name: "Capture commands" }),
     ).toBeInTheDocument();
   });
 
   it("capture toggle reflects captureEnabled=false", () => {
-    render(<HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />);
+    render(
+      <HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />,
+    );
     const toggle = screen.getByRole("checkbox", { name: "Capture commands" });
     expect(toggle).not.toBeChecked();
   });
 
   it("capture toggle reflects captureEnabled=true", () => {
     _historyStoreState = makeStoreState({ captureEnabled: true });
-    render(<HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />);
+    render(
+      <HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />,
+    );
     const toggle = screen.getByRole("checkbox", { name: "Capture commands" });
     expect(toggle).toBeChecked();
   });
 
   it("calls store.toggleCapture() when toggle is clicked", () => {
-    render(<HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />);
+    render(
+      <HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />,
+    );
     fireEvent.click(screen.getByRole("checkbox", { name: "Capture commands" }));
     expect(mockToggleCapture).toHaveBeenCalledOnce();
   });
@@ -365,7 +449,9 @@ describe("HistoryPanel — capture toggle", () => {
 describe("HistoryPanel — privacy notice", () => {
   it("shows notice when noticeAcknowledged=false", () => {
     _historyStoreState = makeStoreState({ noticeAcknowledged: false });
-    render(<HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />);
+    render(
+      <HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />,
+    );
     expect(screen.getByText("Privacy notice")).toBeInTheDocument();
     expect(
       screen.getByText(/Command history captures everything/),
@@ -374,13 +460,17 @@ describe("HistoryPanel — privacy notice", () => {
 
   it("hides notice when noticeAcknowledged=true", () => {
     // Default makeStoreState has noticeAcknowledged: true
-    render(<HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />);
+    render(
+      <HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />,
+    );
     expect(screen.queryByText("Privacy notice")).not.toBeInTheDocument();
   });
 
   it("calls store.dismissNotice() when 'Got it' button is clicked", () => {
     _historyStoreState = makeStoreState({ noticeAcknowledged: false });
-    render(<HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />);
+    render(
+      <HistoryPanel sessionId="sess-1" terminalId="term-1" host="10.0.0.1" />,
+    );
     fireEvent.click(screen.getByRole("button", { name: "Got it" }));
     expect(mockDismissNotice).toHaveBeenCalledOnce();
   });

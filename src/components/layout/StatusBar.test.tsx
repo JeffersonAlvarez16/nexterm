@@ -14,14 +14,27 @@ vi.hoisted(() => {
       removeItem: (k: string) => void store.delete(k),
       clear: () => void store.clear(),
       key: (i: number) => [...store.keys()][i] ?? null,
-      get length() { return store.size; },
+      get length() {
+        return store.size;
+      },
     },
   });
 });
 
 vi.mock("../../features/terminal/useTerminal", () => ({
   applyThemeToAllTerminals: vi.fn(),
+  applyFontSizeToAllTerminals: vi.fn(),
 }));
+
+vi.hoisted(() => {
+  // The settings dialog renders through <dialog>, which jsdom does not implement.
+  HTMLDialogElement.prototype.showModal = function showModal() {
+    this.open = true;
+  };
+  HTMLDialogElement.prototype.close = function close() {
+    this.open = false;
+  };
+});
 
 vi.mock("../../lib/i18n", () => ({
   useI18n: () => ({
@@ -120,5 +133,23 @@ describe("StatusBar — ThemePicker integration", () => {
     render(<StatusBar />);
     const btn = screen.getByRole("button", { name: /theme\.picker/i });
     expect(btn.textContent).toContain("Catppuccin Mocha");
+  });
+});
+
+describe("StatusBar — settings dialog", () => {
+  it("renders a gear button labelled with the settings key", () => {
+    render(<StatusBar />);
+    expect(screen.getByRole("button", { name: "settings.open" })).toBeDefined();
+  });
+
+  it("settings dialog is closed until the gear is clicked", () => {
+    render(<StatusBar />);
+    expect(screen.queryByText("settings.theme")).toBeNull();
+  });
+
+  it("clicking the gear opens the settings dialog", () => {
+    render(<StatusBar />);
+    fireEvent.click(screen.getByRole("button", { name: "settings.open" }));
+    expect(screen.getByText("settings.theme")).toBeDefined();
   });
 });

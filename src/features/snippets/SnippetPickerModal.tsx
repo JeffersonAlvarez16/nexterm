@@ -9,6 +9,7 @@
 
 import { useState, useMemo, useCallback } from "react";
 import { Dialog } from "../../components/ui/Dialog";
+import { Button } from "../../components/ui/Button";
 import { useI18n } from "../../lib/i18n";
 import { tokenize } from "./snippetParser";
 import type { Token } from "./snippetParser";
@@ -83,14 +84,16 @@ export function SnippetPickerModal({
             {t("snippets.pickerTitle")}
           </h3>
         </div>
-        <button
+        <Button
           type="button"
-          className="btn-ghost snippet-manage-btn"
+          variant="ghost"
+          size="sm"
+          className="snippet-manage-btn"
           onClick={onManage}
           title={t("snippets.manage")}
         >
           {t("snippets.manage")}
-        </button>
+        </Button>
       </div>
 
       <div className="cd-section">
@@ -128,9 +131,9 @@ export function SnippetPickerModal({
       </div>
 
       <div className="cd-actions">
-        <button type="button" className="btn-ghost" onClick={handleClose}>
+        <Button type="button" variant="ghost" onClick={handleClose}>
           {t("general.cancel")}
-        </button>
+        </Button>
       </div>
     </Dialog>
   );

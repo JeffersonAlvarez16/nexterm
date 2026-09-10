@@ -56,11 +56,15 @@ export function PasswordsPanel() {
 
   // Add/edit (metadata-only) dialog.
   const [entryDialogOpen, setEntryDialogOpen] = useState(false);
-  const [editingEntry, setEditingEntry] = useState<PasswordEntryMeta | null>(null);
+  const [editingEntry, setEditingEntry] = useState<PasswordEntryMeta | null>(
+    null,
+  );
 
   // Set / replace password (secret-only) dialog.
   const [secretDialogOpen, setSecretDialogOpen] = useState(false);
-  const [secretEntry, setSecretEntry] = useState<PasswordEntryMeta | null>(null);
+  const [secretEntry, setSecretEntry] = useState<PasswordEntryMeta | null>(
+    null,
+  );
 
   // Settings dialog (change master + idle timeout).
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -72,11 +76,17 @@ export function PasswordsPanel() {
   const [exportLoading, setExportLoading] = useState(false);
 
   // Inline banner (success/error toast).
-  const [banner, setBanner] = useState<{ type: "success" | "error"; message: string } | null>(null);
+  const [banner, setBanner] = useState<{
+    type: "success" | "error";
+    message: string;
+  } | null>(null);
 
-  const handleCapsLock = useCallback((e: React.KeyboardEvent<HTMLInputElement>) => {
-    setCapsLock(e.getModifierState("CapsLock"));
-  }, []);
+  const handleCapsLock = useCallback(
+    (e: React.KeyboardEvent<HTMLInputElement>) => {
+      setCapsLock(e.getModifierState("CapsLock"));
+    },
+    [],
+  );
 
   // ── Initial status + polling ───────────────────────────────────────────────
   useEffect(() => {
@@ -124,7 +134,9 @@ export function PasswordsPanel() {
         return;
       }
       if (newPassword.length < MIN_MASTER_PASSWORD_LENGTH) {
-        setCreateError(t("passwords.passwordTooShort", { min: MIN_MASTER_PASSWORD_LENGTH }));
+        setCreateError(
+          t("passwords.passwordTooShort", { min: MIN_MASTER_PASSWORD_LENGTH }),
+        );
         return;
       }
       if (newPassword !== confirmPassword) {
@@ -187,7 +199,10 @@ export function PasswordsPanel() {
       }
       const count = await exportToFile(path, exportMasterPassword);
       closeExportDialog();
-      setBanner({ type: "success", message: t("passwords.exportSuccess", { count }) });
+      setBanner({
+        type: "success",
+        message: t("passwords.exportSuccess", { count }),
+      });
     } catch (err) {
       setExportError(String(err));
     } finally {
@@ -204,7 +219,10 @@ export function PasswordsPanel() {
       if (!path) return;
       const filePath = path as string;
       const count = await importFromFile(filePath);
-      setBanner({ type: "success", message: t("passwords.importSuccess", { count }) });
+      setBanner({
+        type: "success",
+        message: t("passwords.importSuccess", { count }),
+      });
     } catch (err) {
       // [N-2] Surface the real error message (e.g. "unsupported format",
       // "invalid JSON") so actionable feedback reaches the user, not just a
@@ -255,7 +273,16 @@ export function PasswordsPanel() {
       <div className="pw-panel">
         <div className="pw-gate">
           <div className="pw-gate-icon" aria-hidden="true">
-            <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+            <svg
+              width="36"
+              height="36"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
               <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
               <path d="M7 11V7a5 5 0 0 1 10 0v4" />
               <circle cx="12" cy="16" r="1" />
@@ -264,7 +291,11 @@ export function PasswordsPanel() {
           <h2 className="pw-gate-title">{t("passwords.title")}</h2>
           <p className="pw-gate-subtitle">{t("passwords.createMessage")}</p>
 
-          <form onSubmit={handleCreate} className="pw-gate-form" autoComplete="off">
+          <form
+            onSubmit={handleCreate}
+            className="pw-gate-form"
+            autoComplete="off"
+          >
             <div className="pw-gate-field">
               <Input
                 id="pw-create-password"
@@ -308,7 +339,11 @@ export function PasswordsPanel() {
               hideLabel={t("passwords.hide")}
             />
 
-            {createError && <p className="pw-error" role="alert">{createError}</p>}
+            {createError && (
+              <p className="pw-error" role="alert">
+                {createError}
+              </p>
+            )}
 
             <Button
               type="submit"
@@ -345,24 +380,26 @@ export function PasswordsPanel() {
         <Button size="sm" onClick={openAdd}>
           {t("passwords.add")}
         </Button>
-        <button
+        <Button
           type="button"
-          className="pw-toolbar-btn btn btn-ghost btn-sm"
+          variant="ghost"
+          size="sm"
           onClick={openExportDialog}
           aria-label={t("passwords.exportTitle")}
           title={t("passwords.exportTitle")}
         >
           {t("passwords.export")}
-        </button>
-        <button
+        </Button>
+        <Button
           type="button"
-          className="pw-toolbar-btn btn btn-ghost btn-sm"
+          variant="ghost"
+          size="sm"
           onClick={() => void handleImportClick()}
           aria-label={t("passwords.import")}
           title={t("passwords.import")}
         >
           {t("passwords.import")}
-        </button>
+        </Button>
         <button
           type="button"
           className="pw-settings-btn btn btn-ghost btn-sm"
@@ -449,7 +486,11 @@ export function PasswordsPanel() {
               onClick={() => void handleExportConfirm()}
               disabled={exportLoading || !exportMasterPassword}
             >
-              {exportLoading ? <Spinner size={14} /> : t("passwords.exportConfirm")}
+              {exportLoading ? (
+                <Spinner size={14} />
+              ) : (
+                t("passwords.exportConfirm")
+              )}
             </Button>
           </div>
         </div>

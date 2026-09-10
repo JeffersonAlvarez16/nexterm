@@ -88,8 +88,10 @@ async fn lock_passwords(
 ///
 /// The SSH vault and the INDEPENDENT password store are each evaluated on their
 /// OWN [`AutoLockState`] clock within the same tick, so SSH activity can never
-/// keep the password store unlocked (and vice-versa). On suspend BOTH are locked
-/// defensively. Locking the password store also clears its reveal grant.
+/// keep the password store unlocked (and vice-versa). On suspend only the
+/// password store is locked defensively: the SSH vault stays unlocked so live
+/// sessions and new connections survive a laptop sleep without re-prompting for
+/// the master password. Locking the password store also clears its reveal grant.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_auto_lock_task(
     vault: Arc<Mutex<Option<Vault>>>,
@@ -111,9 +113,8 @@ pub fn spawn_auto_lock_task(
             // time was lost while we were frozen — lock BOTH stores defensively.
             if suspend_gap_detected(gap, AUTO_LOCK_TICK, SUSPEND_SLACK) {
                 tracing::info!(
-                    "Detected clock gap of {gap:?} (likely OS suspend) — locking vault + password store"
+                    "Detected clock gap of {gap:?} (likely OS suspend) — locking password store"
                 );
-                lock_vault(&vault).await;
                 lock_passwords(&passwords, &pw_reveal_grant).await;
                 // Treat resume as fresh: don't also fire an idle lock on the
                 // same tick using a now-stale activity timestamp.
@@ -299,6 +300,7 @@ pub fn run() {
             commands::sftp::sftp_upload,
             commands::sftp::sftp_download,
             commands::sftp::sftp_download_folder,
+            commands::sftp::sftp_upload_folder,
             commands::sftp::sftp_read_file,
             commands::sftp::sftp_write_file,
             commands::sftp::sftp_search,

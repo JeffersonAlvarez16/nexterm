@@ -1,0 +1,458 @@
+<!doctype html>
+<html lang="es" data-resolution="portrait">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1080, height=1920" />
+    <script src="https://cdn.jsdelivr.net/npm/gsap@3.14.2/dist/gsap.min.js"></script>
+    <style>
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        width: 1080px;
+        height: 1920px;
+        overflow: hidden;
+        background: #100e0b;
+        font-family:
+          ui-sans-serif,
+          system-ui,
+          -apple-system,
+          "Segoe UI",
+          sans-serif;
+      }
+      .mono {
+        font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      }
+      #root {
+        position: relative;
+        width: 1080px;
+        height: 1920px;
+        color: #f2ece2;
+        overflow: hidden;
+        background:
+          radial-gradient(circle at 50% 8%, rgba(233, 163, 88, 0.17), transparent 42%),
+          radial-gradient(circle at 12% 82%, rgba(201, 111, 53, 0.12), transparent 36%),
+          linear-gradient(160deg, #161310 0%, #0d0b08 100%);
+      }
+      .grid {
+        position: absolute;
+        inset: 0;
+        opacity: 0.18;
+        background-image:
+          linear-gradient(rgba(255, 255, 255, 0.035) 1px, transparent 1px),
+          linear-gradient(90deg, rgba(255, 255, 255, 0.035) 1px, transparent 1px);
+        background-size: 60px 60px;
+      }
+      .clip {
+        position: absolute;
+        inset: 0;
+        display: grid;
+        place-items: center;
+      }
+      .hero {
+        text-align: center;
+        max-width: 940px;
+        padding: 60px;
+      }
+      .eyebrow {
+        color: #e9a358;
+        text-transform: uppercase;
+        letter-spacing: 0.18em;
+        font-weight: 800;
+        font-size: 27px;
+        margin-bottom: 38px;
+      }
+      h1 {
+        font-size: 104px;
+        line-height: 1.0;
+        letter-spacing: -0.04em;
+        font-weight: 850;
+      }
+      h1 .flame,
+      .flame {
+        background: linear-gradient(100deg, #f0b56f 0%, #e9a358 45%, #c96f35 100%);
+        -webkit-background-clip: text;
+        background-clip: text;
+        color: transparent;
+      }
+      .lead {
+        margin: 44px auto 0;
+        max-width: 860px;
+        color: #b5a891;
+        font-size: 40px;
+        line-height: 1.4;
+      }
+      .scene {
+        width: 1080px;
+        height: 1920px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 44px;
+        padding: 80px 40px;
+      }
+      .label {
+        display: inline-flex;
+        align-items: center;
+        gap: 14px;
+        padding: 18px 30px;
+        border-radius: 999px;
+        background: rgba(27, 23, 20, 0.92);
+        border: 1px solid rgba(233, 163, 88, 0.4);
+        box-shadow: 0 18px 70px rgba(0, 0, 0, 0.45);
+        color: #f2ece2;
+        font-size: 33px;
+        font-weight: 760;
+      }
+      .dot {
+        width: 14px;
+        height: 14px;
+        border-radius: 50%;
+        background: #e9a358;
+        box-shadow: 0 0 24px #e9a358;
+      }
+      .shot {
+        width: 1000px;
+        height: 563px;
+        border: 1px solid rgba(233, 163, 88, 0.35);
+        border-radius: 26px;
+        overflow: hidden;
+        box-shadow:
+          0 44px 110px rgba(0, 0, 0, 0.6),
+          0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+        background: #161310;
+        flex-shrink: 0;
+      }
+      .shot img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        object-position: top center;
+        display: block;
+      }
+      .chips {
+        display: flex;
+        flex-direction: column;
+        gap: 22px;
+        width: 880px;
+      }
+      .chip {
+        padding: 30px 36px;
+        border-radius: 24px;
+        background: rgba(27, 23, 20, 0.88);
+        border: 1px solid rgba(233, 163, 88, 0.26);
+      }
+      .chip strong {
+        display: block;
+        font-size: 36px;
+        margin-bottom: 8px;
+      }
+      .chip span {
+        color: #b5a891;
+        font-size: 28px;
+        line-height: 1.35;
+      }
+      .feature-panel {
+        width: 940px;
+        padding: 64px;
+        border-radius: 36px;
+        border: 1px solid rgba(233, 163, 88, 0.32);
+        background: rgba(27, 23, 20, 0.9);
+        box-shadow: 0 42px 120px rgba(0, 0, 0, 0.55);
+      }
+      .feature-panel .eyebrow {
+        margin-bottom: 18px;
+      }
+      .feature-panel h2 {
+        font-size: 74px;
+        letter-spacing: -0.035em;
+        line-height: 1.04;
+        margin-bottom: 44px;
+      }
+      .feature-list {
+        display: flex;
+        flex-direction: column;
+        gap: 24px;
+      }
+      .feature {
+        padding: 32px 36px;
+        border-radius: 24px;
+        background: rgba(16, 14, 11, 0.6);
+        border: 1px solid rgba(255, 255, 255, 0.07);
+      }
+      .feature strong {
+        display: block;
+        color: #f2ece2;
+        font-size: 37px;
+        margin-bottom: 8px;
+      }
+      .feature span {
+        color: #b5a891;
+        font-size: 29px;
+        line-height: 1.35;
+      }
+      .outro-card {
+        text-align: center;
+        max-width: 940px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 30px;
+      }
+      .outro-card h2 {
+        font-size: 148px;
+        letter-spacing: -0.05em;
+        font-weight: 870;
+      }
+      .outro-card .domain {
+        font-size: 56px;
+        color: #e9a358;
+        font-weight: 700;
+      }
+      .outro-card p {
+        font-size: 36px;
+        color: #b5a891;
+        line-height: 1.4;
+        max-width: 820px;
+      }
+      .os-row {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 22px;
+        width: 920px;
+        margin-top: 26px;
+      }
+      .os {
+        text-align: center;
+        padding: 34px 16px;
+        border-radius: 24px;
+        background: rgba(233, 163, 88, 0.1);
+        border: 1px solid rgba(233, 163, 88, 0.3);
+      }
+      .os b {
+        display: block;
+        font-size: 36px;
+        margin-bottom: 8px;
+      }
+      .os small {
+        color: #b5a891;
+        font-size: 22px;
+      }
+    </style>
+  </head>
+  <body>
+    <div
+      id="root"
+      data-composition-id="main"
+      data-start="0"
+      data-duration="42"
+      data-width="1080"
+      data-height="1920"
+    >
+      <div class="grid"></div>
+
+      <!-- Audio: background music + voiceover segments -->
+      <audio id="music" data-start="0" data-duration="42" data-track-index="11" src="../assets/music.wav"></audio>
+      <audio id="vo1" data-start="0.4" data-duration="8.1" data-track-index="12" src="../assets/vo-1.wav"></audio>
+      <audio id="vo2" data-start="9.2" data-duration="6.3" data-track-index="12" src="../assets/vo-2.wav"></audio>
+      <audio id="vo3" data-start="15.9" data-duration="5.9" data-track-index="12" src="../assets/vo-3.wav"></audio>
+      <audio id="vo4" data-start="22.2" data-duration="5.9" data-track-index="12" src="../assets/vo-4.wav"></audio>
+      <audio id="vo5" data-start="28.5" data-duration="5.8" data-track-index="12" src="../assets/vo-5.wav"></audio>
+      <audio id="vo6" data-start="34.6" data-duration="6.7" data-track-index="12" src="../assets/vo-6.wav"></audio>
+
+      <section
+        id="intro"
+        class="clip"
+        data-start="0"
+        data-duration="9"
+        data-track-index="1"
+      >
+        <div class="hero">
+          <div class="eyebrow mono">vaulterm — ssh open source</div>
+          <h1>Tus servidores.<br />Tus secretos.<br /><span class="flame">Un solo lugar.</span></h1>
+          <p class="lead">
+            Un cliente SSH nativo con una bóveda cifrada en el centro.
+          </p>
+        </div>
+      </section>
+
+      <section
+        id="terminal"
+        class="clip"
+        data-start="8.7"
+        data-duration="6.8"
+        data-track-index="2"
+      >
+        <div class="scene">
+          <div class="label"><span class="dot"></span> Terminal real</div>
+          <div class="shot">
+            <img src="../assets/terminal.png" alt="Sesión de terminal en VaulTerm" />
+          </div>
+          <div class="chips">
+            <div class="chip">
+              <strong>Pestañas y paneles divididos</strong>
+              <span>Varias terminales por sesión, con navegación por teclado.</span>
+            </div>
+            <div class="chip">
+              <strong>Snippets y protección al pegar</strong>
+              <span>Comandos con variables y confirmación ante pegados peligrosos.</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section
+        id="sftp"
+        class="clip"
+        data-start="15.2"
+        data-duration="6.6"
+        data-track-index="3"
+      >
+        <div class="scene">
+          <div class="label"><span class="dot"></span> SFTP de doble panel</div>
+          <div class="shot"><img src="../assets/sftp.png" alt="Navegador SFTP de VaulTerm" /></div>
+          <div class="chips">
+            <div class="chip">
+              <strong>Arrastrar y soltar</strong>
+              <span>Transferencias en ambas direcciones, con progreso y conflictos resueltos.</span>
+            </div>
+            <div class="chip">
+              <strong>Edición remota</strong>
+              <span>Abre y edita archivos del servidor sin salir de la app.</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section
+        id="vault"
+        class="clip"
+        data-start="21.5"
+        data-duration="6.6"
+        data-track-index="4"
+      >
+        <div class="feature-panel">
+          <div class="eyebrow mono">bóveda</div>
+          <h2>Dos bóvedas, cero texto plano</h2>
+          <div class="feature-list">
+            <div class="feature">
+              <strong>AES-256-GCM + Argon2id</strong>
+              <span>Credenciales SSH y contraseñas en almacenes cifrados separados.</span>
+            </div>
+            <div class="feature">
+              <strong>Se bloquea sola</strong>
+              <span>Por inactividad y al suspender; revelar exige re-autenticación.</span>
+            </div>
+            <div class="feature">
+              <strong>Sin cuentas. Sin telemetría.</strong>
+              <span>Solo archivos locales. Importa y exporta Bitwarden cuando quieras.</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section
+        id="fleet"
+        class="clip"
+        data-start="27.8"
+        data-duration="6.5"
+        data-track-index="5"
+      >
+        <div class="feature-panel">
+          <div class="eyebrow mono">flota</div>
+          <h2>Tu flota en una pantalla</h2>
+          <div class="feature-list">
+            <div class="feature">
+              <strong>Túneles SSH</strong>
+              <span>Local, remoto y SOCKS5 dinámico con tráfico en vivo.</span>
+            </div>
+            <div class="feature">
+              <strong>Docker por SSH</strong>
+              <span>Listar, iniciar, detener y leer logs de contenedores.</span>
+            </div>
+            <div class="feature">
+              <strong>Proxmox LXC + QEMU</strong>
+              <span>Ciclo de vida y snapshots de contenedores y máquinas virtuales.</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section
+        id="outro"
+        class="clip"
+        data-start="34"
+        data-duration="8"
+        data-track-index="6"
+      >
+        <div class="outro-card">
+          <h2><span class="flame">VaulTerm</span></h2>
+          <div class="domain mono">vaulterm.vercel.app</div>
+          <p>Gratis y de código abierto.</p>
+          <div class="os-row">
+            <div class="os"><b>macOS</b><small>.dmg universal</small></div>
+            <div class="os"><b>Windows</b><small>.msi · .exe</small></div>
+            <div class="os"><b>Linux</b><small>.deb · .rpm · .AppImage</small></div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <script>
+      window.__timelines = window.__timelines || {};
+      const tl = gsap.timeline({ paused: true });
+      const sections = ["#terminal", "#sftp", "#vault", "#fleet", "#outro"];
+      gsap.set(sections, { autoAlpha: 0 });
+
+      tl.from("#intro .eyebrow", { opacity: 0, y: 24, duration: 0.7, ease: "power3.out" }, 0)
+        .from("#intro h1", { opacity: 0, y: 38, duration: 0.9, ease: "power3.out" }, 0.15)
+        .from("#intro .lead", { opacity: 0, y: 24, duration: 0.7, ease: "power3.out" }, 0.55)
+        .to("#intro", { autoAlpha: 0, scale: 0.98, duration: 0.6, ease: "power2.inOut" }, 8.2);
+
+      function showShotScene(id, at, hold) {
+        tl.to(id, { autoAlpha: 1, duration: 0.45, ease: "power2.out" }, at)
+          .from(`${id} .label`, { opacity: 0, y: -22, duration: 0.6, ease: "power3.out" }, at + 0.05)
+          .from(`${id} .shot`, { y: 50, scale: 0.96, duration: 0.85, ease: "power3.out" }, at)
+          .from(
+            `${id} .chip`,
+            { opacity: 0, y: 26, stagger: 0.14, duration: 0.55, ease: "power3.out" },
+            at + 0.35,
+          )
+          .to(`${id} .shot`, { scale: 1.015, duration: hold, ease: "none" }, at + 0.2)
+          .to(id, { autoAlpha: 0, duration: 0.45, ease: "power2.inOut" }, at + hold);
+      }
+
+      function showPanelScene(id, at, hold) {
+        tl.to(id, { autoAlpha: 1, duration: 0.45, ease: "power2.out" }, at)
+          .from(`${id} .feature-panel`, { y: 42, scale: 0.96, duration: 0.75, ease: "power3.out" }, at)
+          .from(
+            `${id} .feature`,
+            { opacity: 0, y: 26, stagger: 0.12, duration: 0.55, ease: "power3.out" },
+            at + 0.3,
+          )
+          .to(id, { autoAlpha: 0, duration: 0.45, ease: "power2.inOut" }, at + hold);
+      }
+
+      showShotScene("#terminal", 8.75, 6.3);
+      showShotScene("#sftp", 15.25, 6.1);
+      showPanelScene("#vault", 21.55, 6.1);
+      showPanelScene("#fleet", 27.85, 5.7);
+
+      tl.to("#outro", { autoAlpha: 1, duration: 0.45, ease: "power2.out" }, 34.05)
+        .from("#outro h2", { opacity: 0, y: 36, scale: 0.97, duration: 0.6, ease: "power3.out" }, 34.05)
+        .from("#outro .domain", { opacity: 0, y: 20, duration: 0.5, ease: "power3.out" }, 34.35)
+        .from("#outro p", { opacity: 0, y: 16, duration: 0.5, ease: "power3.out" }, 34.55)
+        .from(
+          "#outro .os",
+          { opacity: 0, y: 24, stagger: 0.1, duration: 0.5, ease: "power3.out" },
+          34.75,
+        );
+
+      window.__timelines["main"] = tl;
+    </script>
+  </body>
+</html>

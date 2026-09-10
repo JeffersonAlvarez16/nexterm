@@ -31,14 +31,22 @@ import { SessionViewToggle } from "./features/terminal/SessionViewToggle";
 import { RemoteEditCoordinator } from "./features/sftp/RemoteEditCoordinator";
 import { FileEditor } from "./features/editor/FileEditor";
 import { OnboardingTour } from "./components/ui/OnboardingTour";
+import { Button } from "./components/ui/Button";
+import { Toaster } from "./components/ui/Toaster";
 import { useSessionStore } from "./stores/sessionStore";
+import { useToastStore } from "./stores/toastStore";
 import { useProfileStore } from "./stores/profileStore";
 import { useWorkspaceStore, buildWorkspaceKey } from "./stores/workspaceStore";
 import { SftpBrowser } from "./features/sftp/SftpBrowser";
-import type { StartupPreview } from "./stores/sessionStore";
+import type { SessionEntry, StartupPreview } from "./stores/sessionStore";
 import { useConnection } from "./features/connection/useConnection";
 import { useUpdater } from "./features/updater/useUpdater";
 import { useI18n } from "./lib/i18n";
+import {
+	useGlobalShortcuts,
+	QUICK_SWITCHER_EVENT,
+} from "./lib/useGlobalShortcuts";
+import { QuickSwitcher } from "./features/quickswitcher/QuickSwitcher";
 import { tauriInvoke } from "./lib/tauri";
 import type { ConnectionProfile } from "./lib/types";
 
@@ -241,8 +249,7 @@ function WelcomeLaunchpad({
 						<div className="lp-recent-header">{t("welcome.recent")}</div>
 						<div className="lp-recent-list">
 							{recentProfiles.map((p) => {
-								const defaultUser =
-									p.users.find((u) => u.isDefault) ?? p.users[0];
+								const defaultUser = p.users.find((u) => u.isDefault) ?? p.users[0];
 								const label = defaultUser
 									? `${defaultUser.username}@${p.host}`
 									: p.host;
@@ -256,9 +263,7 @@ function WelcomeLaunchpad({
 									>
 										<span className="lp-recent-name">{p.name}</span>
 										<span className="lp-recent-host">{label}</span>
-										<span className="lp-recent-age">
-											{timeAgo(p.updatedAt)}
-										</span>
+										<span className="lp-recent-age">{timeAgo(p.updatedAt)}</span>
 									</button>
 								);
 							})}
@@ -270,10 +275,42 @@ function WelcomeLaunchpad({
 	);
 }
 
+// A session whose transport is gone: the tab stays so the user can retry or
+// close it deliberately, instead of the entry vanishing under them.
+function deadSessionError(session: SessionEntry): string | null {
+	const { state } = session;
+	if (typeof state === "object" && "error" in state) return state.error.message;
+	return null;
+}
+
+function isDeadSession(session: SessionEntry): boolean {
+	const { state } = session;
+	return (
+		state === "disconnected" || (typeof state === "object" && "error" in state)
+	);
+}
+
+// A restore attempt counts as successful while the session is alive or still
+// negotiating; only a missing or dead entry is a failure.
+function hasLiveSession(profileId: string, userId: string): boolean {
+	for (const session of useSessionStore.getState().sessions.values()) {
+		if (session.profileId !== profileId || session.userId !== userId) continue;
+		if (!isDeadSession(session)) return true;
+	}
+	return false;
+}
+
 function App() {
-	const { sessions, activeSessionId, startupPreview, clearStartupPreview } =
-		useSessionStore();
+	const {
+		sessions,
+		activeSessionId,
+		removeSession,
+		setActiveSession,
+		startupPreview,
+		clearStartupPreview,
+	} = useSessionStore();
 	const { profiles } = useProfileStore();
+	const { t } = useI18n();
 
 	// App-global passwords section. When open it takes over the main content
 	// area as a full-screen view, independent of any SSH session. Navigating to
@@ -284,6 +321,8 @@ function App() {
 	// ── Vault state ──────────────────────────────────────
 	const [vaultReady, setVaultReady] = useState(false);
 	const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
+
+	useGlobalShortcuts(vaultReady);
 
 	const handleVaultLocked = useCallback(() => {
 		setVaultReady(false);
@@ -313,6 +352,7 @@ function App() {
 		submitPassword,
 		cancelConnect,
 		clearError,
+		waitForPendingPassword,
 		runStartupCommands,
 	} = useConnection({ onVaultLocked: handleVaultLocked });
 
@@ -330,6 +370,55 @@ function App() {
 			}
 		})();
 	}, []);
+
+	// ── Session restore ───────────────────────────
+	// After the vault is unlocked, reconnect every session that was open when
+	// the app last closed (including crashes — the list is persisted on every
+	// connect/disconnect). Runs once per launch, sequentially, so auth prompts
+	// never stack.
+	const sessionRestoreDone = useRef(false);
+	useEffect(() => {
+		if (!vaultReady || sessionRestoreDone.current) return;
+		sessionRestoreDone.current = true;
+
+		const savedKeys = [...useWorkspaceStore.getState().openSessions];
+		if (savedKeys.length === 0) return;
+
+		const { showToast } = useToastStore.getState();
+		showToast("info", t("restore.starting", { count: savedKeys.length }));
+
+		void (async () => {
+			await useProfileStore.getState().loadProfiles();
+			const currentProfiles = useProfileStore.getState().profiles;
+			let attempted = 0;
+			let failed = 0;
+			for (const key of savedKeys) {
+				const separator = key.indexOf(":");
+				if (separator <= 0) continue;
+				const profileId = key.slice(0, separator);
+				const userId = key.slice(separator + 1);
+				const profile = currentProfiles.find((p) => p.id === profileId);
+				if (!profile || !profile.users.some((u) => u.id === userId)) {
+					// Profile or user was deleted since last run — drop the stale entry.
+					useWorkspaceStore.getState().removeOpenSession(key);
+					continue;
+				}
+				attempted++;
+				await connect(profileId, undefined, userId);
+				// connect() returns as soon as it needs a password; starting the next
+				// one now would reset the prompt the user is still answering.
+				await waitForPendingPassword();
+				if (!hasLiveSession(profileId, userId)) failed++;
+			}
+
+			if (attempted === 0) return;
+			if (failed === 0) {
+				showToast("success", t("restore.done", { count: attempted }));
+			} else {
+				showToast("error", t("restore.partial", { failed, total: attempted }));
+			}
+		})();
+	}, [vaultReady, connect, waitForPendingPassword, t]);
 
 	// ── Auto-update check ────────────────────────────────
 	const { checkForUpdate } = useUpdater();
@@ -376,6 +465,16 @@ function App() {
 
 	// ── Dialog state ─────────────────────────────────────
 	const [showProfileDialog, setShowProfileDialog] = useState(false);
+
+	// ── Quick switcher (Cmd/Ctrl+P) ──────────────────────
+	const [quickSwitcherOpen, setQuickSwitcherOpen] = useState(false);
+	const sessionList = useMemo(() => [...sessions.values()], [sessions]);
+
+	useEffect(() => {
+		const open = () => setQuickSwitcherOpen(true);
+		window.addEventListener(QUICK_SWITCHER_EVENT, open);
+		return () => window.removeEventListener(QUICK_SWITCHER_EVENT, open);
+	}, []);
 	const [editProfileId, setEditProfileId] = useState<string | null>(null);
 
 	// ── Snippet state ─────────────────────────────────────
@@ -459,12 +558,7 @@ function App() {
 				? sessions.get(activeSessionId)
 				: undefined;
 			const terminalId = activeSession?.activeTerminalId ?? null;
-			void injectSnippet(
-				activeSessionId ?? "",
-				terminalId,
-				resolvedCommand,
-				mode,
-			);
+			void injectSnippet(activeSessionId ?? "", terminalId, resolvedCommand, mode);
 			setSnippetVarState(null);
 		},
 		[activeSessionId, sessions],
@@ -473,6 +567,17 @@ function App() {
 	const activeSession = activeSessionId
 		? sessions.get(activeSessionId)
 		: undefined;
+
+	const activeSessionDead = activeSession ? isDeadSession(activeSession) : false;
+
+	const handleReconnectSession = useCallback(
+		(session: SessionEntry) => {
+			// Drop the dead entry first so the reconnect does not leave a duplicate tab.
+			removeSession(session.id);
+			void connect(session.profileId, undefined, session.userId);
+		},
+		[connect, removeSession],
+	);
 
 	// Derive workspaceKey and read mainView for the active session
 	const activeWorkspaceKey = activeSession
@@ -525,25 +630,55 @@ function App() {
 					</div>
 				) : activeSession ? (
 					<div className="session-view">
+						{activeSessionDead && (
+							<div className="session-dead-overlay" role="alert">
+								<div className="session-dead-card">
+									<h2 className="session-dead-title">{t("session.disconnected")}</h2>
+									<p className="session-dead-hint">
+										{t("session.disconnectedHint", { host: activeSession.host })}
+									</p>
+									{deadSessionError(activeSession) && (
+										<p className="session-dead-error">
+											{deadSessionError(activeSession)}
+										</p>
+									)}
+									<div className="session-dead-actions">
+										<Button
+											variant="primary"
+											onClick={() => handleReconnectSession(activeSession)}
+										>
+											{t("session.reconnect")}
+										</Button>
+										<Button
+											variant="ghost"
+											onClick={() => removeSession(activeSession.id)}
+										>
+											{t("session.close")}
+										</Button>
+									</div>
+								</div>
+							</div>
+						)}
 						<div className="session-content">
 							{/* Main column — persistent toggle bar + terminal/files areas */}
 							<div className="session-main">
-								{/* View toggle lives OUTSIDE the display:none'd terminal area
-                    so it is ALWAYS visible and can switch back from Files. */}
-								<SessionViewToggle
-									workspaceKey={activeWorkspaceKey ?? ""}
-									mainView={mainView}
-								/>
-								{/* Terminal area — always mounted, hidden via CSS when files/editor view is active */}
+								{/* Terminal area stays mounted in every view: it owns the unified
+								    chrome bar (view switch + tabs + connection info), which must
+								    remain visible so the user can switch back from Files/Editor.
+								    Only the terminal viewport itself is hidden. */}
 								<div
-									className="session-terminal-area"
-									style={
-										mainView !== "terminal" ? { display: "none" } : undefined
-									}
+									className={`session-terminal-area${mainView === "terminal" ? "" : " session-terminal-area-bar-only"}`}
 								>
 									<TerminalTabs
 										sessionId={activeSession.id}
 										onOpenSnippets={() => setSnippetPickerOpen(true)}
+										viewsHidden={mainView !== "terminal"}
+										viewSwitch={
+											<SessionViewToggle
+												workspaceKey={activeWorkspaceKey ?? ""}
+												mainView={mainView}
+											/>
+										}
 									/>
 								</div>
 								{/* Files view — mounts SftpBrowser in the full main area */}
@@ -615,9 +750,7 @@ function App() {
 
 			<AuthPrompt
 				open={needsPassword}
-				host={
-					pendingProfile ? `${pendingProfile.host}:${pendingProfile.port}` : ""
-				}
+				host={pendingProfile ? `${pendingProfile.host}:${pendingProfile.port}` : ""}
 				username={pendingUser?.username ?? ""}
 				profileId={pendingProfileId}
 				onSubmit={submitPassword}
@@ -670,6 +803,18 @@ function App() {
 				snippets={snippets}
 				onClose={() => setSnippetManagerOpen(false)}
 			/>
+
+			<QuickSwitcher
+				open={quickSwitcherOpen}
+				sessions={sessionList}
+				profiles={profiles}
+				activeSessionId={activeSessionId}
+				onSelectSession={setActiveSession}
+				onConnect={handleConnect}
+				onClose={() => setQuickSwitcherOpen(false)}
+			/>
+
+			<Toaster />
 		</>
 	);
 }

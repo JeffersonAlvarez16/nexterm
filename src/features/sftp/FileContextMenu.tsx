@@ -72,7 +72,8 @@ export function FileContextMenu({
 
   // A symlink to a file behaves like a file for open/transfer actions
   const isFilelike = (e: FileEntry) =>
-    e.fileType === "file" || (e.fileType === "symlink" && e.linkTarget === "file");
+    e.fileType === "file" ||
+    (e.fileType === "symlink" && e.linkTarget === "file");
 
   // A directory (or symlink resolving to one) — folder transfers walk recursively
   const isDirlike = (e: FileEntry) =>
@@ -83,7 +84,10 @@ export function FileContextMenu({
     // Open action — for regular files and symlinks to files
     if (isFilelike(entry)) {
       items.push({ label: t("ctx.open"), action: { type: "open", entry } });
-      items.push({ label: t("ctx.openWith"), action: { type: "openWith", entry } });
+      items.push({
+        label: t("ctx.openWith"),
+        action: { type: "openWith", entry },
+      });
     }
 
     // Save As & Open — remote files only (lets user choose where to save)
@@ -95,11 +99,14 @@ export function FileContextMenu({
     }
 
     // Transfer action
-    if (source === "local" && isFilelike(entry)) {
+    if (source === "local" && (isFilelike(entry) || isDirlike(entry))) {
       items.push({ label: t("ctx.upload"), action: { type: "upload", entry } });
     }
     if (source === "remote" && (isFilelike(entry) || isDirlike(entry))) {
-      items.push({ label: t("ctx.download"), action: { type: "download", entry } });
+      items.push({
+        label: t("ctx.download"),
+        action: { type: "download", entry },
+      });
     }
 
     // Edit actions (only on remote for MVP — local fs ops not wired)
@@ -112,7 +119,10 @@ export function FileContextMenu({
       });
     }
 
-    items.push({ label: t("ctx.copyPath"), action: { type: "copyPath", entry } });
+    items.push({
+      label: t("ctx.copyPath"),
+      action: { type: "copyPath", entry },
+    });
   }
 
   // General actions available regardless of entry selection
@@ -123,8 +133,12 @@ export function FileContextMenu({
   items.push({ label: t("ctx.refresh"), action: { type: "refresh" } });
 
   // Group items: entry-specific actions, then general actions, separated by a divider
-  const entryItems = entry ? items.filter((_, i) => i < items.length - (source === "remote" ? 2 : 1)) : [];
-  const generalItems = entry ? items.slice(items.length - (source === "remote" ? 2 : 1)) : items;
+  const entryItems = entry
+    ? items.filter((_, i) => i < items.length - (source === "remote" ? 2 : 1))
+    : [];
+  const generalItems = entry
+    ? items.slice(items.length - (source === "remote" ? 2 : 1))
+    : items;
 
   return (
     <div

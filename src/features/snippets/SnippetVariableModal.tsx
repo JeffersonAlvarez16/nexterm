@@ -8,6 +8,7 @@
 
 import { useState, useCallback, useEffect } from "react";
 import { Dialog } from "../../components/ui/Dialog";
+import { Button } from "../../components/ui/Button";
 import { useI18n } from "../../lib/i18n";
 import { resolveTemplate } from "./snippetParser";
 import type { Token } from "./snippetParser";
@@ -55,9 +56,16 @@ function resolveForPreview(
   prefilledValues?: Record<string, string>,
 ): string {
   // Merge: prefilled (dynamic) vars first, then user-typed values on top
-  const previewValues: Record<string, string> = { ...prefilledValues, ...values };
+  const previewValues: Record<string, string> = {
+    ...prefilledValues,
+    ...values,
+  };
   for (const tok of variables) {
-    if (tok.kind === "variable" && tok.type === "password" && values[tok.name]) {
+    if (
+      tok.kind === "variable" &&
+      tok.type === "password" &&
+      values[tok.name]
+    ) {
       previewValues[tok.name] = "***";
     }
   }
@@ -69,7 +77,9 @@ function resolveForPreview(
 }
 
 const userVarTokens = (variables: Token[]) =>
-  variables.filter((t): t is Extract<Token, { kind: "variable" }> => t.kind === "variable");
+  variables.filter(
+    (t): t is Extract<Token, { kind: "variable" }> => t.kind === "variable",
+  );
 
 export function SnippetVariableModal({
   open,
@@ -109,7 +119,12 @@ export function SnippetVariableModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, template]);
 
-  const preview = resolveForPreview(template, values, variables, prefilledValues);
+  const preview = resolveForPreview(
+    template,
+    values,
+    variables,
+    prefilledValues,
+  );
 
   const handleChange = useCallback((name: string, value: string) => {
     setValues((prev) => ({ ...prev, [name]: value }));
@@ -181,7 +196,13 @@ export function SnippetVariableModal({
                 <input
                   id={inputId}
                   className="snippet-var-input"
-                  type={tok.type === "password" ? "password" : tok.type === "number" ? "number" : "text"}
+                  type={
+                    tok.type === "password"
+                      ? "password"
+                      : tok.type === "number"
+                        ? "number"
+                        : "text"
+                  }
                   value={values[tok.name] ?? ""}
                   onChange={(e) => handleChange(tok.name, e.target.value)}
                   placeholder={tok.default}
@@ -194,33 +215,30 @@ export function SnippetVariableModal({
 
         {/* Live preview */}
         <div className="snippet-preview-label">{t("snippets.preview")}</div>
-        <code
-          data-testid="snippet-preview"
-          className="snippet-preview"
-        >
+        <code data-testid="snippet-preview" className="snippet-preview">
           {preview}
         </code>
       </div>
 
       <div className="cd-actions">
-        <button type="button" className="btn-ghost" onClick={onClose}>
+        <Button type="button" variant="ghost" onClick={onClose}>
           {t("general.cancel")}
-        </button>
+        </Button>
         <div className="cd-actions-right">
-          <button
+          <Button
             type="button"
-            className="btn-secondary"
+            variant="secondary"
             onClick={() => handleInject("insert")}
           >
             {t("snippets.insert")}
-          </button>
-          <button
+          </Button>
+          <Button
             type="button"
-            className="btn-primary"
+            variant="primary"
             onClick={() => handleInject("execute")}
           >
             {t("snippets.execute")}
-          </button>
+          </Button>
         </div>
       </div>
     </Dialog>

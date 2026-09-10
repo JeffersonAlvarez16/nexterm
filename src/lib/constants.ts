@@ -9,6 +9,9 @@ export const DEFAULT_CHUNK_SIZE = 65536; // 64KB
 export const TERMINAL_FONT_FAMILY =
   '"JetBrains Mono", "Fira Code", "Cascadia Code", "SF Mono", "Menlo", monospace';
 export const TERMINAL_FONT_SIZE = 13;
+export const TERMINAL_FONT_SIZE_MIN = 8;
+export const TERMINAL_FONT_SIZE_MAX = 32;
+export const TERMINAL_FONT_SIZE_STEP = 1;
 export const TERMINAL_LINE_HEIGHT = 1.35;
 
 // Back-compat re-export: the literal has moved to src/lib/themes.ts (THEMES.lamplight.terminalTheme).

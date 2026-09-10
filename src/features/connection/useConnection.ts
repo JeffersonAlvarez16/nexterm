@@ -8,6 +8,7 @@ import { AppError, tauriInvoke } from "../../lib/tauri";
 import { useSessionStore } from "../../stores/sessionStore";
 import { useProfileStore } from "../../stores/profileStore";
 import { useTerminal } from "../terminal/useTerminal";
+import { useI18n } from "../../lib/i18n";
 import { normalizeStartupCommands } from "./startupCommands";
 import type {
 	SessionId,
@@ -51,6 +52,10 @@ interface UseConnectionReturn {
 	submitPassword: (password: string, remember: boolean) => void;
 	cancelConnect: () => void;
 	clearError: () => void;
+	/** Resolves once no password prompt is awaiting the user. Callers that chain
+	 *  several connects (session restore) must await it so the next connect does
+	 *  not overwrite the prompt the user is still looking at. */
+	waitForPendingPassword: () => Promise<void>;
 	runStartupCommands: (sessionId: string, commands: string[]) => Promise<void>;
 }
 
@@ -65,10 +70,16 @@ export function useConnection(
 	options: UseConnectionOptions = {},
 ): UseConnectionReturn {
 	const { onVaultLocked } = options;
-	const { addSession, removeSession, updateSessionState, setStartupPreview } =
-		useSessionStore();
+	const {
+		addSession,
+		removeSession,
+		updateSessionState,
+		clearSessionTerminals,
+		setStartupPreview,
+	} = useSessionStore();
 	const { storeCredential } = useProfileStore();
 	const { disposeSessionTerminals } = useTerminal();
+	const { t } = useI18n();
 
 	const [connecting, setConnecting] = useState(false);
 	// H6 fix: Use a ref for the connecting guard so the double-connect check
@@ -87,6 +98,26 @@ export function useConnection(
 	const [pendingUser, setPendingUser] = useState<UserCredential | null>(null);
 	const [pendingSessionId, setPendingSessionId] = useState<string | null>(null);
 
+	// Synchronous mirror of needsPassword: awaiting callers must read the value
+	// right after connect() resolves, before React has flushed the state update.
+	const needsPasswordRef = useRef(false);
+	const passwordWaitersRef = useRef<Array<() => void>>([]);
+
+	const settlePendingPassword = useCallback(() => {
+		const waiters = passwordWaitersRef.current;
+		passwordWaitersRef.current = [];
+		for (const resolve of waiters) resolve();
+	}, []);
+
+	const waitForPendingPassword = useCallback(async () => {
+		// Loop rather than wait once: a rejected password re-opens the prompt.
+		while (needsPasswordRef.current) {
+			await new Promise<void>((resolve) => {
+				passwordWaitersRef.current.push(resolve);
+			});
+		}
+	}, []);
+
 	const connect = useCallback(
 		async (profileId: string, password?: string, userId?: string) => {
 			// Read profiles from Zustand's latest state — NOT the closure.
@@ -96,7 +127,7 @@ export function useConnection(
 			const currentProfiles = useProfileStore.getState().profiles;
 			const profile = currentProfiles.find((p) => p.id === profileId);
 			if (!profile) {
-				setConnectError("Profile not found");
+				setConnectError(t("connection.errorProfileNotFound"));
 				return;
 			}
 
@@ -114,7 +145,7 @@ export function useConnection(
 			}
 
 			if (!resolvedUser) {
-				setConnectError("User not found in profile");
+				setConnectError(t("connection.errorUserNotFound"));
 				return;
 			}
 
@@ -129,6 +160,7 @@ export function useConnection(
 			setConnectError(null);
 			setHostKeyRequest(null);
 			setNeedsPassword(false);
+			needsPasswordRef.current = false;
 			setPendingProfileId(profileId);
 			setPendingUser(resolvedUser);
 
@@ -139,15 +171,16 @@ export function useConnection(
 					if (message.event === "stateChanged") {
 						const { sessionId, state } = message.data;
 						updateSessionState(sessionId, state);
-						// Server-initiated disconnect: clean up session just as the
-						// explicit disconnect button does. state may be the string
-						// "disconnected" or an error object { error: { message } }.
+						// Server-initiated disconnect: tear down the terminals but keep
+						// the session entry so its tab survives with a Reconnect CTA.
+						// state may be the string "disconnected" or an error object
+						// { error: { message } }.
 						const isTerminal =
 							state === "disconnected" ||
 							(typeof state === "object" && "error" in state);
 						if (isTerminal) {
 							disposeSessionTerminals(sessionId);
-							removeSession(sessionId);
+							clearSessionTerminals(sessionId);
 						}
 					} else if (message.event === "hostKeyVerification") {
 						// The Rust side injects sessionId into the HK event so we can
@@ -191,9 +224,7 @@ export function useConnection(
 				});
 
 				// Trigger startup commands preview if the profile has any
-				const commands = normalizeStartupCommands(
-					profile.startupCommands ?? [],
-				);
+				const commands = normalizeStartupCommands(profile.startupCommands ?? []);
 				if (commands.length > 0) {
 					setStartupPreview({
 						sessionId,
@@ -215,12 +246,14 @@ export function useConnection(
 					connectingProfileIdRef.current = null;
 					setConnectingProfileId(null);
 					setNeedsPassword(false);
+					needsPasswordRef.current = false;
 					setPendingProfileId(null);
 					setPendingUser(null);
 					setPendingSessionId(null);
 					onVaultLocked?.();
 				} else if (msg.includes("Password or passphrase required")) {
 					setNeedsPassword(true);
+					needsPasswordRef.current = true;
 					// Clear the double-connect guard so submitPassword → connect() isn't blocked.
 					// We keep connecting=true (visual indicator) but allow the same profileId
 					// to be passed to connect() again with the password.
@@ -236,10 +269,11 @@ export function useConnection(
 		[
 			addSession,
 			updateSessionState,
+			clearSessionTerminals,
 			setStartupPreview,
-			removeSession,
 			disposeSessionTerminals,
 			onVaultLocked,
+			t,
 		],
 	);
 
@@ -294,15 +328,28 @@ export function useConnection(
 	const submitPassword = useCallback(
 		(password: string, remember: boolean) => {
 			setNeedsPassword(false);
+			needsPasswordRef.current = false;
 			if (pendingProfileId && pendingUser) {
 				// If user wants to remember, store in keychain (with userId for vault key)
 				if (remember && password.trim()) {
 					void storeCredential(pendingProfileId, pendingUser.id, password);
 				}
-				void connect(pendingProfileId, password, pendingUser.id);
+				// Waiters are released only once the retry settles, so a rejected
+				// password keeps the queue paused on the re-opened prompt.
+				void connect(pendingProfileId, password, pendingUser.id).finally(
+					settlePendingPassword,
+				);
+			} else {
+				settlePendingPassword();
 			}
 		},
-		[pendingProfileId, pendingUser, connect, storeCredential],
+		[
+			pendingProfileId,
+			pendingUser,
+			connect,
+			storeCredential,
+			settlePendingPassword,
+		],
 	);
 
 	const cancelConnect = useCallback(() => {
@@ -313,10 +360,12 @@ export function useConnection(
 		setHostKeyRequest(null);
 		setMfaChallenge(null);
 		setNeedsPassword(false);
+		needsPasswordRef.current = false;
 		setPendingProfileId(null);
 		setPendingUser(null);
 		setPendingSessionId(null);
-	}, []);
+		settlePendingPassword();
+	}, [settlePendingPassword]);
 
 	const clearError = useCallback(() => {
 		setConnectError(null);
@@ -377,6 +426,7 @@ export function useConnection(
 		submitPassword,
 		cancelConnect,
 		clearError,
+		waitForPendingPassword,
 		runStartupCommands,
 	};
 }

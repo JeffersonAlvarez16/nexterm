@@ -11,6 +11,8 @@
 
 import { useState } from "react";
 import { useI18n } from "../../lib/i18n";
+import { Button } from "../../components/ui/Button";
+import { Dialog } from "../../components/ui/Dialog";
 import { useCommandHistoryStore } from "../../stores/commandHistoryStore";
 import { injectSnippet } from "../snippets/useSnippetInject";
 
@@ -24,12 +26,18 @@ interface HistoryPanelProps {
 
 // ── HistoryPanel ──────────────────────────────────────────────────────────────
 
-export function HistoryPanel({ sessionId, terminalId, host }: HistoryPanelProps) {
+export function HistoryPanel({
+  sessionId,
+  terminalId,
+  host,
+}: HistoryPanelProps) {
   const { t } = useI18n();
 
   const entries = useCommandHistoryStore((s) => s.entries);
   const captureEnabled = useCommandHistoryStore((s) => s.captureEnabled);
-  const noticeAcknowledged = useCommandHistoryStore((s) => s.noticeAcknowledged);
+  const noticeAcknowledged = useCommandHistoryStore(
+    (s) => s.noticeAcknowledged,
+  );
   const toggleCapture = useCommandHistoryStore((s) => s.toggleCapture);
   const deleteCommand = useCommandHistoryStore((s) => s.deleteCommand);
   const clearAll = useCommandHistoryStore((s) => s.clearAll);
@@ -37,11 +45,15 @@ export function HistoryPanel({ sessionId, terminalId, host }: HistoryPanelProps)
 
   const [filterText, setFilterText] = useState("");
   const [filterByHost, setFilterByHost] = useState(false);
+  const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
 
   // ── Filtering ───────────────────────────────────────────────────────────────
   const visible = entries.filter((e) => {
     if (filterByHost && e.host !== host) return false;
-    if (filterText && !e.command.toLowerCase().includes(filterText.toLowerCase()))
+    if (
+      filterText &&
+      !e.command.toLowerCase().includes(filterText.toLowerCase())
+    )
       return false;
     return true;
   });
@@ -64,9 +76,12 @@ export function HistoryPanel({ sessionId, terminalId, host }: HistoryPanelProps)
   }
 
   function handleClearAll() {
-    if (window.confirm(t("history.clearAll") + "?")) {
-      clearAll();
-    }
+    setClearConfirmOpen(true);
+  }
+
+  function handleConfirmClearAll() {
+    clearAll();
+    setClearConfirmOpen(false);
   }
 
   // ── Render ──────────────────────────────────────────────────────────────────
@@ -128,54 +143,73 @@ export function HistoryPanel({ sessionId, terminalId, host }: HistoryPanelProps)
       )}
 
       {/* Entry list or empty state */}
-      {!captureEnabled ? (
+      {captureEnabled ? (
+        visible.length === 0 ? (
+          <div className="history-empty">
+            <p>{t("history.empty")}</p>
+          </div>
+        ) : (
+          <ul className="history-list" aria-label="command history">
+            {visible.map((entry) => (
+              <li key={entry.id} className="history-entry">
+                <span className="history-entry-command">{entry.command}</span>
+                <div className="history-entry-actions">
+                  <button
+                    type="button"
+                    aria-label={t("history.copy")}
+                    onClick={() => handleCopy(entry.command)}
+                  >
+                    {t("history.copy")}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={t("history.insert")}
+                    onClick={() => handleInsert(entry.command)}
+                  >
+                    {t("history.insert")}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={t("history.execute")}
+                    onClick={() => handleExecute(entry.command)}
+                  >
+                    {t("history.execute")}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={t("history.delete")}
+                    onClick={() => handleDelete(entry.id)}
+                  >
+                    {t("history.delete")}
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )
+      ) : (
         <div className="history-empty">
           <p>{t("history.captureOff")}</p>
           <p className="history-empty-hint">{t("history.enableCapture")}</p>
         </div>
-      ) : visible.length === 0 ? (
-        <div className="history-empty">
-          <p>{t("history.empty")}</p>
-        </div>
-      ) : (
-        <ul className="history-list" aria-label="command history">
-          {visible.map((entry) => (
-            <li key={entry.id} className="history-entry">
-              <span className="history-entry-command">{entry.command}</span>
-              <div className="history-entry-actions">
-                <button
-                  type="button"
-                  aria-label={t("history.copy")}
-                  onClick={() => handleCopy(entry.command)}
-                >
-                  {t("history.copy")}
-                </button>
-                <button
-                  type="button"
-                  aria-label={t("history.insert")}
-                  onClick={() => handleInsert(entry.command)}
-                >
-                  {t("history.insert")}
-                </button>
-                <button
-                  type="button"
-                  aria-label={t("history.execute")}
-                  onClick={() => handleExecute(entry.command)}
-                >
-                  {t("history.execute")}
-                </button>
-                <button
-                  type="button"
-                  aria-label={t("history.delete")}
-                  onClick={() => handleDelete(entry.id)}
-                >
-                  {t("history.delete")}
-                </button>
-              </div>
-            </li>
-          ))}
-        </ul>
       )}
+
+      {/* Clear-all confirmation */}
+      <Dialog
+        open={clearConfirmOpen}
+        onClose={() => setClearConfirmOpen(false)}
+        title={t("history.clearAllConfirmTitle")}
+      >
+        <p>{t("history.clearAllConfirmMessage")}</p>
+        <div className="dialog-actions">
+          <Button variant="ghost" onClick={() => setClearConfirmOpen(false)}>
+            {t("history.clearAllCancel")}
+          </Button>
+          <Button variant="danger" onClick={handleConfirmClearAll}>
+            {t("history.clearAllConfirm")}
+          </Button>
+        </div>
+      </Dialog>
     </div>
   );
 }

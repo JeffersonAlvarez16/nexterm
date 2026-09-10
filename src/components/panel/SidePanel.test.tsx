@@ -172,7 +172,9 @@ function makeSessionState(
 beforeEach(() => {
   vi.clearAllMocks();
   _workspaceStoreState = makeStoreState();
-  mockedUseSessionStore.mockReturnValue(makeSessionState() as ReturnType<typeof useSessionStore>);
+  mockedUseSessionStore.mockReturnValue(
+    makeSessionState() as ReturnType<typeof useSessionStore>,
+  );
 });
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
@@ -192,9 +194,7 @@ describe("SidePanel — icon rail a11y", () => {
 
   it("renders Tunnels toggle button with accessible name", () => {
     render(<SidePanel />);
-    expect(
-      screen.getByRole("button", { name: "Tunnels" }),
-    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Tunnels" })).toBeInTheDocument();
   });
 
   it("SFTP button has aria-pressed=false when panel is closed", () => {
@@ -228,10 +228,7 @@ describe("SidePanel — panel toggle interactions", () => {
   it("clicking SFTP button calls setMainView(key, 'files')", () => {
     render(<SidePanel />);
     fireEvent.click(screen.getByRole("button", { name: "Files" }));
-    expect(mockSetMainView).toHaveBeenCalledWith(
-      "profile-1:user-1",
-      "files",
-    );
+    expect(mockSetMainView).toHaveBeenCalledWith("profile-1:user-1", "files");
     // Panel section/open are NOT called for the files button
     expect(mockSetPanelSection).not.toHaveBeenCalled();
     expect(mockSetPanelOpen).not.toHaveBeenCalled();
@@ -306,9 +303,7 @@ describe("SidePanel — close button when open", () => {
 describe("SidePanel — History button in rail", () => {
   it("renders a History toggle button in the rail", () => {
     render(<SidePanel />);
-    expect(
-      screen.getByRole("button", { name: "History" }),
-    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "History" })).toBeInTheDocument();
   });
 
   it("History button has aria-pressed=false when panel is closed", () => {
@@ -367,8 +362,12 @@ describe("SidePanel — HistoryPanel mount", () => {
 
   it("panel title shows 'History' when section is history", () => {
     _workspaceStoreState = makeStoreState(true, "history");
-    render(<SidePanel />);
-    expect(screen.getByText("History")).toBeInTheDocument();
+    const { container } = render(<SidePanel />);
+    // The expandable rail also renders a "History" label, so scope the
+    // assertion to the panel heading itself.
+    expect(container.querySelector(".side-panel-title")).toHaveTextContent(
+      "History",
+    );
   });
 });
 

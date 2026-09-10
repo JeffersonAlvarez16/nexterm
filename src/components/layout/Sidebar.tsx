@@ -1,31 +1,36 @@
 // components/layout/Sidebar.tsx — Left sidebar with profiles and active sessions
 //
-// LAMPLIGHT STEP 2: Redesigned profile rows, status dots, keyboard nav, group headers.
+// Orchestrator only: owns sidebar-wide state (search, expansion, keyboard focus,
+// delete confirmation) and delegates rendering to ./sidebar/*.
 
 import { useEffect, useMemo, useState, useCallback, useRef } from "react";
-import { save, open } from "@tauri-apps/plugin-dialog";
-import {
-	DndContext,
-	closestCenter,
-	KeyboardSensor,
-	PointerSensor,
-	useSensor,
-	useSensors,
-	type DragEndEvent,
-} from "@dnd-kit/core";
-import {
-	SortableContext,
-	sortableKeyboardCoordinates,
-	verticalListSortingStrategy,
-	useSortable,
-} from "@dnd-kit/sortable";
-import { CSS } from "@dnd-kit/utilities";
+import type { DragEndEvent } from "@dnd-kit/core";
 import { useProfileStore } from "../../stores/profileStore";
 import { useSessionStore, type SessionEntry } from "../../stores/sessionStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { useI18n } from "../../lib/i18n";
-import { Dialog } from "../ui/Dialog";
-import type { ConnectionProfile } from "../../lib/types";
+import { FOCUS_SEARCH_EVENT } from "../../lib/useGlobalShortcuts";
+import { groupProfiles, type ProfileGroup } from "./sidebarGrouping";
+import { PadlockIcon } from "./sidebar/icons";
+import { ProfileList } from "./sidebar/ProfileList";
+import { SidebarActions } from "./sidebar/SidebarActions";
+import { SidebarRail } from "./sidebar/SidebarRail";
+import {
+	DeleteConfirmDialog,
+	ExportDialog,
+	ImportPasswordDialog,
+	type DeleteConfirmState,
+} from "./sidebar/SidebarDialogs";
+import {
+	computeReorderedGroupKeys,
+	computeReorderedIds,
+	filterProfiles,
+	fromGroupDndId,
+	isLiveSessionState,
+	mergeGroupOrder,
+	orderGroups,
+} from "./sidebar/sidebarLogic";
+import { useProfileTransfer } from "./sidebar/useProfileTransfer";
 
 // ─── Props ────────────────────────────────────────────────
 interface SidebarProps {
@@ -38,539 +43,6 @@ interface SidebarProps {
 	onClearError: () => void;
 	collapsed: boolean;
 	onToggleCollapsed: () => void;
-}
-
-// ─── Middle-ellipsis helper ───────────────────────────────
-// CSS text-overflow: ellipsis drops the END (port disappears).
-// This splits host:port so the port is always visible.
-function middleEllipsis(str: string, maxLen = 30): string {
-	if (str.length <= maxLen) return str;
-	// Try to preserve the :port suffix
-	const portMatch = str.match(/:(\d+)$/);
-	if (portMatch) {
-		const portSuffix = portMatch[0]; // e.g. ":22"
-		const host = str.slice(0, str.length - portSuffix.length);
-		const availableForHost = maxLen - portSuffix.length - 1; // 1 for ellipsis
-		if (availableForHost > 4) {
-			return host.slice(0, availableForHost) + "…" + portSuffix;
-		}
-	}
-	return str.slice(0, maxLen - 1) + "…";
-}
-
-// ─── Client-side group derivation ─────────────────────────
-// Folder-first grouping: profile.folder takes priority; deriveGroup is the
-// fallback for profiles without an explicit folder assignment.
-// Logic is extracted to sidebarGrouping.ts for testability.
-import { groupProfiles, isLegacyGroupKey } from "./sidebarGrouping";
-import type { ProfileGroup } from "./sidebarGrouping";
-type GroupKey = string;
-
-// ─── Session elapsed time ─────────────────────────────────
-function formatElapsed(connectedAt: number): string {
-	const ms = Date.now() - connectedAt;
-	const s = Math.floor(ms / 1000);
-	if (s < 60) return `${s}s`;
-	const m = Math.floor(s / 60);
-	if (m < 60) return `${m}m`;
-	const h = Math.floor(m / 60);
-	return `${h}h`;
-}
-
-// ─── Helpers ──────────────────────────────────────────────
-
-function SessionStateIndicator({ state }: { state: SessionEntry["state"] }) {
-	if (state === "connected")
-		return <span className="indicator indicator-success" />;
-	if (state === "connecting" || state === "authenticating")
-		return <span className="indicator indicator-warning" />;
-	if (state === "disconnected")
-		return <span className="indicator indicator-muted" />;
-	return <span className="indicator indicator-error" />;
-}
-
-import type { TranslationKey } from "../../lib/i18n";
-
-function getSessionStateKey(state: SessionEntry["state"]): TranslationKey {
-	if (state === "connected") return "session.connected";
-	if (state === "connecting") return "session.connecting";
-	if (state === "authenticating") return "session.authenticating";
-	if (state === "disconnected") return "session.disconnected";
-	return "session.error";
-}
-
-function ChevronIcon({ collapsed }: { collapsed: boolean }) {
-	return (
-		<span
-			className={`sidebar-chevron ${collapsed ? "sidebar-chevron-collapsed" : ""}`}
-		>
-			{"▼"}
-		</span>
-	);
-}
-
-// ─── Status dot ───────────────────────────────────────────
-// idle = hollow ring (text-faint), connecting = copper pulse, live = jade
-function StatusDot({
-	connected,
-	connecting,
-}: {
-	connected: boolean;
-	connecting: boolean;
-}) {
-	if (connected) return <span className="lp-status-dot lp-status-dot-live" />;
-	if (connecting)
-		return <span className="lp-status-dot lp-status-dot-connecting" />;
-	return <span className="lp-status-dot lp-status-dot-idle" />;
-}
-
-// ─── Padlock icon ─────────────────────────────────────────
-// Top-level passwords section entry (independent of any SSH session).
-function PadlockIcon() {
-	return (
-		<svg
-			width="15"
-			height="15"
-			viewBox="0 0 16 16"
-			fill="none"
-			aria-hidden="true"
-		>
-			<rect
-				x="3"
-				y="7"
-				width="10"
-				height="7"
-				rx="1"
-				stroke="currentColor"
-				strokeWidth="1.2"
-				fill="none"
-			/>
-			<path
-				d="M5 7V5a3 3 0 0 1 6 0v2"
-				stroke="currentColor"
-				strokeWidth="1.2"
-				strokeLinecap="round"
-				fill="none"
-			/>
-			<circle cx="8" cy="10" r="1" stroke="currentColor" strokeWidth="1.1" fill="none" />
-			<line
-				x1="8"
-				y1="11"
-				x2="8"
-				y2="12.2"
-				stroke="currentColor"
-				strokeWidth="1.1"
-				strokeLinecap="round"
-			/>
-		</svg>
-	);
-}
-
-// ─── Sortable Profile Card ───────────────────────────────
-
-interface SortableProfileCardProps {
-	profile: ConnectionProfile;
-	connected: boolean;
-	connecting: boolean;
-	hasActiveSessions: boolean;
-	isExpanded: boolean;
-	profileSessions?: SessionEntry[];
-	activeSessionId: string | null;
-	onProfileClick: (id: string) => void;
-	onConnect: (id: string, userId?: string) => void;
-	onEditProfile: (id: string) => void;
-	onDeleteClick: (id: string, name: string) => void;
-	onSetActiveSession: (id: string) => void;
-	onDisconnect: (id: string) => void;
-	t: (key: TranslationKey, params?: Record<string, string | number>) => string;
-	connectingLabel: string;
-	connectLabel: string;
-	isFocused: boolean;
-}
-
-function SortableProfileCard({
-	profile: p,
-	connected,
-	connecting,
-	hasActiveSessions,
-	isExpanded,
-	profileSessions,
-	activeSessionId,
-	onProfileClick,
-	onConnect,
-	onEditProfile,
-	onDeleteClick,
-	onSetActiveSession,
-	onDisconnect,
-	t,
-	connectingLabel,
-	connectLabel,
-	isFocused,
-}: SortableProfileCardProps) {
-	const {
-		attributes,
-		listeners,
-		setNodeRef,
-		transform,
-		transition,
-		isDragging,
-	} = useSortable({ id: p.id });
-
-	const style = {
-		transform: CSS.Transform.toString(transform),
-		transition,
-		opacity: isDragging ? 0.5 : undefined,
-		zIndex: isDragging ? 10 : undefined,
-	};
-
-	// Build subtitle: for single-user show user@host:port; for multi show "N credentials · host"
-	const isSingleUser = p.users.length <= 1;
-	const defaultUser = p.users.find((u) => u.isDefault) ?? p.users[0];
-
-	const rawSubtitle =
-		isSingleUser && defaultUser
-			? `${defaultUser.username || "?"}@${p.host}:${p.port}`
-			: `${p.host}:${p.port}`;
-
-	const subtitle = middleEllipsis(rawSubtitle, 32);
-
-	const credentialBadge = !isSingleUser
-		? t("sidebar.credentials", { n: p.users.length })
-		: null;
-
-	// Find live sessions for this profile to show elapsed time
-	const liveSession = connected
-		? profileSessions?.find((s) => s.state === "connected")
-		: undefined;
-
-	// User picker state (for multi-user connect)
-	const [pickerOpen, setPickerOpen] = useState(false);
-	const [overflowOpen, setOverflowOpen] = useState(false);
-	const pickerRef = useRef<HTMLDivElement>(null);
-	const overflowRef = useRef<HTMLDivElement>(null);
-
-	// Close picker or overflow when clicking outside
-	useEffect(() => {
-		if (!pickerOpen && !overflowOpen) return;
-		function handleClickOutside(e: MouseEvent) {
-			if (pickerRef.current && !pickerRef.current.contains(e.target as Node)) {
-				setPickerOpen(false);
-			}
-			if (
-				overflowRef.current &&
-				!overflowRef.current.contains(e.target as Node)
-			) {
-				setOverflowOpen(false);
-			}
-		}
-		document.addEventListener("mousedown", handleClickOutside);
-		return () => document.removeEventListener("mousedown", handleClickOutside);
-	}, [pickerOpen, overflowOpen]);
-
-	// Which users already have an active session?
-	const connectedUserIds = new Set(
-		(profileSessions ?? [])
-			.filter(
-				(s) =>
-					s.state === "connected" ||
-					s.state === "connecting" ||
-					s.state === "authenticating",
-			)
-			.map((s) => s.userId)
-			.filter(Boolean),
-	);
-
-	function handleConnectClick() {
-		if (isSingleUser) {
-			onConnect(p.id);
-		} else {
-			setPickerOpen((prev) => !prev);
-		}
-	}
-
-	function handlePickUser(userId: string) {
-		setPickerOpen(false);
-		onConnect(p.id, userId);
-	}
-
-	// Live row shows elapsed time instead of connect button prominence
-	const elapsedLabel = liveSession
-		? formatElapsed(liveSession.connectedAt)
-		: null;
-
-	// Does this profile own the session currently shown in the terminal? That is
-	// the "you are here" marker, distinct from the transient keyboard focus.
-	const ownsActiveSession =
-		!!activeSessionId &&
-		(profileSessions?.some((s) => s.id === activeSessionId) ?? false);
-
-	return (
-		<div ref={setNodeRef} style={style}>
-			{/* Profile card */}
-			<div
-				className={[
-					"lp-profile-row",
-					connected ? "lp-profile-row-live" : "",
-					connecting ? "lp-profile-row-connecting" : "",
-					ownsActiveSession ? "lp-profile-row-active" : "",
-					isFocused ? "lp-profile-row-focused" : "",
-				]
-					.filter(Boolean)
-					.join(" ")}
-				role="listitem"
-				onClick={() => onProfileClick(p.id)}
-				title={`${p.name} — ${rawSubtitle}`}
-				tabIndex={-1}
-			>
-				{/* Drag handle (hidden until hover) */}
-				<div
-					className="lp-drag-handle"
-					{...attributes}
-					{...listeners}
-					onClick={(e) => e.stopPropagation()}
-				>
-					<span className="lp-drag-dots" />
-				</div>
-
-				<div className="lp-profile-leading" aria-hidden="true">
-					{hasActiveSessions ? (
-						<span
-							className={`sidebar-chevron sidebar-profile-chevron ${isExpanded ? "" : "sidebar-chevron-collapsed"}`}
-						>
-							{"▼"}
-						</span>
-					) : null}
-					<StatusDot connected={connected} connecting={connecting} />
-				</div>
-
-				{/* Text block */}
-				<div className="lp-profile-text">
-					<div className="lp-profile-name">{p.name}</div>
-					<div className="lp-profile-meta">
-						{credentialBadge && (
-							<span className="lp-credential-badge">{credentialBadge}</span>
-						)}
-						<span className="lp-profile-host" title={rawSubtitle}>
-							{subtitle}
-						</span>
-					</div>
-				</div>
-
-				{/* Right side: elapsed time for live sessions, action buttons */}
-				<div
-					className="lp-profile-actions"
-					onClick={(e) => e.stopPropagation()}
-				>
-					{connected && elapsedLabel && (
-						<span className="lp-elapsed">{elapsedLabel}</span>
-					)}
-
-					{/* Connect button — always visible */}
-					<div className="lp-connect-wrapper" ref={pickerRef}>
-						<button
-							className={`lp-action-btn lp-action-btn-connect ${connected ? "lp-action-btn-add" : ""}`}
-							onClick={handleConnectClick}
-							disabled={connecting}
-							title={
-								connecting
-									? connectingLabel
-									: connected
-										? t("sidebar.newSession")
-										: connectLabel
-							}
-							tabIndex={-1}
-						>
-							{connecting ? (
-								<span className="lp-spinner" />
-							) : connected ? (
-								// Plus icon for new session when already connected
-								<svg
-									width="11"
-									height="11"
-									viewBox="0 0 24 24"
-									fill="none"
-									stroke="currentColor"
-									strokeWidth="2.5"
-									strokeLinecap="round"
-									strokeLinejoin="round"
-									aria-hidden="true"
-								>
-									<line x1="12" y1="5" x2="12" y2="19" />
-									<line x1="5" y1="12" x2="19" y2="12" />
-								</svg>
-							) : (
-								// Play/Enter glyph for connect
-								<svg
-									width="11"
-									height="11"
-									viewBox="0 0 24 24"
-									fill="currentColor"
-									aria-hidden="true"
-								>
-									<polygon points="5,3 19,12 5,21" />
-								</svg>
-							)}
-						</button>
-
-						{/* User picker popover (multi-user profiles) */}
-						{pickerOpen && !isSingleUser && (
-							<div className="sidebar-user-picker">
-								{p.users.map((u) => {
-									const isUserConnected = connectedUserIds.has(u.id);
-									return (
-										<button
-											key={u.id}
-											className={`sidebar-user-picker-item ${isUserConnected ? "sidebar-user-picker-item-connected" : ""}`}
-											onClick={() => handlePickUser(u.id)}
-										>
-											<span className="sidebar-user-picker-name">
-												{u.username || "?"}
-											</span>
-											<span className="sidebar-user-picker-auth">
-												{u.authMethod.type === "publicKey" ? "🔑" : "🔒"}
-											</span>
-											{isUserConnected && (
-												<span className="sidebar-user-picker-connected-dot" />
-											)}
-										</button>
-									);
-								})}
-							</div>
-						)}
-					</div>
-
-					{/* Overflow menu (edit / delete) — hidden until hover */}
-					<div className="lp-overflow-wrapper" ref={overflowRef}>
-						<button
-							className="lp-action-btn lp-action-btn-overflow"
-							onClick={() => setOverflowOpen((prev) => !prev)}
-							title={t("sidebar.overflow")}
-							tabIndex={-1}
-						>
-							<span className="lp-overflow-dots">&#xB7;&#xB7;&#xB7;</span>
-						</button>
-						{overflowOpen && (
-							<div className="lp-overflow-menu">
-								<button
-									className="lp-overflow-item"
-									onClick={() => {
-										setOverflowOpen(false);
-										onEditProfile(p.id);
-									}}
-								>
-									<svg
-										width="12"
-										height="12"
-										viewBox="0 0 24 24"
-										fill="none"
-										stroke="currentColor"
-										strokeWidth="2"
-										strokeLinecap="round"
-										strokeLinejoin="round"
-										aria-hidden="true"
-									>
-										<path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
-									</svg>
-									{t("sidebar.edit")}
-								</button>
-								<button
-									className="lp-overflow-item lp-overflow-item-danger"
-									onClick={() => {
-										setOverflowOpen(false);
-										onDeleteClick(p.id, p.name);
-									}}
-								>
-									<svg
-										width="12"
-										height="12"
-										viewBox="0 0 24 24"
-										fill="none"
-										stroke="currentColor"
-										strokeWidth="2"
-										strokeLinecap="round"
-										strokeLinejoin="round"
-										aria-hidden="true"
-									>
-										<polyline points="3 6 5 6 21 6" />
-										<path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
-										<path d="M10 11v6M14 11v6" />
-										<path d="M9 6V4h6v2" />
-									</svg>
-									{t("sidebar.delete")}
-								</button>
-							</div>
-						)}
-					</div>
-				</div>
-			</div>
-
-			{/* Nested sessions under profile (visible when expanded) */}
-			{isExpanded && hasActiveSessions && profileSessions && (
-				<div className="sidebar-nested-sessions">
-					{profileSessions
-						.filter(
-							(s) =>
-								s.state === "connected" ||
-								s.state === "connecting" ||
-								s.state === "authenticating",
-						)
-						.map((s) => (
-							<div
-								key={s.id}
-								className={`sidebar-nested-session ${s.id === activeSessionId ? "sidebar-nested-session-active" : ""}`}
-								onClick={() => onSetActiveSession(s.id)}
-							>
-								<div className="sidebar-nested-session-left">
-									<SessionStateIndicator state={s.state} />
-									<div className="sidebar-nested-session-info">
-										<div className="sidebar-nested-session-host">
-											{s.username}@{s.host}
-										</div>
-										<div className="sidebar-nested-session-state">
-											{t(getSessionStateKey(s.state))}
-										</div>
-									</div>
-								</div>
-								<button
-									className="sidebar-nested-disconnect-btn"
-									onClick={(e) => {
-										e.stopPropagation();
-										onDisconnect(s.id);
-									}}
-									title={t("sidebar.disconnect")}
-								>
-									{"⏻"}
-								</button>
-							</div>
-						))}
-				</div>
-			)}
-		</div>
-	);
-}
-
-// ─── Group header ─────────────────────────────────────────
-
-function GroupHeader({
-	groupKey,
-	count,
-	t,
-}: {
-	groupKey: GroupKey;
-	count: number;
-	t: (key: TranslationKey, params?: Record<string, string | number>) => string;
-}) {
-	// Legacy heuristic keys map to i18n; user-assigned folder names render verbatim (uppercased).
-	const label = isLegacyGroupKey(groupKey)
-		? t(`sidebar.group.${groupKey}` as TranslationKey)
-		: groupKey.toUpperCase();
-
-	return (
-		<div className="lp-group-header">
-			<span className="lp-group-label">{label}</span>
-			<span className="lp-group-count">{count}</span>
-		</div>
-	);
 }
 
 // ─── Component ────────────────────────────────────────────
@@ -603,6 +75,9 @@ export function Sidebar({
 	const passwordsViewOpen = useWorkspaceStore((s) => s.passwordsViewOpen);
 	const setPasswordsViewOpen = useWorkspaceStore((s) => s.setPasswordsViewOpen);
 
+	const sidebarGroupOrder = useWorkspaceStore((s) => s.sidebarGroupOrder);
+	const setSidebarGroupOrder = useWorkspaceStore((s) => s.setSidebarGroupOrder);
+
 	const handleSelectSession = useCallback(
 		(sessionId: string) => {
 			setPasswordsViewOpen(false);
@@ -612,7 +87,26 @@ export function Sidebar({
 	);
 
 	const [searchQuery, setSearchQuery] = useState("");
-	const [profilesCollapsed, setProfilesCollapsed] = useState(false);
+	const searchInputRef = useRef<HTMLInputElement>(null);
+	const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
+
+	const handleToggleGroup = useCallback((key: string) => {
+		setCollapsedGroups((prev) => {
+			const next = new Set(prev);
+			if (next.has(key)) next.delete(key);
+			else next.add(key);
+			return next;
+		});
+	}, []);
+
+	useEffect(() => {
+		function focusSearch() {
+			searchInputRef.current?.focus();
+			searchInputRef.current?.select();
+		}
+		window.addEventListener(FOCUS_SEARCH_EVENT, focusSearch);
+		return () => window.removeEventListener(FOCUS_SEARCH_EVENT, focusSearch);
+	}, []);
 	const [expandedProfiles, setExpandedProfiles] = useState<Set<string>>(
 		new Set(),
 	);
@@ -622,191 +116,22 @@ export function Sidebar({
 	const listRef = useRef<HTMLDivElement>(null);
 
 	// Delete confirmation dialog state
-	const [deleteConfirm, setDeleteConfirm] = useState<{
-		profileId: string;
-		profileName: string;
-		hasActiveSession: boolean;
-	} | null>(null);
+	const [deleteConfirm, setDeleteConfirm] = useState<DeleteConfirmState | null>(
+		null,
+	);
 	const [deleteLoading, setDeleteLoading] = useState(false);
 
-	// Export/import feedback banner
-	const [banner, setBanner] = useState<{
-		type: "success" | "error";
-		message: string;
-	} | null>(null);
-
-	// Export dialog state
-	const [exportDialog, setExportDialog] = useState(false);
-	const [exportIncludePasswords, setExportIncludePasswords] = useState(false);
-	const [exportPassword, setExportPassword] = useState("");
-	const [exportPasswordConfirm, setExportPasswordConfirm] = useState("");
-	const [exportError, setExportError] = useState<string | null>(null);
-	const [exportLoading, setExportLoading] = useState(false);
-
-	// Import password dialog state
-	const [importPasswordDialog, setImportPasswordDialog] = useState<
-		string | null
-	>(null); // holds file path
-	const [importPassword, setImportPassword] = useState("");
-	const [importError, setImportError] = useState<string | null>(null);
-	const [importLoading, setImportLoading] = useState(false);
-
-	const closeExportDialog = useCallback(() => {
-		setExportDialog(false);
-		setExportIncludePasswords(false);
-		setExportPassword("");
-		setExportPasswordConfirm("");
-		setExportError(null);
-	}, []);
-
-	const closeImportPasswordDialog = useCallback(() => {
-		setImportPasswordDialog(null);
-		setImportPassword("");
-		setImportError(null);
-	}, []);
-
-	// DnD sensors
-	const sensors = useSensors(
-		useSensor(PointerSensor, {
-			activationConstraint: { distance: 5 },
-		}),
-		useSensor(KeyboardSensor, {
-			coordinateGetter: sortableKeyboardCoordinates,
-		}),
-	);
+	const transfer = useProfileTransfer({
+		profileCount: profiles.length,
+		exportProfiles,
+		importProfiles,
+		t,
+	});
+	const { banner, setBanner, handleExportClick, handleImportClick } = transfer;
 
 	useEffect(() => {
 		void loadProfiles();
 	}, [loadProfiles]);
-
-	// Auto-clear banner after 4 seconds
-	useEffect(() => {
-		if (banner) {
-			const timer = setTimeout(() => setBanner(null), 4000);
-			return () => clearTimeout(timer);
-		}
-	}, [banner]);
-
-	const handleExportClick = useCallback(() => {
-		if (profiles.length === 0) {
-			setBanner({ type: "error", message: t("sidebar.noProfilesToExport") });
-			return;
-		}
-		setExportIncludePasswords(false);
-		setExportPassword("");
-		setExportPasswordConfirm("");
-		setExportError(null);
-		setExportLoading(false);
-		setExportDialog(true);
-	}, [profiles.length, t]);
-
-	const handleExportConfirm = useCallback(async () => {
-		if (exportIncludePasswords) {
-			if (!exportPassword) {
-				setExportError(t("sidebar.exportDialog.passwordRequired"));
-				return;
-			}
-			if (exportPassword !== exportPasswordConfirm) {
-				setExportError(t("sidebar.exportDialog.passwordMismatch"));
-				return;
-			}
-		}
-		setExportError(null);
-		setExportLoading(true);
-		try {
-			const ext = exportIncludePasswords ? "nexterm" : "json";
-			const defaultName = exportIncludePasswords
-				? "nexterm-profiles.nexterm"
-				: "nexterm-profiles.json";
-			const filterName = exportIncludePasswords ? "NexTerm Encrypted" : "JSON";
-
-			const path = await save({
-				defaultPath: defaultName,
-				filters: [{ name: filterName, extensions: [ext] }],
-			});
-			if (!path) {
-				setExportLoading(false);
-				return;
-			}
-			const count = await exportProfiles(
-				path,
-				exportIncludePasswords,
-				exportIncludePasswords ? exportPassword : undefined,
-			);
-			closeExportDialog();
-			setBanner({
-				type: "success",
-				message: t("sidebar.exportSuccess", { count }),
-			});
-		} catch (err) {
-			setExportError(String(err));
-		} finally {
-			setExportLoading(false);
-		}
-	}, [
-		exportIncludePasswords,
-		exportPassword,
-		exportPasswordConfirm,
-		exportProfiles,
-		closeExportDialog,
-		t,
-	]);
-
-	const handleImportClick = useCallback(async () => {
-		try {
-			const path = await open({
-				filters: [{ name: "NexTerm", extensions: ["json", "nexterm"] }],
-				multiple: false,
-			});
-			if (!path) return;
-			const filePath = path as string;
-
-			if (filePath.endsWith(".nexterm")) {
-				setImportPassword("");
-				setImportError(null);
-				setImportLoading(false);
-				setImportPasswordDialog(filePath);
-				return;
-			}
-
-			const result = await importProfiles(filePath);
-			setBanner({
-				type: "success",
-				message: t("sidebar.importSuccess", {
-					imported: result.imported,
-					skipped: result.skipped,
-				}),
-			});
-		} catch {
-			setBanner({ type: "error", message: t("sidebar.importError") });
-		}
-	}, [importProfiles, t]);
-
-	const handleImportWithPassword = useCallback(async () => {
-		if (!importPasswordDialog || !importPassword) return;
-		setImportError(null);
-		setImportLoading(true);
-		try {
-			const result = await importProfiles(importPasswordDialog, importPassword);
-			closeImportPasswordDialog();
-			setBanner({
-				type: "success",
-				message: t("sidebar.importSuccess", {
-					imported: result.imported,
-					skipped: result.skipped,
-				}),
-			});
-		} catch (err) {
-			const msg = String(err);
-			if (msg.includes("Wrong export password") || msg.includes("corrupted")) {
-				setImportError(t("sidebar.importPassword.wrongPassword"));
-			} else {
-				setImportError(msg);
-			}
-		} finally {
-			setImportLoading(false);
-		}
-	}, [importPasswordDialog, importPassword, importProfiles, closeImportPasswordDialog, t]);
 
 	// Auto-clear error after 5 seconds
 	useEffect(() => {
@@ -835,14 +160,7 @@ export function Sidebar({
 	useEffect(() => {
 		const profilesWithSessions = new Set<string>();
 		for (const [profileId, sess] of profileSessionMap) {
-			if (
-				sess.some(
-					(s) =>
-						s.state === "connected" ||
-						s.state === "connecting" ||
-						s.state === "authenticating",
-				)
-			) {
+			if (sess.some((s) => isLiveSessionState(s.state))) {
 				profilesWithSessions.add(profileId);
 			}
 		}
@@ -867,17 +185,10 @@ export function Sidebar({
 		}
 	}, [profileSessionMap]);
 
-	// Filter profiles by search query
-	const filteredProfiles = useMemo(() => {
-		if (!searchQuery.trim()) return profiles;
-		const q = searchQuery.toLowerCase();
-		return profiles.filter(
-			(p) =>
-				p.name.toLowerCase().includes(q) ||
-				p.host.toLowerCase().includes(q) ||
-				p.users.some((u) => u.username.toLowerCase().includes(q)),
-		);
-	}, [profiles, searchQuery]);
+	const filteredProfiles = useMemo(
+		() => filterProfiles(profiles, searchQuery),
+		[profiles, searchQuery],
+	);
 
 	// Group the filtered profiles (only group when not searching)
 	const profileGroups = useMemo(() => {
@@ -887,8 +198,8 @@ export function Sidebar({
 				? [{ key: "other", profiles: filteredProfiles } satisfies ProfileGroup]
 				: [];
 		}
-		return groupProfiles(filteredProfiles);
-	}, [filteredProfiles, searchQuery]);
+		return orderGroups(groupProfiles(filteredProfiles), sidebarGroupOrder);
+	}, [filteredProfiles, searchQuery, sidebarGroupOrder]);
 
 	// DnD handler
 	const handleDragEnd = useCallback(
@@ -896,44 +207,45 @@ export function Sidebar({
 			const { active, over } = event;
 			if (!over || active.id === over.id) return;
 
-			const oldIndex = filteredProfiles.findIndex((p) => p.id === active.id);
-			const newIndex = filteredProfiles.findIndex((p) => p.id === over.id);
-			if (oldIndex === -1 || newIndex === -1) return;
-
-			const newProfiles = [...profiles];
-			const filteredIds = filteredProfiles.map((p) => p.id);
-			const newFilteredIds = [...filteredIds];
-			newFilteredIds.splice(oldIndex, 1);
-			newFilteredIds.splice(newIndex, 0, active.id as string);
-
-			if (searchQuery.trim()) {
-				const fullIds = newProfiles.map((p) => p.id);
-				let filterIdx = 0;
-				const reorderedIds = fullIds
-					.map((id) => {
-						if (filteredIds.includes(id)) {
-							return newFilteredIds[filterIdx++];
-						}
-						return id;
-					})
-					.filter((id): id is string => id !== undefined);
-				void reorderProfiles(reorderedIds);
-			} else {
-				void reorderProfiles(newFilteredIds);
+			const activeGroupKey = fromGroupDndId(active.id as string);
+			const overGroupKey = fromGroupDndId(over.id as string);
+			if (activeGroupKey !== null && overGroupKey !== null) {
+				const visibleKeys = profileGroups.map((g) => g.key);
+				const reorderedKeys = computeReorderedGroupKeys(
+					visibleKeys,
+					activeGroupKey,
+					overGroupKey,
+				);
+				if (reorderedKeys) {
+					setSidebarGroupOrder(mergeGroupOrder(sidebarGroupOrder, reorderedKeys));
+				}
+				return;
 			}
+			if (activeGroupKey !== null || overGroupKey !== null) return;
+
+			const reordered = computeReorderedIds(
+				profiles,
+				filteredProfiles,
+				active.id as string,
+				over.id as string,
+				!!searchQuery.trim(),
+			);
+			if (reordered) void reorderProfiles(reordered);
 		},
-		[filteredProfiles, profiles, searchQuery, reorderProfiles],
+		[
+			filteredProfiles,
+			profiles,
+			profileGroups,
+			searchQuery,
+			reorderProfiles,
+			sidebarGroupOrder,
+			setSidebarGroupOrder,
+		],
 	);
 
 	function handleDeleteClick(profileId: string, profileName: string) {
 		const ps = profileSessionMap.get(profileId);
-		const hasActive =
-			ps?.some(
-				(s) =>
-					s.state === "connected" ||
-					s.state === "connecting" ||
-					s.state === "authenticating",
-			) ?? false;
+		const hasActive = ps?.some((s) => isLiveSessionState(s.state)) ?? false;
 		setDeleteConfirm({ profileId, profileName, hasActiveSession: hasActive });
 	}
 
@@ -943,13 +255,7 @@ export function Sidebar({
 		try {
 			if (deleteConfirm.hasActiveSession) {
 				const ps = profileSessionMap.get(deleteConfirm.profileId);
-				const activeSess =
-					ps?.filter(
-						(s) =>
-							s.state === "connected" ||
-							s.state === "connecting" ||
-							s.state === "authenticating",
-					) ?? [];
+				const activeSess = ps?.filter((s) => isLiveSessionState(s.state)) ?? [];
 				for (const s of activeSess) onDisconnect(s.id);
 				await new Promise((r) => setTimeout(r, 300));
 			}
@@ -958,13 +264,7 @@ export function Sidebar({
 		} catch {
 			try {
 				const ps = profileSessionMap.get(deleteConfirm.profileId);
-				const activeSess =
-					ps?.filter(
-						(s) =>
-							s.state === "connected" ||
-							s.state === "connecting" ||
-							s.state === "authenticating",
-					) ?? [];
+				const activeSess = ps?.filter((s) => isLiveSessionState(s.state)) ?? [];
 				for (const s of activeSess) onDisconnect(s.id);
 				await new Promise((r) => setTimeout(r, 500));
 				await deleteProfile(deleteConfirm.profileId);
@@ -1043,162 +343,24 @@ export function Sidebar({
 		}
 	}
 
-	const activeRailProfiles = profiles
-		.filter((p) => isProfileConnected(p.id) || isProfileConnecting(p.id))
-		.slice(0, 8);
-
-	function handleRailProfileClick(profileId: string) {
-		const activeSession = profileSessionMap
-			.get(profileId)
-			?.find(
-				(s) =>
-					s.state === "connected" ||
-					s.state === "connecting" ||
-					s.state === "authenticating",
-			);
-
-		if (activeSession) {
-			handleSelectSession(activeSession.id);
-			return;
-		}
-
-		onConnect(profileId);
-	}
-
 	return (
 		<aside className={`sidebar ${collapsed ? "sidebar-collapsed" : ""}`}>
 			{collapsed ? (
-				<div className="sidebar-rail" aria-label={t("sidebar.profiles")}>
-					<button
-						className="sidebar-rail-toggle"
-						onClick={onToggleCollapsed}
-						aria-label={t("sidebar.expand")}
-						aria-expanded={!collapsed}
-						title={t("sidebar.expand")}
-					>
-						<span className="sidebar-rail-mark" aria-hidden="true">
-							N
-						</span>
-						<span className="sidebar-rail-chevron" aria-hidden="true">
-							›
-						</span>
-					</button>
-
-					<div
-						className="sidebar-rail-actions"
-						aria-label={t("sidebar.profiles")}
-					>
-						<button
-							className="sidebar-rail-btn sidebar-rail-btn-primary"
-							onClick={onNewProfile}
-							title={t("sidebar.newProfile")}
-							aria-label={t("sidebar.newProfile")}
-						>
-							<svg
-								width="15"
-								height="15"
-								viewBox="0 0 24 24"
-								fill="none"
-								stroke="currentColor"
-								strokeWidth="2.5"
-								strokeLinecap="round"
-								strokeLinejoin="round"
-								aria-hidden="true"
-							>
-								<line x1="12" y1="5" x2="12" y2="19" />
-								<line x1="5" y1="12" x2="19" y2="12" />
-							</svg>
-						</button>
-						<button
-							className="sidebar-rail-btn"
-							onClick={() => void handleImportClick()}
-							title={t("sidebar.import")}
-							aria-label={t("sidebar.import")}
-						>
-							<svg
-								width="15"
-								height="15"
-								viewBox="0 0 24 24"
-								fill="none"
-								stroke="currentColor"
-								strokeWidth="2.25"
-								strokeLinecap="round"
-								strokeLinejoin="round"
-								aria-hidden="true"
-							>
-								<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-								<polyline points="7 10 12 15 17 10" />
-								<line x1="12" y1="15" x2="12" y2="3" />
-							</svg>
-						</button>
-						<button
-							className="sidebar-rail-btn"
-							onClick={() => handleExportClick()}
-							title={t("sidebar.export")}
-							aria-label={t("sidebar.export")}
-						>
-							<svg
-								width="15"
-								height="15"
-								viewBox="0 0 24 24"
-								fill="none"
-								stroke="currentColor"
-								strokeWidth="2.25"
-								strokeLinecap="round"
-								strokeLinejoin="round"
-								aria-hidden="true"
-							>
-								<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-								<polyline points="17 8 12 3 7 8" />
-								<line x1="12" y1="3" x2="12" y2="15" />
-							</svg>
-						</button>
-					</div>
-
-					<div className="sidebar-rail-live" aria-label={t("sidebar.sessions")}>
-						{activeRailProfiles.length === 0 ? (
-							<span
-								className="sidebar-rail-empty-dot"
-								title={t("sidebar.noProfiles")}
-							/>
-						) : (
-							activeRailProfiles.map((p) => {
-								const connected = isProfileConnected(p.id);
-								const connecting = isProfileConnecting(p.id);
-								const railStateLabel = connecting
-									? t("session.connecting")
-									: connected
-										? t("session.connected")
-										: t("session.disconnected");
-
-								return (
-									<button
-										key={p.id}
-										className={`sidebar-rail-profile ${connected ? "sidebar-rail-profile-live" : ""} ${connecting ? "sidebar-rail-profile-connecting" : ""}`}
-										onClick={() => handleRailProfileClick(p.id)}
-										title={`${p.name} · ${railStateLabel}`}
-										aria-label={`${p.name}, ${railStateLabel}`}
-									>
-										<StatusDot connected={connected} connecting={connecting} />
-										<span>{p.name.slice(0, 1).toUpperCase()}</span>
-									</button>
-								);
-							})
-						)}
-					</div>
-
-					<div className="sidebar-rail-footer">
-						<button
-							className={`sidebar-rail-btn${passwordsViewOpen ? " sidebar-rail-btn-active" : ""}`}
-							onClick={() => setPasswordsViewOpen(!passwordsViewOpen)}
-							title={t("sidebar.passwords")}
-							aria-label={t("sidebar.passwords")}
-							aria-pressed={passwordsViewOpen}
-						>
-							<PadlockIcon />
-						</button>
-					</div>
-				</div>
+				<SidebarRail
+					profiles={profiles}
+					profileSessionMap={profileSessionMap}
+					passwordsViewOpen={passwordsViewOpen}
+					setPasswordsViewOpen={setPasswordsViewOpen}
+					isProfileConnected={isProfileConnected}
+					isProfileConnecting={isProfileConnecting}
+					onToggleCollapsed={onToggleCollapsed}
+					onNewProfile={onNewProfile}
+					onImportClick={() => void handleImportClick()}
+					onExportClick={handleExportClick}
+					onConnect={onConnect}
+					onSelectSession={handleSelectSession}
+					t={t}
+				/>
 			) : (
 				<>
 					<div className="sidebar-topbar">
@@ -1214,6 +376,7 @@ export function Sidebar({
 							</div>
 						</div>
 						<button
+							type="button"
 							className="sidebar-collapse-btn"
 							onClick={onToggleCollapsed}
 							aria-label={t("sidebar.collapse")}
@@ -1224,133 +387,29 @@ export function Sidebar({
 						</button>
 					</div>
 
-					{/* ── Search ── */}
-					<div className="sidebar-search">
-						<div className="sidebar-search-wrapper">
-							<svg
-								className="sidebar-search-icon-svg"
-								width="14"
-								height="14"
-								viewBox="0 0 24 24"
-								fill="none"
-								stroke="currentColor"
-								strokeWidth="2"
-								strokeLinecap="round"
-								strokeLinejoin="round"
-							>
-								<circle cx="11" cy="11" r="8" />
-								<line x1="21" y1="21" x2="16.65" y2="16.65" />
-							</svg>
-							<input
-								className="sidebar-search-input"
-								type="text"
-								placeholder={t("sidebar.search")}
-								value={searchQuery}
-								onChange={(e) => setSearchQuery(e.target.value)}
-								autoComplete="off"
-								autoCorrect="off"
-								autoCapitalize="off"
-								spellCheck={false}
-								data-form-type="other"
-								data-lpignore="true"
-							/>
-						</div>
-					</div>
+					{/* ── Search and profile actions ── */}
+					<SidebarActions
+						searchQuery={searchQuery}
+						onSearchChange={setSearchQuery}
+						searchInputRef={searchInputRef}
+						onNewProfile={onNewProfile}
+						onImportClick={() => void handleImportClick()}
+						onExportClick={handleExportClick}
+						t={t}
+					/>
 
 					{/* ── Profiles Section ── */}
 					<div className="sidebar-section">
-						<div
-							className="sidebar-section-header-collapsible"
-							onClick={() => setProfilesCollapsed((prev) => !prev)}
-						>
-							<div className="sidebar-section-header-left">
-								<ChevronIcon collapsed={profilesCollapsed} />
-								<span className="sidebar-section-title">
-									{t("sidebar.profiles")}
-								</span>
-								<span className="sidebar-section-badge">{profiles.length}</span>
-							</div>
-						</div>
-						{!profilesCollapsed && (
-							<div className="sidebar-actions-row">
-								<button
-									className="sidebar-action-btn sidebar-action-btn-labeled"
-									onClick={() => void handleImportClick()}
-									title={t("sidebar.import")}
-								>
-									<svg
-										width="12"
-										height="12"
-										viewBox="0 0 24 24"
-										fill="none"
-										stroke="currentColor"
-										strokeWidth="2.5"
-										strokeLinecap="round"
-										strokeLinejoin="round"
-									>
-										<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-										<polyline points="7 10 12 15 17 10" />
-										<line x1="12" y1="15" x2="12" y2="3" />
-									</svg>
-									<span>{t("sidebar.importShort")}</span>
-								</button>
-								<button
-									className="sidebar-action-btn sidebar-action-btn-labeled"
-									onClick={() => handleExportClick()}
-									title={t("sidebar.export")}
-								>
-									<svg
-										width="12"
-										height="12"
-										viewBox="0 0 24 24"
-										fill="none"
-										stroke="currentColor"
-										strokeWidth="2.5"
-										strokeLinecap="round"
-										strokeLinejoin="round"
-									>
-										<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-										<polyline points="17 8 12 3 7 8" />
-										<line x1="12" y1="3" x2="12" y2="15" />
-									</svg>
-									<span>{t("sidebar.exportShort")}</span>
-								</button>
-								<button
-									className="sidebar-action-btn sidebar-action-btn-labeled sidebar-action-btn-primary"
-									onClick={() => onNewProfile()}
-									title={t("sidebar.newProfile")}
-								>
-									<svg
-										width="12"
-										height="12"
-										viewBox="0 0 24 24"
-										fill="none"
-										stroke="currentColor"
-										strokeWidth="2.5"
-										strokeLinecap="round"
-										strokeLinejoin="round"
-									>
-										<line x1="12" y1="5" x2="12" y2="19" />
-										<line x1="5" y1="12" x2="19" y2="12" />
-									</svg>
-									<span>{t("sidebar.newProfileShort")}</span>
-								</button>
-							</div>
-						)}
-
-						<div
-							className={`sidebar-section-content ${profilesCollapsed ? "sidebar-section-content-collapsed" : ""}`}
-						>
+						<div className="sidebar-section-content">
 							{/* Loading state */}
-							{loading && (
-								<div className="sidebar-empty">{t("sidebar.loading")}</div>
-							)}
+							{loading && <div className="sidebar-empty">{t("sidebar.loading")}</div>}
 
 							{/* Empty: no profiles at all */}
 							{!loading && profiles.length === 0 && (
 								<div className="sidebar-empty-state">
 									{t("sidebar.noProfiles")}{" "}
 									<button
+										type="button"
 										className="sidebar-empty-state-cta"
 										onClick={onNewProfile}
 									>
@@ -1360,89 +419,34 @@ export function Sidebar({
 							)}
 
 							{/* Empty: search returned no results */}
-							{!loading &&
-								profiles.length > 0 &&
-								filteredProfiles.length === 0 && (
-									<div className="sidebar-empty-state">
-										{t("sidebar.noResults")}
-									</div>
-								)}
+							{!loading && profiles.length > 0 && filteredProfiles.length === 0 && (
+								<div className="sidebar-empty-state">{t("sidebar.noResults")}</div>
+							)}
 
 							{/* Profile list with groups and keyboard navigation */}
 							{!loading && filteredProfiles.length > 0 && (
-								<div
-									className="lp-profile-list"
-									ref={listRef}
-									role="list"
-									tabIndex={0}
-									onKeyDown={handleListKeyDown}
-									aria-label={t("sidebar.profiles")}
-								>
-									<DndContext
-										sensors={sensors}
-										collisionDetection={closestCenter}
-										onDragEnd={handleDragEnd}
-									>
-										<SortableContext
-											items={filteredProfiles.map((p) => p.id)}
-											strategy={verticalListSortingStrategy}
-										>
-											{profileGroups.map((group, groupIdx) => (
-												<div
-													key={group.key}
-													className={`lp-group ${groupIdx > 0 ? "lp-group-gap" : ""}`}
-												>
-													{/* Only show group header when there are multiple groups */}
-													{profileGroups.length > 1 && (
-														<GroupHeader
-															groupKey={group.key}
-															count={group.profiles.length}
-															t={t}
-														/>
-													)}
-													{group.profiles.map((p) => {
-														const connected = isProfileConnected(p.id);
-														const connecting = isProfileConnecting(p.id);
-														const ps = profileSessionMap.get(p.id);
-														const hasActiveSessions =
-															ps?.some(
-																(s) =>
-																	s.state === "connected" ||
-																	s.state === "connecting" ||
-																	s.state === "authenticating",
-															) ?? false;
-														const globalIdx = filteredProfiles.findIndex(
-															(fp) => fp.id === p.id,
-														);
-
-														return (
-															<SortableProfileCard
-																key={p.id}
-																profile={p}
-																connected={connected}
-																connecting={connecting}
-																hasActiveSessions={hasActiveSessions}
-																isExpanded={expandedProfiles.has(p.id)}
-																profileSessions={ps}
-																activeSessionId={activeSessionId}
-																onProfileClick={handleProfileClick}
-																onConnect={onConnect}
-																onEditProfile={onEditProfile}
-																onDeleteClick={handleDeleteClick}
-																onSetActiveSession={handleSelectSession}
-																onDisconnect={onDisconnect}
-																t={t}
-																connectingLabel={t("sidebar.connecting")}
-																connectLabel={t("sidebar.connect")}
-																isFocused={focusedIndex === globalIdx}
-															/>
-														);
-													})}
-												</div>
-											))}
-										</SortableContext>
-									</DndContext>
-								</div>
+								<ProfileList
+									filteredProfiles={filteredProfiles}
+									profileGroups={profileGroups}
+									profileSessionMap={profileSessionMap}
+									expandedProfiles={expandedProfiles}
+									collapsedGroups={collapsedGroups}
+									onToggleGroup={handleToggleGroup}
+									activeSessionId={activeSessionId}
+									focusedIndex={focusedIndex}
+									listRef={listRef}
+									isProfileConnected={isProfileConnected}
+									isProfileConnecting={isProfileConnecting}
+									onDragEnd={handleDragEnd}
+									onListKeyDown={handleListKeyDown}
+									onProfileClick={handleProfileClick}
+									onConnect={onConnect}
+									onEditProfile={onEditProfile}
+									onDeleteClick={handleDeleteClick}
+									onSetActiveSession={handleSelectSession}
+									onDisconnect={onDisconnect}
+									t={t}
+								/>
 							)}
 						</div>
 					</div>
@@ -1459,9 +463,7 @@ export function Sidebar({
 							<span className="sidebar-footer-icon" aria-hidden="true">
 								<PadlockIcon />
 							</span>
-							<span className="sidebar-footer-label">
-								{t("sidebar.passwords")}
-							</span>
+							<span className="sidebar-footer-label">{t("sidebar.passwords")}</span>
 						</button>
 					</div>
 				</>
@@ -1472,6 +474,10 @@ export function Sidebar({
 				<div
 					className={`sidebar-banner ${banner.type === "success" ? "sidebar-banner-success" : "sidebar-banner-error"}`}
 					onClick={() => setBanner(null)}
+					onKeyDown={(e) => {
+						if (e.key === "Enter" || e.key === " ") setBanner(null);
+					}}
+					tabIndex={0}
 					title={t("general.close")}
 					role="status"
 				>
@@ -1484,6 +490,10 @@ export function Sidebar({
 				<div
 					className="sidebar-error"
 					onClick={onClearError}
+					onKeyDown={(e) => {
+						if (e.key === "Enter" || e.key === " ") onClearError();
+					}}
+					tabIndex={0}
 					title={t("general.close")}
 					role="alert"
 				>
@@ -1491,235 +501,44 @@ export function Sidebar({
 				</div>
 			)}
 
-			{/* ── Delete Confirmation Dialog ── */}
-			<Dialog
-				open={deleteConfirm !== null}
-				onClose={handleDeleteCancel}
-				title=""
-				width="400px"
-			>
-				{deleteConfirm && (
-					<>
-						<div className="delete-confirm-header">
-							<div className="delete-confirm-icon">{"⚠"}</div>
-							<div className="delete-confirm-text">
-								<h3 className="delete-confirm-title">
-									{t("sidebar.deleteConfirmTitle")}
-								</h3>
-								<p className="delete-confirm-message">
-									{deleteConfirm.hasActiveSession
-										? t("sidebar.deleteConfirmActiveSession", {
-												name: deleteConfirm.profileName,
-											})
-										: t("sidebar.deleteConfirmMessage", {
-												name: deleteConfirm.profileName,
-											})}
-								</p>
-							</div>
-						</div>
-						<div className="delete-confirm-actions">
-							<button
-								className="btn btn-ghost btn-md"
-								onClick={handleDeleteCancel}
-								disabled={deleteLoading}
-							>
-								{t("general.cancel")}
-							</button>
-							<button
-								className="btn btn-danger btn-md"
-								onClick={() => void handleDeleteConfirm()}
-								disabled={deleteLoading}
-							>
-								{deleteLoading
-									? t("sidebar.deleteConfirmDeleting")
-									: deleteConfirm.hasActiveSession
-										? t("sidebar.deleteConfirmDisconnectDelete")
-										: t("sidebar.deleteConfirmDelete")}
-							</button>
-						</div>
-					</>
-				)}
-			</Dialog>
+			<DeleteConfirmDialog
+				deleteConfirm={deleteConfirm}
+				deleteLoading={deleteLoading}
+				onCancel={handleDeleteCancel}
+				onConfirm={() => void handleDeleteConfirm()}
+				t={t}
+			/>
 
-			{/* ── Export Dialog ── */}
-			<Dialog
-				open={exportDialog}
-				onClose={() => !exportLoading && closeExportDialog()}
-				title=""
-				width="420px"
-			>
-				<div className="cd-header">
-					<div className="cd-header-icon">
-						<svg
-							width="20"
-							height="20"
-							viewBox="0 0 24 24"
-							fill="none"
-							stroke="currentColor"
-							strokeWidth="1.5"
-							strokeLinecap="round"
-							strokeLinejoin="round"
-						>
-							<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-							<polyline points="17 8 12 3 7 8" />
-							<line x1="12" y1="3" x2="12" y2="15" />
-						</svg>
-					</div>
-					<div className="cd-header-text">
-						<h3 className="cd-title">{t("sidebar.exportDialog.title")}</h3>
-						<p className="cd-subtitle">{t("sidebar.exportDialog.subtitle")}</p>
-					</div>
-				</div>
-				<div className="cd-section-content">
-					<label className="export-checkbox-label">
-						<input
-							type="checkbox"
-							checked={exportIncludePasswords}
-							onChange={(e) => {
-								setExportIncludePasswords(e.target.checked);
-								if (!e.target.checked) {
-									setExportPassword("");
-									setExportPasswordConfirm("");
-									setExportError(null);
-								}
-							}}
-						/>
-						<span>{t("sidebar.exportDialog.includePasswords")}</span>
-					</label>
-					{exportIncludePasswords && (
-						<>
-							<p className="export-password-hint">
-								{t("sidebar.exportDialog.exportPasswordHint")}
-							</p>
-							<div className="input-group">
-								<label className="input-label">
-									{t("sidebar.exportDialog.exportPassword")}
-								</label>
-								<input
-									className="input"
-									type="password"
-									value={exportPassword}
-									onChange={(e) => setExportPassword(e.target.value)}
-									autoComplete="off"
-									autoCorrect="off"
-									autoCapitalize="off"
-									spellCheck={false}
-									data-form-type="other"
-									data-lpignore="true"
-									autoFocus
-								/>
-							</div>
-							<div className="input-group">
-								<label className="input-label">
-									{t("sidebar.exportDialog.confirmPassword")}
-								</label>
-								<input
-									className="input"
-									type="password"
-									value={exportPasswordConfirm}
-									onChange={(e) => setExportPasswordConfirm(e.target.value)}
-									onKeyDown={(e) => {
-										if (e.key === "Enter") void handleExportConfirm();
-									}}
-									autoComplete="off"
-									autoCorrect="off"
-									autoCapitalize="off"
-									spellCheck={false}
-									data-form-type="other"
-									data-lpignore="true"
-								/>
-							</div>
-						</>
-					)}
-					{exportError && <div className="cd-error-message">{exportError}</div>}
-				</div>
-				<div className="cd-actions">
-					<button
-						className="btn btn-ghost btn-md"
-						onClick={closeExportDialog}
-						disabled={exportLoading}
-					>
-						{t("general.cancel")}
-					</button>
-					<button
-						className="btn btn-primary btn-md"
-						onClick={() => void handleExportConfirm()}
-						disabled={exportLoading}
-					>
-						{exportLoading ? t("general.loading") : t("sidebar.export")}
-					</button>
-				</div>
-			</Dialog>
+			<ExportDialog
+				open={transfer.exportDialog}
+				includePasswords={transfer.exportIncludePasswords}
+				setIncludePasswords={transfer.setExportIncludePasswords}
+				password={transfer.exportPassword}
+				setPassword={transfer.setExportPassword}
+				passwordConfirm={transfer.exportPasswordConfirm}
+				setPasswordConfirm={transfer.setExportPasswordConfirm}
+				error={transfer.exportError}
+				setError={transfer.setExportError}
+				loading={transfer.exportLoading}
+				onClose={() => {
+					if (!transfer.exportLoading) transfer.closeExportDialog();
+				}}
+				onConfirm={() => void transfer.handleExportConfirm()}
+				t={t}
+			/>
 
-			{/* ── Import Password Dialog (encrypted .nexterm files) ── */}
-			<Dialog
-				open={importPasswordDialog !== null}
-				onClose={() => !importLoading && closeImportPasswordDialog()}
-				title=""
-				width="420px"
-			>
-				<div className="cd-header">
-					<div className="cd-header-icon">
-						<svg
-							width="20"
-							height="20"
-							viewBox="0 0 24 24"
-							fill="none"
-							stroke="currentColor"
-							strokeWidth="1.5"
-							strokeLinecap="round"
-							strokeLinejoin="round"
-						>
-							<rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
-							<path d="M7 11V7a5 5 0 0 1 10 0v4" />
-						</svg>
-					</div>
-					<div className="cd-header-text">
-						<h3 className="cd-title">{t("sidebar.importPassword.title")}</h3>
-						<p className="cd-subtitle">{t("sidebar.importPassword.message")}</p>
-					</div>
-				</div>
-				<div className="cd-section-content">
-					<div className="input-group">
-						<label className="input-label">
-							{t("sidebar.exportDialog.exportPassword")}
-						</label>
-						<input
-							className="input"
-							type="password"
-							value={importPassword}
-							onChange={(e) => setImportPassword(e.target.value)}
-							onKeyDown={(e) => {
-								if (e.key === "Enter") void handleImportWithPassword();
-							}}
-							autoComplete="off"
-							autoCorrect="off"
-							autoCapitalize="off"
-							spellCheck={false}
-							data-form-type="other"
-							data-lpignore="true"
-							autoFocus
-						/>
-					</div>
-					{importError && <div className="cd-error-message">{importError}</div>}
-				</div>
-				<div className="cd-actions">
-					<button
-						className="btn btn-ghost btn-md"
-						onClick={closeImportPasswordDialog}
-						disabled={importLoading}
-					>
-						{t("general.cancel")}
-					</button>
-					<button
-						className="btn btn-primary btn-md"
-						onClick={() => void handleImportWithPassword()}
-						disabled={importLoading || !importPassword}
-					>
-						{importLoading ? t("general.loading") : t("sidebar.import")}
-					</button>
-				</div>
-			</Dialog>
+			<ImportPasswordDialog
+				open={transfer.importPasswordDialog !== null}
+				password={transfer.importPassword}
+				setPassword={transfer.setImportPassword}
+				error={transfer.importError}
+				loading={transfer.importLoading}
+				onClose={() => {
+					if (!transfer.importLoading) transfer.closeImportPasswordDialog();
+				}}
+				onConfirm={() => void transfer.handleImportWithPassword()}
+				t={t}
+			/>
 		</aside>
 	);
 }

@@ -3,15 +3,8 @@
 // Manages connection state, active sessions, terminal tabs per session.
 
 import { create } from "zustand";
-import type {
-  SessionId,
-  SessionState,
-  TerminalId,
-} from "../lib/types";
-import {
-  buildWorkspaceKey,
-  useWorkspaceStore,
-} from "./workspaceStore";
+import type { SessionId, SessionState, TerminalId } from "../lib/types";
+import { buildWorkspaceKey, useWorkspaceStore } from "./workspaceStore";
 
 export interface StartupPreview {
   sessionId: SessionId;
@@ -52,13 +45,23 @@ interface SessionStoreState {
   removeSession: (sessionId: string) => void;
   setActiveSession: (sessionId: string | null) => void;
   updateSessionState: (sessionId: string, state: SessionState) => void;
+  clearSessionTerminals: (sessionId: string) => void;
   setStartupPreview: (preview: StartupPreview) => void;
   clearStartupPreview: () => void;
 
   // Terminal tab management
   addTerminalTab: (sessionId: string, tab: TerminalTab) => void;
   removeTerminalTab: (sessionId: string, terminalId: string) => void;
-  replaceTerminalTab: (sessionId: string, oldId: string, newTab: TerminalTab) => void;
+  replaceTerminalTab: (
+    sessionId: string,
+    oldId: string,
+    newTab: TerminalTab,
+  ) => void;
+  renameTerminalTab: (
+    sessionId: string,
+    terminalId: string,
+    label: string,
+  ) => void;
   setActiveTerminal: (sessionId: string, terminalId: string | null) => void;
 }
 
@@ -72,10 +75,12 @@ export const useSessionStore = create<SessionStoreState>((set) => ({
       const next = new Map(state.sessions);
       next.set(session.id, session);
       // Ensure the workspace snapshot exists so panel/terminal state is ready.
-      useWorkspaceStore.getState().getOrCreateWorkspace(
-        session.profileId,
-        session.userId,
-      );
+      useWorkspaceStore
+        .getState()
+        .getOrCreateWorkspace(session.profileId, session.userId);
+      useWorkspaceStore
+        .getState()
+        .addOpenSession(session.profileId, session.userId);
       return {
         sessions: next,
         activeSessionId: session.id,
@@ -84,8 +89,24 @@ export const useSessionStore = create<SessionStoreState>((set) => ({
 
   removeSession: (sessionId) =>
     set((state) => {
+      const closing = state.sessions.get(sessionId);
       const next = new Map(state.sessions);
       next.delete(sessionId);
+      if (closing) {
+        // Only drop the persisted restore entry when no OTHER live session
+        // shares the same profile/user identity.
+        const stillOpen = [...next.values()].some(
+          (s) =>
+            s.profileId === closing.profileId && s.userId === closing.userId,
+        );
+        if (!stillOpen) {
+          useWorkspaceStore
+            .getState()
+            .removeOpenSession(
+              buildWorkspaceKey(closing.profileId, closing.userId),
+            );
+        }
+      }
       const activeSessionId =
         state.activeSessionId === sessionId
           ? (next.keys().next().value ?? null)
@@ -142,12 +163,30 @@ export const useSessionStore = create<SessionStoreState>((set) => ({
       return { sessions: next };
     }),
 
+  // Drops the terminal tabs of a session whose transport died while keeping the
+  // entry (and its persisted openSessions key) so the user can reconnect it.
+  clearSessionTerminals: (sessionId) =>
+    set((state) => {
+      const entry = state.sessions.get(sessionId);
+      if (!entry) return state;
+      const next = new Map(state.sessions);
+      next.set(sessionId, { ...entry, terminals: [], activeTerminalId: null });
+      useWorkspaceStore
+        .getState()
+        .setActiveTerminalId(
+          buildWorkspaceKey(entry.profileId, entry.userId),
+          null,
+        );
+      return { sessions: next };
+    }),
+
   setStartupPreview: (preview) =>
     set((state) =>
       // Do not clobber an unresolved preview for a different session: the user
       // must resolve (confirm/skip) the visible one first so no connect's
       // commands are silently dropped.
-      state.startupPreview && state.startupPreview.sessionId !== preview.sessionId
+      state.startupPreview &&
+      state.startupPreview.sessionId !== preview.sessionId
         ? state
         : { startupPreview: preview },
     ),
@@ -165,10 +204,12 @@ export const useSessionStore = create<SessionStoreState>((set) => ({
         terminals: [...entry.terminals, tab],
         activeTerminalId,
       });
-      useWorkspaceStore.getState().setActiveTerminalId(
-        buildWorkspaceKey(entry.profileId, entry.userId),
-        activeTerminalId,
-      );
+      useWorkspaceStore
+        .getState()
+        .setActiveTerminalId(
+          buildWorkspaceKey(entry.profileId, entry.userId),
+          activeTerminalId,
+        );
       return { sessions: next };
     }),
 
@@ -185,10 +226,12 @@ export const useSessionStore = create<SessionStoreState>((set) => ({
       const activeTerminalId =
         entry.activeTerminalId === oldId ? newTab.id : entry.activeTerminalId;
       next.set(sessionId, { ...entry, terminals, activeTerminalId });
-      useWorkspaceStore.getState().setActiveTerminalId(
-        buildWorkspaceKey(entry.profileId, entry.userId),
-        activeTerminalId,
-      );
+      useWorkspaceStore
+        .getState()
+        .setActiveTerminalId(
+          buildWorkspaceKey(entry.profileId, entry.userId),
+          activeTerminalId,
+        );
       return { sessions: next };
     }),
 
@@ -203,10 +246,30 @@ export const useSessionStore = create<SessionStoreState>((set) => ({
           ? (terminals[terminals.length - 1]?.id ?? null)
           : entry.activeTerminalId;
       next.set(sessionId, { ...entry, terminals, activeTerminalId });
-      useWorkspaceStore.getState().setActiveTerminalId(
-        buildWorkspaceKey(entry.profileId, entry.userId),
-        activeTerminalId,
-      );
+      useWorkspaceStore
+        .getState()
+        .setActiveTerminalId(
+          buildWorkspaceKey(entry.profileId, entry.userId),
+          activeTerminalId,
+        );
+      return { sessions: next };
+    }),
+
+  // Labels are session-scoped only: terminals do not survive a restart, so there is
+  // nothing to persist. A blank label is rejected so a tab can never become nameless.
+  renameTerminalTab: (sessionId, terminalId, label) =>
+    set((state) => {
+      const entry = state.sessions.get(sessionId);
+      if (!entry) return state;
+      const trimmed = label.trim();
+      if (!trimmed) return state;
+      const next = new Map(state.sessions);
+      next.set(sessionId, {
+        ...entry,
+        terminals: entry.terminals.map((t) =>
+          t.id === terminalId ? { ...t, label: trimmed } : t,
+        ),
+      });
       return { sessions: next };
     }),
 
@@ -216,10 +279,12 @@ export const useSessionStore = create<SessionStoreState>((set) => ({
       if (!entry) return state;
       const next = new Map(state.sessions);
       next.set(sessionId, { ...entry, activeTerminalId: terminalId });
-      useWorkspaceStore.getState().setActiveTerminalId(
-        buildWorkspaceKey(entry.profileId, entry.userId),
-        terminalId,
-      );
+      useWorkspaceStore
+        .getState()
+        .setActiveTerminalId(
+          buildWorkspaceKey(entry.profileId, entry.userId),
+          terminalId,
+        );
       return { sessions: next };
     }),
 }));

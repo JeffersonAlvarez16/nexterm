@@ -17,6 +17,7 @@ import {
   unregisterSearchResultsCallback,
   findNextInTerminal,
   findPrevInTerminal,
+  getTerminalBehaviorSettings,
 } from "./useTerminal";
 import type { SearchResults } from "./useTerminal";
 import { FindBar } from "./FindBar";
@@ -195,7 +196,7 @@ export function TerminalView({
     }
     // Trigger the initial search — onDidChangeResults will fire and update counts.
     findNextInTerminal(id, findQuery, buildSearchOptions(caseSensitive));
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [findQuery, caseSensitive, findBarOpen]);
 
   const closeFindBar = useCallback(() => {
@@ -244,6 +245,7 @@ export function TerminalView({
   // case we hold the text and open a confirmation dialog instead of writing.
   const handleContextMenu = useCallback(
     async (e: React.MouseEvent) => {
+      if (!getTerminalBehaviorSettings().rightClickPaste) return;
       e.preventDefault();
       const id = terminalId ?? registeredTerminalIdRef.current;
       if (!id) return;

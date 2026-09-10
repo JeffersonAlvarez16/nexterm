@@ -10,7 +10,10 @@
 // - DEFER: authorized_keys push (show pubkey + instruct user to ssh-copy-id)
 
 import { useState } from "react";
+import { Button } from "../../components/ui/Button";
 import { Dialog } from "../../components/ui/Dialog";
+import { Input } from "../../components/ui/Input";
+import { Select } from "../../components/ui/Select";
 import { copyText } from "../../lib/clipboard";
 import { useI18n } from "../../lib/i18n";
 import { tauriInvoke } from "../../lib/tauri";
@@ -39,7 +42,11 @@ interface KeygenDialogProps {
 
 // ─── Component ────────────────────────────────────────────
 
-export function KeygenDialog({ open, onClose, onKeyGenerated }: KeygenDialogProps) {
+export function KeygenDialog({
+  open,
+  onClose,
+  onKeyGenerated,
+}: KeygenDialogProps) {
   const { t } = useI18n();
 
   // Form state
@@ -147,79 +154,57 @@ export function KeygenDialog({ open, onClose, onKeyGenerated }: KeygenDialogProp
         <div className="cd-section">
           <div className="cd-section-content">
             {/* Algorithm */}
-            <div className="cd-field">
-              <label htmlFor="keygen-algorithm" className="cd-field-label">
-                {t("keygen.algorithm")}
-              </label>
-              <select
-                id="keygen-algorithm"
-                className="cd-user-row-input"
-                value={algorithm}
-                onChange={(e) => handleAlgorithmChange(e.target.value as AlgorithmValue)}
-                disabled={generating}
-              >
-                {ALGORITHM_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
+            <Select
+              id="keygen-algorithm"
+              label={t("keygen.algorithm")}
+              options={ALGORITHM_OPTIONS.map((opt) => ({
+                value: opt.value,
+                label: opt.label,
+              }))}
+              value={algorithm}
+              onChange={(e) =>
+                handleAlgorithmChange(e.target.value as AlgorithmValue)
+              }
+              disabled={generating}
+            />
 
             {/* Comment */}
-            <div className="cd-field">
-              <label htmlFor="keygen-comment" className="cd-field-label">
-                {t("keygen.comment")}
-              </label>
-              <input
-                id="keygen-comment"
-                type="text"
-                className="cd-user-row-input"
-                value={comment}
-                onChange={(e) => setComment(e.target.value)}
-                placeholder={t("keygen.commentPlaceholder")}
-                disabled={generating}
-                spellCheck={false}
-              />
-            </div>
+            <Input
+              id="keygen-comment"
+              type="text"
+              label={t("keygen.comment")}
+              value={comment}
+              onChange={(e) => setComment(e.target.value)}
+              placeholder={t("keygen.commentPlaceholder")}
+              disabled={generating}
+            />
 
             {/* Passphrase */}
-            <div className="cd-field">
-              <label htmlFor="keygen-passphrase" className="cd-field-label">
-                {t("keygen.passphrase")}
-              </label>
-              <input
-                id="keygen-passphrase"
-                type="password"
-                className="cd-user-row-input"
-                value={passphrase}
-                onChange={(e) => setPassphrase(e.target.value)}
-                placeholder={t("keygen.passphrasePlaceholder")}
-                disabled={generating}
-                autoComplete="new-password"
-              />
-            </div>
+            <Input
+              id="keygen-passphrase"
+              type="password"
+              label={t("keygen.passphrase")}
+              value={passphrase}
+              onChange={(e) => setPassphrase(e.target.value)}
+              placeholder={t("keygen.passphrasePlaceholder")}
+              disabled={generating}
+              autoComplete="new-password"
+            />
 
             {/* Filename */}
-            <div className="cd-field">
-              <label htmlFor="keygen-filename" className="cd-field-label">
-                {t("keygen.filename")}
-              </label>
-              <input
-                id="keygen-filename"
-                type="text"
-                className="cd-user-row-input"
-                value={filename}
-                onChange={(e) => setFilename(e.target.value)}
-                placeholder={t("keygen.filenamePlaceholder")}
-                disabled={generating}
-                spellCheck={false}
-              />
-            </div>
+            <Input
+              id="keygen-filename"
+              type="text"
+              label={t("keygen.filename")}
+              value={filename}
+              onChange={(e) => setFilename(e.target.value)}
+              placeholder={t("keygen.filenamePlaceholder")}
+              disabled={generating}
+            />
 
             {/* Error */}
             {error && (
-              <p className="cd-error-text" role="alert">
+              <p className="cd-error-message" role="alert">
                 {error}
               </p>
             )}
@@ -233,44 +218,44 @@ export function KeygenDialog({ open, onClose, onKeyGenerated }: KeygenDialogProp
           <div className="cd-section-content">
             <p className="keygen-pubkey-label">{t("keygen.publicKeyLabel")}</p>
             <div className="keygen-pubkey-block">
-              <code className="keygen-pubkey-code">{result.publicKeyOpenssh}</code>
+              <code className="keygen-pubkey-code">
+                {result.publicKeyOpenssh}
+              </code>
             </div>
             <div className="keygen-pubkey-actions">
-              <button
+              <Button
                 type="button"
-                className="btn-ghost keygen-copy-btn"
+                variant="ghost"
+                size="sm"
                 onClick={handleCopy}
               >
                 {copied ? t("keygen.copied") : t("keygen.copyPublicKey")}
-              </button>
+              </Button>
             </div>
-            <p className="keygen-path-hint">
-              {result.privateKeyPath}
-            </p>
+            <p className="keygen-path-hint">{result.privateKeyPath}</p>
           </div>
         </div>
       )}
 
       {/* ─── Footer Actions ─── */}
       <div className="cd-actions">
-        <button type="button" className="btn-ghost" onClick={handleClose}>
+        <Button type="button" variant="ghost" onClick={handleClose}>
           {result ? t("keygen.done") : t("keygen.cancel")}
-        </button>
+        </Button>
 
         <div className="cd-actions-right">
           {result ? (
-            <button type="button" className="btn-primary" onClick={handleUseKey}>
+            <Button type="button" onClick={handleUseKey}>
               {t("keygen.useThisKey")}
-            </button>
+            </Button>
           ) : (
-            <button
+            <Button
               type="button"
-              className="btn-primary"
               onClick={handleGenerate}
               disabled={generating || !filename.trim()}
             >
               {generating ? t("keygen.generating") : t("keygen.generate")}
-            </button>
+            </Button>
           )}
         </div>
       </div>

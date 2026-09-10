@@ -15,7 +15,6 @@ import { Channel } from "@tauri-apps/api/core";
 import { tauriInvoke } from "../../lib/tauri";
 import {
   TERMINAL_FONT_FAMILY,
-  TERMINAL_FONT_SIZE,
   TERMINAL_LINE_HEIGHT,
   RESIZE_DEBOUNCE_MS,
 } from "../../lib/constants";
@@ -81,7 +80,10 @@ const terminalInstances = new Map<string, TerminalInstance>();
 
 /** Register a callback that opens the find-bar for a specific terminal.
  *  Called by TerminalView after mounting (and after re-attach). */
-export function registerFindBarOpener(terminalId: TerminalId, fn: () => void): void {
+export function registerFindBarOpener(
+  terminalId: TerminalId,
+  fn: () => void,
+): void {
   const instance = terminalInstances.get(terminalId);
   if (instance) {
     instance.callbackOnOpenFindBar = fn;
@@ -163,6 +165,13 @@ export function findPrevInTerminal(
   return instance.searchAddon.findPrevious(query, opts) ?? false;
 }
 
+/** Clears the viewport and scrollback of a terminal, keeping the PTY untouched. */
+export function clearTerminal(terminalId: TerminalId): void {
+  const instance = terminalInstances.get(terminalId);
+  if (!instance || instance.disposed) return;
+  instance.terminal.clear();
+}
+
 /**
  * Re-themes all live (non-disposed) terminal instances.
  *
@@ -178,10 +187,84 @@ export function applyThemeToAllTerminals(theme: ITheme): void {
   }
 }
 
+/**
+ * Applies a new font size to all live (non-disposed) terminal instances.
+ *
+ * Called by terminalSettingsStore when the user zooms. Changing options.fontSize
+ * alters the cell metrics, so each instance is re-fitted and the PTY is resized to
+ * the recomputed cols/rows — otherwise the remote shell keeps the stale geometry
+ * and line wrapping breaks.
+ */
+export function applyFontSizeToAllTerminals(fontSize: number): void {
+  for (const instance of terminalInstances.values()) {
+    if (instance.disposed) continue;
+    instance.terminal.options.fontSize = fontSize;
+    try {
+      instance.fitAddon.fit();
+      void tauriInvoke<void>("resize_terminal", {
+        sessionId: instance.sessionId,
+        terminalId: instance.terminalId,
+        cols: instance.terminal.cols,
+        rows: instance.terminal.rows,
+      });
+    } catch {
+      // Terminal might be disposed or detached from the DOM
+    }
+  }
+}
+
+// ── Terminal behavior settings snapshot ─────────────────────────────────────
+
+/** Mouse-driven terminal behaviors owned by terminalSettingsStore. */
+export interface TerminalBehaviorSettings {
+  copyOnSelect: boolean;
+  rightClickPaste: boolean;
+}
+
+// Snapshot rather than a direct store read: the mouseup/contextmenu handlers run
+// synchronously inside a DOM event, and design decision D4 forbids this module from
+// importing terminalSettingsStore at module-eval time. openTerminal seeds the snapshot
+// and subscribes once, so toggling a setting applies live to every terminal.
+let behaviorSettings: TerminalBehaviorSettings = {
+  copyOnSelect: false,
+  rightClickPaste: false,
+};
+let behaviorSubscribed = false;
+
+/** Current mouse-behavior settings for every live terminal. */
+export function getTerminalBehaviorSettings(): TerminalBehaviorSettings {
+  return behaviorSettings;
+}
+
+/** Replaces the live snapshot read by the mouseup and contextmenu handlers. */
+export function applyTerminalBehaviorSettings(
+  next: TerminalBehaviorSettings,
+): void {
+  behaviorSettings = {
+    copyOnSelect: next.copyOnSelect,
+    rightClickPaste: next.rightClickPaste,
+  };
+}
+
+/** Copy-on-select fires only when the feature is enabled and the settled selection
+ *  is non-empty — a click that clears the selection must not wipe the clipboard. */
+export function shouldCopySelection(
+  selection: string,
+  copyOnSelect: boolean,
+): boolean {
+  return copyOnSelect && selection.length > 0;
+}
+
 // ── Key handler ─────────────────────────────────────────────────────────────
 
 /** Possible outcomes of the terminal custom key event handler. */
-export type TerminalKeyAction = "open-find" | "copy" | "passthrough";
+export type TerminalKeyAction =
+  | "open-find"
+  | "copy"
+  | "zoom-in"
+  | "zoom-out"
+  | "zoom-reset"
+  | "passthrough";
 
 /**
  * Pure function that decides what action to take for a keyboard event.
@@ -193,6 +276,7 @@ export type TerminalKeyAction = "open-find" | "copy" | "passthrough";
  * Rules:
  * - Only acts on "keydown" — keyup/keypress are always passthrough.
  * - Cmd/Ctrl+F  → "open-find"
+ * - Cmd/Ctrl+Plus / Minus / 0 → "zoom-in" / "zoom-out" / "zoom-reset"
  * - Ctrl+Shift+C → "copy" (always, any platform)
  * - Ctrl+C + selection (non-Mac) → "copy"   (block SIGINT)
  * - Ctrl+C no selection (non-Mac) → "passthrough" (let SIGINT through)
@@ -213,6 +297,16 @@ export function decideTerminalKeyAction(
     return "open-find";
   }
 
+  // Cmd/Ctrl+Plus / Minus / 0 → font-size zoom.
+  // Shift is tolerated because "+" requires it on most keyboard layouts.
+  if (mod) {
+    if (event.code === "Equal" || event.code === "NumpadAdd") return "zoom-in";
+    if (event.code === "Minus" || event.code === "NumpadSubtract")
+      return "zoom-out";
+    if (event.code === "Digit0" || event.code === "Numpad0")
+      return "zoom-reset";
+  }
+
   // Ctrl+Shift+C → always copy
   if (event.ctrlKey && event.shiftKey && event.code === "KeyC") {
     return "copy";
@@ -226,12 +320,104 @@ export function decideTerminalKeyAction(
   return "passthrough";
 }
 
+// -- Container size viability ------------------------------------------------
+
+/** Smallest container edge (px) that can yield a usable terminal geometry. */
+export const MIN_VIABLE_CONTAINER_PX = 50;
+
+/** Frame budget for the pre-open layout wait (~2s at 60fps). */
+export const VIABLE_SIZE_MAX_ATTEMPTS = 120;
+
+/**
+ * Whether a measured container is large enough to fit a terminal against.
+ *
+ * FitAddon reads getComputedStyle(container).width. While the container has no
+ * layout box that returns the *specified* value, and .terminal-container is
+ * declared width:100%/height:100%, so parseInt("100%") yields 100px and the fit
+ * lands at ~10 columns. A real floor keeps that measurement out of the PTY.
+ */
+export function isViableSize(width: number, height: number): boolean {
+  return width >= MIN_VIABLE_CONTAINER_PX && height >= MIN_VIABLE_CONTAINER_PX;
+}
+
+function nextFrame(): Promise<void> {
+  return new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+}
+
+/**
+ * Polls `measure` until it reports a viable size, the attempt budget runs out,
+ * or `abort` reports that the container will never be laid out.
+ */
+export async function waitForViableSize(
+  measure: () => { width: number; height: number },
+  options: {
+    maxAttempts?: number;
+    wait?: () => Promise<void>;
+    abort?: () => boolean;
+  } = {},
+): Promise<boolean> {
+  const maxAttempts = options.maxAttempts ?? VIABLE_SIZE_MAX_ATTEMPTS;
+  const wait = options.wait ?? nextFrame;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const { width, height } = measure();
+    if (isViableSize(width, height)) return true;
+    if (options.abort?.()) return false;
+    await wait();
+  }
+  const last = measure();
+  return isViableSize(last.width, last.height);
+}
+
+/** A hidden container has no offsetParent, so waiting for layout is pointless. */
+function waitForViableContainer(container: HTMLElement): Promise<boolean> {
+  return waitForViableSize(
+    () => ({ width: container.offsetWidth, height: container.offsetHeight }),
+    { abort: () => container.offsetParent === null },
+  );
+}
+
+/**
+ * Re-fits a terminal and pushes the resulting geometry to its PTY.
+ *
+ * Both sides must move together: fitting locally without calling resize_terminal
+ * leaves the remote shell wrapping at the stale column count.
+ */
+function fitAndNotifyPty(instance: TerminalInstance): void {
+  if (instance.disposed) return;
+  const { container } = instance;
+  if (!isViableSize(container.offsetWidth, container.offsetHeight)) return;
+  try {
+    instance.fitAddon.fit();
+    void tauriInvoke<void>("resize_terminal", {
+      sessionId: instance.sessionId,
+      terminalId: instance.terminalId,
+      cols: instance.terminal.cols,
+      rows: instance.terminal.rows,
+    });
+  } catch {
+    // Terminal might be disposed or detached from the DOM
+  }
+}
+
 function isApplePlatform() {
   return /Mac|iPhone|iPad|iPod/.test(window.navigator.platform);
 }
 
-export function useTerminal() {
+/** Runs a zoom action against the persisted terminal settings store.
+ *  The store is imported lazily for the same reason themeStore is (design decision
+ *  D4): stores depend on this module, never the other way round at module-eval time. */
+function runZoomAction(action: "zoom-in" | "zoom-out" | "zoom-reset"): void {
+  void import("../../stores/terminalSettingsStore").then(
+    ({ useTerminalSettingsStore }) => {
+      const settings = useTerminalSettingsStore.getState();
+      if (action === "zoom-in") settings.increaseFontSize();
+      else if (action === "zoom-out") settings.decreaseFontSize();
+      else settings.resetFontSize();
+    },
+  );
+}
 
+export function useTerminal() {
   const openTerminal = useCallback(
     async (
       container: HTMLDivElement,
@@ -244,10 +430,21 @@ export function useTerminal() {
       const { useThemeStore } = await import("../../stores/themeStore");
       const initialThemeId = useThemeStore.getState().themeId;
 
+      const { useTerminalSettingsStore } = await import(
+        "../../stores/terminalSettingsStore"
+      );
+      const initialFontSize = useTerminalSettingsStore.getState().fontSize;
+
+      applyTerminalBehaviorSettings(useTerminalSettingsStore.getState());
+      if (!behaviorSubscribed) {
+        behaviorSubscribed = true;
+        useTerminalSettingsStore.subscribe(applyTerminalBehaviorSettings);
+      }
+
       // Create xterm.js Terminal
       const term = new Terminal({
         fontFamily: TERMINAL_FONT_FAMILY,
-        fontSize: TERMINAL_FONT_SIZE,
+        fontSize: initialFontSize,
         lineHeight: TERMINAL_LINE_HEIGHT,
         theme: THEMES[initialThemeId].terminalTheme,
         cursorBlink: true,
@@ -271,21 +468,17 @@ export function useTerminal() {
       const searchAddon = new SearchAddon();
       term.loadAddon(searchAddon);
 
-      // Wait until the container has been laid out (split panes can mount at 0×0).
-      // Without this guard, WebGL initialises at 0×0 and renders a black canvas
-      // that the later ResizeObserver re-fit cannot always recover.
-      let _waitAttempts = 0;
-      while (
-        (container.offsetWidth === 0 || container.offsetHeight === 0) &&
-        _waitAttempts < 10
-      ) {
-        await new Promise<void>((r) => requestAnimationFrame(() => r()));
-        _waitAttempts++;
-      }
+      // Wait until the container has been laid out (split panes and inactive
+      // tabs can mount at 0x0). Without this guard WebGL initialises at 0x0 and
+      // the fit is computed from the container's *specified* percentage size.
+      const viable = await waitForViableContainer(container);
 
       // Attach to DOM
       term.open(container);
-      fitAddon.fit();
+      // Fitting a container that has no layout box produces a ~10x5 geometry that
+      // would be baked into the PTY. Keep xterm's 80x24 default instead and let
+      // the ResizeObserver / activation refit resize both sides once measurable.
+      if (viable) fitAddon.fit();
 
       const { cols, rows } = term;
 
@@ -297,7 +490,9 @@ export function useTerminal() {
           const bytes = new Uint8Array(message.data.data);
           term.write(bytes);
         } else if (message.event === "closed") {
-          term.writeln(`\r\n\x1b[33m[Session closed: ${message.data.reason}]\x1b[0m`);
+          term.writeln(
+            `\r\n\x1b[33m[Session closed: ${message.data.reason}]\x1b[0m`,
+          );
         } else if (message.event === "error") {
           term.writeln(`\r\n\x1b[31m[Error: ${message.data.message}]\x1b[0m`);
         }
@@ -321,7 +516,12 @@ export function useTerminal() {
         const inst = terminalInstances.get(terminalId);
         if (inst) {
           const { host } = _getSessionHost(sessionId);
-          inst.lineBuffer = _processOnDataChunk(inst.lineBuffer, data, sessionId, host);
+          inst.lineBuffer = _processOnDataChunk(
+            inst.lineBuffer,
+            data,
+            sessionId,
+            host,
+          );
         }
 
         const bytes = new TextEncoder().encode(data);
@@ -362,17 +562,8 @@ export function useTerminal() {
       const resizeObserver = new ResizeObserver(() => {
         if (resizeTimeout) clearTimeout(resizeTimeout);
         resizeTimeout = setTimeout(() => {
-          try {
-            fitAddon.fit();
-            void tauriInvoke<void>("resize_terminal", {
-              sessionId,
-              terminalId,
-              cols: term.cols,
-              rows: term.rows,
-            });
-          } catch {
-            // Terminal might be disposed
-          }
+          const inst = terminalInstances.get(terminalId);
+          if (inst) fitAndNotifyPty(inst);
         }, RESIZE_DEBOUNCE_MS);
       });
       resizeObserver.observe(container);
@@ -397,6 +588,15 @@ export function useTerminal() {
           return false; // block
         }
 
+        if (
+          action === "zoom-in" ||
+          action === "zoom-out" ||
+          action === "zoom-reset"
+        ) {
+          runZoomAction(action);
+          return false; // block key from reaching shell
+        }
+
         return true; // passthrough to shell
       });
 
@@ -404,7 +604,7 @@ export function useTerminal() {
       // change event. Firing on every onSelectionChange spams the clipboard mid-drag.
       const handleMouseUp = () => {
         const selection = term.getSelection();
-        if (selection) {
+        if (shouldCopySelection(selection, behaviorSettings.copyOnSelect)) {
           void navigator.clipboard.writeText(selection);
         }
       };
@@ -515,7 +715,11 @@ export function useTerminal() {
         instance.resizeObserver.disconnect();
         // Dispose all tracked IDisposable subscriptions before terminal.dispose()
         for (const d of instance.disposables) {
-          try { d.dispose(); } catch { /* ignore */ }
+          try {
+            d.dispose();
+          } catch {
+            /* ignore */
+          }
         }
         instance.terminal.dispose();
         terminalInstances.delete(terminalId);
@@ -541,7 +745,9 @@ export function useTerminal() {
     const instance = terminalInstances.get(terminalId);
     if (instance && !instance.disposed) {
       instance.terminal.focus();
-      instance.fitAddon.fit();
+      // A terminal opened while hidden was sized from a container with no layout
+      // box, so becoming visible must resize the PTY too, not just xterm.
+      fitAndNotifyPty(instance);
     }
   }, []);
 
@@ -569,34 +775,17 @@ export function useTerminal() {
       instance.container = newContainer;
 
       // Wait for layout before fitting (mirrors the guard in openTerminal).
-      let _waitAttempts = 0;
-      while (
-        (newContainer.offsetWidth === 0 || newContainer.offsetHeight === 0) &&
-        _waitAttempts < 10
-      ) {
-        await new Promise<void>((r) => requestAnimationFrame(() => r()));
-        _waitAttempts++;
-      }
+      await waitForViableContainer(newContainer);
 
       // Re-fit to the (potentially different-sized) new container
-      instance.fitAddon.fit();
+      fitAndNotifyPty(instance);
 
       // Create a new ResizeObserver on the new container
       let resizeTimeout: ReturnType<typeof setTimeout> | null = null;
       const resizeObserver = new ResizeObserver(() => {
         if (resizeTimeout) clearTimeout(resizeTimeout);
         resizeTimeout = setTimeout(() => {
-          try {
-            instance.fitAddon.fit();
-            void tauriInvoke<void>("resize_terminal", {
-              sessionId: instance.sessionId,
-              terminalId: instance.terminalId,
-              cols: instance.terminal.cols,
-              rows: instance.terminal.rows,
-            });
-          } catch {
-            // Terminal might be disposed
-          }
+          fitAndNotifyPty(instance);
         }, RESIZE_DEBOUNCE_MS);
       });
       resizeObserver.observe(newContainer);
@@ -617,7 +806,11 @@ export function useTerminal() {
         instance.resizeObserver.disconnect();
         // Dispose all tracked IDisposable subscriptions before terminal.dispose()
         for (const d of instance.disposables) {
-          try { d.dispose(); } catch { /* ignore */ }
+          try {
+            d.dispose();
+          } catch {
+            /* ignore */
+          }
         }
         instance.terminal.dispose();
         terminalInstances.delete(id);
@@ -625,7 +818,14 @@ export function useTerminal() {
     }
   }, []);
 
-  return { openTerminal, closeTerminal, getTerminal, focusTerminal, reattachTerminal, disposeSessionTerminals };
+  return {
+    openTerminal,
+    closeTerminal,
+    getTerminal,
+    focusTerminal,
+    reattachTerminal,
+    disposeSessionTerminals,
+  };
 }
 
 // ── Command history onData tap helpers ───────────────────────────────────────
@@ -691,7 +891,10 @@ function _processOnDataChunk(
  * This export is guarded by the module-level Map being private; calling it in
  * production is a no-op for callers who don't import it explicitly.
  */
-export function _testSeedTerminalInstance(id: string, instance: TerminalInstance): void {
+export function _testSeedTerminalInstance(
+  id: string,
+  instance: TerminalInstance,
+): void {
   terminalInstances.set(id, instance);
 }
 
@@ -700,7 +903,9 @@ export function _testSeedTerminalInstance(id: string, instance: TerminalInstance
  * Allows tests to drive the find-bar open state by invoking the actual React
  * state-setter that TerminalView registered via registerFindBarOpener.
  */
-export function _testGetFindBarOpener(terminalId: TerminalId): (() => void) | null {
+export function _testGetFindBarOpener(
+  terminalId: TerminalId,
+): (() => void) | null {
   return terminalInstances.get(terminalId)?.callbackOnOpenFindBar ?? null;
 }
 
@@ -729,7 +934,11 @@ function _broadcastFanOut(
   const session = useSessionStore.getState().sessions.get(sessionId);
   const sessionState = session?.state ?? "disconnected";
 
-  const targets = getBroadcastTargets(layout.slots, sourceTerminalId, sessionState);
+  const targets = getBroadcastTargets(
+    layout.slots,
+    sourceTerminalId,
+    sessionState,
+  );
   for (const targetId of targets) {
     void tauriInvoke<void>("write_terminal", {
       sessionId,

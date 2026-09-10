@@ -141,7 +141,10 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
               error: null,
             };
           }
-          const newHistory = [...prev.history.slice(0, prev.historyIndex + 1), path];
+          const newHistory = [
+            ...prev.history.slice(0, prev.historyIndex + 1),
+            path,
+          ];
           return {
             path,
             entries,
@@ -181,7 +184,10 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
       if (!prevPath) return;
       // Set flag BEFORE calling listRemoteDir to prevent history push (M4 fix)
       navigatingHistoryRef.current = true;
-      setRemotePane((prev) => ({ ...prev, historyIndex: prev.historyIndex - 1 }));
+      setRemotePane((prev) => ({
+        ...prev,
+        historyIndex: prev.historyIndex - 1,
+      }));
       void listRemoteDir(prevPath);
     }
   }, [remotePane.historyIndex, remotePane.history, listRemoteDir]);
@@ -191,7 +197,10 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
       const nextPath = remotePane.history[remotePane.historyIndex + 1];
       if (!nextPath) return;
       navigatingHistoryRef.current = true;
-      setRemotePane((prev) => ({ ...prev, historyIndex: prev.historyIndex + 1 }));
+      setRemotePane((prev) => ({
+        ...prev,
+        historyIndex: prev.historyIndex + 1,
+      }));
       void listRemoteDir(nextPath);
     }
   }, [remotePane.historyIndex, remotePane.history, listRemoteDir]);
@@ -218,7 +227,9 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
   const listLocalDir = useCallback(async (path: string) => {
     setLocalPane((prev) => ({ ...prev, loading: true, error: null }));
     try {
-      const entries = await tauriInvoke<FileEntry[]>("list_local_dir", { path });
+      const entries = await tauriInvoke<FileEntry[]>("list_local_dir", {
+        path,
+      });
       const skipHistory = localNavigatingHistoryRef.current;
       localNavigatingHistoryRef.current = false;
       setLocalPane((prev) => {
@@ -232,7 +243,10 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
             error: null,
           };
         }
-        const newHistory = [...prev.history.slice(0, prev.historyIndex + 1), path];
+        const newHistory = [
+          ...prev.history.slice(0, prev.historyIndex + 1),
+          path,
+        ];
         return {
           path,
           entries,
@@ -269,7 +283,10 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
       const prevPath = localPane.history[localPane.historyIndex - 1];
       if (!prevPath) return;
       localNavigatingHistoryRef.current = true;
-      setLocalPane((prev) => ({ ...prev, historyIndex: prev.historyIndex - 1 }));
+      setLocalPane((prev) => ({
+        ...prev,
+        historyIndex: prev.historyIndex - 1,
+      }));
       void listLocalDir(prevPath);
     }
   }, [localPane.historyIndex, localPane.history, listLocalDir]);
@@ -279,7 +296,10 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
       const nextPath = localPane.history[localPane.historyIndex + 1];
       if (!nextPath) return;
       localNavigatingHistoryRef.current = true;
-      setLocalPane((prev) => ({ ...prev, historyIndex: prev.historyIndex + 1 }));
+      setLocalPane((prev) => ({
+        ...prev,
+        historyIndex: prev.historyIndex + 1,
+      }));
       void listLocalDir(nextPath);
     }
   }, [localPane.historyIndex, localPane.history, listLocalDir]);
@@ -321,7 +341,11 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
 
   const renameRemote = useCallback(
     async (oldPath: string, newPath: string) => {
-      await tauriInvoke<void>("sftp_rename", { sessionId, from: oldPath, to: newPath });
+      await tauriInvoke<void>("sftp_rename", {
+        sessionId,
+        from: oldPath,
+        to: newPath,
+      });
       refreshRemote();
     },
     [sessionId, refreshRemote],
@@ -409,7 +433,12 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
   // ─── Recursive Search ─────────────────────────────────
 
   const searchFiles = useCallback(
-    async (basePath: string, query: string, maxDepth?: number, maxResults?: number) => {
+    async (
+      basePath: string,
+      query: string,
+      maxDepth?: number,
+      maxResults?: number,
+    ) => {
       return await tauriInvoke<SearchResult[]>("sftp_search", {
         sessionId,
         basePath,
@@ -463,7 +492,14 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
         onProgress: channel,
       });
     },
-    [sessionId, addTransfer, updateProgress, completeTransfer, failTransfer, refreshRemote],
+    [
+      sessionId,
+      addTransfer,
+      updateProgress,
+      completeTransfer,
+      failTransfer,
+      refreshRemote,
+    ],
   );
 
   const downloadFile = useCallback(
@@ -506,7 +542,14 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
         onProgress: channel,
       });
     },
-    [sessionId, addTransfer, updateProgress, completeTransfer, failTransfer, refreshLocal],
+    [
+      sessionId,
+      addTransfer,
+      updateProgress,
+      completeTransfer,
+      failTransfer,
+      refreshLocal,
+    ],
   );
 
   const downloadFolder = useCallback(
@@ -550,7 +593,65 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
         conflictPolicy: conflictPolicy ?? null,
       });
     },
-    [sessionId, addTransfer, updateProgress, completeTransfer, failTransfer, refreshLocal],
+    [
+      sessionId,
+      addTransfer,
+      updateProgress,
+      completeTransfer,
+      failTransfer,
+      refreshLocal,
+    ],
+  );
+
+  const uploadFolder = useCallback(
+    async (localPath: string, remotePath: string, conflictPolicy?: string) => {
+      const channel = new Channel<TransferEvent>();
+
+      channel.onmessage = (message) => {
+        switch (message.event) {
+          case "started":
+            addTransfer({
+              id: message.data.transferId,
+              fileName: message.data.fileName,
+              direction: message.data.direction,
+              totalBytes: message.data.totalBytes,
+              bytesTransferred: 0,
+              status: "active",
+            });
+            break;
+          case "progress":
+            updateProgress(
+              message.data.transferId,
+              message.data.bytesTransferred,
+              message.data.totalBytes,
+            );
+            break;
+          case "completed":
+            completeTransfer(message.data.transferId);
+            refreshRemote();
+            break;
+          case "failed":
+            failTransfer(message.data.transferId, message.data.error);
+            break;
+        }
+      };
+
+      await tauriInvoke<void>("sftp_upload_folder", {
+        sessionId,
+        localPath,
+        remotePath,
+        onProgress: channel,
+        conflictPolicy: conflictPolicy ?? null,
+      });
+    },
+    [
+      sessionId,
+      addTransfer,
+      updateProgress,
+      completeTransfer,
+      failTransfer,
+      refreshRemote,
+    ],
   );
 
   return {
@@ -597,5 +698,6 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
     uploadFile,
     downloadFile,
     downloadFolder,
+    uploadFolder,
   };
 }

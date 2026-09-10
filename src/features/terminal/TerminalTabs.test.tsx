@@ -6,7 +6,7 @@
 // Fix: all hooks run unconditionally; early return moves to just before JSX.
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, act } from "@testing-library/react";
+import { render, screen, act, fireEvent } from "@testing-library/react";
 import { useSessionStore } from "../../stores/sessionStore";
 import type { SessionEntry } from "../../stores/sessionStore";
 
@@ -85,6 +85,21 @@ vi.mock("../../lib/i18n", () => ({
   useI18n: () => ({ t: (k: string) => k }),
 }));
 
+// Spy on the module-level clear API while keeping the rest of the hook real
+const { mockClearTerminal } = vi.hoisted(() => ({
+  mockClearTerminal: vi.fn(),
+}));
+vi.mock("./useTerminal", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./useTerminal")>();
+  return { ...actual, clearTerminal: mockClearTerminal };
+});
+
+// Mock clipboard — jsdom does not implement it.
+Object.defineProperty(navigator, "clipboard", {
+  configurable: true,
+  value: { writeText: vi.fn().mockResolvedValue(undefined) },
+});
+
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 function makeSession(id: string): SessionEntry {
@@ -152,35 +167,32 @@ describe("TerminalTabs — Rules-of-Hooks fix", () => {
     expect(screen.getAllByTestId("terminal-view").length).toBeGreaterThan(0);
   });
 
-  it(
-    "returns null without throwing when session is deleted (hooks-violation fix)",
-    () => {
-      const session = makeSession("sid-2");
+  it("returns null without throwing when session is deleted (hooks-violation fix)", () => {
+    const session = makeSession("sid-2");
+    useSessionStore.setState({
+      sessions: new Map([["sid-2", session]]),
+      activeSessionId: "sid-2",
+    });
+
+    const { rerender, container } = render(<TerminalTabs sessionId="sid-2" />);
+    expect(container.querySelector(".terminal-tabs")).not.toBeNull();
+
+    // Remove the session from the store — before the fix this triggers
+    // "Rendered fewer hooks than expected" because the early return cut the
+    // hook chain.
+    act(() => {
       useSessionStore.setState({
-        sessions: new Map([["sid-2", session]]),
-        activeSessionId: "sid-2",
+        sessions: new Map(),
+        activeSessionId: null,
       });
+    });
 
-      const { rerender, container } = render(<TerminalTabs sessionId="sid-2" />);
-      expect(container.querySelector(".terminal-tabs")).not.toBeNull();
+    // Rerender with the same sessionId (now invalid) — MUST NOT throw.
+    expect(() => rerender(<TerminalTabs sessionId="sid-2" />)).not.toThrow();
 
-      // Remove the session from the store — before the fix this triggers
-      // "Rendered fewer hooks than expected" because the early return cut the
-      // hook chain.
-      act(() => {
-        useSessionStore.setState({
-          sessions: new Map(),
-          activeSessionId: null,
-        });
-      });
-
-      // Rerender with the same sessionId (now invalid) — MUST NOT throw.
-      expect(() => rerender(<TerminalTabs sessionId="sid-2" />)).not.toThrow();
-
-      // And the component should render nothing (null)
-      expect(container.querySelector(".terminal-tabs")).toBeNull();
-    },
-  );
+    // And the component should render nothing (null)
+    expect(container.querySelector(".terminal-tabs")).toBeNull();
+  });
 
   it("shows the new-tab button when a session exists", () => {
     const session = makeSession("sid-3");
@@ -192,5 +204,148 @@ describe("TerminalTabs — Rules-of-Hooks fix", () => {
     render(<TerminalTabs sessionId="sid-3" />);
     const newTabBtn = document.querySelector(".terminal-tab-new");
     expect(newTabBtn).not.toBeNull();
+  });
+});
+
+describe("TerminalTabs — inline tab rename", () => {
+  beforeEach(() => {
+    resetStore();
+    const session = makeSession("sid-r");
+    useSessionStore.setState({
+      sessions: new Map([["sid-r", session]]),
+      activeSessionId: "sid-r",
+    });
+  });
+
+  afterEach(() => {
+    resetStore();
+  });
+
+  const getTabLabel = () =>
+    useSessionStore.getState().sessions.get("sid-r")!.terminals[0]!.label;
+
+  function openRenameInput() {
+    render(<TerminalTabs sessionId="sid-r" />);
+    const label = document.querySelector(".terminal-tab-label")!;
+    act(() => {
+      label.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    });
+    return document.querySelector<HTMLInputElement>(".terminal-tab-rename")!;
+  }
+
+  it("double-click swaps the label for an input seeded with the current name", () => {
+    const input = openRenameInput();
+    expect(input).not.toBeNull();
+    expect(input.value).toBe("Terminal 1");
+  });
+
+  it("Enter commits the new label to the store", () => {
+    const input = openRenameInput();
+    act(() => {
+      fireEvent.change(input, { target: { value: "deploy box" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+    });
+    expect(getTabLabel()).toBe("deploy box");
+    expect(document.querySelector(".terminal-tab-rename")).toBeNull();
+  });
+
+  it("Escape cancels and keeps the previous label", () => {
+    const input = openRenameInput();
+    act(() => {
+      fireEvent.change(input, { target: { value: "ignored" } });
+      fireEvent.keyDown(input, { key: "Escape" });
+    });
+    expect(getTabLabel()).toBe("Terminal 1");
+    expect(document.querySelector(".terminal-tab-rename")).toBeNull();
+  });
+
+  it("blur commits the draft", () => {
+    const input = openRenameInput();
+    act(() => {
+      fireEvent.change(input, { target: { value: "logs" } });
+      fireEvent.blur(input);
+    });
+    expect(getTabLabel()).toBe("logs");
+  });
+});
+
+describe("TerminalTabs — info bar", () => {
+  const sessionId = "281ddd80-1111-2222-3333-444444444444";
+
+  beforeEach(() => {
+    resetStore();
+    vi.clearAllMocks();
+    useSessionStore.setState({
+      sessions: new Map([[sessionId, makeSession(sessionId)]]),
+      activeSessionId: sessionId,
+    });
+    render(<TerminalTabs sessionId={sessionId} />);
+  });
+
+  afterEach(() => {
+    resetStore();
+  });
+
+  const chip = () =>
+    document.querySelector<HTMLButtonElement>(".terminal-infobar-chip")!;
+
+  it("copies user@host to the clipboard when the host chip is clicked", () => {
+    act(() => {
+      fireEvent.click(chip());
+    });
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith(
+      "admin@192.168.1.1:22",
+    );
+  });
+
+  it("shows the copied label and reverts it after the feedback delay", () => {
+    vi.useFakeTimers();
+    try {
+      act(() => {
+        fireEvent.click(chip());
+      });
+      expect(chip().textContent).toContain("terminal.copied");
+
+      act(() => {
+        vi.advanceTimersByTime(1500);
+      });
+      expect(chip().textContent).toContain("admin@192.168.1.1:22");
+      expect(chip().textContent).not.toContain("terminal.copied");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears the active terminal from the overflow menu", () => {
+    // Clear moved into the bar's overflow menu, so it takes two steps now.
+    act(() => {
+      fireEvent.click(
+        document.querySelector<HTMLButtonElement>(".terminal-infobar-action")!,
+      );
+    });
+    act(() => {
+      fireEvent.click(
+        screen.getByRole("menuitem", { name: "terminal.clearTerminal" }),
+      );
+    });
+    expect(mockClearTerminal).toHaveBeenCalledWith("term-1");
+  });
+
+  it("closes the overflow menu on Escape", () => {
+    act(() => {
+      fireEvent.click(
+        document.querySelector<HTMLButtonElement>(".terminal-infobar-action")!,
+      );
+    });
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    act(() => {
+      fireEvent.keyDown(document, { key: "Escape" });
+    });
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("keeps the session id out of the visible text", () => {
+    expect(screen.queryByText(/281ddd80/)).toBeNull();
+    expect(chip().getAttribute("title")).toContain(sessionId);
   });
 });

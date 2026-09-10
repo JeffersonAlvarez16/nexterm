@@ -5,6 +5,7 @@
 
 import { useState, useCallback } from "react";
 import { Dialog } from "../../components/ui/Dialog";
+import { Button } from "../../components/ui/Button";
 import { useI18n } from "../../lib/i18n";
 import { useSnippetStore } from "../../stores/snippetStore";
 import type { Snippet } from "../../stores/snippetStore";
@@ -84,7 +85,9 @@ export function SnippetManagerDialog({
             className="snippet-form-textarea"
             placeholder={t("snippets.templatePlaceholder")}
             value={form.template}
-            onChange={(e) => setForm((f) => ({ ...f, template: e.target.value }))}
+            onChange={(e) =>
+              setForm((f) => ({ ...f, template: e.target.value }))
+            }
             rows={3}
           />
         </div>
@@ -97,14 +100,15 @@ export function SnippetManagerDialog({
             onChange={(e) => setForm((f) => ({ ...f, folder: e.target.value }))}
           />
         </div>
-        <button
+        <Button
           type="button"
-          className="btn-primary"
+          variant="primary"
+          size="sm"
           onClick={handleSave}
           disabled={!form.name.trim() || !form.template.trim()}
         >
           {t("snippets.save")}
-        </button>
+        </Button>
       </div>
 
       {/* Snippet list */}
@@ -117,17 +121,21 @@ export function SnippetManagerDialog({
               <li key={s.id} className="snippet-manager-item">
                 <div className="snippet-manager-item-info">
                   <span className="snippet-manager-item-name">{s.name}</span>
-                  <code className="snippet-manager-item-template">{s.template}</code>
+                  <code className="snippet-manager-item-template">
+                    {s.template}
+                  </code>
                 </div>
                 <div className="snippet-manager-item-actions">
-                  <button
+                  <Button
                     type="button"
-                    className="btn-ghost snippet-delete-btn"
+                    variant="ghost"
+                    size="sm"
+                    className="snippet-delete-btn"
                     onClick={() => handleDelete(s.id)}
                     title={t("snippets.delete")}
                   >
                     {t("snippets.delete")}
-                  </button>
+                  </Button>
                 </div>
               </li>
             ))}
@@ -136,9 +144,9 @@ export function SnippetManagerDialog({
       </div>
 
       <div className="cd-actions">
-        <button type="button" className="btn-ghost" onClick={onClose}>
+        <Button type="button" variant="ghost" onClick={onClose}>
           {t("general.close")}
-        </button>
+        </Button>
       </div>
     </Dialog>
   );

@@ -1,8 +1,8 @@
-// Sidebar.test.tsx — top-level passwords section entry
+// Sidebar.test.tsx — passwords section entry and session list
 //
 // The password manager is a top-level section (independent of any SSH session),
 // surfaced as a footer entry in the left sidebar that toggles a global view
-// flag. These tests cover that entry in both expanded and collapsed modes.
+// flag. Sessions whose transport died stay listed so they remain reachable.
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
@@ -13,6 +13,9 @@ vi.mock("../../lib/i18n", () => ({
     t: (k: string) => {
       const labels: Record<string, string> = {
         "sidebar.passwords": "Passwords",
+        "session.connected": "Connected",
+        "session.disconnected": "Disconnected",
+        "session.error": "Error",
       };
       return labels[k] ?? k;
     },
@@ -27,9 +30,10 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
 
 // ── profileStore mock ───────────────────────────────────────────────────────────
 const mockLoadProfiles = vi.fn();
+let _profiles: ConnectionProfile[] = [];
 vi.mock("../../stores/profileStore", () => ({
   useProfileStore: vi.fn(() => ({
-    profiles: [],
+    profiles: _profiles,
     loading: false,
     loadProfiles: mockLoadProfiles,
     deleteProfile: vi.fn(),
@@ -41,9 +45,10 @@ vi.mock("../../stores/profileStore", () => ({
 
 // ── sessionStore mock ───────────────────────────────────────────────────────────
 const mockSetActiveSession = vi.fn();
+let _sessions = new Map<string, SessionEntry>();
 vi.mock("../../stores/sessionStore", () => ({
   useSessionStore: vi.fn(() => ({
-    sessions: new Map(),
+    sessions: _sessions,
     activeSessionId: null,
     setActiveSession: mockSetActiveSession,
   })),
@@ -51,17 +56,65 @@ vi.mock("../../stores/sessionStore", () => ({
 
 // ── workspaceStore mock (selector-aware) ────────────────────────────────────────
 const mockSetPasswordsViewOpen = vi.fn();
-let _workspaceState: { passwordsViewOpen: boolean; setPasswordsViewOpen: typeof mockSetPasswordsViewOpen };
+const mockSetSidebarGroupOrder = vi.fn();
+let _workspaceState: {
+  passwordsViewOpen: boolean;
+  setPasswordsViewOpen: typeof mockSetPasswordsViewOpen;
+  sidebarGroupOrder: string[];
+  setSidebarGroupOrder: typeof mockSetSidebarGroupOrder;
+};
 vi.mock("../../stores/workspaceStore", () => ({
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   useWorkspaceStore: vi.fn((selector?: (s: any) => any) =>
-    typeof selector === "function" ? selector(_workspaceState) : _workspaceState,
+    typeof selector === "function"
+      ? selector(_workspaceState)
+      : _workspaceState,
   ),
 }));
 
 import { Sidebar } from "./Sidebar";
+import type { SessionEntry } from "../../stores/sessionStore";
+import type { ConnectionProfile } from "../../lib/types";
 
 const noop = () => {};
+
+const profile: ConnectionProfile = {
+  id: "p1",
+  name: "Prod box",
+  host: "prod.example.com",
+  port: 22,
+  users: [
+    {
+      id: "u1",
+      username: "deploy",
+      isDefault: true,
+      authMethod: { type: "password" },
+    },
+  ],
+  tunnels: [],
+  createdAt: "2026-01-01T00:00:00.000Z",
+  updatedAt: "2026-01-01T00:00:00.000Z",
+};
+
+function session(
+  id: string,
+  state: SessionEntry["state"],
+  username: string,
+): SessionEntry {
+  return {
+    id,
+    profileId: profile.id,
+    profileName: profile.name,
+    host: profile.host,
+    userId: "u1",
+    username,
+    port: 22,
+    connectedAt: Date.now(),
+    state,
+    terminals: [],
+    activeTerminalId: null,
+  };
+}
 
 function renderSidebar(collapsed = false) {
   return render(
@@ -81,9 +134,13 @@ function renderSidebar(collapsed = false) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  _profiles = [];
+  _sessions = new Map();
   _workspaceState = {
     passwordsViewOpen: false,
     setPasswordsViewOpen: mockSetPasswordsViewOpen,
+    sidebarGroupOrder: [],
+    setSidebarGroupOrder: mockSetSidebarGroupOrder,
   };
 });
 
@@ -103,9 +160,10 @@ describe("Sidebar — passwords section entry (expanded)", () => {
 
   it("entry has aria-pressed=false when the view is closed", () => {
     renderSidebar();
-    expect(
-      screen.getByRole("button", { name: "Passwords" }),
-    ).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByRole("button", { name: "Passwords" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
   });
 
   it("entry reflects the open view via aria-pressed and toggles it closed", () => {
@@ -115,6 +173,178 @@ describe("Sidebar — passwords section entry (expanded)", () => {
     expect(btn).toHaveAttribute("aria-pressed", "true");
     fireEvent.click(btn);
     expect(mockSetPasswordsViewOpen).toHaveBeenCalledWith(false);
+  });
+});
+
+describe("Sidebar — dead sessions stay listed", () => {
+  beforeEach(() => {
+    _profiles = [profile];
+  });
+
+  function expandProfile() {
+    fireEvent.click(screen.getByText("Prod box"));
+  }
+
+  it("renders a disconnected session row with the dead state marker", () => {
+    _sessions = new Map([["s1", session("s1", "disconnected", "deploy")]]);
+    renderSidebar();
+    expandProfile();
+
+    const row = screen
+      .getByText("Disconnected")
+      .closest(".sidebar-nested-session");
+    expect(row).toHaveClass("sidebar-nested-session-dead");
+    expect(screen.getByText("deploy")).toBeInTheDocument();
+    expect(row).not.toHaveTextContent(profile.host);
+    expect(row).toHaveAttribute("title", "deploy@prod.example.com:22");
+  });
+
+  it("renders a failed session row as dead too", () => {
+    _sessions = new Map([
+      [
+        "s1",
+        session("s1", { error: { message: "connection reset" } }, "deploy"),
+      ],
+    ]);
+    renderSidebar();
+    expandProfile();
+
+    const row = screen.getByText("Error").closest(".sidebar-nested-session");
+    expect(row).toHaveClass("sidebar-nested-session-dead");
+  });
+
+  it("clicking a dead session row activates it", () => {
+    _sessions = new Map([["s1", session("s1", "disconnected", "deploy")]]);
+    renderSidebar();
+    expandProfile();
+
+    fireEvent.click(screen.getByText("Disconnected"));
+    expect(mockSetActiveSession).toHaveBeenCalledWith("s1");
+  });
+
+  it("omits the disconnect button on a dead row but keeps it on a live one", () => {
+    _sessions = new Map([
+      ["s1", session("s1", "disconnected", "deploy")],
+      ["s2", session("s2", "connected", "admin")],
+    ]);
+    // A live session auto-expands the profile, so no click is needed here.
+    renderSidebar();
+
+    const deadRow = screen
+      .getByText("Disconnected")
+      .closest(".sidebar-nested-session");
+    const liveRow = screen
+      .getByText("admin")
+      .closest(".sidebar-nested-session");
+    expect(screen.queryByText("Connected")).toBeNull();
+    expect(liveRow).not.toHaveTextContent(profile.host);
+    expect(liveRow).toHaveAttribute("title", "admin@prod.example.com:22");
+    expect(
+      liveRow?.querySelector(".sidebar-nested-session-elapsed"),
+    ).not.toBeNull();
+    expect(
+      deadRow?.querySelector(".sidebar-nested-session-elapsed"),
+    ).toBeNull();
+    expect(deadRow?.querySelector(".sidebar-nested-disconnect-btn")).toBeNull();
+    expect(
+      liveRow?.querySelector(".sidebar-nested-disconnect-btn"),
+    ).not.toBeNull();
+  });
+});
+
+describe("Sidebar — actions overflow menu", () => {
+  function openMenu() {
+    fireEvent.click(
+      screen.getByRole("button", { name: "sidebar.moreActions" }),
+    );
+  }
+
+  it("keeps the menu closed until the overflow button is pressed", () => {
+    renderSidebar();
+    const btn = screen.getByRole("button", { name: "sidebar.moreActions" });
+    expect(btn).toHaveAttribute("aria-haspopup", "menu");
+    expect(btn).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("opens a menu holding the import and export actions", () => {
+    renderSidebar();
+    openMenu();
+
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    expect(
+      screen.getByRole("menuitem", { name: "sidebar.import" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("menuitem", { name: "sidebar.export" }),
+    ).toBeInTheDocument();
+  });
+
+  it("closes the menu on Escape", () => {
+    renderSidebar();
+    openMenu();
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("closes the menu when clicking outside it", () => {
+    renderSidebar();
+    openMenu();
+
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("keeps a single prominent New action outside the menu", () => {
+    renderSidebar();
+    expect(
+      screen.getByRole("button", { name: "sidebar.newProfileShort" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("sidebar.import")).toBeNull();
+    expect(screen.queryByText("sidebar.export")).toBeNull();
+  });
+});
+
+describe("Sidebar — group collapse", () => {
+  const devProfile: ConnectionProfile = {
+    ...profile,
+    id: "p2",
+    name: "Dev box",
+    host: "dev.example.com",
+  };
+
+  beforeEach(() => {
+    _profiles = [profile, devProfile];
+  });
+
+  function productionHeader() {
+    return screen.getByRole("button", { name: /sidebar\.group\.production/ });
+  }
+
+  it("renders an expanded group header per group", () => {
+    renderSidebar();
+    expect(productionHeader()).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("Prod box")).toBeInTheDocument();
+    expect(screen.getByText("Dev box")).toBeInTheDocument();
+  });
+
+  it("hides only the rows of the collapsed group", () => {
+    renderSidebar();
+    fireEvent.click(productionHeader());
+
+    expect(productionHeader()).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Prod box")).toBeNull();
+    expect(screen.getByText("Dev box")).toBeInTheDocument();
+  });
+
+  it("restores the rows when the group is expanded again", () => {
+    renderSidebar();
+    fireEvent.click(productionHeader());
+    fireEvent.click(productionHeader());
+
+    expect(screen.getByText("Prod box")).toBeInTheDocument();
   });
 });
 
@@ -130,5 +360,54 @@ describe("Sidebar — passwords section entry (collapsed rail)", () => {
     renderSidebar(true);
     fireEvent.click(screen.getByRole("button", { name: "Passwords" }));
     expect(mockSetPasswordsViewOpen).toHaveBeenCalledWith(true);
+  });
+});
+
+describe("Sidebar — persisted group order", () => {
+  const devProfile: ConnectionProfile = {
+    ...profile,
+    id: "p2",
+    name: "Dev box",
+    host: "dev.example.com",
+  };
+
+  function groupLabels() {
+    return screen
+      .getAllByRole("button", { name: /sidebar\.group\./ })
+      .map((btn) => btn.textContent);
+  }
+
+  beforeEach(() => {
+    _profiles = [profile, devProfile];
+  });
+
+  it("renders groups in their natural order when nothing is persisted", () => {
+    renderSidebar();
+    expect(groupLabels()).toEqual([
+      "▼sidebar.group.production1",
+      "▼sidebar.group.development1",
+    ]);
+  });
+
+  it("renders groups in the persisted order", () => {
+    _workspaceState.sidebarGroupOrder = ["development", "production"];
+    renderSidebar();
+    expect(groupLabels()).toEqual([
+      "▼sidebar.group.development1",
+      "▼sidebar.group.production1",
+    ]);
+  });
+
+  it("ignores persisted keys that no longer have a group", () => {
+    _workspaceState.sidebarGroupOrder = [
+      "staging",
+      "development",
+      "production",
+    ];
+    renderSidebar();
+    expect(groupLabels()).toEqual([
+      "▼sidebar.group.development1",
+      "▼sidebar.group.production1",
+    ]);
   });
 });

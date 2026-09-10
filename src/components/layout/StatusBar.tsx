@@ -6,6 +6,7 @@ import { useUpdateStore } from "../../stores/updateStore";
 import { useI18n, type Locale } from "../../lib/i18n";
 import { ThemePicker } from "../theme/ThemePicker";
 import { AboutDialog } from "../../features/about/AboutDialog";
+import { SettingsDialog } from "../../features/settings/SettingsDialog";
 
 interface StatusBarProps {
   onStartTour?: () => void;
@@ -16,6 +17,7 @@ export function StatusBar({ onStartTour }: StatusBarProps) {
   const { sessions, activeSessionId } = useSessionStore();
   const { status, isCritical } = useUpdateStore();
   const [aboutOpen, setAboutOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   // Show badge when user dismissed a normal update
   const showUpdateBadge = status === "dismissed" && !isCritical;
@@ -47,83 +49,96 @@ export function StatusBar({ onStartTour }: StatusBarProps) {
 
   return (
     <Fragment>
-    <footer className="statusbar">
-      {/* ── Left cluster: live count + terminal count ── */}
-      <div className="statusbar-cluster statusbar-cluster-left">
-        <span className="statusbar-item">
-          {/* Jade dot signals live connections — color is reinforcing, text is the load-bearing signal */}
-          <span
-            className="statusbar-dot statusbar-dot-live"
-            aria-hidden="true"
-          />
-          {connectedCount !== 1
-            ? t("status.connections", { count: connectedCount })
-            : t("status.connection", { count: connectedCount })}
-        </span>
-        <span className="statusbar-item">
-          {/* Terminal glyph — decorative, aria-hidden */}
-          <span className="statusbar-glyph" aria-hidden="true">
-            ▣
+      <footer className="statusbar">
+        {/* ── Left cluster: live count + terminal count ── */}
+        <div className="statusbar-cluster statusbar-cluster-left">
+          <span className="statusbar-item">
+            {/* Jade dot signals live connections — color is reinforcing, text is the load-bearing signal */}
+            <span
+              className="statusbar-dot statusbar-dot-live"
+              aria-hidden="true"
+            />
+            {connectedCount === 1
+              ? t("status.connection", { count: connectedCount })
+              : t("status.connections", { count: connectedCount })}
           </span>
-          {totalTerminals !== 1
-            ? t("status.terminals", { count: totalTerminals })
-            : t("status.terminal", { count: totalTerminals })}
-        </span>
-      </div>
-
-      {/* ── Hairline divider ── */}
-      <div className="statusbar-divider" aria-hidden="true" />
-
-      {/* ── Right cluster: active target + update badge + help + theme + lang ── */}
-      <div className="statusbar-cluster statusbar-cluster-right">
-        {activeTarget && (
-          <span className="statusbar-target" title={activeTarget}>
-            {activeTarget}
+          <span className="statusbar-item">
+            {/* Terminal glyph — decorative, aria-hidden */}
+            <span className="statusbar-glyph" aria-hidden="true">
+              ▣
+            </span>
+            {totalTerminals === 1
+              ? t("status.terminal", { count: totalTerminals })
+              : t("status.terminals", { count: totalTerminals })}
           </span>
-        )}
+        </div>
 
-        {showUpdateBadge && (
+        {/* ── Hairline divider ── */}
+        <div className="statusbar-divider" aria-hidden="true" />
+
+        {/* ── Right cluster: active target + update badge + help + theme + lang ── */}
+        <div className="statusbar-cluster statusbar-cluster-right">
+          {activeTarget && (
+            <span className="statusbar-target" title={activeTarget}>
+              {activeTarget}
+            </span>
+          )}
+
+          {showUpdateBadge && (
+            <button
+              className="statusbar-update-badge"
+              onClick={handleUpdateBadgeClick}
+              title={t("update.statusBadge")}
+            >
+              <span className="statusbar-update-dot" />
+              {t("update.statusBadge")}
+            </button>
+          )}
+
           <button
-            className="statusbar-update-badge"
-            onClick={handleUpdateBadgeClick}
-            title={t("update.statusBadge")}
+            className="statusbar-about-btn"
+            onClick={() => setAboutOpen(true)}
+            title={t("about.button")}
           >
-            <span className="statusbar-update-dot" />
-            {t("update.statusBadge")}
+            ⓘ
           </button>
-        )}
 
-        <button
-          className="statusbar-about-btn"
-          onClick={() => setAboutOpen(true)}
-          title={t("about.button")}
-        >
-          ⓘ
-        </button>
-
-        {onStartTour && (
           <button
-            className="statusbar-help-btn"
-            onClick={onStartTour}
-            title={t("tour.helpButton")}
+            className="statusbar-settings-btn"
+            onClick={() => setSettingsOpen(true)}
+            aria-label={t("settings.open")}
+            title={t("settings.open")}
           >
-            ?
+            ⚙
           </button>
-        )}
 
-        <ThemePicker />
+          {onStartTour && (
+            <button
+              className="statusbar-help-btn"
+              onClick={onStartTour}
+              title={t("tour.helpButton")}
+            >
+              ?
+            </button>
+          )}
 
-        <button
-          className="statusbar-lang-toggle"
-          onClick={toggleLocale}
-          title={t("settings.language")}
-        >
-          {t(`settings.${locale}`)}
-        </button>
-      </div>
-    </footer>
+          <ThemePicker />
 
-    <AboutDialog open={aboutOpen} onClose={() => setAboutOpen(false)} />
+          <button
+            className="statusbar-lang-toggle"
+            onClick={toggleLocale}
+            title={t("settings.language")}
+          >
+            {t(`settings.${locale}`)}
+          </button>
+        </div>
+      </footer>
+
+      <AboutDialog open={aboutOpen} onClose={() => setAboutOpen(false)} />
+      <SettingsDialog
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+      />
     </Fragment>
   );
 }

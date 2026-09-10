@@ -5,7 +5,14 @@ import { persist } from "zustand/middleware";
 import type { SearchMode } from "../features/sftp/FilePane";
 import type { TerminalId } from "../lib/types";
 
-export type PanelSection = "sftp" | "tunnel" | "history" | "monitoring" | "docker" | "proxmox" | null;
+export type PanelSection =
+  | "sftp"
+  | "tunnel"
+  | "history"
+  | "monitoring"
+  | "docker"
+  | "proxmox"
+  | null;
 export type MainView = "terminal" | "files" | "editor";
 
 export interface WorkspacePaneSnapshot {
@@ -41,6 +48,12 @@ export const PANEL_WIDTH_DEFAULT = 420;
 
 interface WorkspaceStoreState {
   workspaces: Record<string, WorkspaceSnapshot>;
+  // Persisted list of workspace keys (profileId:userId) with a live SSH session.
+  // Survives app restarts AND crashes (written on every connect/disconnect), so
+  // the next launch can reconnect exactly what was open.
+  openSessions: string[];
+  addOpenSession: (profileId: string, userId: string) => void;
+  removeOpenSession: (workspaceKey: string) => void;
   // App-global (NOT per-workspace) state for the independent password manager.
   // The password manager is a top-level section reachable with zero SSH sessions,
   // so its open/closed state must live outside the per-workspace map (which is
@@ -48,7 +61,15 @@ interface WorkspaceStoreState {
   // content area as a full-screen view — it is NOT docked in the per-session rail.
   passwordsViewOpen: boolean;
   setPasswordsViewOpen: (open: boolean) => void;
-  getOrCreateWorkspace: (profileId: string, userId: string) => WorkspaceSnapshot;
+  // User-defined order of the sidebar profile groups, by group key. Keys whose
+  // group is currently empty are kept so a folder that temporarily has no
+  // profiles reclaims its slot instead of jumping to the end.
+  sidebarGroupOrder: string[];
+  setSidebarGroupOrder: (keys: string[]) => void;
+  getOrCreateWorkspace: (
+    profileId: string,
+    userId: string,
+  ) => WorkspaceSnapshot;
   setActiveTerminalId: (
     workspaceKey: string,
     terminalId: TerminalId | null,
@@ -120,9 +141,27 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
     (set, get) => ({
       workspaces: {},
 
+      openSessions: [],
+
+      addOpenSession: (profileId, userId) =>
+        set((state) => {
+          const key = buildWorkspaceKey(profileId, userId);
+          if (state.openSessions.includes(key)) return state;
+          return { openSessions: [...state.openSessions, key] };
+        }),
+
+      removeOpenSession: (workspaceKey) =>
+        set((state) => ({
+          openSessions: state.openSessions.filter((k) => k !== workspaceKey),
+        })),
+
       passwordsViewOpen: false,
 
       setPasswordsViewOpen: (open) => set({ passwordsViewOpen: open }),
+
+      sidebarGroupOrder: [],
+
+      setSidebarGroupOrder: (keys) => set({ sidebarGroupOrder: [...keys] }),
 
       getOrCreateWorkspace: (profileId, userId) => {
         const key = buildWorkspaceKey(profileId, userId);
@@ -218,7 +257,10 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
         set((state) => {
           const current = state.workspaces[workspaceKey];
           if (!current) return state;
-          const clamped = Math.min(PANEL_WIDTH_MAX, Math.max(PANEL_WIDTH_MIN, px));
+          const clamped = Math.min(
+            PANEL_WIDTH_MAX,
+            Math.max(PANEL_WIDTH_MIN, px),
+          );
           return {
             workspaces: {
               ...state.workspaces,
@@ -254,6 +296,8 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
       // cold-starting into the passwords section.
       partialize: (state) => ({
         workspaces: state.workspaces,
+        openSessions: state.openSessions,
+        sidebarGroupOrder: state.sidebarGroupOrder,
       }),
     },
   ),

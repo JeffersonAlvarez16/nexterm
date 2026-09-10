@@ -7,6 +7,8 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { renderHook, act } from "@testing-library/react";
+import { createElement, type ReactNode } from "react";
+import { I18nProvider } from "../../lib/i18n";
 
 // ─── Mocks ───────────────────────────────────────────────────────────────────
 
@@ -73,6 +75,7 @@ vi.mock("@tauri-apps/api/core", () => {
 
 import { useSessionStore } from "../../stores/sessionStore";
 import type { SessionEntry } from "../../stores/sessionStore";
+import { useWorkspaceStore } from "../../stores/workspaceStore";
 
 function makeSession(id: string): SessionEntry {
 	return {
@@ -94,6 +97,15 @@ function resetStore() {
 	useSessionStore.setState({
 		sessions: new Map(),
 		activeSessionId: null,
+	});
+	useWorkspaceStore.setState({ openSessions: [] });
+}
+
+// useConnection reads translated connect errors, so it needs the i18n context.
+function renderConnection(options?: { onVaultLocked?: () => void }) {
+	return renderHook(() => useConnection(options), {
+		wrapper: ({ children }: { children: ReactNode }) =>
+			createElement(I18nProvider, null, children),
 	});
 }
 
@@ -117,7 +129,7 @@ describe("useConnection — disposeSessionTerminals called on disconnect", () =>
 			activeSessionId: sessionId,
 		});
 
-		const { result } = renderHook(() => useConnection());
+		const { result } = renderConnection();
 
 		await act(async () => {
 			await result.current.disconnect(sessionId);
@@ -151,7 +163,7 @@ describe("useConnection — disposeSessionTerminals called on disconnect", () =>
 			},
 		});
 
-		const { result } = renderHook(() => useConnection());
+		const { result } = renderConnection();
 
 		await act(async () => {
 			await result.current.disconnect(sessionId);
@@ -222,7 +234,7 @@ describe("useConnection — keyboardInteractiveChallenge event and respondMfa", 
 		const profileId = "profile-mfa";
 		seedProfile(profileId);
 
-		const { result } = renderHook(() => useConnection());
+		const { result } = renderConnection();
 		await startConnect(result, profileId);
 
 		const sessionId = "s1";
@@ -248,7 +260,7 @@ describe("useConnection — keyboardInteractiveChallenge event and respondMfa", 
 		const profileId = "profile-mfa-2";
 		seedProfile(profileId);
 
-		const { result } = renderHook(() => useConnection());
+		const { result } = renderConnection();
 		await startConnect(result, profileId);
 
 		const sessionId = "s1";
@@ -285,9 +297,31 @@ describe("useConnection — keyboardInteractiveChallenge event and respondMfa", 
 	});
 });
 
-// ─── BLOCKER #2: server-initiated disconnect cleanup ─────────────────────────
+// ─── BLOCKER #2: server-initiated disconnect keeps a reconnectable tab ───────
 
-describe("useConnection — server-initiated disconnect cleans up session", () => {
+describe("useConnection — server-initiated disconnect keeps the session tab", () => {
+	const WORKSPACE_KEY = "profile-1:user-1";
+
+	function seedLiveSession(sessionId: string) {
+		const session: SessionEntry = {
+			...makeSession(sessionId),
+			terminals: [
+				{
+					id: "terminal-1",
+					label: "Terminal 1",
+					sessionId,
+					reactKey: "react-1",
+				},
+			],
+			activeTerminalId: "terminal-1",
+		};
+		useSessionStore.setState((s) => ({
+			sessions: new Map([...s.sessions, [sessionId, session]]),
+			activeSessionId: sessionId,
+		}));
+		useWorkspaceStore.setState({ openSessions: [WORKSPACE_KEY] });
+	}
+
 	beforeEach(() => {
 		mockDisposeSessionTerminals.mockClear();
 		vi.mocked(tauriInvoke).mockClear();
@@ -295,17 +329,14 @@ describe("useConnection — server-initiated disconnect cleans up session", () =
 		resetStore();
 	});
 
-	it("calls removeSession and disposeSessionTerminals on stateChanged disconnected", async () => {
+	it("disposes terminals but preserves the entry on stateChanged disconnected", async () => {
 		const profileId = "profile-disc-1";
 		seedProfile(profileId);
 
 		const sessionId = "session-disconnect";
-		useSessionStore.setState((s) => ({
-			sessions: new Map([...s.sessions, [sessionId, makeSession(sessionId)]]),
-			activeSessionId: sessionId,
-		}));
+		seedLiveSession(sessionId);
 
-		const { result } = renderHook(() => useConnection());
+		const { result } = renderConnection();
 		await startConnect(result, profileId);
 
 		act(() => {
@@ -316,20 +347,22 @@ describe("useConnection — server-initiated disconnect cleans up session", () =
 		});
 
 		expect(mockDisposeSessionTerminals).toHaveBeenCalledWith(sessionId);
-		expect(useSessionStore.getState().sessions.has(sessionId)).toBe(false);
+
+		const entry = useSessionStore.getState().sessions.get(sessionId);
+		expect(entry).toBeDefined();
+		expect(entry!.state).toBe("disconnected");
+		expect(entry!.terminals).toEqual([]);
+		expect(entry!.activeTerminalId).toBeNull();
 	});
 
-	it("calls removeSession on stateChanged error object", async () => {
+	it("preserves the entry and its error state on stateChanged error object", async () => {
 		const profileId = "profile-disc-2";
 		seedProfile(profileId);
 
 		const sessionId = "session-error";
-		useSessionStore.setState((s) => ({
-			sessions: new Map([...s.sessions, [sessionId, makeSession(sessionId)]]),
-			activeSessionId: sessionId,
-		}));
+		seedLiveSession(sessionId);
 
-		const { result } = renderHook(() => useConnection());
+		const { result } = renderConnection();
 		await startConnect(result, profileId);
 
 		act(() => {
@@ -340,7 +373,156 @@ describe("useConnection — server-initiated disconnect cleans up session", () =
 		});
 
 		expect(mockDisposeSessionTerminals).toHaveBeenCalledWith(sessionId);
+
+		const entry = useSessionStore.getState().sessions.get(sessionId);
+		expect(entry).toBeDefined();
+		expect(entry!.state).toEqual({ error: { message: "Connection reset" } });
+		expect(entry!.terminals).toEqual([]);
+	});
+
+	it("keeps the persisted openSessions key so restore still covers the session", async () => {
+		const profileId = "profile-disc-3";
+		seedProfile(profileId);
+
+		const sessionId = "session-keep-key";
+		seedLiveSession(sessionId);
+
+		const { result } = renderConnection();
+		await startConnect(result, profileId);
+
+		act(() => {
+			fireChannelEvent({
+				event: "stateChanged",
+				data: { sessionId, state: "disconnected" },
+			});
+		});
+
+		expect(useWorkspaceStore.getState().openSessions).toContain(WORKSPACE_KEY);
+	});
+
+	it("still fully removes the session on an explicit disconnect", async () => {
+		const sessionId = "session-explicit";
+		seedLiveSession(sessionId);
+
+		const { result } = renderConnection();
+
+		await act(async () => {
+			await result.current.disconnect(sessionId);
+		});
+
 		expect(useSessionStore.getState().sessions.has(sessionId)).toBe(false);
+		expect(useWorkspaceStore.getState().openSessions).not.toContain(
+			WORKSPACE_KEY,
+		);
+	});
+});
+
+// ─── Session restore must not clobber a pending password prompt ──────────────
+
+describe("useConnection — waitForPendingPassword gates sequential restores", () => {
+	const RESTORE_KEYS = ["profile-a", "profile-b"];
+
+	function seedRestoreProfiles() {
+		useProfileStore.setState({
+			profiles: RESTORE_KEYS.map((id) => makeProfile(id)),
+		});
+	}
+
+	// Records every connect the hook issues so we can assert ordering.
+	function mockPasswordRequiredFor(profileId: string): string[] {
+		const calls: string[] = [];
+		vi.mocked(tauriInvoke).mockImplementation(async (cmd, args) => {
+			if (cmd !== "connect") return undefined as never;
+			const payload = args as { profileId: string; password?: string | null };
+			calls.push(payload.profileId);
+			if (payload.profileId === profileId && !payload.password) {
+				throw new Error("Password or passphrase required");
+			}
+			return `session-${payload.profileId}` as never;
+		});
+		return calls;
+	}
+
+	// Mirrors App.tsx's restore loop: connect, then wait out any password prompt.
+	function runRestoreLoop(result: {
+		current: ReturnType<typeof useConnection>;
+	}) {
+		const state = { done: false };
+		const promise = (async () => {
+			for (const profileId of RESTORE_KEYS) {
+				await result.current.connect(profileId, undefined, "user-1");
+				await result.current.waitForPendingPassword();
+			}
+			state.done = true;
+		})();
+		return { promise, state };
+	}
+
+	async function flush() {
+		await act(async () => {
+			await new Promise((r) => setTimeout(r, 0));
+		});
+	}
+
+	beforeEach(() => {
+		vi.clearAllMocks();
+		resetStore();
+		seedRestoreProfiles();
+	});
+
+	it("holds the next connect until submitPassword resolves the first prompt", async () => {
+		const calls = mockPasswordRequiredFor("profile-a");
+		const { result } = renderConnection();
+
+		const { promise, state } = runRestoreLoop(result);
+		await flush();
+
+		// profile-a is waiting on the user: profile-b must NOT have started.
+		expect(calls).toEqual(["profile-a"]);
+		expect(result.current.needsPassword).toBe(true);
+		expect(result.current.pendingProfileId).toBe("profile-a");
+		expect(state.done).toBe(false);
+
+		await act(async () => {
+			result.current.submitPassword("secret", false);
+			await promise;
+		});
+
+		// Retry of profile-a with the password, THEN profile-b.
+		expect(calls).toEqual(["profile-a", "profile-a", "profile-b"]);
+		expect(state.done).toBe(true);
+	});
+
+	it("releases the next connect when the prompt is cancelled", async () => {
+		const calls = mockPasswordRequiredFor("profile-a");
+		const { result } = renderConnection();
+
+		const { promise, state } = runRestoreLoop(result);
+		await flush();
+
+		expect(calls).toEqual(["profile-a"]);
+		expect(state.done).toBe(false);
+
+		await act(async () => {
+			result.current.cancelConnect();
+			await promise;
+		});
+
+		expect(calls).toEqual(["profile-a", "profile-b"]);
+		expect(state.done).toBe(true);
+	});
+
+	it("does not block when no prompt is pending", async () => {
+		const calls = mockPasswordRequiredFor("none");
+		const { result } = renderConnection();
+
+		const { promise, state } = runRestoreLoop(result);
+		await act(async () => {
+			await promise;
+		});
+
+		expect(calls).toEqual(["profile-a", "profile-b"]);
+		expect(state.done).toBe(true);
 	});
 });
 
@@ -359,14 +541,16 @@ describe("useConnection — vault locked routing", () => {
 		seedProfile(profileId);
 		const onVaultLocked = vi.fn();
 
-		vi.mocked(tauriInvoke).mockRejectedValueOnce(
-			new AppError(
-				"connect",
-				"Vault is locked — unlock with master password first",
-			),
-		);
+		vi
+			.mocked(tauriInvoke)
+			.mockRejectedValueOnce(
+				new AppError(
+					"connect",
+					"Vault is locked — unlock with master password first",
+				),
+			);
 
-		const { result } = renderHook(() => useConnection({ onVaultLocked }));
+		const { result } = renderConnection({ onVaultLocked });
 
 		await act(async () => {
 			await result.current.connect(profileId);
@@ -410,7 +594,7 @@ describe("useConnection — runStartupCommands", () => {
 	it("calls write_terminal once per command with correct payload", async () => {
 		seedSession(TERMINAL_ID);
 
-		const { result } = renderHook(() => useConnection());
+		const { result } = renderConnection();
 
 		await act(async () => {
 			await result.current.runStartupCommands(SESSION_ID, ["ls -la", "pwd"]);
@@ -449,7 +633,7 @@ describe("useConnection — runStartupCommands", () => {
 			return undefined as never;
 		});
 
-		const { result } = renderHook(() => useConnection());
+		const { result } = renderConnection();
 
 		await act(async () => {
 			await result.current.runStartupCommands(SESSION_ID, [
@@ -466,7 +650,7 @@ describe("useConnection — runStartupCommands", () => {
 		vi.useFakeTimers();
 		seedSession(null);
 
-		const { result } = renderHook(() => useConnection());
+		const { result } = renderConnection();
 
 		const runPromise = act(async () => {
 			const p = result.current.runStartupCommands(SESSION_ID, ["whoami"]);
@@ -489,7 +673,7 @@ describe("useConnection — runStartupCommands", () => {
 
 		vi.mocked(tauriInvoke).mockRejectedValueOnce(new Error("PTY write error"));
 
-		const { result } = renderHook(() => useConnection());
+		const { result } = renderConnection();
 
 		await expect(
 			act(async () => {
@@ -504,7 +688,7 @@ describe("useConnection — runStartupCommands", () => {
 		// Start with pending id
 		seedSession("pending-some-uuid");
 
-		const { result } = renderHook(() => useConnection());
+		const { result } = renderConnection();
 
 		let done = false;
 		const runPromise = result.current

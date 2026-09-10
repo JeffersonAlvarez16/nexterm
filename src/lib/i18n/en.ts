@@ -17,15 +17,15 @@ export const en = {
   "sidebar.delete": "Delete",
   "sidebar.deleteConfirm": "Click again to confirm",
   "sidebar.deleteConfirmTitle": "Delete Profile",
-  "sidebar.deleteConfirmMessage": "Are you sure you want to delete '{name}'? This action cannot be undone.",
-  "sidebar.deleteConfirmActiveSession": "'{name}' has an active connection. Disconnect the session first before deleting.",
+  "sidebar.deleteConfirmMessage":
+    "Are you sure you want to delete '{name}'? This action cannot be undone.",
+  "sidebar.deleteConfirmActiveSession":
+    "'{name}' has an active connection. Disconnect the session first before deleting.",
   "sidebar.deleteConfirmDelete": "Delete",
   "sidebar.deleteConfirmDisconnectDelete": "Disconnect & Delete",
   "sidebar.deleteConfirmDeleting": "Deleting...",
   "sidebar.export": "Export Profiles",
   "sidebar.import": "Import Profiles",
-  "sidebar.exportShort": "Export",
-  "sidebar.importShort": "Import",
   "sidebar.newProfileShort": "New",
   "sidebar.exportSuccess": "Exported {count} profiles",
   "sidebar.importSuccess": "Imported {imported} profiles ({skipped} skipped)",
@@ -36,11 +36,13 @@ export const en = {
   "sidebar.exportDialog.includePasswords": "Include saved passwords",
   "sidebar.exportDialog.exportPassword": "Export Password",
   "sidebar.exportDialog.confirmPassword": "Confirm Password",
-  "sidebar.exportDialog.exportPasswordHint": "This password will be needed to import on another device",
+  "sidebar.exportDialog.exportPasswordHint":
+    "This password will be needed to import on another device",
   "sidebar.exportDialog.passwordRequired": "Export password is required",
   "sidebar.exportDialog.passwordMismatch": "Passwords don't match",
   "sidebar.importPassword.title": "Encrypted Export",
-  "sidebar.importPassword.message": "This export is encrypted. Enter the export password to import.",
+  "sidebar.importPassword.message":
+    "This export is encrypted. Enter the export password to import.",
   "sidebar.importPassword.wrongPassword": "Wrong export password",
   "sidebar.newSession": "New connection",
   "sidebar.collapse": "Collapse sidebar",
@@ -52,8 +54,13 @@ export const en = {
   "session.authenticating": "Authenticating...",
   "session.disconnected": "Disconnected",
   "session.error": "Error",
+  "session.disconnectedHint": "The connection to {host} was closed.",
+  "session.reconnect": "Reconnect",
+  "session.close": "Close session",
 
   // Connection dialog
+  "connection.errorProfileNotFound": "Profile not found",
+  "connection.errorUserNotFound": "User not found in profile",
   "connection.newTitle": "New Connection",
   "connection.editTitle": "Edit Profile",
   "connection.name": "Name",
@@ -98,13 +105,20 @@ export const en = {
   "connection.sectionStartup": "Startup Commands",
   "connection.startupPlaceholder": "One command per line — run after connect",
   "connection.keygen.hint": "Generate new key",
+  "connection.nameRequired": "Name is required",
+  "connection.hostRequired": "Host is required",
+  "connection.portRange": "Port must be between 1 and 65535",
+  "connection.keyPathRequired": "Private key path is required",
+  "connection.authMethod": "Authentication method",
 
   // Host key dialog
   "hostKey.unknownTitle": "New Host",
   "hostKey.changedTitle": "Host Key Changed",
   "hostKey.unknownMessage": "You're connecting to {host} for the first time.",
-  "hostKey.changedWarning": "The host key for {host} has CHANGED since your last connection. This could indicate a man-in-the-middle attack.",
-  "hostKey.changedAdvice": "If you did not expect this change, disconnect immediately and verify the server.",
+  "hostKey.changedWarning":
+    "The host key for {host} has CHANGED since your last connection. This could indicate a man-in-the-middle attack.",
+  "hostKey.changedAdvice":
+    "If you did not expect this change, disconnect immediately and verify the server.",
   "hostKey.keyType": "Key type",
   "hostKey.fingerprint": "Fingerprint",
   "hostKey.oldFingerprint": "Previous",
@@ -116,8 +130,10 @@ export const en = {
   "hostKey.acceptNewKey": "Accept New Key",
   "hostKey.disconnect": "Disconnect",
   "hostKey.keyTypeChangedTitle": "Key Algorithm Changed",
-  "hostKey.keyTypeChangedWarning": "The host key for {host} has CHANGED and now uses a different algorithm. This can indicate a man-in-the-middle attack.",
-  "hostKey.keyTypeChangedAdvice": "Do not accept unless you have verified the new fingerprint out-of-band with a trusted source. When in doubt, disconnect.",
+  "hostKey.keyTypeChangedWarning":
+    "The host key for {host} has CHANGED and now uses a different algorithm. This can indicate a man-in-the-middle attack.",
+  "hostKey.keyTypeChangedAdvice":
+    "Do not accept unless you have verified the new fingerprint out-of-band with a trusted source. When in doubt, disconnect.",
   "hostKey.oldKeyType": "Previous algorithm",
   "hostKey.newKeyType": "Current algorithm",
   "hostKey.cancel": "Cancel",
@@ -155,6 +171,10 @@ export const en = {
   // Sidebar credentials label
   "sidebar.credentials": "{n} credentials",
   "sidebar.overflow": "More actions",
+  "sidebar.moreActions": "More options",
+  "sidebar.collapseGroup": "Collapse group",
+  "sidebar.expandGroup": "Expand group",
+  "sidebar.groupDragHint": "sortable group, drag to reorder",
 
   // Side panel
   "panel.sftp": "Files",
@@ -164,6 +184,10 @@ export const en = {
   "panel.close": "Close panel",
   "panel.region": "Session panel",
   "panel.sections": "Panel sections",
+  "panel.group.workspace": "Workspace",
+  "panel.group.session": "Session",
+  "panel.group.observability": "Observability",
+  "panel.group.infrastructure": "Infrastructure",
 
   // Monitoring panel
   "monitoring.title": "System Monitor",
@@ -173,7 +197,8 @@ export const en = {
   "monitoring.net.rx": "Net RX",
   "monitoring.net.tx": "Net TX",
   "monitoring.processes": "Processes",
-  "monitoring.unsupported": "Monitoring is not available on this host (requires Linux /proc)",
+  "monitoring.unsupported":
+    "Monitoring is not available on this host (requires Linux /proc)",
   "monitoring.loading": "Starting monitor...",
   "monitoring.col.pid": "PID",
   "monitoring.col.user": "User",
@@ -197,12 +222,20 @@ export const en = {
   "history.execute": "Execute",
   "history.delete": "Delete command",
   "history.clearAll": "Clear all",
+  "history.clearAllConfirmTitle": "Clear command history?",
+  "history.clearAllConfirmMessage":
+    "This permanently deletes every recorded command. This action cannot be undone.",
+  "history.clearAllConfirm": "Clear history",
+  "history.clearAllCancel": "Cancel",
   "history.captureToggleLabel": "Capture commands",
   "history.noticeTitle": "Privacy notice",
-  "history.noticeMessage": "Command history captures everything you type. Passwords entered at prompts may be recorded. You can disable capture or clear history at any time.",
+  "history.noticeMessage":
+    "Command history captures everything you type. Passwords entered at prompts may be recorded. You can disable capture or clear history at any time.",
   "history.noticeDismiss": "Got it",
 
   // View toggle
+  "view.label": "Session view",
+  "terminal.moreActions": "Terminal actions",
   "view.terminal": "Terminal",
   "view.files": "Files",
   "view.editor": "Editor",
@@ -213,14 +246,19 @@ export const en = {
   "editor.saving": "Saving...",
   "editor.unsaved": "Unsaved changes",
   "editor.empty": "Open a file from Files to edit it",
-  "editor.binaryHint": "Binary files cannot be edited in the app. Use \"Open with System App\" instead.",
+  "editor.binaryHint":
+    'Binary files cannot be edited in the app. Use "Open with System App" instead.',
   "editor.close": "Close editor",
   "editor.tabClose": "Close tab",
 
   // Terminal
   "terminal.newTab": "New terminal",
   "terminal.closeTab": "Close terminal",
+  "terminal.renameTab": "Rename terminal",
   "terminal.connected": "Connected",
+  "terminal.copyHost": "Copy user@host",
+  "terminal.copied": "Copied",
+  "terminal.clearTerminal": "Clear terminal",
   "terminal.noTerminal": "No terminal open. Click + to create one.",
   "terminal.splitHorizontal": "Split pane horizontally",
   "terminal.splitVertical": "Split pane vertically",
@@ -251,7 +289,8 @@ export const en = {
 
   // Terminal paste guard (pastejacking protection)
   "terminal.paste.confirmTitle": "Paste multiple lines?",
-  "terminal.paste.confirmMessage": "This paste contains {count} lines and will run as separate commands. Paste only if you trust the source.",
+  "terminal.paste.confirmMessage":
+    "This paste contains {count} lines and will run as separate commands. Paste only if you trust the source.",
   "terminal.paste.cancel": "Cancel",
   "terminal.paste.confirm": "Paste anyway",
 
@@ -306,11 +345,13 @@ export const en = {
   "sftp.newName": "New name",
   "sftp.rename": "Rename",
   "sftp.deleteTitle": "Delete",
-  "sftp.deleteDir": "Delete directory \"{name}\" and all its contents?",
-  "sftp.deleteFile": "Delete \"{name}\"?",
-  "sftp.deleteRecursiveWarning": "This will recursively delete all files and subdirectories.",
+  "sftp.deleteDir": 'Delete directory "{name}" and all its contents?',
+  "sftp.deleteFile": 'Delete "{name}"?',
+  "sftp.deleteRecursiveWarning":
+    "This will recursively delete all files and subdirectories.",
   "sftp.largeFileTitle": "Large File",
-  "sftp.largeFileMessage": "This file is {size}. Loading large files may take a moment and use significant memory.",
+  "sftp.largeFileMessage":
+    "This file is {size}. Loading large files may take a moment and use significant memory.",
   "sftp.openAnyway": "Open Anyway",
   "sftp.openExternal": "Open with System App",
   "sftp.openWith": "Open With...",
@@ -319,8 +360,10 @@ export const en = {
   "sftp.savingAs": "Saving {name}...",
   "sftp.chooseApp": "Choose application",
   "sftp.remoteEdit.title": "Save changes to server",
-  "sftp.remoteEdit.message": "The file \"{name}\" was saved locally. Upload those changes back to the server?",
-  "sftp.remoteEdit.closeMessage": "There are pending remote file changes. Upload them before closing?",
+  "sftp.remoteEdit.message":
+    'The file "{name}" was saved locally. Upload those changes back to the server?',
+  "sftp.remoteEdit.closeMessage":
+    "There are pending remote file changes. Upload them before closing?",
   "sftp.remoteEdit.upload": "Upload changes",
   "sftp.remoteEdit.discard": "Discard",
   "sftp.remoteEdit.cancel": "Cancel",
@@ -364,7 +407,8 @@ export const en = {
   "tunnel.refreshTitle": "Refresh tunnel list",
   "tunnel.loading": "Loading tunnels...",
   "tunnel.empty": "No tunnels configured",
-  "tunnel.emptyHint": "Create a local (-L) or remote (-R) port forward to tunnel connections through this SSH session.",
+  "tunnel.emptyHint":
+    "Create a local (-L) or remote (-R) port forward to tunnel connections through this SSH session.",
   "tunnel.localForward": "Local Forward (-L)",
   "tunnel.remoteForward": "Remote Forward (-R)",
   "tunnel.dynamicForward": "Dynamic Forward (-D / SOCKS5)",
@@ -387,9 +431,12 @@ export const en = {
   "tunnelForm.listenDynamic": "Listen (SOCKS5 proxy)",
   "tunnelForm.destRemote": "Destination (remote)",
   "tunnelForm.destLocal": "Destination (local)",
-  "tunnelForm.descLocal": "Forward connections from a local port through the SSH tunnel to a remote destination.",
-  "tunnelForm.descRemote": "Request the server to listen on a port and forward connections back through the tunnel.",
-  "tunnelForm.descDynamic": "Start a local SOCKS5 proxy. Each connection is forwarded through the SSH session to its target host. Bind to 127.0.0.1 to restrict access to this machine.",
+  "tunnelForm.descLocal":
+    "Forward connections from a local port through the SSH tunnel to a remote destination.",
+  "tunnelForm.descRemote":
+    "Request the server to listen on a port and forward connections back through the tunnel.",
+  "tunnelForm.descDynamic":
+    "Start a local SOCKS5 proxy. Each connection is forwarded through the SSH session to its target host. Bind to 127.0.0.1 to restrict access to this machine.",
   "tunnelForm.host": "Host",
   "tunnelForm.port": "Port",
   "tunnelForm.sshEquiv": "SSH equivalent:",
@@ -417,6 +464,34 @@ export const en = {
   "settings.en": "EN",
   "settings.es": "ES",
 
+  // Settings dialog
+  "settings.title": "Settings",
+  "settings.open": "Settings",
+  "settings.theme": "Theme",
+  "settings.themeHint": "Applies to the interface and to every open terminal.",
+  "settings.themeLabel": "Color theme",
+  "settings.languageHint": "Interface language. Saved on this device.",
+  "settings.fontSize": "Terminal font size",
+  "settings.fontSizeHint": "Affects every open terminal.",
+  "settings.fontSizeValue": "{size} px",
+  "settings.fontSizeIncrease": "Increase font size",
+  "settings.fontSizeDecrease": "Decrease font size",
+  "settings.fontSizeReset": "Reset",
+  "settings.mouse": "Terminal mouse",
+  "settings.mouseHint": "Applies to every open terminal.",
+  "settings.copyOnSelect": "Copy on select",
+  "settings.copyOnSelectHint":
+    "Selecting text with the mouse copies it to the clipboard.",
+  "settings.rightClickPaste": "Right-click paste",
+  "settings.rightClickPasteHint":
+    "Right-clicking pastes the clipboard instead of opening the context menu.",
+  "settings.autoLock": "Password manager auto-lock",
+  "settings.autoLockHint":
+    "Configured from the password manager, which must be unlocked to change it.",
+  "settings.autoLockCurrent": "Locks after {minutes} min of inactivity",
+  "settings.autoLockUnavailable":
+    "Unlock the password manager to see this setting.",
+
   // Vault
   "vault.createMessage": "Create a master password to secure your credentials",
   "vault.enterPassword": "Enter your master password to unlock",
@@ -434,7 +509,8 @@ export const en = {
   "vault.wrongPassword": "Wrong master password",
   "vault.forgotPassword": "Forgot your password?",
   "vault.reset.title": "Reset Vault",
-  "vault.reset.warning": "If you reset the vault, ALL saved passwords will be permanently deleted. Your connection profiles will be kept, but you'll need to re-enter passwords for each one.",
+  "vault.reset.warning":
+    "If you reset the vault, ALL saved passwords will be permanently deleted. Your connection profiles will be kept, but you'll need to re-enter passwords for each one.",
   "vault.reset.irreversible": "This action cannot be undone.",
   "vault.reset.confirm": "Reset Vault",
   "vault.reset.success": "Vault has been reset. Create a new master password.",
@@ -445,11 +521,14 @@ export const en = {
   "vault.revealPassword": "Show password",
   "vault.hidePassword": "Hide password",
   "vault.capsLockOn": "Caps Lock is on",
+  "vault.storeCredentialFailed":
+    "Could not save the password to the vault. It was not stored.",
 
   // About dialog
   "about.button": "About NexTerm",
   "about.title": "About NexTerm",
-  "about.description": "A cross-platform SSH client with terminal, SFTP, tunneling, and more.",
+  "about.description":
+    "A cross-platform SSH client with terminal, SFTP, tunneling, and more.",
   "about.version": "Version {version}",
   "about.viewOnGitHub": "View project on GitHub",
   "about.checkUpdates": "Check for updates",
@@ -468,24 +547,32 @@ export const en = {
   "update.error": "Update failed",
   "update.retry": "Retry",
   "update.critical": "Critical Update Required",
-  "update.criticalMessage": "A critical security update must be installed before continuing",
+  "update.criticalMessage":
+    "A critical security update must be installed before continuing",
   "update.statusBadge": "Update available",
 
   // Onboarding Tour
   "tour.welcome.title": "Welcome to NexTerm",
-  "tour.welcome.description": "Your SSH terminal client. Let's take a quick tour of the interface.",
+  "tour.welcome.description":
+    "Your SSH terminal client. Let's take a quick tour of the interface.",
   "tour.profiles.title": "Connection Profiles",
-  "tour.profiles.description": "Your saved servers appear here. Each profile can have multiple users with different credentials.",
+  "tour.profiles.description":
+    "Your saved servers appear here. Each profile can have multiple users with different credentials.",
   "tour.newProfile.title": "Create a Profile",
-  "tour.newProfile.description": "Click here to add a new server. You can configure host, port, and multiple users.",
+  "tour.newProfile.description":
+    "Click here to add a new server. You can configure host, port, and multiple users.",
   "tour.importExport.title": "Import & Export",
-  "tour.importExport.description": "Backup your profiles or import them from another device.",
+  "tour.importExport.description":
+    "Backup your profiles or import them from another device.",
   "tour.search.title": "Quick Search",
-  "tour.search.description": "Type to filter profiles by name, host, or username.",
+  "tour.search.description":
+    "Type to filter profiles by name, host, or username.",
   "tour.workspace.title": "Your Workspace",
-  "tour.workspace.description": "Once connected, your terminal, SFTP browser, and tunnels appear here.",
+  "tour.workspace.description":
+    "Once connected, your terminal, SFTP browser, and tunnels appear here.",
   "tour.statusBar.title": "Status Bar",
-  "tour.statusBar.description": "Shows active connections and language settings. Click '?' anytime to replay this tour.",
+  "tour.statusBar.description":
+    "Shows active connections and language settings. Click '?' anytime to replay this tour.",
   "tour.next": "Next",
   "tour.back": "Back",
   "tour.skip": "Skip",
@@ -495,7 +582,8 @@ export const en = {
 
   // Startup commands preview dialog
   "startup.title": "Run startup commands?",
-  "startup.subtitle": "These commands will run in the new session. Review before running.",
+  "startup.subtitle":
+    "These commands will run in the new session. Review before running.",
   "startup.run": "Run",
   "startup.cancel": "Skip",
 
@@ -531,7 +619,8 @@ export const en = {
 
   // SFTP conflict resolution
   "sftp.conflict.title": "File Already Exists",
-  "sftp.conflict.subtitle": "A file with this name already exists at the destination.",
+  "sftp.conflict.subtitle":
+    "A file with this name already exists at the destination.",
   "sftp.conflict.fileName": "File",
   "sftp.conflict.existingSize": "Existing size",
   "sftp.conflict.incomingSize": "Incoming size",
@@ -561,7 +650,8 @@ export const en = {
   "keygen.generate": "Generate",
   "keygen.generating": "Generating…",
   "keygen.cancel": "Cancel",
-  "keygen.publicKeyLabel": "Public key — add this to your server's ~/.ssh/authorized_keys",
+  "keygen.publicKeyLabel":
+    "Public key — add this to your server's ~/.ssh/authorized_keys",
   "keygen.copyPublicKey": "Copy",
   "keygen.copied": "Copied!",
   "keygen.useThisKey": "Use this key",
@@ -573,7 +663,8 @@ export const en = {
   "panel.docker": "Docker",
 
   // Docker panel
-  "docker.unavailable": "Docker is not available on this host (not installed or permission denied)",
+  "docker.unavailable":
+    "Docker is not available on this host (not installed or permission denied)",
   "docker.loading": "Loading containers...",
   "docker.empty": "No containers found",
   "docker.refresh": "Refresh",
@@ -638,8 +729,10 @@ export const en = {
 
   // Password manager (independent second vault)
   "passwords.title": "Password Manager",
-  "passwords.createMessage": "Create a separate master password to protect your saved passwords",
-  "passwords.unlockMessage": "Enter the password manager's master password to unlock",
+  "passwords.createMessage":
+    "Create a separate master password to protect your saved passwords",
+  "passwords.unlockMessage":
+    "Enter the password manager's master password to unlock",
   "passwords.masterPassword": "Master Password",
   "passwords.newPassword": "Master Password",
   "passwords.confirmPassword": "Confirm Password",
@@ -669,14 +762,17 @@ export const en = {
 
   // Password manager — re-auth (reveal gate)
   "passwords.reauth.title": "Confirm Master Password",
-  "passwords.reauth.message": "Re-enter your master password to reveal or copy this password.",
+  "passwords.reauth.message":
+    "Re-enter your master password to reveal or copy this password.",
   "passwords.reauth.confirm": "Confirm",
 
   // Password manager — reset (erase) flow
   "passwords.reset.title": "Erase All Passwords",
-  "passwords.reset.warning": "If you reset the password manager, ALL saved passwords will be permanently deleted. Your SSH vault and connection profiles are NOT affected.",
+  "passwords.reset.warning":
+    "If you reset the password manager, ALL saved passwords will be permanently deleted. Your SSH vault and connection profiles are NOT affected.",
   "passwords.reset.irreversible": "This action cannot be undone.",
-  "passwords.reset.confirmCheck": "I understand all saved passwords will be erased",
+  "passwords.reset.confirmCheck":
+    "I understand all saved passwords will be erased",
   "passwords.reset.confirm": "Erase Everything",
 
   // Password manager — entry add/edit dialog
@@ -693,7 +789,8 @@ export const en = {
   "passwords.entry.urlPlaceholder": "e.g. https://github.com",
   "passwords.entry.categoryPlaceholder": "e.g. Work",
   "passwords.entry.passwordPlaceholder": "Enter or generate a password",
-  "passwords.entry.passwordEditPlaceholder": "Enter a new password to replace the current one",
+  "passwords.entry.passwordEditPlaceholder":
+    "Enter a new password to replace the current one",
   "passwords.entry.notesPlaceholder": "Optional notes",
   "passwords.entry.generate": "Generate",
   "passwords.generator.title": "Generator options",
@@ -752,6 +849,25 @@ export const en = {
   "passwords.settings.idleMinutes": "{minutes} min",
   "passwords.settings.idleAction": "Save timeout",
   "passwords.settings.idleSuccess": "Auto-lock timeout saved.",
+
+  // ── Toasts ──
+  "toast.region": "Notifications",
+  "toast.dismiss": "Dismiss notification",
+
+  // ── Quick switcher (Cmd/Ctrl+P) ──
+  "quickSwitcher.title": "Quick switcher",
+  "quickSwitcher.placeholder": "Search sessions and profiles...",
+  "quickSwitcher.sessions": "Open sessions",
+  "quickSwitcher.profiles": "Profiles",
+  "quickSwitcher.empty": "No matches found",
+  "quickSwitcher.statusConnected": "Connected",
+  "quickSwitcher.statusConnecting": "Connecting",
+  "quickSwitcher.statusDisconnected": "Disconnected",
+
+  // ── Session restore ──
+  "restore.starting": "Restoring {count} sessions...",
+  "restore.done": "Restored {count} sessions",
+  "restore.partial": "{failed} of {total} sessions could not be reconnected",
 } as const;
 
 export type TranslationKey = keyof typeof en;

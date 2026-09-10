@@ -1178,10 +1178,297 @@ pub async fn download_dir(
     Ok(transfer_id)
 }
 
+// ─── Recursive Folder Upload ────────────────────────────
+
+/// Join a remote directory path with a single child component, collapsing the
+/// duplicate separator when the parent already ends with '/' (e.g. the root "/").
+fn remote_join(parent: &str, name: &str) -> String {
+    if parent.ends_with('/') {
+        format!("{parent}{name}")
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+/// Whether a file must be left untouched at the destination.
+///
+/// `Skip` only applies when something already exists at the destination path;
+/// `Overwrite` always transfers.
+fn should_skip_existing(policy: ConflictPolicy, destination_exists: bool) -> bool {
+    policy == ConflictPolicy::Skip && destination_exists
+}
+
+/// Create a remote directory, treating "already exists" as success.
+///
+/// Mirrors `create_dir_all` on the download side, which succeeds when the local
+/// directory is already present. SFTP servers report an existing path with
+/// several different status codes, so existence is confirmed with a stat instead
+/// of matching on the failure itself.
+async fn ensure_remote_dir(sftp: &SftpSession, path: &str) -> Result<(), AppError> {
+    let create_err = match sftp.create_dir(path).await {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+
+    match remote_exists(sftp, path).await {
+        Ok(Some(entry)) if entry.file_type == FileType::Directory => Ok(()),
+        _ => Err(AppError::Sftp(format!(
+            "Failed to create remote directory '{path}': {create_err}"
+        ))),
+    }
+}
+
+/// Walk a local directory tree and collect every dir/file pair to mirror remotely.
+///
+/// Returns `(dirs, files, total_bytes)` where:
+/// - `dirs` is parent-before-child ordered, so sequential mkdir calls work
+/// - `files` lists `(local_path, remote_path, size)` for every regular file
+/// - `total_bytes` is the sum of file sizes — used as the aggregate progress denominator
+///
+/// Symlinks and other non-regular entries are skipped to avoid loops and ambiguity,
+/// as on the download side. Names that are not valid UTF-8 or that cannot be used as
+/// a single remote path component are skipped with a warning.
+async fn walk_local_dir(
+    local_root: &Path,
+    remote_root: &str,
+) -> Result<(Vec<String>, Vec<(std::path::PathBuf, String, u64)>, u64), AppError> {
+    let mut dirs: Vec<String> = Vec::new();
+    let mut files: Vec<(std::path::PathBuf, String, u64)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut stack: Vec<(std::path::PathBuf, String)> =
+        vec![(local_root.to_path_buf(), remote_root.to_string())];
+
+    while let Some((ldir, rdir)) = stack.pop() {
+        dirs.push(rdir.clone());
+        let mut read_dir = tokio::fs::read_dir(&ldir).await.map_err(AppError::Io)?;
+        while let Some(entry) = read_dir.next_entry().await.map_err(AppError::Io)? {
+            let name = match entry.file_name().into_string() {
+                Ok(name) => name,
+                Err(raw) => {
+                    tracing::warn!("Skipping non-UTF-8 local entry name: {:?}", raw);
+                    continue;
+                }
+            };
+            if !is_safe_component(&name) {
+                tracing::warn!("Skipping unsafe local entry name: {:?}", name);
+                continue;
+            }
+
+            let metadata = entry.metadata().await.map_err(AppError::Io)?;
+            let file_type = metadata.file_type();
+            let remote_child = remote_join(&rdir, &name);
+
+            if file_type.is_symlink() || (!file_type.is_dir() && !file_type.is_file()) {
+                tracing::warn!(
+                    "Skipping non-regular entry during folder upload: {}",
+                    entry.path().display()
+                );
+            } else if file_type.is_dir() {
+                stack.push((entry.path(), remote_child));
+            } else {
+                total_bytes += metadata.len();
+                files.push((entry.path(), remote_child, metadata.len()));
+            }
+        }
+    }
+
+    Ok((dirs, files, total_bytes))
+}
+
+/// Recursively upload a local directory tree to a remote path.
+///
+/// Symmetric counterpart of `download_dir`: pre-walks the local tree to compute
+/// total bytes, emits a `Started` event with the folder name, then accumulates
+/// `bytes_transferred` across every file and emits `Progress` events as chunks land.
+/// Cancellation is honored both between files and inside chunk loops.
+///
+/// Remote directories are created parent-first, and an already-existing directory is
+/// not an error. On failure or cancellation, partial remote files are left in place
+/// for the user to inspect.
+///
+/// `conflict_policy` controls what happens when a remote file already exists at the
+/// target path:
+/// - `Overwrite` (default, None) — truncate and overwrite.
+/// - `Skip` — leave the existing remote file; advance the progress counter
+///   synthetically so the overall progress still reaches 100 %.
+pub async fn upload_dir(
+    sftp: &SftpSession,
+    local_path: &Path,
+    remote_path: &str,
+    transfer_id: TransferId,
+    on_progress: Channel<TransferEvent>,
+    cancel_token: CancellationToken,
+    conflict_policy: ConflictPolicy,
+) -> Result<TransferId, AppError> {
+    let folder_name = local_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("folder")
+        .to_string();
+
+    // Pre-walk (cancellable). Computes total bytes for accurate progress.
+    let (dirs, files, total_bytes) = tokio::select! {
+        _ = cancel_token.cancelled() => {
+            let _ = on_progress.send(TransferEvent::Failed {
+                transfer_id,
+                error: "Transfer cancelled".to_string(),
+            });
+            return Err(AppError::TransferCancelled);
+        }
+        result = walk_local_dir(local_path, remote_path) => {
+            match result {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = on_progress.send(TransferEvent::Failed {
+                        transfer_id,
+                        error: format!("Failed to walk local directory: {e}"),
+                    });
+                    return Err(e);
+                }
+            }
+        }
+    };
+
+    let _ = on_progress.send(TransferEvent::Started {
+        transfer_id,
+        file_name: folder_name,
+        total_bytes,
+        direction: TransferDirection::Upload,
+    });
+
+    for rdir in &dirs {
+        if let Err(e) = ensure_remote_dir(sftp, rdir).await {
+            let _ = on_progress.send(TransferEvent::Failed {
+                transfer_id,
+                error: format!("{e}"),
+            });
+            return Err(e);
+        }
+    }
+
+    let mut bytes_transferred: u64 = 0;
+    let mut buf = vec![0u8; TRANSFER_CHUNK_SIZE];
+
+    for (lfile, rfile, file_size) in &files {
+        if cancel_token.is_cancelled() {
+            let _ = on_progress.send(TransferEvent::Failed {
+                transfer_id,
+                error: "Transfer cancelled".to_string(),
+            });
+            return Err(AppError::TransferCancelled);
+        }
+
+        // ── Conflict policy: Skip ────────────────────────────────────────────
+        // When policy=Skip and the remote file already exists, skip the transfer
+        // but still advance bytes_transferred by the file's size so the overall
+        // progress still reaches 100 %.
+        if conflict_policy == ConflictPolicy::Skip {
+            let exists = match remote_exists(sftp, rfile).await {
+                Ok(entry) => entry.is_some(),
+                Err(e) => {
+                    // Real SFTP error (permission, network, …) — fail the transfer.
+                    let _ = on_progress.send(TransferEvent::Failed {
+                        transfer_id,
+                        error: format!("{e}"),
+                    });
+                    return Err(e);
+                }
+            };
+            if should_skip_existing(conflict_policy, exists) {
+                bytes_transferred += file_size;
+                let _ = on_progress.send(TransferEvent::Progress {
+                    transfer_id,
+                    bytes_transferred,
+                    total_bytes,
+                });
+                continue;
+            }
+        }
+
+        let mut local_file = tokio::fs::File::open(lfile).await.map_err(|e| {
+            let _ = on_progress.send(TransferEvent::Failed {
+                transfer_id,
+                error: format!("Failed to open local file '{}': {e}", lfile.display()),
+            });
+            AppError::Io(e)
+        })?;
+
+        let mut remote_file = sftp
+            .open_with_flags(
+                rfile,
+                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+            )
+            .await
+            .map_err(|e| {
+                let error_msg = format!("Failed to open remote file '{rfile}' for upload: {e}");
+                let _ = on_progress.send(TransferEvent::Failed {
+                    transfer_id,
+                    error: error_msg.clone(),
+                });
+                AppError::Sftp(error_msg)
+            })?;
+
+        loop {
+            tokio::select! {
+                _ = cancel_token.cancelled() => {
+                    let _ = remote_file.shutdown().await;
+                    let _ = on_progress.send(TransferEvent::Failed {
+                        transfer_id,
+                        error: "Transfer cancelled".to_string(),
+                    });
+                    return Err(AppError::TransferCancelled);
+                }
+                result = local_file.read(&mut buf) => {
+                    match result {
+                        Ok(0) => {
+                            remote_file.flush().await.map_err(|e| {
+                                AppError::Sftp(format!("Failed to flush remote file '{rfile}': {e}"))
+                            })?;
+                            remote_file.shutdown().await.map_err(|e| {
+                                AppError::Sftp(format!("Failed to close remote file '{rfile}': {e}"))
+                            })?;
+                            break;
+                        }
+                        Ok(n) => {
+                            remote_file.write_all(&buf[..n]).await.map_err(|e| {
+                                let error_msg = format!("Failed to write remote file '{rfile}': {e}");
+                                let _ = on_progress.send(TransferEvent::Failed {
+                                    transfer_id,
+                                    error: error_msg.clone(),
+                                });
+                                AppError::Sftp(error_msg)
+                            })?;
+                            bytes_transferred += n as u64;
+                            let _ = on_progress.send(TransferEvent::Progress {
+                                transfer_id,
+                                bytes_transferred,
+                                total_bytes,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = remote_file.shutdown().await;
+                            let error_msg =
+                                format!("Failed to read local file '{}': {e}", lfile.display());
+                            let _ = on_progress.send(TransferEvent::Failed {
+                                transfer_id,
+                                error: error_msg,
+                            });
+                            return Err(AppError::Io(e));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = on_progress.send(TransferEvent::Completed { transfer_id });
+    Ok(transfer_id)
+}
+
 // ─── Conflict Policy ────────────────────────────────────
 
-/// Controls what `download_dir` does when a local file already exists at the
-/// target path for a given remote file.
+/// Controls what `download_dir` / `upload_dir` do when a file already exists at
+/// the destination path for a given transferred file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictPolicy {
     /// Silently overwrite the existing local file (the historic default behavior).
@@ -1476,6 +1763,37 @@ mod tests {
         // Unknown value → safe backward-compat default (overwrite).
         let policy: ConflictPolicy = Some("unknown_value".to_string()).into();
         assert_eq!(policy, ConflictPolicy::Overwrite);
+    }
+
+    // ── should_skip_existing tests ───────────────────────────────────────────
+
+    #[test]
+    fn should_skip_existing_only_when_skip_and_present() {
+        assert!(should_skip_existing(ConflictPolicy::Skip, true));
+    }
+
+    #[test]
+    fn should_skip_existing_transfers_missing_destination() {
+        assert!(!should_skip_existing(ConflictPolicy::Skip, false));
+    }
+
+    #[test]
+    fn should_skip_existing_never_skips_under_overwrite() {
+        assert!(!should_skip_existing(ConflictPolicy::Overwrite, true));
+        assert!(!should_skip_existing(ConflictPolicy::Overwrite, false));
+    }
+
+    // ── remote_join tests ────────────────────────────────────────────────────
+
+    #[test]
+    fn remote_join_adds_separator() {
+        assert_eq!(remote_join("/home/user", "docs"), "/home/user/docs");
+    }
+
+    #[test]
+    fn remote_join_does_not_duplicate_separator() {
+        assert_eq!(remote_join("/", "docs"), "/docs");
+        assert_eq!(remote_join("/home/user/", "docs"), "/home/user/docs");
     }
 
     // ── is_no_such_file tests ────────────────────────────────────────────────

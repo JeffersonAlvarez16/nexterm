@@ -78,7 +78,11 @@ impl Default for AppState {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             profiles: Mutex::new(Vec::new()),
             vault: Arc::new(Mutex::new(None)),
-            auto_lock: Arc::new(AutoLockState::default()),
+            // The SSH credential vault never idle-locks (timeout 0): only the
+            // independent password store enforces an inactivity lock. Locking
+            // the SSH vault mid-work blocked new connections and tore down the
+            // session UI.
+            auto_lock: Arc::new(AutoLockState::with_idle_timeout(0)),
             passwords: Arc::new(Mutex::new(None)),
             passwords_auto_lock: Arc::new(AutoLockState::with_idle_timeout(
                 PW_DEFAULT_IDLE_TIMEOUT_SECS,
@@ -111,10 +115,10 @@ impl Default for AutoLockState {
 
 impl AutoLockState {
     /// Construct an `AutoLockState` with a caller-chosen initial idle timeout
-    /// (seconds; `0` disables auto-lock). The SSH vault uses the 15-minute
-    /// default via [`Default`]; the independent password store constructs its
-    /// own instance with a 5-minute (300s) default so SSH activity can never
-    /// keep the password store unlocked.
+    /// (seconds; `0` disables auto-lock). The SSH vault constructs its instance
+    /// with `0` (idle auto-lock disabled); the independent password store uses
+    /// its own short default so SSH activity can never keep the password store
+    /// unlocked.
     pub fn with_idle_timeout(secs: u64) -> Self {
         Self {
             last_activity: StdMutex::new(Instant::now()),
@@ -655,17 +659,18 @@ mod tests {
 
     #[test]
     fn password_store_auto_lock_defaults_to_one_minute_independent_of_vault() {
-        // The password store must default to 60s, distinct from the SSH
-        // vault's 900s, and the two timers must be independent instances.
+        // The password store must default to 60s, while the SSH vault ships
+        // with idle auto-lock DISABLED (0), and the two timers must be
+        // independent instances.
         assert_eq!(PW_DEFAULT_IDLE_TIMEOUT_SECS, 60);
         let state = AppState::default();
-        assert_eq!(state.auto_lock.idle_timeout_secs(), 900);
+        assert_eq!(state.auto_lock.idle_timeout_secs(), 0);
         assert_eq!(state.passwords_auto_lock.idle_timeout_secs(), 60);
 
         // Changing one must NOT affect the other (separate Arc<AutoLockState>).
         state.passwords_auto_lock.set_idle_timeout_secs(120);
         assert_eq!(state.passwords_auto_lock.idle_timeout_secs(), 120);
-        assert_eq!(state.auto_lock.idle_timeout_secs(), 900);
+        assert_eq!(state.auto_lock.idle_timeout_secs(), 0);
     }
 
     #[test]

@@ -1,0 +1,475 @@
+<!doctype html>
+<html lang="en" data-resolution="landscape">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1920, height=1080" />
+    <script src="https://cdn.jsdelivr.net/npm/gsap@3.14.2/dist/gsap.min.js"></script>
+    <style>
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        width: 1920px;
+        height: 1080px;
+        overflow: hidden;
+        background: #100e0b;
+        font-family:
+          ui-sans-serif,
+          system-ui,
+          -apple-system,
+          "Segoe UI",
+          sans-serif;
+      }
+      .mono {
+        font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      }
+      #root {
+        position: relative;
+        width: 1920px;
+        height: 1080px;
+        color: #f2ece2;
+        overflow: hidden;
+        background:
+          radial-gradient(circle at 20% 18%, rgba(233, 163, 88, 0.16), transparent 36%),
+          radial-gradient(circle at 84% 75%, rgba(201, 111, 53, 0.12), transparent 32%),
+          linear-gradient(135deg, #161310 0%, #0d0b08 100%);
+      }
+      .grid {
+        position: absolute;
+        inset: 0;
+        opacity: 0.2;
+        background-image:
+          linear-gradient(rgba(255, 255, 255, 0.035) 1px, transparent 1px),
+          linear-gradient(90deg, rgba(255, 255, 255, 0.035) 1px, transparent 1px);
+        background-size: 64px 64px;
+      }
+      .clip {
+        position: absolute;
+        inset: 0;
+        display: grid;
+        place-items: center;
+      }
+      .hero {
+        text-align: center;
+        max-width: 1340px;
+        padding: 80px;
+      }
+      .eyebrow {
+        color: #e9a358;
+        text-transform: uppercase;
+        letter-spacing: 0.2em;
+        font-weight: 800;
+        font-size: 26px;
+        margin-bottom: 30px;
+      }
+      h1 {
+        font-size: 112px;
+        line-height: 0.94;
+        letter-spacing: -0.045em;
+        font-weight: 850;
+      }
+      h1 .flame {
+        background: linear-gradient(100deg, #f0b56f 0%, #e9a358 45%, #c96f35 100%);
+        -webkit-background-clip: text;
+        background-clip: text;
+        color: transparent;
+      }
+      .lead {
+        margin: 36px auto 0;
+        max-width: 1040px;
+        color: #b5a891;
+        font-size: 36px;
+        line-height: 1.35;
+      }
+      .shot {
+        width: 1580px;
+        height: 890px;
+        border: 1px solid rgba(233, 163, 88, 0.35);
+        border-radius: 28px;
+        overflow: hidden;
+        box-shadow:
+          0 44px 120px rgba(0, 0, 0, 0.6),
+          0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+        background: #161310;
+      }
+      .shot img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        object-position: top center;
+        display: block;
+      }
+      .label {
+        position: absolute;
+        left: 170px;
+        top: 72px;
+        display: inline-flex;
+        align-items: center;
+        gap: 14px;
+        padding: 14px 22px;
+        border-radius: 999px;
+        background: rgba(27, 23, 20, 0.9);
+        border: 1px solid rgba(233, 163, 88, 0.38);
+        box-shadow: 0 18px 70px rgba(0, 0, 0, 0.45);
+        color: #f2ece2;
+        font-size: 28px;
+        font-weight: 760;
+      }
+      .dot {
+        width: 12px;
+        height: 12px;
+        border-radius: 50%;
+        background: #e9a358;
+        box-shadow: 0 0 24px #e9a358;
+      }
+      .feature-panel {
+        width: 1320px;
+        padding: 72px;
+        border-radius: 36px;
+        border: 1px solid rgba(233, 163, 88, 0.32);
+        background: rgba(27, 23, 20, 0.88);
+        box-shadow: 0 42px 120px rgba(0, 0, 0, 0.55);
+      }
+      .feature-panel h2 {
+        font-size: 72px;
+        letter-spacing: -0.04em;
+        margin-bottom: 36px;
+      }
+      .feature-grid {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 22px;
+      }
+      .feature {
+        padding: 26px 28px;
+        border-radius: 22px;
+        background: rgba(16, 14, 11, 0.6);
+        border: 1px solid rgba(255, 255, 255, 0.07);
+      }
+      .feature strong {
+        display: block;
+        color: #f2ece2;
+        font-size: 29px;
+        margin-bottom: 8px;
+      }
+      .feature span {
+        color: #b5a891;
+        font-size: 22px;
+        line-height: 1.35;
+      }
+      .os-row {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 22px;
+        margin-top: 8px;
+      }
+      .os {
+        text-align: center;
+        padding: 34px 20px;
+        border-radius: 24px;
+        background: rgba(233, 163, 88, 0.1);
+        border: 1px solid rgba(233, 163, 88, 0.3);
+      }
+      .os b {
+        display: block;
+        font-size: 34px;
+        margin-bottom: 10px;
+      }
+      .os small {
+        color: #b5a891;
+        font-size: 20px;
+      }
+      .updates-line {
+        margin-top: 34px;
+        text-align: center;
+        color: #b5a891;
+        font-size: 26px;
+      }
+      .outro-card {
+        text-align: center;
+        max-width: 1200px;
+      }
+      .outro-card h2 {
+        font-size: 150px;
+        letter-spacing: -0.05em;
+        font-weight: 870;
+      }
+      .outro-card .domain {
+        margin-top: 26px;
+        font-size: 44px;
+        color: #e9a358;
+        font-weight: 700;
+      }
+      .outro-card p {
+        margin-top: 18px;
+        font-size: 30px;
+        color: #b5a891;
+      }
+    </style>
+  </head>
+  <body>
+    <div
+      id="root"
+      data-composition-id="main"
+      data-start="0"
+      data-duration="35"
+      data-width="1920"
+      data-height="1080"
+    >
+      <div class="grid"></div>
+
+      <section
+        id="intro"
+        class="clip"
+        data-start="0"
+        data-duration="4.5"
+        data-track-index="1"
+      >
+        <div class="hero">
+          <div class="eyebrow mono">vaulterm — open source ssh workspace</div>
+          <h1>Your servers. Your secrets.<br /><span class="flame">One workspace.</span></h1>
+          <p class="lead">
+            A native SSH client with an encrypted vault at its core — for macOS,
+            Windows and Linux.
+          </p>
+        </div>
+      </section>
+
+      <section
+        id="terminal"
+        class="clip"
+        data-start="4"
+        data-duration="4.5"
+        data-track-index="2"
+      >
+        <div class="label"><span class="dot"></span> Real terminal — tabs &amp; split panes</div>
+        <div class="shot">
+          <img src="assets/terminal.png" alt="VaulTerm terminal session" />
+        </div>
+      </section>
+
+      <section
+        id="terminalFeatures"
+        class="clip"
+        data-start="8"
+        data-duration="4"
+        data-track-index="3"
+      >
+        <div class="feature-panel">
+          <div class="eyebrow mono">terminal</div>
+          <h2>A terminal that keeps up</h2>
+          <div class="feature-grid">
+            <div class="feature">
+              <strong>Split panes &amp; tabs</strong>
+              <span>Several terminals per session, keyboard navigation, optional input broadcast.</span>
+            </div>
+            <div class="feature">
+              <strong>Snippets with variables</strong>
+              <span>Reusable commands with {{variables}}, previewed before they run.</span>
+            </div>
+            <div class="feature">
+              <strong>Paste protection</strong>
+              <span>Multi-line or control-character pastes ask for confirmation first.</span>
+            </div>
+            <div class="feature">
+              <strong>WebGL rendering</strong>
+              <span>xterm.js on WebGL with DOM fallback — fast and compatible.</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section
+        id="sftp"
+        class="clip"
+        data-start="11.5"
+        data-duration="4.5"
+        data-track-index="4"
+      >
+        <div class="label"><span class="dot"></span> Dual-pane SFTP — drag &amp; drop</div>
+        <div class="shot"><img src="assets/sftp.png" alt="VaulTerm SFTP browser" /></div>
+      </section>
+
+      <section
+        id="vaultFeatures"
+        class="clip"
+        data-start="15.5"
+        data-duration="4"
+        data-track-index="5"
+      >
+        <div class="feature-panel">
+          <div class="eyebrow mono">vault</div>
+          <h2>Two vaults, zero plaintext</h2>
+          <div class="feature-grid">
+            <div class="feature">
+              <strong>AES-256-GCM + Argon2id</strong>
+              <span>SSH credentials and personal passwords in separate encrypted stores.</span>
+            </div>
+            <div class="feature">
+              <strong>Locks itself</strong>
+              <span>Auto-lock on idle and on OS suspend; revealing requires re-auth.</span>
+            </div>
+            <div class="feature">
+              <strong>Bitwarden import / export</strong>
+              <span>Bring your passwords with you — and take them out, encrypted.</span>
+            </div>
+            <div class="feature">
+              <strong>No account. No telemetry.</strong>
+              <span>Local files only. No sign-up, no analytics, no phone-home.</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section
+        id="launchpad"
+        class="clip"
+        data-start="19"
+        data-duration="4"
+        data-track-index="6"
+      >
+        <div class="label"><span class="dot"></span> Profiles, folders &amp; launchpad</div>
+        <div class="shot">
+          <img src="assets/launchpad.png" alt="VaulTerm launchpad" />
+        </div>
+      </section>
+
+      <section
+        id="ops"
+        class="clip"
+        data-start="22.5"
+        data-duration="4"
+        data-track-index="7"
+      >
+        <div class="feature-panel">
+          <div class="eyebrow mono">fleet</div>
+          <h2>Your fleet on one screen</h2>
+          <div class="feature-grid">
+            <div class="feature">
+              <strong>SSH tunnels</strong>
+              <span>Local, remote and dynamic SOCKS5 forwards with live traffic counters.</span>
+            </div>
+            <div class="feature">
+              <strong>Docker over SSH</strong>
+              <span>List, start, stop and read logs — no Docker API required.</span>
+            </div>
+            <div class="feature">
+              <strong>Proxmox LXC + QEMU</strong>
+              <span>Lifecycle and snapshots for containers and virtual machines.</span>
+            </div>
+            <div class="feature">
+              <strong>Remote monitoring</strong>
+              <span>CPU, memory, disk and network sparklines over a single SSH channel.</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section
+        id="platforms"
+        class="clip"
+        data-start="26"
+        data-duration="3.5"
+        data-track-index="8"
+      >
+        <div class="feature-panel">
+          <div class="eyebrow mono">download</div>
+          <h2>Native on all three</h2>
+          <div class="os-row">
+            <div class="os"><b>macOS</b><small>universal .dmg — signed &amp; notarized</small></div>
+            <div class="os"><b>Windows</b><small>.msi · .exe</small></div>
+            <div class="os"><b>Linux</b><small>.deb · .rpm · .AppImage</small></div>
+          </div>
+          <p class="updates-line">Signed auto-updates keep every install current.</p>
+        </div>
+      </section>
+
+      <section
+        id="website"
+        class="clip"
+        data-start="29"
+        data-duration="3.5"
+        data-track-index="9"
+      >
+        <div class="label mono"><span class="dot"></span> vaulterm.vercel.app</div>
+        <div class="shot">
+          <img src="assets/website.png" alt="VaulTerm website" />
+        </div>
+      </section>
+
+      <section
+        id="outro"
+        class="clip"
+        data-start="32"
+        data-duration="3"
+        data-track-index="10"
+      >
+        <div class="outro-card">
+          <h2><span class="flame">VaulTerm</span></h2>
+          <div class="domain mono">vaulterm.vercel.app</div>
+          <p>Free &amp; open source. Your servers and your secrets, one workspace.</p>
+        </div>
+      </section>
+    </div>
+
+    <script>
+      window.__timelines = window.__timelines || {};
+      const tl = gsap.timeline({ paused: true });
+      const sections = [
+        "#terminal",
+        "#terminalFeatures",
+        "#sftp",
+        "#vaultFeatures",
+        "#launchpad",
+        "#ops",
+        "#platforms",
+        "#website",
+        "#outro",
+      ];
+      gsap.set(sections, { autoAlpha: 0 });
+
+      tl.from("#intro .eyebrow", { opacity: 0, y: 24, duration: 0.7, ease: "power3.out" }, 0)
+        .from("#intro h1", { opacity: 0, y: 38, duration: 0.9, ease: "power3.out" }, 0.15)
+        .from("#intro .lead", { opacity: 0, y: 24, duration: 0.7, ease: "power3.out" }, 0.5)
+        .to("#intro", { autoAlpha: 0, scale: 0.98, duration: 0.6, ease: "power2.inOut" }, 3.7);
+
+      function showShot(id, at, hold = 3.6) {
+        tl.to(id, { autoAlpha: 1, duration: 0.45, ease: "power2.out" }, at)
+          .from(`${id} .shot`, { y: 54, scale: 0.965, duration: 0.85, ease: "power3.out" }, at)
+          .from(`${id} .label`, { opacity: 0, x: -24, duration: 0.6, ease: "power3.out" }, at + 0.1)
+          .to(`${id} .shot`, { scale: 1.02, duration: hold, ease: "none" }, at + 0.2)
+          .to(id, { autoAlpha: 0, duration: 0.45, ease: "power2.inOut" }, at + hold);
+      }
+
+      function showPanel(id, at, hold = 3.4) {
+        tl.to(id, { autoAlpha: 1, duration: 0.45, ease: "power2.out" }, at)
+          .from(`${id} .feature-panel`, { y: 42, scale: 0.96, duration: 0.75, ease: "power3.out" }, at)
+          .from(
+            `${id} .feature, ${id} .os`,
+            { opacity: 0, y: 24, stagger: 0.08, duration: 0.55, ease: "power3.out" },
+            at + 0.25,
+          )
+          .to(id, { autoAlpha: 0, duration: 0.45, ease: "power2.inOut" }, at + hold);
+      }
+
+      showShot("#terminal", 4.1, 3.8);
+      showPanel("#terminalFeatures", 8.05, 3.4);
+      showShot("#sftp", 11.55, 3.9);
+      showPanel("#vaultFeatures", 15.55, 3.4);
+      showShot("#launchpad", 19.05, 3.4);
+      showPanel("#ops", 22.55, 3.4);
+      showPanel("#platforms", 26.05, 2.9);
+      showShot("#website", 29.05, 2.9);
+
+      tl.to("#outro", { autoAlpha: 1, duration: 0.4, ease: "power2.out" }, 32.05)
+        .from("#outro h2", { opacity: 0, y: 36, scale: 0.97, duration: 0.6, ease: "power3.out" }, 32.05)
+        .from("#outro .domain", { opacity: 0, y: 20, duration: 0.5, ease: "power3.out" }, 32.3)
+        .from("#outro p", { opacity: 0, y: 16, duration: 0.5, ease: "power3.out" }, 32.5);
+
+      window.__timelines["main"] = tl;
+    </script>
+  </body>
+</html>

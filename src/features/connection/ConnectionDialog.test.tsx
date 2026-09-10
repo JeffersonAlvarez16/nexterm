@@ -13,7 +13,13 @@
 
 import React from "react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
+import {
+  render,
+  screen,
+  fireEvent,
+  waitFor,
+  act,
+} from "@testing-library/react";
 
 // ─── Stable mock data (module-level to avoid new-ref-per-render loop) ─────────
 const MOCK_KEYS = [
@@ -37,7 +43,8 @@ const STABLE_STORE_CRED = vi.fn();
 // ─── Mutable store override for edit-mode tests ────────────────────────────
 // The store mock below closes over this variable. Tests can swap it to inject
 // a profile list for a specific render; reset to STABLE_PROFILES in beforeEach.
-let currentMockProfiles: import("../../lib/types").ConnectionProfile[] = STABLE_PROFILES;
+let currentMockProfiles: import("../../lib/types").ConnectionProfile[] =
+  STABLE_PROFILES;
 
 // ─── Mocks ───────────────────────────────────────────────────────────────────
 
@@ -152,15 +159,17 @@ describe("ConnectionDialog — SSH key picker dropdown", () => {
     await renderDialogAndWaitForKeys();
     await switchToPublicKeyAuth();
 
-    const select = await waitFor(() =>
-      screen.getByTestId("key-picker-select"),
-    );
+    const select = await waitFor(() => screen.getByTestId("key-picker-select"));
 
     await act(async () => {
-      fireEvent.change(select, { target: { value: "/Users/dev/.ssh/id_ed25519" } });
+      fireEvent.change(select, {
+        target: { value: "/Users/dev/.ssh/id_ed25519" },
+      });
     });
 
-    expect((select as HTMLSelectElement).value).toBe("/Users/dev/.ssh/id_ed25519");
+    expect((select as HTMLSelectElement).value).toBe(
+      "/Users/dev/.ssh/id_ed25519",
+    );
   });
 
   it("shows a manual path input as fallback (Other... option)", async () => {
@@ -169,9 +178,10 @@ describe("ConnectionDialog — SSH key picker dropdown", () => {
 
     await waitFor(() => {
       const options = screen.getAllByRole("option");
-      const hasOtherOption = options.some((o) =>
-        o.textContent?.toLowerCase().includes("other") ||
-        o.getAttribute("value") === "",
+      const hasOtherOption = options.some(
+        (o) =>
+          o.textContent?.toLowerCase().includes("other") ||
+          o.getAttribute("value") === "",
       );
       expect(hasOtherOption).toBe(true);
     });
@@ -179,7 +189,8 @@ describe("ConnectionDialog — SSH key picker dropdown", () => {
 
   it("falls back gracefully when list_ssh_keys fails", async () => {
     mockTauriInvoke.mockImplementation((cmd: string) => {
-      if (cmd === "list_ssh_keys") return Promise.reject(new Error("permission denied"));
+      if (cmd === "list_ssh_keys")
+        return Promise.reject(new Error("permission denied"));
       return Promise.resolve(undefined);
     });
 
@@ -221,7 +232,8 @@ describe("ConnectionDialog — folder field", () => {
       render(<ConnectionDialog open onClose={vi.fn()} />);
     });
 
-    const folderInput = document.querySelector<HTMLInputElement>("#profile-folder");
+    const folderInput =
+      document.querySelector<HTMLInputElement>("#profile-folder");
     expect(folderInput).not.toBeNull();
     expect(folderInput?.value).toBe("");
   });
@@ -234,23 +246,31 @@ describe("ConnectionDialog — folder field", () => {
       render(<ConnectionDialog open onClose={vi.fn()} />),
     );
 
-    const folderInput = document.querySelector<HTMLInputElement>("#profile-folder");
+    const folderInput =
+      document.querySelector<HTMLInputElement>("#profile-folder");
     expect(folderInput).not.toBeNull();
 
     await act(async () => {
-      if (folderInput) fireEvent.change(folderInput, { target: { value: "staging" } });
+      if (folderInput)
+        fireEvent.change(folderInput, { target: { value: "staging" } });
     });
 
     expect(folderInput?.value).toBe("staging");
 
     // Fill in required fields to pass validation
     await act(async () => {
-      const nameInput = document.querySelector<HTMLInputElement>("#profile-name");
-      const hostInput = document.querySelector<HTMLInputElement>("#profile-host");
-      const userInput = document.querySelector<HTMLInputElement>(".cd-user-row-input");
-      if (nameInput) fireEvent.change(nameInput, { target: { value: "My Server" } });
-      if (hostInput) fireEvent.change(hostInput, { target: { value: "example.com" } });
-      if (userInput) fireEvent.change(userInput, { target: { value: "admin" } });
+      const nameInput =
+        document.querySelector<HTMLInputElement>("#profile-name");
+      const hostInput =
+        document.querySelector<HTMLInputElement>("#profile-host");
+      const userInput =
+        document.querySelector<HTMLInputElement>(".cd-user-row-input");
+      if (nameInput)
+        fireEvent.change(nameInput, { target: { value: "My Server" } });
+      if (hostInput)
+        fireEvent.change(hostInput, { target: { value: "example.com" } });
+      if (userInput)
+        fireEvent.change(userInput, { target: { value: "admin" } });
     });
 
     const saveBtn = screen.getByText("connection.save");
@@ -296,12 +316,17 @@ describe("ConnectionDialog — folder field", () => {
 
     await act(async () => {
       render(
-        <ConnectionDialog open onClose={vi.fn()} editProfileId={EDIT_PROFILE_ID} />,
+        <ConnectionDialog
+          open
+          onClose={vi.fn()}
+          editProfileId={EDIT_PROFILE_ID}
+        />,
       );
     });
 
     // The dialog should have loaded the existing profile's folder value
-    const folderInput = document.querySelector<HTMLInputElement>("#profile-folder");
+    const folderInput =
+      document.querySelector<HTMLInputElement>("#profile-folder");
     expect(folderInput).not.toBeNull();
     expect(folderInput?.value).toBe("production");
   });
@@ -324,9 +349,7 @@ describe("ConnectionDialog — Generate new key button", () => {
     await switchToPublicKeyAuth();
 
     await waitFor(() => {
-      expect(
-        screen.getByTitle("connection.keygen.hint"),
-      ).toBeInTheDocument();
+      expect(screen.getByTitle("connection.keygen.hint")).toBeInTheDocument();
     });
   });
 });
@@ -416,7 +439,12 @@ describe("ConnectionDialog — existing folder suggestions", () => {
       host: "h",
       port: 22,
       users: [
-        { id: `${id}-u`, username: "u", authMethod: { type: "password" }, isDefault: true },
+        {
+          id: `${id}-u`,
+          username: "u",
+          authMethod: { type: "password" },
+          isDefault: true,
+        },
       ],
       folder,
       startupCommands: [],
@@ -459,5 +487,166 @@ describe("ConnectionDialog — existing folder suggestions", () => {
       render(<ConnectionDialog open onClose={vi.fn()} />);
     });
     expect(document.querySelector("#profile-folder-list")).toBeNull();
+  });
+});
+
+// ─── User card state lifecycle ─────────────────────────────────────────────────
+
+describe("ConnectionDialog — user card state", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    currentMockProfiles = STABLE_PROFILES;
+    mockTauriInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_ssh_keys") return Promise.resolve([]);
+      return Promise.resolve(undefined);
+    });
+  });
+
+  function passwordInput(index = 0): HTMLInputElement {
+    const inputs = document.querySelectorAll<HTMLInputElement>(
+      ".cd-user-row-password input",
+    );
+    const found = inputs[index];
+    if (!found) throw new Error(`password input ${index} not found`);
+    return found;
+  }
+
+  function usernameInput(index = 0): HTMLInputElement {
+    const inputs = document.querySelectorAll<HTMLInputElement>(
+      ".cd-user-row-username .cd-user-row-input",
+    );
+    const found = inputs[index];
+    if (!found) throw new Error(`username input ${index} not found`);
+    return found;
+  }
+
+  it("clears typed passwords when the dialog is closed and reopened", async () => {
+    const { rerender } = await act(async () =>
+      render(<ConnectionDialog open onClose={vi.fn()} />),
+    );
+
+    await act(async () => {
+      fireEvent.change(passwordInput(), { target: { value: "secret" } });
+    });
+    expect(passwordInput().value).toBe("secret");
+
+    await act(async () => {
+      rerender(<ConnectionDialog open={false} onClose={vi.fn()} />);
+    });
+    await act(async () => {
+      rerender(<ConnectionDialog open onClose={vi.fn()} />);
+    });
+
+    expect(passwordInput().value).toBe("");
+  });
+
+  it("keeps typed values when the profile list changes while open", async () => {
+    const { rerender } = await act(async () =>
+      render(<ConnectionDialog open onClose={vi.fn()} />),
+    );
+
+    await act(async () => {
+      fireEvent.change(usernameInput(), { target: { value: "deploy" } });
+      fireEvent.change(passwordInput(), { target: { value: "secret" } });
+    });
+
+    // A save from inside the dialog replaces the store's profiles array.
+    currentMockProfiles = [];
+    await act(async () => {
+      rerender(<ConnectionDialog open onClose={vi.fn()} />);
+    });
+
+    expect(usernameInput().value).toBe("deploy");
+    expect(passwordInput().value).toBe("secret");
+  });
+
+  it("drops the password of a removed user instead of orphaning it", async () => {
+    await act(async () => {
+      render(<ConnectionDialog open onClose={vi.fn()} />);
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByText("connection.addUser"));
+    });
+
+    await act(async () => {
+      fireEvent.change(usernameInput(0), { target: { value: "first" } });
+      fireEvent.change(usernameInput(1), { target: { value: "second" } });
+      fireEvent.change(passwordInput(1), { target: { value: "second-pw" } });
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getAllByTitle("connection.removeUser")[1]!);
+    });
+
+    // Re-adding a user must not resurrect the removed user's password.
+    await act(async () => {
+      fireEvent.click(screen.getByText("connection.addUser"));
+    });
+    expect(passwordInput(1).value).toBe("");
+
+    await act(async () => {
+      fireEvent.change(usernameInput(1), { target: { value: "third" } });
+      fireEvent.change(document.querySelector("#profile-name")!, {
+        target: { value: "My Server" },
+      });
+      fireEvent.change(document.querySelector("#profile-host")!, {
+        target: { value: "example.com" },
+      });
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByText("connection.save"));
+    });
+
+    await waitFor(() => expect(STABLE_SAVE).toHaveBeenCalled());
+    expect(STABLE_STORE_CRED).not.toHaveBeenCalled();
+  });
+
+  it("exposes the auth method buttons as a segmented control", async () => {
+    await act(async () => {
+      render(<ConnectionDialog open onClose={vi.fn()} />);
+    });
+
+    const passwordBtn = screen.getByTitle("connection.password");
+    const agentBtn = screen.getByTitle("connection.agent");
+
+    expect(passwordBtn).toHaveAttribute("aria-pressed", "true");
+    expect(agentBtn).toHaveAttribute("aria-pressed", "false");
+
+    await act(async () => {
+      fireEvent.click(agentBtn);
+    });
+
+    expect(screen.getByTitle("connection.agent")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByTitle("connection.password")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+  });
+
+  it("renders the username validation error inline", async () => {
+    await act(async () => {
+      render(<ConnectionDialog open onClose={vi.fn()} />);
+    });
+
+    await act(async () => {
+      fireEvent.change(document.querySelector("#profile-name")!, {
+        target: { value: "My Server" },
+      });
+      fireEvent.change(document.querySelector("#profile-host")!, {
+        target: { value: "example.com" },
+      });
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByText("connection.save"));
+    });
+
+    expect(
+      document.querySelector(".cd-user-row .cd-field-error")?.textContent,
+    ).toBe("connection.usernameRequired");
+    expect(STABLE_SAVE).not.toHaveBeenCalled();
   });
 });

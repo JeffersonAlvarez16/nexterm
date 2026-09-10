@@ -1,6 +1,6 @@
 // src/features/terminal/useTerminal.test.ts — TDD: applyThemeToAllTerminals export
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { renderHook, act } from "@testing-library/react";
 import type { ITheme } from "@xterm/xterm";
 
@@ -15,7 +15,9 @@ vi.hoisted(() => {
       removeItem: (k: string) => void store.delete(k),
       clear: () => void store.clear(),
       key: (i: number) => [...store.keys()][i] ?? null,
-      get length() { return store.size; },
+      get length() {
+        return store.size;
+      },
     },
   });
 });
@@ -95,7 +97,15 @@ vi.mock("../../stores/commandHistoryStore", () => ({
   },
 }));
 
-import { applyThemeToAllTerminals } from "./useTerminal";
+import {
+  applyThemeToAllTerminals,
+  applyTerminalBehaviorSettings,
+  getTerminalBehaviorSettings,
+  shouldCopySelection,
+  isViableSize,
+  waitForViableSize,
+  MIN_VIABLE_CONTAINER_PX,
+} from "./useTerminal";
 
 const mockTheme: ITheme = {
   background: "#000000",
@@ -197,79 +207,232 @@ function makeEvent(overrides: Partial<KeyboardEvent>): KeyboardEvent {
   } as KeyboardEvent;
 }
 
+describe("shouldCopySelection", () => {
+  it("copies a non-empty selection when copy-on-select is enabled", () => {
+    expect(shouldCopySelection("ls -la", true)).toBe(true);
+  });
+
+  it("does not copy when copy-on-select is disabled", () => {
+    expect(shouldCopySelection("ls -la", false)).toBe(false);
+  });
+
+  it("does not clobber the clipboard when the selection is empty", () => {
+    expect(shouldCopySelection("", true)).toBe(false);
+  });
+
+  it("treats whitespace as a real selection (users copy indentation)", () => {
+    expect(shouldCopySelection("  ", true)).toBe(true);
+  });
+});
+
+describe("terminal behavior settings snapshot", () => {
+  afterEach(() => {
+    applyTerminalBehaviorSettings({
+      copyOnSelect: false,
+      rightClickPaste: false,
+    });
+  });
+
+  it("defaults both behaviors to off", () => {
+    expect(getTerminalBehaviorSettings()).toEqual({
+      copyOnSelect: false,
+      rightClickPaste: false,
+    });
+  });
+
+  it("applies a new snapshot for every already-open terminal to read", () => {
+    applyTerminalBehaviorSettings({
+      copyOnSelect: true,
+      rightClickPaste: true,
+    });
+    expect(getTerminalBehaviorSettings()).toEqual({
+      copyOnSelect: true,
+      rightClickPaste: true,
+    });
+  });
+
+  it("ignores extra fields from the store state it is handed", () => {
+    applyTerminalBehaviorSettings({
+      copyOnSelect: true,
+      rightClickPaste: false,
+      fontSize: 20,
+    } as never);
+    expect(getTerminalBehaviorSettings()).toEqual({
+      copyOnSelect: true,
+      rightClickPaste: false,
+    });
+  });
+});
+
 describe("decideTerminalKeyAction — all branches", () => {
   // Cmd/Ctrl+F → open-find (only keydown)
   it("Mac: Cmd+F returns open-find", () => {
     const e = makeEvent({ metaKey: true, code: "KeyF" });
-    expect(decideTerminalKeyAction(e, { isMac: true, hasSelection: false })).toBe("open-find");
+    expect(
+      decideTerminalKeyAction(e, { isMac: true, hasSelection: false }),
+    ).toBe("open-find");
   });
 
   it("non-Mac: Ctrl+F returns open-find", () => {
     const e = makeEvent({ ctrlKey: true, code: "KeyF" });
-    expect(decideTerminalKeyAction(e, { isMac: false, hasSelection: false })).toBe("open-find");
+    expect(
+      decideTerminalKeyAction(e, { isMac: false, hasSelection: false }),
+    ).toBe("open-find");
   });
 
   it("Ctrl+F on keyup returns passthrough (only keydown triggers find)", () => {
     const e = makeEvent({ ctrlKey: true, code: "KeyF", type: "keyup" });
-    expect(decideTerminalKeyAction(e, { isMac: false, hasSelection: false })).toBe("passthrough");
+    expect(
+      decideTerminalKeyAction(e, { isMac: false, hasSelection: false }),
+    ).toBe("passthrough");
   });
 
   it("Mac: Ctrl+F returns passthrough (Mac uses Cmd, not Ctrl)", () => {
     const e = makeEvent({ ctrlKey: true, code: "KeyF" });
-    expect(decideTerminalKeyAction(e, { isMac: true, hasSelection: false })).toBe("passthrough");
+    expect(
+      decideTerminalKeyAction(e, { isMac: true, hasSelection: false }),
+    ).toBe("passthrough");
   });
 
   // Ctrl+C + selection (non-Mac) → copy
   it("non-Mac: Ctrl+C with selection returns copy", () => {
     const e = makeEvent({ ctrlKey: true, code: "KeyC" });
-    expect(decideTerminalKeyAction(e, { isMac: false, hasSelection: true })).toBe("copy");
+    expect(
+      decideTerminalKeyAction(e, { isMac: false, hasSelection: true }),
+    ).toBe("copy");
   });
 
   // Ctrl+C no selection (non-Mac) → passthrough (SIGINT)
   it("non-Mac: Ctrl+C without selection returns passthrough (SIGINT)", () => {
     const e = makeEvent({ ctrlKey: true, code: "KeyC" });
-    expect(decideTerminalKeyAction(e, { isMac: false, hasSelection: false })).toBe("passthrough");
+    expect(
+      decideTerminalKeyAction(e, { isMac: false, hasSelection: false }),
+    ).toBe("passthrough");
   });
 
   // Ctrl+Shift+C → copy (always)
   it("Ctrl+Shift+C returns copy (non-Mac, no selection)", () => {
     const e = makeEvent({ ctrlKey: true, shiftKey: true, code: "KeyC" });
-    expect(decideTerminalKeyAction(e, { isMac: false, hasSelection: false })).toBe("copy");
+    expect(
+      decideTerminalKeyAction(e, { isMac: false, hasSelection: false }),
+    ).toBe("copy");
   });
 
   it("Ctrl+Shift+C returns copy (non-Mac, with selection)", () => {
     const e = makeEvent({ ctrlKey: true, shiftKey: true, code: "KeyC" });
-    expect(decideTerminalKeyAction(e, { isMac: false, hasSelection: true })).toBe("copy");
+    expect(
+      decideTerminalKeyAction(e, { isMac: false, hasSelection: true }),
+    ).toBe("copy");
   });
 
   // Mac: Cmd+C → passthrough (handled by OS)
   it("Mac: Cmd+C returns passthrough (OS handles it)", () => {
     const e = makeEvent({ metaKey: true, code: "KeyC" });
-    expect(decideTerminalKeyAction(e, { isMac: true, hasSelection: true })).toBe("passthrough");
+    expect(
+      decideTerminalKeyAction(e, { isMac: true, hasSelection: true }),
+    ).toBe("passthrough");
+  });
+
+  // Cmd/Ctrl+Plus / Minus / 0 → zoom
+  it("Mac: Cmd+Equal returns zoom-in", () => {
+    const e = makeEvent({ metaKey: true, code: "Equal" });
+    expect(
+      decideTerminalKeyAction(e, { isMac: true, hasSelection: false }),
+    ).toBe("zoom-in");
+  });
+
+  it("Cmd+Shift+Equal returns zoom-in ('+' needs Shift on most layouts)", () => {
+    const e = makeEvent({ metaKey: true, shiftKey: true, code: "Equal" });
+    expect(
+      decideTerminalKeyAction(e, { isMac: true, hasSelection: false }),
+    ).toBe("zoom-in");
+  });
+
+  it("non-Mac: Ctrl+Minus returns zoom-out", () => {
+    const e = makeEvent({ ctrlKey: true, code: "Minus" });
+    expect(
+      decideTerminalKeyAction(e, { isMac: false, hasSelection: false }),
+    ).toBe("zoom-out");
+  });
+
+  it("non-Mac: Ctrl+Digit0 returns zoom-reset", () => {
+    const e = makeEvent({ ctrlKey: true, code: "Digit0" });
+    expect(
+      decideTerminalKeyAction(e, { isMac: false, hasSelection: false }),
+    ).toBe("zoom-reset");
+  });
+
+  it("numpad variants zoom too (NumpadAdd/NumpadSubtract/Numpad0)", () => {
+    const ctx = { isMac: true, hasSelection: false };
+    expect(
+      decideTerminalKeyAction(
+        makeEvent({ metaKey: true, code: "NumpadAdd" }),
+        ctx,
+      ),
+    ).toBe("zoom-in");
+    expect(
+      decideTerminalKeyAction(
+        makeEvent({ metaKey: true, code: "NumpadSubtract" }),
+        ctx,
+      ),
+    ).toBe("zoom-out");
+    expect(
+      decideTerminalKeyAction(
+        makeEvent({ metaKey: true, code: "Numpad0" }),
+        ctx,
+      ),
+    ).toBe("zoom-reset");
+  });
+
+  it("Mac: Ctrl+Minus returns passthrough (Mac uses Cmd, not Ctrl)", () => {
+    const e = makeEvent({ ctrlKey: true, code: "Minus" });
+    expect(
+      decideTerminalKeyAction(e, { isMac: true, hasSelection: false }),
+    ).toBe("passthrough");
+  });
+
+  it("Minus without the modifier returns passthrough", () => {
+    const e = makeEvent({ code: "Minus" });
+    expect(
+      decideTerminalKeyAction(e, { isMac: false, hasSelection: false }),
+    ).toBe("passthrough");
   });
 
   // Plain key → passthrough
   it("plain key (letter) returns passthrough", () => {
     const e = makeEvent({ code: "KeyA" });
-    expect(decideTerminalKeyAction(e, { isMac: false, hasSelection: false })).toBe("passthrough");
+    expect(
+      decideTerminalKeyAction(e, { isMac: false, hasSelection: false }),
+    ).toBe("passthrough");
   });
 
   // MINOR-5: layout-independent — code-based, not key-based
   it("uses event.code (KeyF/KeyC) not event.key — Ctrl+F with key='ƒ' still opens find", () => {
     // Option+F on Mac produces key='ƒ' — if we checked key we'd miss it with metaKey
     const e = makeEvent({ metaKey: true, code: "KeyF", key: "ƒ" });
-    expect(decideTerminalKeyAction(e, { isMac: true, hasSelection: false })).toBe("open-find");
+    expect(
+      decideTerminalKeyAction(e, { isMac: true, hasSelection: false }),
+    ).toBe("open-find");
   });
 
   it("uses event.code (KeyC) not event.key — Ctrl+Shift+C with key='C' still copies", () => {
-    const e = makeEvent({ ctrlKey: true, shiftKey: true, code: "KeyC", key: "C" });
-    expect(decideTerminalKeyAction(e, { isMac: false, hasSelection: false })).toBe("copy");
+    const e = makeEvent({
+      ctrlKey: true,
+      shiftKey: true,
+      code: "KeyC",
+      key: "C",
+    });
+    expect(
+      decideTerminalKeyAction(e, { isMac: false, hasSelection: false }),
+    ).toBe("copy");
   });
 
   // non-keydown event type → passthrough
   it("Cmd+F on keypress (not keydown) returns passthrough", () => {
     const e = makeEvent({ metaKey: true, code: "KeyF", type: "keypress" });
-    expect(decideTerminalKeyAction(e, { isMac: true, hasSelection: false })).toBe("passthrough");
+    expect(
+      decideTerminalKeyAction(e, { isMac: true, hasSelection: false }),
+    ).toBe("passthrough");
   });
 });
 
@@ -289,9 +452,18 @@ describe("applyThemeToAllTerminals — live and disposed instances (MINOR-4)", (
     const fakeDisposed = { options: disposedOptions };
 
     // Register fake instances before calling the applier
-    _testSeedTerminalInstance("live-1", { terminal: fakeTerminal1 as never, disposed: false } as never);
-    _testSeedTerminalInstance("live-2", { terminal: fakeTerminal2 as never, disposed: false } as never);
-    _testSeedTerminalInstance("disposed-1", { terminal: fakeDisposed as never, disposed: true } as never);
+    _testSeedTerminalInstance("live-1", {
+      terminal: fakeTerminal1 as never,
+      disposed: false,
+    } as never);
+    _testSeedTerminalInstance("live-2", {
+      terminal: fakeTerminal2 as never,
+      disposed: false,
+    } as never);
+    _testSeedTerminalInstance("disposed-1", {
+      terminal: fakeDisposed as never,
+      disposed: true,
+    } as never);
 
     const theme: ITheme = { background: "#123456", foreground: "#abcdef" };
     applyThemeToAllTerminals(theme);
@@ -332,7 +504,12 @@ describe("_testProcessOnDataChunk — onData history tap", () => {
       addCommand: mockAddCommand,
     } as never);
 
-    const state = _testProcessOnDataChunk(undefined, "ls -la\r", "sess-1", "host.example.com");
+    const state = _testProcessOnDataChunk(
+      undefined,
+      "ls -la\r",
+      "sess-1",
+      "host.example.com",
+    );
     expect(mockAddCommand).toHaveBeenCalledWith({
       command: "ls -la",
       sessionId: "sess-1",
@@ -352,7 +529,12 @@ describe("_testProcessOnDataChunk — onData history tap", () => {
   // typed at no-echo prompts are never held in memory.
   it("does NOT accumulate chars in buffer when captureEnabled=false (SECURITY)", () => {
     // captureEnabled: false is set by beforeEach
-    const state = _testProcessOnDataChunk(undefined, "secret-password", "sess-1", "host");
+    const state = _testProcessOnDataChunk(
+      undefined,
+      "secret-password",
+      "sess-1",
+      "host",
+    );
     expect(state.buffer).toBe("");
     expect(mockAddCommand).not.toHaveBeenCalled();
   });
@@ -360,8 +542,17 @@ describe("_testProcessOnDataChunk — onData history tap", () => {
   it("returns fresh empty state on every call when captureEnabled=false", () => {
     // Even when called with an existing non-empty prev state, capture-off must
     // discard everything and return a clean slate.
-    const fakeNonEmpty = { buffer: "already-accumulated", inEscSeq: false, inSS3: false };
-    const state = _testProcessOnDataChunk(fakeNonEmpty as never, "more", "sess-1", "host");
+    const fakeNonEmpty = {
+      buffer: "already-accumulated",
+      inEscSeq: false,
+      inSS3: false,
+    };
+    const state = _testProcessOnDataChunk(
+      fakeNonEmpty as never,
+      "more",
+      "sess-1",
+      "host",
+    );
     expect(state.buffer).toBe("");
     expect(mockAddCommand).not.toHaveBeenCalled();
   });
@@ -385,7 +576,12 @@ describe("_testProcessOnDataChunk — onData history tap", () => {
       addCommand: mockAddCommand,
     } as never);
 
-    const state1 = _testProcessOnDataChunk(undefined, "partial", "sess-1", "host");
+    const state1 = _testProcessOnDataChunk(
+      undefined,
+      "partial",
+      "sess-1",
+      "host",
+    );
     const state2 = _testProcessOnDataChunk(state1, "\x03", "sess-1", "host");
     expect(state2.buffer).toBe("");
     expect(mockAddCommand).not.toHaveBeenCalled();
@@ -404,9 +600,13 @@ const MockWebglAddon = vi.mocked(WebglAddon);
 
 // jsdom stubs required by openTerminal
 if (typeof ResizeObserver === "undefined") {
-  (globalThis as Record<string, unknown>).ResizeObserver = vi.fn().mockImplementation(function MockResizeObserver(_cb: ResizeObserverCallback) {
-    return { observe: vi.fn(), disconnect: vi.fn(), unobserve: vi.fn() };
-  });
+  (globalThis as Record<string, unknown>).ResizeObserver = vi
+    .fn()
+    .mockImplementation(function MockResizeObserver(
+      _cb: ResizeObserverCallback,
+    ) {
+      return { observe: vi.fn(), disconnect: vi.fn(), unobserve: vi.fn() };
+    });
 }
 if (typeof navigator.clipboard === "undefined") {
   Object.defineProperty(navigator, "clipboard", {
@@ -440,10 +640,15 @@ describe("WebglAddon integration — openTerminal", () => {
     // The constructed instance must have been passed to term.loadAddon()
     const { Terminal } = await import("@xterm/xterm");
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const termInstance = vi.mocked(Terminal).mock.results.find(r => r.type === "return")?.value as any;
+    const termInstance = vi
+      .mocked(Terminal)
+      .mock.results.find((r) => r.type === "return")?.value as any;
     expect(termInstance).toBeDefined();
     expect(termInstance.loadAddon).toHaveBeenCalledWith(
-      expect.objectContaining({ onContextLoss: expect.any(Function), dispose: expect.any(Function) }),
+      expect.objectContaining({
+        onContextLoss: expect.any(Function),
+        dispose: expect.any(Function),
+      }),
     );
 
     expect(typeof terminalId).toBe("string");
@@ -490,7 +695,9 @@ describe("WebglAddon integration — openTerminal", () => {
 
     const { Terminal } = await import("@xterm/xterm");
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const termInstance = vi.mocked(Terminal).mock.results.find(r => r.type === "return")?.value as any;
+    const termInstance = vi
+      .mocked(Terminal)
+      .mock.results.find((r) => r.type === "return")?.value as any;
     expect(termInstance).toBeDefined();
     expect(termInstance.open).toHaveBeenCalled();
   });
@@ -521,5 +728,104 @@ describe("openTerminal — screen-reader accessibility options", () => {
     expect(MockTerminal).toHaveBeenCalledTimes(1);
     const options = MockTerminal.mock.calls[0]?.[0];
     expect(options).toMatchObject({ screenReaderMode: true });
+  });
+});
+
+// ── Container size viability ─────────────────────────────────────────────────
+// A container with no layout box makes FitAddon read the *specified* CSS size
+// (.terminal-container is width:100%), which fits at ~10 columns. The PTY must
+// never be opened from such a measurement.
+
+describe("isViableSize", () => {
+  it("rejects a zero-sized container", () => {
+    expect(isViableSize(0, 0)).toBe(false);
+  });
+
+  it("rejects the 100px artefact of a percentage-sized hidden container", () => {
+    expect(isViableSize(100, 100)).toBe(true);
+    expect(isViableSize(49, 400)).toBe(false);
+    expect(isViableSize(400, 49)).toBe(false);
+  });
+
+  it("accepts a container at the minimum floor", () => {
+    expect(isViableSize(MIN_VIABLE_CONTAINER_PX, MIN_VIABLE_CONTAINER_PX)).toBe(
+      true,
+    );
+  });
+
+  it("accepts a normally laid-out container", () => {
+    expect(isViableSize(1200, 640)).toBe(true);
+  });
+});
+
+describe("waitForViableSize", () => {
+  it("returns true immediately when the container is already viable", async () => {
+    const measure = vi.fn().mockReturnValue({ width: 800, height: 600 });
+    const wait = vi.fn().mockResolvedValue(undefined);
+
+    await expect(waitForViableSize(measure, { wait })).resolves.toBe(true);
+    expect(measure).toHaveBeenCalledTimes(1);
+    expect(wait).not.toHaveBeenCalled();
+  });
+
+  it("retries until the container is laid out", async () => {
+    const measure = vi
+      .fn()
+      .mockReturnValueOnce({ width: 0, height: 0 })
+      .mockReturnValueOnce({ width: 0, height: 0 })
+      .mockReturnValue({ width: 1200, height: 640 });
+    const wait = vi.fn().mockResolvedValue(undefined);
+
+    await expect(waitForViableSize(measure, { wait })).resolves.toBe(true);
+    expect(wait).toHaveBeenCalledTimes(2);
+  });
+
+  it("gives up after the attempt budget and reports non-viable", async () => {
+    const measure = vi.fn().mockReturnValue({ width: 0, height: 0 });
+    const wait = vi.fn().mockResolvedValue(undefined);
+
+    await expect(
+      waitForViableSize(measure, { wait, maxAttempts: 3 }),
+    ).resolves.toBe(false);
+    expect(wait).toHaveBeenCalledTimes(3);
+  });
+
+  it("stops early when abort reports the container will never be laid out", async () => {
+    const measure = vi.fn().mockReturnValue({ width: 0, height: 0 });
+    const wait = vi.fn().mockResolvedValue(undefined);
+
+    await expect(
+      waitForViableSize(measure, { wait, abort: () => true }),
+    ).resolves.toBe(false);
+    expect(wait).not.toHaveBeenCalled();
+  });
+});
+
+describe("openTerminal — PTY geometry guard", () => {
+  it("skips the fit and opens the PTY at the xterm default when the container has no layout box", async () => {
+    const { FitAddon } = await import("@xterm/addon-fit");
+    const { tauriInvoke } = await import("../../lib/tauri");
+    const MockFitAddon = vi.mocked(FitAddon);
+    const mockInvoke = vi.mocked(tauriInvoke);
+    MockFitAddon.mockClear();
+    mockInvoke.mockClear();
+
+    // Detached container: offsetWidth/offsetHeight are 0 and offsetParent is null,
+    // exactly like a terminal mounted inside a display:none tab.
+    const container = document.createElement("div");
+    const { result } = renderHook(() => useTerminal());
+    await act(async () => {
+      await result.current.openTerminal(container, "sess-geometry-1");
+    });
+
+    const fitInstance = MockFitAddon.mock.results.find(
+      (r) => r.type === "return",
+    )?.value as unknown as { fit: ReturnType<typeof vi.fn> };
+    expect(fitInstance.fit).not.toHaveBeenCalled();
+
+    const openCall = mockInvoke.mock.calls.find(
+      ([command]) => command === "open_terminal",
+    );
+    expect(openCall?.[1]).toMatchObject({ cols: 80, rows: 24 });
   });
 });
