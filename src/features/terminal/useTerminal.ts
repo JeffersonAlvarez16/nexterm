@@ -187,6 +187,55 @@ export function getTerminalBufferText(
   return extractBufferText(instance.terminal, { stripAnsi });
 }
 
+export type TerminalOutputListener = (data: Uint8Array) => void;
+const terminalOutputListeners = new Map<string, Set<TerminalOutputListener>>();
+
+function _notifyOutputListeners(terminalId: TerminalId, bytes: Uint8Array): void {
+  const listeners = terminalOutputListeners.get(terminalId);
+  if (listeners && listeners.size > 0) {
+    for (const listener of listeners) {
+      try {
+        listener(bytes);
+      } catch {
+        /* ignore listener error */
+      }
+    }
+  }
+}
+
+/**
+ * Registers a listener that receives raw terminal output chunks for a given terminal.
+ * Returns an unsubscribe function.
+ */
+export function registerTerminalOutputListener(
+  terminalId: TerminalId,
+  listener: TerminalOutputListener,
+): () => void {
+  let listeners = terminalOutputListeners.get(terminalId);
+  if (!listeners) {
+    listeners = new Set();
+    terminalOutputListeners.set(terminalId, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    listeners?.delete(listener);
+    if (listeners?.size === 0) {
+      terminalOutputListeners.delete(terminalId);
+    }
+  };
+}
+
+/**
+ * Returns current terminal cols and rows if available.
+ */
+export function getTerminalDimensions(
+  terminalId: TerminalId,
+): { cols: number; rows: number } | null {
+  const instance = terminalInstances.get(terminalId);
+  if (!instance || instance.disposed) return null;
+  return { cols: instance.terminal.cols, rows: instance.terminal.rows };
+}
+
 /**
  * Re-themes all live (non-disposed) terminal instances.
  *
@@ -497,6 +546,8 @@ export function useTerminal() {
 
       const { cols, rows } = term;
 
+      let assignedTerminalId: TerminalId | null = null;
+
       // Create Tauri Channel for streaming terminal output
       const onOutput = new Channel<TerminalEvent>();
       onOutput.onmessage = (message) => {
@@ -504,6 +555,9 @@ export function useTerminal() {
           // Data arrives as number[] — convert to Uint8Array for xterm
           const bytes = new Uint8Array(message.data.data);
           term.write(bytes);
+          if (assignedTerminalId) {
+            _notifyOutputListeners(assignedTerminalId, bytes);
+          }
         } else if (message.event === "closed") {
           term.writeln(
             `\r\n\x1b[33m[Session closed: ${message.data.reason}]\x1b[0m`,
@@ -520,6 +574,7 @@ export function useTerminal() {
         rows,
         onOutput,
       });
+      assignedTerminalId = terminalId;
 
       // Forward keystrokes to Rust + command-history tap
       term.onData((data) => {
@@ -747,6 +802,7 @@ export function useTerminal() {
         }
         instance.terminal.dispose();
         terminalInstances.delete(terminalId);
+        terminalOutputListeners.delete(terminalId);
       }
 
       try {
@@ -838,6 +894,7 @@ export function useTerminal() {
         }
         instance.terminal.dispose();
         terminalInstances.delete(id);
+        terminalOutputListeners.delete(id);
       }
     }
   }, []);

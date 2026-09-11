@@ -6,6 +6,7 @@
 import { useState, useRef, useCallback, useEffect } from "react";
 import { useI18n } from "../../lib/i18n";
 import type { PaneSource } from "./sftp.types";
+import { SftpBookmarks } from "./SftpBookmarks.tsx";
 
 export interface PathBarProps {
   source: PaneSource;
@@ -118,6 +119,13 @@ export function PathBar({
         spellCheck={false}
         data-form-type="other"
         data-lpignore="true"
+      />
+
+      {/* Directory bookmarks quick jump */}
+      <SftpBookmarks
+        source={source}
+        currentPath={path}
+        onNavigate={onNavigate}
       />
     </div>
   );

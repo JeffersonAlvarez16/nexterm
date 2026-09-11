@@ -37,8 +37,16 @@ import {
 } from "../../stores/paneLayoutStore";
 import { PaneSplitView } from "./PaneSplitView";
 import { TerminalView } from "./TerminalView";
-import { useTerminal, clearTerminal, getTerminalBufferText } from "./useTerminal";
+import {
+  useTerminal,
+  clearTerminal,
+  getTerminalBufferText,
+  registerTerminalOutputListener,
+  getTerminalDimensions,
+} from "./useTerminal";
 import { generateLogFilename } from "./terminalExport";
+import { ActiveTunnelBadge } from "./ActiveTunnelBadge";
+import { useSessionRecording } from "./useSessionRecording";
 import { useI18n } from "../../lib/i18n";
 import type { SessionId } from "../../lib/types";
 
@@ -251,6 +259,82 @@ export function TerminalTabs({
       }
     }
   }, [activeTerminalId, session?.host, session?.username, t]);
+
+  const {
+    isRecording,
+    formattedDuration,
+    startRecording,
+    recordOutput,
+    stopRecording,
+    exportRecording,
+  } = useSessionRecording({
+    host: session?.host,
+    username: session?.username,
+  });
+
+  // Pipe active terminal output into session recorder when recording is active
+  useEffect(() => {
+    if (
+      !isRecording ||
+      !activeTerminalId ||
+      activeTerminalId.startsWith("pending-")
+    ) {
+      return;
+    }
+    return registerTerminalOutputListener(activeTerminalId, (bytes) => {
+      recordOutput(bytes);
+    });
+  }, [isRecording, activeTerminalId, recordOutput]);
+
+  const handleToggleRecording = useCallback(async () => {
+    if (isRecording) {
+      stopRecording();
+      try {
+        const result = await exportRecording({
+          host: session?.host,
+          username: session?.username,
+        });
+        if (result.success) {
+          useToastStore
+            .getState()
+            .showToast("success", t("terminal.recordingSaved"));
+        } else if (!result.canceled) {
+          useToastStore
+            .getState()
+            .showToast("error", t("terminal.recordingError"));
+        }
+      } catch {
+        useToastStore
+          .getState()
+          .showToast("error", t("terminal.recordingError"));
+      }
+    } else {
+      if (!activeTerminalId || activeTerminalId.startsWith("pending-")) {
+        useToastStore
+          .getState()
+          .showToast("info", t("terminal.exportLogEmpty"));
+        return;
+      }
+      const dims = getTerminalDimensions(activeTerminalId);
+      startRecording(
+        dims?.cols ?? 80,
+        dims?.rows ?? 24,
+        `NexTerm - ${session?.host ?? "Session"}`,
+      );
+      useToastStore
+        .getState()
+        .showToast("info", t("terminal.recordingStarted"));
+    }
+  }, [
+    isRecording,
+    stopRecording,
+    exportRecording,
+    session?.host,
+    session?.username,
+    activeTerminalId,
+    startRecording,
+    t,
+  ]);
 
   // Overflow menu dismissal — mirrors the sidebar's menu pattern.
   useEffect(() => {
@@ -676,6 +760,19 @@ export function TerminalTabs({
                   : "DEV"}
             </span>
           )}
+          <ActiveTunnelBadge sessionId={sessionId} />
+          {isRecording && (
+            <button
+              type="button"
+              className="terminal-rec-badge"
+              onClick={handleToggleRecording}
+              title={t("terminal.stopRecording")}
+              aria-label={t("terminal.stopRecording")}
+            >
+              <span className="terminal-rec-dot" />
+              <span>REC {formattedDuration}</span>
+            </button>
+          )}
           <button
             type="button"
             className="terminal-infobar-chip"
@@ -717,6 +814,19 @@ export function TerminalTabs({
                     {t("snippets.openSnippets")}
                   </button>
                 )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="terminal-tabbar-menu-item"
+                  onClick={() => {
+                    setOverflowOpen(false);
+                    void handleToggleRecording();
+                  }}
+                >
+                  {isRecording
+                    ? `${t("terminal.stopRecording")} (${formattedDuration})`
+                    : t("terminal.startRecording")}
+                </button>
                 <button
                   type="button"
                   role="menuitem"

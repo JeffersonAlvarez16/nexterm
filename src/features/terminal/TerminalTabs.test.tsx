@@ -10,6 +10,7 @@ import { render, screen, act, fireEvent } from "@testing-library/react";
 import { useSessionStore } from "../../stores/sessionStore";
 import { useProfileStore } from "../../stores/profileStore";
 import { useToastStore } from "../../stores/toastStore";
+import { useTunnelStore } from "../../stores/tunnelStore";
 import type { SessionEntry } from "../../stores/sessionStore";
 
 // ─── Mocks ───────────────────────────────────────────────────────────────────
@@ -504,5 +505,57 @@ describe("TerminalTabs — Terminal Log Export", () => {
 
     expect(showToastSpy).toHaveBeenCalledWith("info", "terminal.exportLogEmpty");
     expect(mockSave).not.toHaveBeenCalled();
+  });
+
+  it("renders active tunnel badge when tunnels are active for session", () => {
+    useTunnelStore.getState().addTunnel(sessionId, {
+      config: {
+        id: "tun-1",
+        tunnelType: "local",
+        bindHost: "127.0.0.1",
+        bindPort: 8080,
+        targetHost: "localhost",
+        targetPort: 3000,
+      },
+      state: { active: { connections: 1 } },
+      bytesIn: 100,
+      bytesOut: 200,
+      activeConnections: 1,
+    });
+
+    render(<TerminalTabs sessionId={sessionId} />);
+
+    const badge = screen.getByRole("button", { name: /1 tunnel/i });
+    expect(badge).toBeInTheDocument();
+
+    useTunnelStore.getState().clearTunnels(sessionId);
+  });
+
+  it("toggles session recording and displays rec badge", async () => {
+    render(<TerminalTabs sessionId={sessionId} />);
+
+    // Open overflow menu
+    act(() => {
+      fireEvent.click(
+        document.querySelector<HTMLButtonElement>(".terminal-infobar-action")!,
+      );
+    });
+
+    const recordMenuItem = screen.getByRole("menuitem", {
+      name: "terminal.startRecording",
+    });
+    expect(recordMenuItem).toBeInTheDocument();
+
+    // Start recording
+    await act(async () => {
+      fireEvent.click(recordMenuItem);
+    });
+
+    // Recording badge is visible in the toolbar
+    const recBadge = screen.getByRole("button", {
+      name: "terminal.stopRecording",
+    });
+    expect(recBadge).toBeInTheDocument();
+    expect(recBadge).toHaveTextContent("REC");
   });
 });

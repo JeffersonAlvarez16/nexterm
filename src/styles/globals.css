@@ -11955,3 +11955,584 @@ dialog:has(> .quick-switcher) {
 	border-top: 1px solid var(--border);
 	flex-shrink: 0;
 }
+
+/* SFTP Bookmarks */
+
+.sftp-bookmarks-container {
+	position: relative;
+	display: flex;
+	align-items: center;
+	margin-right: 6px;
+	flex-shrink: 0;
+}
+
+.sftp-bookmarks-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 24px;
+	height: 24px;
+	padding: 0;
+	background: transparent;
+	border: 1px solid transparent;
+	border-radius: var(--radius-sm, 4px);
+	color: var(--text-tertiary);
+	cursor: pointer;
+	transition:
+		color var(--transition-fast, 150ms ease),
+		background-color var(--transition-fast, 150ms ease),
+		border-color var(--transition-fast, 150ms ease);
+}
+
+.sftp-bookmarks-btn:hover {
+	color: var(--accent);
+	background-color: rgba(240, 246, 252, 0.08);
+	border-color: rgba(240, 246, 252, 0.1);
+}
+
+.sftp-bookmarks-btn.active {
+	color: var(--accent);
+	background-color: rgba(240, 246, 252, 0.12);
+	border-color: var(--accent);
+}
+
+.sftp-bookmarks-btn.bookmarked {
+	color: #e3b341;
+}
+
+.sftp-bookmarks-popover {
+	position: absolute;
+	top: calc(100% + 4px);
+	right: 0;
+	width: 280px;
+	max-height: 380px;
+	display: flex;
+	flex-direction: column;
+	background-color: var(--bg-secondary);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-md, 6px);
+	box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+	z-index: 1000;
+	overflow: hidden;
+	animation: sftp-bookmarks-fadeIn 120ms ease;
+}
+
+@keyframes sftp-bookmarks-fadeIn {
+	from {
+		opacity: 0;
+		transform: translateY(-4px);
+	}
+	to {
+		opacity: 1;
+		transform: translateY(0);
+	}
+}
+
+.sftp-bookmarks-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	padding: 6px 10px;
+	background-color: color-mix(
+		in srgb,
+		var(--bg-secondary) 80%,
+		var(--bg-tertiary)
+	);
+	border-bottom: 1px solid var(--border-subtle);
+	font-size: 11px;
+	font-weight: 600;
+	color: var(--text-secondary);
+	text-transform: uppercase;
+	letter-spacing: 0.5px;
+}
+
+.sftp-bookmark-add-btn {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	width: 100%;
+	padding: 8px 10px;
+	background: transparent;
+	border: none;
+	border-bottom: 1px solid var(--border-subtle);
+	color: var(--accent);
+	font-size: 12px;
+	font-weight: 500;
+	cursor: pointer;
+	text-align: left;
+	transition: background-color var(--transition-fast, 150ms ease);
+}
+
+.sftp-bookmark-add-btn:hover,
+.sftp-bookmark-add-btn:focus-visible {
+	background-color: rgba(240, 246, 252, 0.08);
+	outline: none;
+}
+
+.sftp-bookmark-add-icon {
+	font-size: 14px;
+	font-weight: bold;
+	line-height: 1;
+}
+
+.sftp-bookmarks-list {
+	list-style: none;
+	margin: 0;
+	padding: 4px 0;
+	overflow-y: auto;
+	max-height: 260px;
+	display: flex;
+	flex-direction: column;
+}
+
+.sftp-bookmark-row {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	padding: 2px 6px;
+}
+
+.sftp-bookmark-row:hover {
+	background-color: rgba(240, 246, 252, 0.06);
+}
+
+.sftp-bookmark-item-btn {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	flex: 1;
+	min-width: 0;
+	background: none;
+	border: none;
+	padding: 4px 6px;
+	border-radius: var(--radius-sm, 4px);
+	cursor: pointer;
+	text-align: left;
+	color: inherit;
+	transition: background-color var(--transition-fast, 150ms ease);
+}
+
+.sftp-bookmark-item-btn:hover,
+.sftp-bookmark-item-btn:focus-visible {
+	outline: none;
+	background-color: rgba(240, 246, 252, 0.08);
+}
+
+.sftp-bookmark-name {
+	font-size: 12px;
+	font-weight: 500;
+	color: var(--text-primary);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	width: 100%;
+}
+
+.sftp-bookmark-path {
+	font-size: 11px;
+	font-family: var(--font-mono);
+	color: var(--text-tertiary);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	width: 100%;
+}
+
+.sftp-bookmark-badge {
+	font-size: 9px;
+	text-transform: uppercase;
+	padding: 1px 5px;
+	border-radius: 3px;
+	background: rgba(240, 246, 252, 0.06);
+	color: var(--text-tertiary);
+	flex-shrink: 0;
+}
+
+.sftp-bookmark-delete-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 20px;
+	height: 20px;
+	background: none;
+	border: none;
+	border-radius: var(--radius-sm, 4px);
+	color: var(--text-tertiary);
+	cursor: pointer;
+	padding: 0;
+	font-size: 12px;
+	line-height: 1;
+	opacity: 0.7;
+	transition:
+		color var(--transition-fast, 150ms ease),
+		opacity var(--transition-fast, 150ms ease),
+		background-color var(--transition-fast, 150ms ease);
+}
+
+.sftp-bookmark-delete-btn:hover,
+.sftp-bookmark-delete-btn:focus-visible {
+	color: var(--danger, #f85149);
+	background-color: rgba(248, 81, 73, 0.12);
+	opacity: 1;
+	outline: none;
+}
+
+.sftp-bookmarks-footer {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	padding: 6px 10px;
+	background-color: color-mix(
+		in srgb,
+		var(--bg-secondary) 90%,
+		var(--bg-tertiary)
+	);
+	border-top: 1px solid var(--border-subtle);
+}
+
+.sftp-bookmarks-reset-btn {
+	background: none;
+	border: none;
+	color: var(--text-tertiary);
+	font-size: 11px;
+	cursor: pointer;
+	padding: 2px 4px;
+	border-radius: var(--radius-sm, 4px);
+	transition: color var(--transition-fast, 150ms ease);
+}
+
+.sftp-bookmarks-reset-btn:hover {
+	color: var(--text-secondary);
+}
+
+.sftp-bookmarks-empty {
+	padding: 12px;
+	text-align: center;
+	color: var(--text-tertiary);
+	font-size: 12px;
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   Active Tunnel Badge
+   Port forwarding indicator chip and popover for terminal sessions
+   ═══════════════════════════════════════════════════════════════ */
+
+.active-tunnel-badge-container {
+	position: relative;
+	display: inline-flex;
+	align-items: center;
+}
+
+.active-tunnel-badge-btn {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	height: 24px;
+	padding: 0 8px;
+	border-radius: var(--radius-sm, 4px);
+	border: 1px solid var(--connected, #3ec995);
+	background: color-mix(in oklch, var(--connected, #3ec995) 12%, transparent);
+	color: var(--connected, #3ec995);
+	font-family: var(--font-mono, monospace);
+	font-size: 11px;
+	font-weight: 600;
+	letter-spacing: 0.02em;
+	cursor: pointer;
+	user-select: none;
+	transition: background-color var(--transition-fast, 120ms ease),
+		border-color var(--transition-fast, 120ms ease),
+		box-shadow var(--transition-fast, 120ms ease);
+}
+
+.active-tunnel-badge-btn:hover {
+	background: color-mix(in oklch, var(--connected, #3ec995) 20%, transparent);
+	border-color: var(--connected, #3ec995);
+}
+
+.active-tunnel-badge-btn:focus-visible {
+	outline: none;
+	box-shadow: 0 0 0 2px var(--focus-ring, #f6ac5c);
+}
+
+.active-tunnel-badge-btn.active,
+.active-tunnel-badge-btn[aria-expanded="true"] {
+	background: color-mix(in oklch, var(--connected, #3ec995) 24%, transparent);
+	box-shadow: 0 0 6px color-mix(in oklch, var(--connected, #3ec995) 30%, transparent);
+}
+
+.active-tunnel-badge-icon {
+	font-size: 13px;
+	line-height: 1;
+	display: inline-block;
+}
+
+.active-tunnel-badge-count {
+	line-height: 1;
+}
+
+/* ─── Dropdown Popover ───────────────────────────────────────── */
+
+.active-tunnel-popover {
+	position: absolute;
+	top: calc(100% + 6px);
+	right: 0;
+	z-index: 50;
+	min-width: 290px;
+	max-width: 420px;
+	background-color: var(--bg-dialog, #221d19);
+	border: 1px solid var(--hairline-strong, #534c45);
+	border-radius: var(--radius-md, 6px);
+	box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+	display: flex;
+	flex-direction: column;
+	overflow: hidden;
+	animation: activeTunnelPopoverIn 140ms ease-out;
+}
+
+@keyframes activeTunnelPopoverIn {
+	from {
+		opacity: 0;
+		transform: translateY(-4px);
+	}
+	to {
+		opacity: 1;
+		transform: translateY(0);
+	}
+}
+
+.active-tunnel-popover-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	padding: 8px 12px;
+	background-color: var(--bg-panel, #1d1915);
+	border-bottom: 1px solid var(--hairline, #3a342f);
+}
+
+.active-tunnel-popover-title {
+	font-size: 11px;
+	font-weight: 600;
+	text-transform: uppercase;
+	letter-spacing: 0.05em;
+	color: var(--text-secondary, #b6b0ab);
+}
+
+.active-tunnel-popover-count {
+	font-family: var(--font-mono, monospace);
+	font-size: 10px;
+	font-weight: 700;
+	padding: 1px 6px;
+	border-radius: 10px;
+	background-color: color-mix(in oklch, var(--connected, #3ec995) 20%, transparent);
+	color: var(--connected, #3ec995);
+}
+
+/* ─── Tunnel List ────────────────────────────────────────────── */
+
+.active-tunnel-list {
+	list-style: none;
+	margin: 0;
+	padding: 4px 0;
+	max-height: 280px;
+	overflow-y: auto;
+	display: flex;
+	flex-direction: column;
+}
+
+.active-tunnel-item {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	padding: 8px 12px;
+	border-bottom: 1px solid var(--border-subtle, #302b26);
+	transition: background-color var(--transition-fast, 120ms ease);
+}
+
+.active-tunnel-item:last-child {
+	border-bottom: none;
+}
+
+.active-tunnel-item:hover {
+	background-color: var(--bg-raised, #26221e);
+}
+
+.active-tunnel-item-main {
+	display: flex;
+	align-items: flex-start;
+	gap: 8px;
+	min-width: 0;
+	flex: 1;
+}
+
+/* ─── Type Badge (L, R, D) ──────────────────────────────────── */
+
+.active-tunnel-type-badge {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 20px;
+	height: 20px;
+	border-radius: 4px;
+	font-family: var(--font-mono, monospace);
+	font-size: 10px;
+	font-weight: 700;
+	flex-shrink: 0;
+	margin-top: 1px;
+	border: 1px solid var(--hairline, #3a342f);
+}
+
+.active-tunnel-type-local {
+	background-color: color-mix(in oklch, var(--connected, #3ec995) 15%, transparent);
+	color: var(--connected, #3ec995);
+	border-color: color-mix(in oklch, var(--connected, #3ec995) 30%, transparent);
+}
+
+.active-tunnel-type-remote {
+	background-color: color-mix(in oklch, var(--accent, #ea9e51) 15%, transparent);
+	color: var(--accent, #ea9e51);
+	border-color: color-mix(in oklch, var(--accent, #ea9e51) 30%, transparent);
+}
+
+.active-tunnel-type-dynamic {
+	background-color: color-mix(in oklch, var(--hue-live, 200) 15%, transparent);
+	color: oklch(0.76 0.11 220);
+	border-color: color-mix(in oklch, 220 30%, transparent);
+}
+
+/* ─── Tunnel Details ─────────────────────────────────────────── */
+
+.active-tunnel-details {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	min-width: 0;
+	flex: 1;
+}
+
+.active-tunnel-label {
+	font-size: 11px;
+	font-weight: 600;
+	color: var(--text-primary, #eeeae7);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.active-tunnel-mapping {
+	font-family: var(--font-mono, monospace);
+	font-size: 11px;
+	color: var(--text-secondary, #b6b0ab);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.active-tunnel-connections {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	font-size: 10px;
+	color: var(--text-muted, #867f79);
+}
+
+.active-tunnel-conn-indicator {
+	width: 6px;
+	height: 6px;
+	border-radius: 50%;
+	background-color: var(--connected, #3ec995);
+	display: inline-block;
+	flex-shrink: 0;
+}
+
+/* ─── Copy Button ────────────────────────────────────────────── */
+
+.active-tunnel-copy-btn {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	padding: 4px 8px;
+	border-radius: var(--radius-sm, 4px);
+	border: 1px solid var(--hairline, #3a342f);
+	background-color: var(--bg-raised, #26221e);
+	color: var(--text-secondary, #b6b0ab);
+	font-family: var(--font-sans, sans-serif);
+	font-size: 11px;
+	font-weight: 500;
+	cursor: pointer;
+	flex-shrink: 0;
+	transition: background-color var(--transition-fast, 120ms ease),
+		border-color var(--transition-fast, 120ms ease),
+		color var(--transition-fast, 120ms ease);
+}
+
+.active-tunnel-copy-btn:hover {
+	background-color: var(--bg-raised-2, #322d28);
+	border-color: var(--hairline-strong, #534c45);
+	color: var(--text-primary, #eeeae7);
+}
+
+.active-tunnel-copy-btn:focus-visible {
+	outline: none;
+	box-shadow: 0 0 0 2px var(--focus-ring, #f6ac5c);
+}
+
+.active-tunnel-copy-btn.copied {
+	background-color: color-mix(in oklch, var(--connected, #3ec995) 15%, transparent);
+	border-color: var(--connected, #3ec995);
+	color: var(--connected, #3ec995);
+}
+
+.active-tunnel-copy-check {
+	font-size: 11px;
+	font-weight: 700;
+}
+
+.active-tunnel-copy-text {
+	line-height: 1;
+}
+
+/* ─── Terminal Recording Badge ───────────────────────────────── */
+
+.terminal-rec-badge {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	height: 20px;
+	padding: 0 7px;
+	border-radius: var(--radius-sm, 4px);
+	border: 1px solid rgba(239, 68, 68, 0.5);
+	background-color: rgba(239, 68, 68, 0.15);
+	color: #ef4444;
+	font-family: var(--font-mono, monospace);
+	font-size: 11px;
+	font-weight: 600;
+	cursor: pointer;
+	letter-spacing: 0.02em;
+	transition: background-color var(--transition-fast, 120ms ease),
+		border-color var(--transition-fast, 120ms ease);
+}
+
+.terminal-rec-badge:hover {
+	background-color: rgba(239, 68, 68, 0.25);
+	border-color: rgba(239, 68, 68, 0.7);
+}
+
+.terminal-rec-dot {
+	width: 6px;
+	height: 6px;
+	border-radius: 50%;
+	background-color: #ef4444;
+	animation: rec-pulse 1.2s infinite ease-in-out;
+}
+
+@keyframes rec-pulse {
+	0%, 100% {
+		opacity: 1;
+		transform: scale(1);
+	}
+	50% {
+		opacity: 0.3;
+		transform: scale(0.85);
+	}
+}
