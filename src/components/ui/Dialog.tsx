@@ -7,88 +7,162 @@
 import { useEffect, useRef, type ReactNode } from "react";
 
 interface DialogProps {
-  open: boolean;
-  onClose: () => void;
-  title: string;
-  children: ReactNode;
-  width?: string;
-  /** Extra class on the inner content wrapper */
-  className?: string;
-  /** ID of the element that labels the dialog (accessible name). */
-  "aria-labelledby"?: string;
-  /** Literal accessible name, used when there is no visible labelling element. */
-  "aria-label"?: string;
-  /**
-   * When false, the dialog only closes via the X button or a programmatic
-   * onClose. Backdrop clicks and the Escape key are ignored. Default true.
-   */
-  dismissable?: boolean;
+        open: boolean;
+        onClose: () => void;
+        title: string;
+        children: ReactNode;
+        width?: string;
+        /** Extra class on the inner content wrapper */
+        className?: string;
+        /** ID of the element that labels the dialog (accessible name). */
+        "aria-labelledby"?: string;
+        /** Literal accessible name, used when there is no visible labelling element. */
+        "aria-label"?: string;
+        /**
+         * When false, the dialog only closes via the X button or a programmatic
+         * onClose. Backdrop clicks and the Escape key are ignored. Default true.
+         */
+        dismissable?: boolean;
 }
 
 export function Dialog({
-  open,
-  onClose,
-  title,
-  children,
-  width = "480px",
-  className = "",
-  "aria-labelledby": ariaLabelledby,
-  "aria-label": ariaLabel,
-  dismissable = true,
+        open,
+        onClose,
+        title,
+        children,
+        width = "480px",
+        className = "",
+        "aria-labelledby": ariaLabelledby,
+        "aria-label": ariaLabel,
+        dismissable = true,
 }: DialogProps) {
-  const dialogRef = useRef<HTMLDialogElement>(null);
+        const dialogRef = useRef<HTMLDialogElement>(null);
 
-  // Sync the `open` prop with the native <dialog> modal state.
-  // The dialog stays mounted so useEffect always has a valid ref.
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
+        // Sync the `open` prop with the native <dialog> modal state.
+        // The dialog stays mounted so useEffect always has a valid ref.
+        useEffect(() => {
+                const dialog = dialogRef.current;
+                if (!dialog) return;
 
-    if (open && !dialog.open) {
-      dialog.showModal();
-    } else if (!open && dialog.open) {
-      dialog.close();
-    }
-  }, [open]);
+                if (open && !dialog.open) {
+                        // React applies autoFocus before this effect. Preserve an explicit
+                        // focus target (input or button) if native showModal() changes focus.
+                        const focusedBeforeOpen = document.activeElement;
 
-  return (
-    <dialog
-      ref={dialogRef}
-      className="dialog"
-      style={{ width }}
-      aria-labelledby={ariaLabelledby}
-      aria-label={ariaLabel}
-      onCancel={(e) => {
-        // Escape key. Block dismissal when the dialog must stay open.
-        if (!dismissable) e.preventDefault();
-      }}
-      onClose={(e) => {
-        // Native close event (Escape key, .close() call) — sync back to React state
-        e.preventDefault();
-        onClose();
-      }}
-      onClick={(e) => {
-        // Close on backdrop click, unless dismissal is disabled.
-        if (dismissable && e.target === dialogRef.current) {
-          onClose();
-        }
-      }}
-    >
-      {open && (
-        <div className={`dialog-content ${className}`.trim()}>
-          {title && (
-            <div className="dialog-header">
-              <h3 className="dialog-title">{title}</h3>
-              <button className="dialog-close" onClick={onClose}>
-                &times;
-              </button>
-            </div>
-          )}
-          <div className={title ? "dialog-body" : "dialog-body-custom"}>
-            {children}
-          </div>
-        </div>
-      )}
-    </dialog>
-  );
+                        dialog.showModal();
+
+                        // 1. If an element inside the dialog already had focus (e.g. React autoFocus
+                        // on an input before useEffect ran) and it's not the close button, preserve it.
+                        if (
+                                focusedBeforeOpen instanceof HTMLElement &&
+                                dialog.contains(focusedBeforeOpen) &&
+                                !focusedBeforeOpen.classList.contains("dialog-close")
+                        ) {
+                                focusedBeforeOpen.focus();
+                                return;
+                        }
+
+                        // 2. Explicit autofocus target inside the dialog ([data-autofocus] or [autofocus])
+                        const explicitAutofocus = dialog.querySelector<HTMLElement>(
+                                "[data-autofocus='true']:not(:disabled), [autofocus]:not(:disabled)",
+                        );
+                        if (
+                                explicitAutofocus &&
+                                !explicitAutofocus.classList.contains("dialog-close")
+                        ) {
+                                explicitAutofocus.focus();
+                                return;
+                        }
+
+                        // 3. First enabled interactive form control (input, textarea, select)
+                        const firstField = dialog.querySelector<HTMLElement>(
+                                "input:not([type='hidden']):not(:disabled), textarea:not(:disabled), select:not(:disabled)",
+                        );
+                        if (firstField) {
+                                firstField.focus();
+                                return;
+                        }
+
+                        // 4. Action buttons in action containers or submit buttons
+                        const actions = Array.from(
+                                dialog.querySelectorAll<HTMLButtonElement>(
+                                        "[class*='-actions'] button, .dialog-actions button, button[type='submit'], .btn-primary",
+                                ),
+                        ).filter((btn) => !btn.classList.contains("dialog-close") && !btn.disabled);
+
+                        if (actions.length > 0) {
+                                const lastAction = actions[actions.length - 1];
+                                if (lastAction) {
+                                        lastAction.focus();
+                                        return;
+                                }
+                        }
+
+                        // 5. Fallback: if focus landed on the close button, remove programmatic focus outline
+                        if (document.activeElement?.classList.contains("dialog-close")) {
+                                (document.activeElement as HTMLElement).blur();
+                        }
+                } else if (!open && dialog.open) {
+                        dialog.close();
+                }
+        }, [open]);
+
+        return (
+                <dialog
+                        ref={dialogRef}
+                        className="dialog"
+                        style={{ width }}
+                        aria-labelledby={ariaLabelledby}
+                        aria-label={ariaLabel}
+                        onCancel={(e) => {
+                                // Escape key. Block dismissal when the dialog must stay open.
+                                if (!dismissable) e.preventDefault();
+                        }}
+                        onClose={(e) => {
+                                // Native close event (Escape key, .close() call) — sync back to React state
+                                e.preventDefault();
+                                onClose();
+                        }}
+                        onClick={(e) => {
+                                // Close on backdrop click, unless dismissal is disabled.
+                                if (
+                                        dismissable &&
+                                        e.target === dialogRef.current
+                                ) {
+                                        onClose();
+                                }
+                        }}
+                >
+                        {open && (
+                                <div
+                                        className={`dialog-content ${className}`.trim()}
+                                >
+                                        {title && (
+                                                <div className="dialog-header">
+                                                        <h3 className="dialog-title">
+                                                                {title}
+                                                        </h3>
+                                                        <button
+                                                                className="dialog-close"
+                                                                onClick={
+                                                                        onClose
+                                                                }
+                                                        >
+                                                                &times;
+                                                        </button>
+                                                </div>
+                                        )}
+                                        <div
+                                                className={
+                                                        title
+                                                                ? "dialog-body"
+                                                                : "dialog-body-custom"
+                                                }
+                                        >
+                                                {children}
+                                        </div>
+                                </div>
+                        )}
+                </dialog>
+        );
 }

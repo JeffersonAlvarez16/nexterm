@@ -249,3 +249,61 @@ export function LockIcon() {
 		</svg>
 	);
 }
+
+export function DisconnectIcon() {
+	return (
+		<svg
+			width="11"
+			height="11"
+			viewBox="0 0 24 24"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth="2.2"
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			aria-hidden="true"
+		>
+			<path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
+			<line x1="12" y1="2" x2="12" y2="12" />
+		</svg>
+	);
+}
+
+export function TreeBranchIcon() {
+	return (
+		<svg
+			className="sidebar-tree-branch"
+			width="10"
+			height="14"
+			viewBox="0 0 10 14"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth="1.5"
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			aria-hidden="true"
+		>
+			<path d="M2 0v8a3 3 0 0 0 3 3h5" />
+		</svg>
+	);
+}
+
+export function DragGripIcon() {
+	return (
+		<svg
+			className="lp-drag-grip"
+			width="6"
+			height="12"
+			viewBox="0 0 6 12"
+			fill="currentColor"
+			aria-hidden="true"
+		>
+			<circle cx="1.5" cy="2" r="1" />
+			<circle cx="4.5" cy="2" r="1" />
+			<circle cx="1.5" cy="6" r="1" />
+			<circle cx="4.5" cy="6" r="1" />
+			<circle cx="1.5" cy="10" r="1" />
+			<circle cx="4.5" cy="10" r="1" />
+		</svg>
+	);
+}

@@ -134,17 +134,28 @@ export function TerminalView({
     registeredTerminalIdRef.current = id;
   }, []);
 
-  // Open terminal on mount if no terminalId yet (pending tab)
+  const isRealTerminal = Boolean(
+    terminalId && !terminalId.startsWith("pending-"),
+  );
+
+  const getActiveId = useCallback(() => {
+    return (isRealTerminal ? terminalId : null) ?? registeredTerminalIdRef.current;
+  }, [isRealTerminal, terminalId]);
+
+  // Open terminal on mount if no real terminalId yet (pending tab or null)
   useEffect(() => {
-    if (terminalId || initializedRef.current || !containerRef.current) return;
+    if (isRealTerminal || initializedRef.current || !containerRef.current) return;
     initializedRef.current = true;
 
     void openTerminal(containerRef.current, sessionId).then((id) => {
       attachedRef.current = true;
       registerOpener(id);
       onTerminalOpened(id);
+      if (active) {
+        focusTerminal(id);
+      }
     });
-  }, [sessionId, terminalId, openTerminal, onTerminalOpened, registerOpener]);
+  }, [sessionId, isRealTerminal, openTerminal, onTerminalOpened, registerOpener, active, focusTerminal]);
 
   // Re-attach existing xterm.js instance to new container on remount.
   //
@@ -154,16 +165,19 @@ export function TerminalView({
   // Map, but its DOM was destroyed with the old container. This effect moves
   // the terminal DOM into the fresh container so it renders again.
   useEffect(() => {
-    if (!terminalId || attachedRef.current || !containerRef.current) return;
+    if (!isRealTerminal || !terminalId || attachedRef.current || !containerRef.current) return;
     const container = containerRef.current;
     void reattachTerminal(terminalId, container).then((didReattach) => {
       if (didReattach) {
         attachedRef.current = true;
         // Re-register find-bar opener and search results callback after reattach
         registerOpener(terminalId);
+        if (active) {
+          focusTerminal(terminalId);
+        }
       }
     });
-  }, [terminalId, reattachTerminal, registerOpener]);
+  }, [isRealTerminal, terminalId, reattachTerminal, registerOpener, active, focusTerminal]);
 
   // Unregister opener, paste handler, and search results callback on unmount
   useEffect(() => {
@@ -178,17 +192,18 @@ export function TerminalView({
 
   // Focus when becoming active tab
   useEffect(() => {
-    if (active && terminalId) {
-      focusTerminal(terminalId);
+    const activeId = getActiveId();
+    if (active && activeId) {
+      focusTerminal(activeId);
     }
-  }, [active, terminalId, focusTerminal]);
+  }, [active, getActiveId, focusTerminal]);
 
   // Run search whenever query, caseSensitive, or findBarOpen changes.
   // Match counts are updated via the onDidChangeResults subscription wired in
   // openTerminal → they arrive through the callbackOnSearchResults callback.
   // We reset counts when the bar is closed or the query is empty.
   useEffect(() => {
-    const id = terminalId ?? registeredTerminalIdRef.current;
+    const id = getActiveId();
     if (!id || !findBarOpen || !findQuery) {
       setMatchCurrent(0);
       setMatchTotal(0);
@@ -197,7 +212,7 @@ export function TerminalView({
     // Trigger the initial search — onDidChangeResults will fire and update counts.
     findNextInTerminal(id, findQuery, buildSearchOptions(caseSensitive));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [findQuery, caseSensitive, findBarOpen]);
+  }, [findQuery, caseSensitive, findBarOpen, getActiveId]);
 
   const closeFindBar = useCallback(() => {
     setFindBarOpen(false);
@@ -205,29 +220,29 @@ export function TerminalView({
     setMatchCurrent(0);
     setMatchTotal(0);
     // Return focus to terminal
-    const id = terminalId ?? registeredTerminalIdRef.current;
+    const id = getActiveId();
     if (id) focusTerminal(id);
-  }, [terminalId, focusTerminal]);
+  }, [getActiveId, focusTerminal]);
 
   const handleFindNext = useCallback(() => {
-    const id = terminalId ?? registeredTerminalIdRef.current;
+    const id = getActiveId();
     if (!id || !findQuery) return;
     // Use shared options (with decorations) so highlights + counts are preserved
     findNextInTerminal(id, findQuery, buildSearchOptions(caseSensitive));
-  }, [terminalId, findQuery, caseSensitive]);
+  }, [getActiveId, findQuery, caseSensitive]);
 
   const handleFindPrev = useCallback(() => {
-    const id = terminalId ?? registeredTerminalIdRef.current;
+    const id = getActiveId();
     if (!id || !findQuery) return;
     // Use shared options (with decorations) so highlights + counts are preserved
     findPrevInTerminal(id, findQuery, buildSearchOptions(caseSensitive));
-  }, [terminalId, findQuery, caseSensitive]);
+  }, [getActiveId, findQuery, caseSensitive]);
 
   // Write raw text to the terminal PTY. Shared by the direct paste path and the
   // "Paste anyway" confirmation so the byte-encoding logic lives in one place.
   const writeToTerminal = useCallback(
     async (text: string) => {
-      const id = terminalId ?? registeredTerminalIdRef.current;
+      const id = getActiveId();
       if (!id || !text) return;
       const bytes = new TextEncoder().encode(text);
       await tauriInvoke<void>("write_terminal", {
@@ -236,7 +251,7 @@ export function TerminalView({
         data: Array.from(bytes),
       });
     },
-    [terminalId, sessionId],
+    [getActiveId, sessionId],
   );
 
   // Right-click paste: read clipboard and send to terminal.
@@ -247,7 +262,7 @@ export function TerminalView({
     async (e: React.MouseEvent) => {
       if (!getTerminalBehaviorSettings().rightClickPaste) return;
       e.preventDefault();
-      const id = terminalId ?? registeredTerminalIdRef.current;
+      const id = getActiveId();
       if (!id) return;
       try {
         const text = await navigator.clipboard.readText();
@@ -261,7 +276,7 @@ export function TerminalView({
         // Clipboard read may fail (permission or empty) — silently ignore
       }
     },
-    [terminalId, writeToTerminal],
+    [getActiveId, writeToTerminal],
   );
 
   // Confirm a risky paste: write the held text, then clear the pending state.
@@ -271,16 +286,16 @@ export function TerminalView({
     setPendingPaste(null);
     await writeToTerminal(text);
     // Return focus to the terminal after the dialog closes.
-    const id = terminalId ?? registeredTerminalIdRef.current;
+    const id = getActiveId();
     if (id) focusTerminal(id);
-  }, [pendingPaste, writeToTerminal, terminalId, focusTerminal]);
+  }, [pendingPaste, writeToTerminal, getActiveId, focusTerminal]);
 
   // Cancel a risky paste: discard the held text and return focus to terminal.
   const cancelPendingPaste = useCallback(() => {
     setPendingPaste(null);
-    const id = terminalId ?? registeredTerminalIdRef.current;
+    const id = getActiveId();
     if (id) focusTerminal(id);
-  }, [terminalId, focusTerminal]);
+  }, [getActiveId, focusTerminal]);
 
   // Split-pane mode: always display:block (all panes visible simultaneously).
   // Single-terminal mode: show only the active tab, hide the rest.
@@ -331,15 +346,15 @@ export function TerminalView({
         <div className="dialog-actions">
           <button
             className="btn btn-secondary btn-sm"
-            data-autofocus="true"
-            autoFocus
             onClick={cancelPendingPaste}
           >
             {t("terminal.paste.cancel")}
           </button>
           <button
             className="btn btn-danger btn-sm"
+            data-autofocus="true"
             data-variant="danger"
+            autoFocus
             onClick={() => void confirmPendingPaste()}
           >
             {t("terminal.paste.confirm")}

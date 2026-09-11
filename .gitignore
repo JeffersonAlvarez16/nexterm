@@ -33,5 +33,7 @@ npm-debug.log*
 *.p12
 *.key
 
-# ATL
+# ATL & Tooling
 .atl/
+.codegraph/
+.pi/

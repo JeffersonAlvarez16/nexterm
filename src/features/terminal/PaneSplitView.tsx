@@ -54,6 +54,7 @@ export function PaneSplitView({
 
   const handleTerminalOpened = useCallback(
     (slotId: string, realTerminalId: string) => {
+      onTerminalOpened?.(slotId, realTerminalId);
       assignTerminal(sessionId, slotId, realTerminalId);
 
       // MINOR-2: if this slot is the focused one, update activeTerminalId now
@@ -62,8 +63,6 @@ export function PaneSplitView({
       if (currentLayout?.focusedSlotId === slotId) {
         setActiveTerminal(sessionId, realTerminalId);
       }
-
-      onTerminalOpened?.(slotId, realTerminalId);
     },
     [sessionId, assignTerminal, setActiveTerminal, onTerminalOpened],
   );
@@ -173,7 +172,7 @@ export function PaneSplitView({
               )}
               <TerminalView
                 sessionId={sessionId}
-                terminalId={slot.terminalId}
+                terminalId={slot.terminalId?.startsWith("pending-") ? null : slot.terminalId}
                 onTerminalOpened={(realId) => handleTerminalOpened(slot.id, realId)}
                 active={isActive}
                 isSplitPane={true}

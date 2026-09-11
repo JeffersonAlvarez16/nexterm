@@ -1767,8 +1767,9 @@ body {
 /* ─── Nested Session (indented under profile) ────── */
 
 .sidebar-nested-sessions {
-	padding-left: 20px;
-	margin-top: 1px;
+	padding-left: 14px;
+	margin-top: 2px;
+	margin-bottom: 4px;
 }
 
 .sidebar-nested-session {
@@ -1780,17 +1781,23 @@ body {
 	cursor: pointer;
 	user-select: none;
 	border-radius: var(--radius-md);
-	transition: background-color var(--transition-normal);
-	border-left: 1px solid var(--border-subtle);
-	margin-left: 8px;
+	transition:
+		background-color var(--transition-fast),
+		border-color var(--transition-fast);
+	border: 1px solid transparent;
+	border-left: 2px solid var(--border-subtle);
+	margin: 2px 0 2px 10px;
 }
 
 .sidebar-nested-session:hover {
-	background-color: rgba(240, 246, 252, 0.04);
+	background-color: var(--bg-raised);
+	border-color: var(--border-subtle);
+	border-left-color: var(--hairline-strong);
 }
 
 .sidebar-nested-session-active {
-	background-color: var(--bg-active);
+	background-color: var(--accent-wash);
+	border-color: var(--drag-accent-border);
 	border-left-color: var(--accent);
 }
 
@@ -1815,6 +1822,19 @@ body {
 	gap: 6px;
 	flex: 1;
 	min-width: 0;
+	background: none;
+	border: none;
+	padding: 0;
+	font: inherit;
+	color: inherit;
+	text-align: left;
+	cursor: pointer;
+}
+
+.sidebar-tree-branch {
+	color: var(--hairline-strong);
+	flex-shrink: 0;
+	opacity: 0.75;
 }
 
 .sidebar-nested-session-info {
@@ -1842,28 +1862,34 @@ body {
 
 .sidebar-nested-disconnect-btn {
 	background: none;
-	border: none;
-	color: var(--text-tertiary);
-	font-size: 12px;
+	border: 1px solid transparent;
+	color: var(--text-muted);
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 20px;
+	height: 20px;
 	cursor: pointer;
-	padding: 2px 5px;
+	padding: 0;
 	border-radius: var(--radius-sm);
-	line-height: 1;
 	opacity: 0;
 	transition:
-		opacity var(--transition-normal),
-		color var(--transition-normal),
-		background-color var(--transition-normal);
+		opacity var(--transition-fast),
+		color var(--transition-fast),
+		background-color var(--transition-fast),
+		border-color var(--transition-fast);
 	flex-shrink: 0;
 }
 
 .sidebar-nested-session:hover .sidebar-nested-disconnect-btn {
-	opacity: 1;
+	opacity: 0.85;
 }
 
 .sidebar-nested-disconnect-btn:hover {
+	opacity: 1 !important;
 	color: var(--danger);
-	background-color: var(--danger-subtle);
+	background-color: var(--error-wash);
+	border-color: var(--danger);
 }
 
 /* ─── Empty State Messages ───────────────────────── */
@@ -2640,38 +2666,86 @@ body {
 	border-left: 1px solid var(--hairline);
 }
 
+/* ── Icon rail slot ── */
+.side-panel-rail-slot {
+	display: flex;
+	flex-shrink: 0;
+	height: 100%;
+}
+
 /* ── Icon rail ── */
 .side-panel-rail {
 	display: flex;
 	flex-direction: column;
 	align-items: center;
-	gap: 2px;
+	gap: 4px;
 	padding: 8px 4px;
-	width: 36px;
+	width: 40px;
 	flex-shrink: 0;
 	background-color: var(--bg-panel);
+}
+
+.side-panel-rail-group {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 4px;
+	width: 100%;
+}
+
+.side-panel-rail-group + .side-panel-rail-group {
+	margin-top: 6px;
+	padding-top: 6px;
+	border-top: 1px solid var(--hairline);
+}
+
+.side-panel-rail-heading {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	padding: 0;
+	margin: -1px;
+	overflow: hidden;
+	clip: rect(0, 0, 0, 0);
+	white-space: nowrap;
+	border-width: 0;
+}
+
+.side-panel-rail-label {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	padding: 0;
+	margin: -1px;
+	overflow: hidden;
+	clip: rect(0, 0, 0, 0);
+	white-space: nowrap;
+	border-width: 0;
 }
 
 .side-panel-rail-btn {
 	display: flex;
 	align-items: center;
 	justify-content: center;
-	width: 28px;
-	height: 28px;
-	border: none;
-	border-radius: var(--radius-sm);
+	width: 32px;
+	height: 32px;
+	border: 1px solid transparent;
+	border-radius: var(--radius-md);
 	background: none;
 	color: var(--text-muted);
 	cursor: pointer;
+	position: relative;
 	transition:
 		color var(--transition-fast),
-		background-color var(--transition-fast);
+		background-color var(--transition-fast),
+		border-color var(--transition-fast);
 	flex-shrink: 0;
 }
 
 .side-panel-rail-btn:hover {
 	color: var(--text-primary);
 	background-color: var(--bg-raised);
+	border-color: var(--border-subtle);
 }
 
 .side-panel-rail-btn:focus-visible {
@@ -2682,6 +2756,18 @@ body {
 .side-panel-rail-btn-active {
 	color: var(--accent);
 	background-color: var(--accent-wash);
+	border-color: var(--drag-accent-border);
+}
+
+.side-panel-rail-btn-active::before {
+	content: "";
+	position: absolute;
+	left: -4px;
+	top: 7px;
+	bottom: 7px;
+	width: 2px;
+	border-radius: 1px;
+	background-color: var(--accent);
 }
 
 .side-panel-rail-btn-active:hover {
@@ -3014,12 +3100,58 @@ body {
 	background-color: var(--danger-subtle);
 }
 
+/* ─── Terminal Tab Bar Action Cluster ──────────────── */
+
 .terminal-tab-new,
 .terminal-tab-split,
-.terminal-tab-split-direction,
+.terminal-tab-split-direction {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 26px;
+	height: 24px;
+	padding: 0;
+	background: transparent;
+	border: 1px solid transparent;
+	border-radius: var(--radius-sm);
+	color: var(--text-tertiary);
+	cursor: pointer;
+	line-height: 1;
+	transition:
+		color var(--transition-fast),
+		background-color var(--transition-fast),
+		border-color var(--transition-fast),
+		transform var(--transition-fast);
+}
+
 .terminal-tab-new:hover,
 .terminal-tab-split:hover,
-.terminal-tab-split-direction:hover,
+.terminal-tab-split-direction:hover {
+	background-color: var(--bg-raised-2);
+	color: var(--text-primary);
+	border-color: var(--border-subtle);
+}
+
+.terminal-tab-new:focus-visible,
+.terminal-tab-split:focus-visible,
+.terminal-tab-split-direction:focus-visible {
+	outline: 2px solid var(--focus-ring);
+	outline-offset: -1px;
+}
+
+.terminal-tab-new:active,
+.terminal-tab-split:active,
+.terminal-tab-split-direction:active {
+	background-color: var(--bg-raised);
+	transform: scale(0.96);
+}
+
+.terminal-tab-split:disabled {
+	opacity: 0.35;
+	cursor: not-allowed;
+	pointer-events: none;
+}
+
 /* ─── Terminal Info Bar ──────────────────────────── */
 
 /* Connection info zone — right-aligned inside the unified chrome bar. */
@@ -3182,13 +3314,13 @@ body {
 /* Row geometry: fixed line boxes keep single- and multi-user rows the same height. */
 .lp-profile-row {
 	display: flex;
-	align-items: flex-start;
-	gap: 8px;
-	padding: 5px 7px 5px 0;
+	align-items: center;
+	gap: 6px;
+	padding: 6px 8px 6px 4px;
 	cursor: pointer;
 	user-select: none;
 	border: 1px solid transparent;
-	border-radius: var(--radius-lg);
+	border-radius: var(--radius-md);
 	position: relative;
 	transition:
 		background-color var(--transition-fast),
@@ -3198,7 +3330,7 @@ body {
 }
 
 .lp-profile-row:hover {
-	background-color: oklch(1 0 0 / 0.035);
+	background-color: var(--bg-raised);
 	border-color: var(--border-subtle);
 	box-shadow: var(--lit-edge);
 }
@@ -3252,22 +3384,29 @@ body {
 
 /* ─── Status Dots ─────────────────────────────────── */
 
-/* Height matches the name line so the status dot centers against it, not
-   against the whole two-line row. */
+/* Height matches the row so the status dot and chevron center cleanly */
 .lp-profile-leading {
 	display: flex;
 	align-items: center;
-	justify-content: center;
 	gap: 4px;
-	width: 28px;
-	min-width: 28px;
+	width: 24px;
+	min-width: 24px;
 	height: 18px;
-	padding-left: 4px;
 	color: var(--text-faint);
+	flex-shrink: 0;
+}
+
+.sidebar-profile-chevron-slot {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 12px;
+	height: 14px;
+	flex-shrink: 0;
 }
 
 .lp-profile-leading .sidebar-profile-chevron {
-	margin-right: -2px;
+	margin-right: 0;
 }
 
 /* Idle: hollow ring in --text-faint (monochrome, NO color) */
@@ -3567,12 +3706,15 @@ body {
 	align-items: center;
 	justify-content: center;
 	align-self: center;
-	width: 14px;
+	width: 10px;
+	height: 18px;
 	flex-shrink: 0;
 	cursor: grab;
 	opacity: 0;
-	transition: opacity var(--transition-normal);
-	padding: 4px 0;
+	color: var(--text-faint);
+	transition:
+		opacity var(--transition-fast),
+		color var(--transition-fast);
 	touch-action: none;
 }
 
@@ -3581,32 +3723,17 @@ body {
 }
 
 .lp-profile-row:hover .lp-drag-handle {
-	opacity: 0.35;
+	opacity: 0.45;
 }
 
 .lp-drag-handle:hover {
-	opacity: 0.8 !important;
+	opacity: 1 !important;
+	color: var(--text-secondary);
 }
 
-.lp-drag-dots {
-	display: flex;
-	flex-direction: column;
-	gap: 2px;
-	width: 6px;
-}
-
-.lp-drag-dots::before,
-.lp-drag-dots::after {
-	content: "";
+.lp-drag-grip {
 	display: block;
-	width: 6px;
-	height: 2px;
-	background: var(--text-faint);
-	border-radius: 1px;
-}
-
-.lp-drag-dots::before {
-	box-shadow: 0 4px 0 var(--text-faint);
+	color: inherit;
 }
 
 /* ─── Connect wrapper ────────────────────────────── */
@@ -4295,6 +4422,15 @@ dialog::backdrop {
 	transition:
 		color var(--transition-fast),
 		background-color var(--transition-fast);
+}
+
+.dialog-close:focus {
+	outline: none;
+}
+
+.dialog-close:focus-visible {
+	outline: 2px solid var(--focus-ring);
+	outline-offset: 1px;
 }
 
 .dialog-close:hover {

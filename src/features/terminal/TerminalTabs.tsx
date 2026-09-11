@@ -60,6 +60,62 @@ function formatElapsed(connectedAt: number): string {
   return m > 0 ? `${h}h ${m}m` : `${h}h`;
 }
 
+function PlusIcon() {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      aria-hidden="true"
+    >
+      <line x1="8" y1="3" x2="8" y2="13" />
+      <line x1="3" y1="8" x2="13" y2="8" />
+    </svg>
+  );
+}
+
+function SplitHorizontalIcon() {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="2" y="2" width="12" height="12" rx="2" />
+      <line x1="8" y1="2" x2="8" y2="14" />
+    </svg>
+  );
+}
+
+function SplitVerticalIcon() {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="2" y="2" width="12" height="12" rx="2" />
+      <line x1="2" y1="8" x2="14" y2="8" />
+    </svg>
+  );
+}
+
 export function TerminalTabs({
   sessionId,
   onOpenSnippets,
@@ -82,6 +138,7 @@ export function TerminalTabs({
     splitSlot,
     closeSlot,
     assignTerminal,
+    focusSlot,
     setDirection,
     toggleBroadcast,
     layouts: paneLayouts,
@@ -287,6 +344,7 @@ export function TerminalTabs({
       const lastSlot = newLayout.slots[newLayout.slots.length - 1];
       if (lastSlot) {
         assignTerminal(sessionId, lastSlot.id, pendingId);
+        focusSlot(sessionId, lastSlot.id);
       }
     }
   }, [
@@ -294,6 +352,7 @@ export function TerminalTabs({
     addTerminalTab,
     splitSlot,
     assignTerminal,
+    focusSlot,
     getNextTerminalNumber,
   ]);
 
@@ -326,19 +385,22 @@ export function TerminalTabs({
       // Find the pending tab that corresponds to this slot
       const currentLayout = usePaneLayoutStore.getState().layouts[sessionId];
       const slot = currentLayout?.slots.find((s) => s.id === slotId);
-      if (slot?.terminalId?.startsWith("pending-")) {
-        replaceTerminalTab(sessionId, slot.terminalId, {
+      const sessionTerminals = sessions.get(sessionId)?.terminals ?? [];
+      const pendingTab =
+        (slot?.terminalId?.startsWith("pending-")
+          ? sessionTerminals.find((t) => t.id === slot.terminalId)
+          : null) ??
+        sessionTerminals.find((t) => t.id.startsWith("pending-"));
+
+      if (pendingTab) {
+        replaceTerminalTab(sessionId, pendingTab.id, {
           id: realId,
-          label:
-            sessions
-              .get(sessionId)
-              ?.terminals.find((t) => t.id === slot.terminalId)?.label ??
-            `Terminal`,
+          label: pendingTab.label,
           sessionId,
-          reactKey: slot.terminalId.replace("pending-", ""),
+          reactKey: pendingTab.reactKey,
         });
-        assignTerminal(sessionId, slotId, realId);
       }
+      assignTerminal(sessionId, slotId, realId);
     },
     [sessionId, replaceTerminalTab, assignTerminal, sessions],
   );
@@ -481,7 +543,7 @@ export function TerminalTabs({
             title={t("terminal.newTab")}
             aria-label={t("terminal.newTab")}
           >
-            +
+            <PlusIcon />
           </button>
           <button
             type="button"
@@ -491,7 +553,7 @@ export function TerminalTabs({
             disabled={paneCount >= MAX_PANE_COUNT}
             aria-label={t("terminal.splitHorizontal")}
           >
-            ⊟
+            <SplitHorizontalIcon />
           </button>
           {paneCount >= 2 && (
             <button
@@ -509,7 +571,11 @@ export function TerminalTabs({
                   : t("terminal.splitHorizontal")
               }
             >
-              {paneLayout?.direction === "horizontal" ? "⊠" : "⊟"}
+              {paneLayout?.direction === "horizontal" ? (
+                <SplitVerticalIcon />
+              ) : (
+                <SplitHorizontalIcon />
+              )}
             </button>
           )}
           {paneCount >= 2 && (

@@ -17,12 +17,15 @@ import {
 	type Translate,
 } from "./sidebarLogic";
 import {
+	DisconnectIcon,
+	DragGripIcon,
 	EditIcon,
 	PlayIcon,
 	PlusIcon,
 	SessionStateIndicator,
 	StatusDot,
 	TrashIcon,
+	TreeBranchIcon,
 } from "./icons";
 
 interface SortableProfileCardProps {
@@ -177,17 +180,19 @@ export function SortableProfileCard({
 					{...listeners}
 					onClick={(e) => e.stopPropagation()}
 				>
-					<span className="lp-drag-dots" />
+					<DragGripIcon />
 				</div>
 
 				<div className="lp-profile-leading" aria-hidden="true">
-					{hasSessions ? (
-						<span
-							className={`sidebar-chevron sidebar-profile-chevron ${isExpanded ? "" : "sidebar-chevron-collapsed"}`}
-						>
-							{"▼"}
-						</span>
-					) : null}
+					<span className="sidebar-profile-chevron-slot">
+						{hasSessions ? (
+							<span
+								className={`sidebar-chevron sidebar-profile-chevron ${isExpanded ? "" : "sidebar-chevron-collapsed"}`}
+							>
+								{"▼"}
+							</span>
+						) : null}
+					</span>
 					<StatusDot connected={connected} connecting={connecting} />
 				</div>
 
@@ -323,7 +328,7 @@ export function SortableProfileCard({
 									aria-current={s.id === activeSessionId ? "true" : undefined}
 									onKeyDown={(e) => e.stopPropagation()}
 								>
-									<span aria-hidden="true">└</span>
+									<TreeBranchIcon />
 									<span className="sidebar-nested-session-username">{s.username}</span>
 									<SessionStateIndicator state={s.state} />
 									{dead ? (
@@ -346,7 +351,7 @@ export function SortableProfileCard({
 										}}
 										title={t("sidebar.disconnect")}
 									>
-										{"⏻"}
+										<DisconnectIcon />
 									</button>
 								)}
 							</div>

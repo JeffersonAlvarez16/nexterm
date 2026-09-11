@@ -1,7 +1,14 @@
 // TerminalView.test.tsx — TDD: find-bar integration, right-click paste
 
-import { describe, it, expect, vi, afterEach } from "vitest";
-import { render, screen, act, waitFor } from "@testing-library/react";
+import { describe, it, expect, vi, afterEach, beforeAll } from "vitest";
+import {
+  render,
+  screen,
+  act,
+  fireEvent,
+  waitFor,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 
 // ── Global stubs (ResizeObserver, localStorage) ─────────────────────────────
 vi.hoisted(() => {
@@ -24,9 +31,21 @@ vi.hoisted(() => {
       removeItem: (k: string) => void store.delete(k),
       clear: () => void store.clear(),
       key: (i: number) => [...store.keys()][i] ?? null,
-      get length() { return store.size; },
+      get length() {
+        return store.size;
+      },
     },
   });
+});
+
+// jsdom does not implement the native <dialog> modal API.
+beforeAll(() => {
+  HTMLDialogElement.prototype.showModal = function showModal() {
+    this.open = true;
+  };
+  HTMLDialogElement.prototype.close = function close() {
+    this.open = false;
+  };
 });
 
 // ── Mocks ────────────────────────────────────────────────────────────────────
@@ -94,7 +113,9 @@ vi.mock("@xterm/addon-search", () => {
 vi.mock("./FindBar", () => ({
   FindBar: ({ query, onClose }: { query: string; onClose: () => void }) => (
     <div data-testid="find-bar" data-query={query}>
-      <button data-testid="find-bar-close" onClick={onClose}>close</button>
+      <button data-testid="find-bar-close" onClick={onClose}>
+        close
+      </button>
     </div>
   ),
 }));
@@ -114,7 +135,12 @@ Object.defineProperty(navigator, "clipboard", {
 });
 
 import { TerminalView } from "./TerminalView";
-import { registerFindBarOpener, _testGetFindBarOpener } from "./useTerminal";
+import { tauriInvoke } from "../../lib/tauri";
+import {
+  applyTerminalBehaviorSettings,
+  registerFindBarOpener,
+  _testGetFindBarOpener,
+} from "./useTerminal";
 
 function renderTerminalView(props?: { active?: boolean }) {
   return render(
@@ -185,7 +211,9 @@ describe("TerminalView — find-bar integration", () => {
 
     // Open the find-bar
     const opener = _testGetFindBarOpener(termId);
-    act(() => { opener?.(); });
+    act(() => {
+      opener?.();
+    });
     expect(screen.getByTestId("find-bar")).toBeTruthy();
 
     // Close it via the close button
@@ -237,6 +265,55 @@ describe("TerminalView — opener registration lifecycle", () => {
   });
 });
 
+describe("TerminalView — risky-paste confirmation focus", () => {
+  afterEach(() => {
+    applyTerminalBehaviorSettings({
+      copyOnSelect: false,
+      rightClickPaste: false,
+    });
+    mockClipboardReadText.mockResolvedValue("pasted text");
+    vi.clearAllMocks();
+  });
+
+  it("autofocuses Confirm and submits a multiline paste with Enter", async () => {
+    applyTerminalBehaviorSettings({
+      copyOnSelect: false,
+      rightClickPaste: true,
+    });
+    const paste = "echo first\necho second";
+    mockClipboardReadText.mockResolvedValue(paste);
+    const onTerminalOpened = vi.fn();
+    const { container } = render(
+      <TerminalView
+        sessionId="sess-paste-focus"
+        terminalId={null}
+        onTerminalOpened={onTerminalOpened}
+        active
+      />,
+    );
+
+    await waitFor(() => expect(onTerminalOpened).toHaveBeenCalled());
+    fireEvent.contextMenu(container.querySelector(".terminal-wrapper")!);
+
+    const confirm = await screen.findByRole("button", {
+      name: "terminal.paste.confirm",
+    });
+    expect(confirm).toHaveAttribute("data-autofocus", "true");
+    expect(confirm).toHaveFocus();
+
+    const user = userEvent.setup();
+    await user.keyboard("{Enter}");
+
+    await waitFor(() =>
+      expect(tauriInvoke).toHaveBeenCalledWith("write_terminal", {
+        sessionId: "sess-paste-focus",
+        terminalId: "term-id-test",
+        data: Array.from(new TextEncoder().encode(paste)),
+      }),
+    );
+  });
+});
+
 describe("TerminalView — wrapper structure", () => {
   it("renders a terminal-wrapper element", async () => {
     const { container } = renderTerminalView();
@@ -278,3 +355,22 @@ describe("TerminalView — screen-reader accessibility", () => {
     expect(status).toHaveClass("sr-only");
   });
 });
+
+describe("TerminalView — pending terminalId initialization", () => {
+  it("initializes and calls onTerminalOpened when terminalId starts with pending-", async () => {
+    const onOpened = vi.fn();
+    render(
+      <TerminalView
+        sessionId="sess-pending"
+        terminalId="pending-abc-123"
+        onTerminalOpened={onOpened}
+        active={true}
+      />,
+    );
+    await act(async () => {});
+    await waitFor(() => {
+      expect(onOpened).toHaveBeenCalledWith("term-id-test");
+    });
+  });
+});
+
