@@ -6,6 +6,22 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-09-11
+
+### Added
+- **SFTP Directory Bookmarks**: Quick-jump dropdown in the SFTP path bar to navigate instantly to frequent directories (`/var/log`, `/etc`, `/var/www`, `/home`, `/tmp`) and add/remove custom bookmarked paths persisted across sessions.
+- **SFTP Remote Diff Review**: Visual side-by-side / line-by-line diff modal calculating additions and deletions (+X / -Y) before uploading modified remote temporary files to servers.
+- **Active SSH Tunnel Status Badge**: Real-time port forwarding indicator in the terminal header showing active tunnels (`L:8080`, `R:5432`, `D:1080`), live connection counts, and 1-click local URL copy.
+- **Asciinema v2 (.cast) Session Recording**: Full terminal session output recorder adhering to the Asciinema v2 ndjson specification with microsecond timestamps, toolbar recording indicator, and native file export.
+- **Terminal Log Export**: Timestamped buffer extraction and file export utility (`nexterm-<user>@<host>-YYYYMMDD-HHmmss.log`) with native file dialog and clipboard fallback.
+- **Production Safety Guard**: Environment categorization tags (`DEV`, `STAGE`, `PROD`) in profile settings and terminal toolbar, with high-risk destructive command interception and confirmation modals (`rm -rf /`, `mkfs`, `DROP DATABASE`, etc.).
+- **Bastion Jump Host (ProxyJump)**: Support for multi-hop bastion jump hosts directly in the SSH connection dialog.
+
+### Fixed
+- **Terminal Split Panes**: Resolved split pane DOM unmounts and blank screens when initializing sessions or toggling horizontal/vertical layouts.
+- **Modal Accessibility & Focus**: Fixed keyboard focus hierarchy, Escape dismissal, and close button hover highlights across password vault and settings dialogs.
+- **Single-Instance Lifecycle**: Hardened application window closure on macOS and ensured proper background terminal process cleanup.
+
 ## [0.4.2] - 2026-06-09
 
 ### Fixed
