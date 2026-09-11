@@ -7,6 +7,7 @@ import { useState, useEffect, useRef } from "react";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { Dialog } from "../../components/ui/Dialog";
 import { Input } from "../../components/ui/Input";
+import { Select } from "../../components/ui/Select";
 import { Button } from "../../components/ui/Button";
 import { useProfileStore } from "../../stores/profileStore";
 import { tauriInvoke } from "../../lib/tauri";
@@ -19,6 +20,7 @@ import type {
   TestConnectionResult,
   KeyInfo,
   ProxyJumpConfig,
+  EnvironmentTag,
 } from "../../lib/types";
 import { classifyTestResult, type TestTone } from "./testResult";
 import { normalizeStartupCommands } from "./startupCommands";
@@ -173,6 +175,12 @@ const AUTH_METHODS = [
   { type: "agent", labelKey: "connection.agent", Icon: AgentIcon },
 ] as const;
 
+const ENVIRONMENT_OPTIONS: { value: EnvironmentTag; label: string }[] = [
+  { value: "development", label: "Development" },
+  { value: "staging", label: "Staging" },
+  { value: "production", label: "Production" },
+];
+
 function newUserCredential(): UserCredential {
   return {
     id: crypto.randomUUID(),
@@ -189,6 +197,7 @@ function newProfile(): ConnectionProfile {
     name: "",
     host: "",
     port: DEFAULT_SSH_PORT,
+    environment: "development",
     users: [defaultUser],
     startupCommands: [],
     tunnels: [],
@@ -255,6 +264,7 @@ export function ConnectionDialog({
       if (existing) {
         setProfile({
           ...existing,
+          environment: existing.environment ?? "development",
           users: existing.users.map((u) => ({ ...u })),
         });
         if (existing.jumpHost) {
@@ -646,6 +656,18 @@ export function ConnectionDialog({
               className="cd-row-port"
             />
           </div>
+          <Select
+            id="profile-environment"
+            label={t("connection.environment")}
+            value={profile.environment ?? "development"}
+            onChange={(e) =>
+              setProfile((p) => ({
+                ...p,
+                environment: e.target.value as EnvironmentTag,
+              }))
+            }
+            options={ENVIRONMENT_OPTIONS}
+          />
         </div>
       </div>
 

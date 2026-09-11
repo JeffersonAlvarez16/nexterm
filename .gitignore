@@ -37,3 +37,4 @@ npm-debug.log*
 .atl/
 .codegraph/
 .pi/
+openspec/

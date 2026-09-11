@@ -1,6 +1,6 @@
 // TerminalView.test.tsx — TDD: find-bar integration, right-click paste
 
-import { describe, it, expect, vi, afterEach, beforeAll } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, beforeAll } from "vitest";
 import {
   render,
   screen,
@@ -9,6 +9,8 @@ import {
   waitFor,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useSessionStore } from "../../stores/sessionStore";
+import { useProfileStore } from "../../stores/profileStore";
 
 // ── Global stubs (ResizeObserver, localStorage) ─────────────────────────────
 vi.hoisted(() => {
@@ -371,6 +373,170 @@ describe("TerminalView — pending terminalId initialization", () => {
     await waitFor(() => {
       expect(onOpened).toHaveBeenCalledWith("term-id-test");
     });
+  });
+});
+
+describe("TerminalView — production dangerous command paste safety", () => {
+  beforeEach(() => {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: vi.fn().mockResolvedValue(undefined),
+        readText: mockClipboardReadText,
+      },
+    });
+  });
+
+  afterEach(() => {
+    applyTerminalBehaviorSettings({
+      copyOnSelect: false,
+      rightClickPaste: false,
+    });
+    mockClipboardReadText.mockResolvedValue("pasted text");
+    useSessionStore.setState({ sessions: new Map() });
+    useProfileStore.setState({ profiles: [] });
+    vi.clearAllMocks();
+  });
+
+  it("warns when pasting dangerous command on production server", async () => {
+    applyTerminalBehaviorSettings({
+      copyOnSelect: false,
+      rightClickPaste: true,
+    });
+    const sessionId = "sess-prod-danger";
+    const profileId = "prof-prod";
+
+    useSessionStore.setState({
+      sessions: new Map([
+        [
+          sessionId,
+          {
+            id: sessionId,
+            profileId,
+            profileName: "Production Node",
+            host: "prod.example.com",
+            userId: "root",
+            username: "root",
+            port: 22,
+            connectedAt: Date.now(),
+            state: "connected",
+            terminals: [],
+            activeTerminalId: null,
+          },
+        ],
+      ]),
+    });
+
+    useProfileStore.setState({
+      profiles: [
+        {
+          id: profileId,
+          name: "Production Node",
+          host: "prod.example.com",
+          port: 22,
+          users: [],
+          tunnels: [],
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          environment: "production",
+        },
+      ],
+    });
+
+    const paste = "rm -rf /";
+    mockClipboardReadText.mockResolvedValue(paste);
+    const onTerminalOpened = vi.fn();
+    const { container } = render(
+      <TerminalView
+        sessionId={sessionId}
+        terminalId={null}
+        onTerminalOpened={onTerminalOpened}
+        active
+      />,
+    );
+
+    await waitFor(() => expect(onTerminalOpened).toHaveBeenCalled());
+    fireEvent.contextMenu(container.querySelector(".terminal-wrapper")!);
+
+    // Should show dangerous production warning title
+    const dialogTitle = await screen.findByText(
+      "terminal.paste.dangerousProdTitle",
+    );
+    expect(dialogTitle).toBeInTheDocument();
+    expect(
+      screen.getByText("terminal.paste.dangerousProdMessage"),
+    ).toBeInTheDocument();
+  });
+
+  it("does not warn on single-line safe command when environment is development", async () => {
+    applyTerminalBehaviorSettings({
+      copyOnSelect: false,
+      rightClickPaste: true,
+    });
+    const sessionId = "sess-dev-safe";
+    const profileId = "prof-dev";
+
+    useSessionStore.setState({
+      sessions: new Map([
+        [
+          sessionId,
+          {
+            id: sessionId,
+            profileId,
+            profileName: "Dev Node",
+            host: "dev.example.com",
+            userId: "dev",
+            username: "dev",
+            port: 22,
+            connectedAt: Date.now(),
+            state: "connected",
+            terminals: [],
+            activeTerminalId: null,
+          },
+        ],
+      ]),
+    });
+
+    useProfileStore.setState({
+      profiles: [
+        {
+          id: profileId,
+          name: "Dev Node",
+          host: "dev.example.com",
+          port: 22,
+          users: [],
+          tunnels: [],
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          environment: "development",
+        },
+      ],
+    });
+
+    const paste = "echo hello";
+    mockClipboardReadText.mockResolvedValue(paste);
+    const onTerminalOpened = vi.fn();
+    const { container } = render(
+      <TerminalView
+        sessionId={sessionId}
+        terminalId={null}
+        onTerminalOpened={onTerminalOpened}
+        active
+      />,
+    );
+
+    await waitFor(() => expect(onTerminalOpened).toHaveBeenCalled());
+    fireEvent.contextMenu(container.querySelector(".terminal-wrapper")!);
+
+    // Should write directly without dialog
+    await waitFor(() =>
+      expect(tauriInvoke).toHaveBeenCalledWith("write_terminal", {
+        sessionId,
+        terminalId: "term-id-test",
+        data: Array.from(new TextEncoder().encode(paste)),
+      }),
+    );
+    expect(screen.queryByText("terminal.paste.confirmTitle")).toBeNull();
   });
 });
 

@@ -27,9 +27,11 @@ import {
 } from "../history/lineBufferReducer";
 import { useCommandHistoryStore } from "../../stores/commandHistoryStore";
 import { useSessionStore } from "../../stores/sessionStore";
+import { useProfileStore } from "../../stores/profileStore";
 import { usePaneLayoutStore } from "../../stores/paneLayoutStore";
 import { getBroadcastTargets } from "./broadcastUtils";
-import { isRiskyPaste } from "./pasteSafety";
+import { isRiskyPaste, shouldWarnProductionPaste } from "./pasteSafety";
+import { extractBufferText } from "./terminalExport";
 
 /** Result of a search results update from the SearchAddon. */
 export interface SearchResults {
@@ -170,6 +172,19 @@ export function clearTerminal(terminalId: TerminalId): void {
   const instance = terminalInstances.get(terminalId);
   if (!instance || instance.disposed) return;
   instance.terminal.clear();
+}
+
+/**
+ * Extracts text from the buffer of a live terminal instance.
+ * Returns null if the instance does not exist or is disposed.
+ */
+export function getTerminalBufferText(
+  terminalId: TerminalId,
+  stripAnsi?: boolean,
+): string | null {
+  const instance = terminalInstances.get(terminalId);
+  if (!instance || instance.disposed) return null;
+  return extractBufferText(instance.terminal, { stripAnsi });
 }
 
 /**
@@ -648,7 +663,16 @@ export function useTerminal() {
       // are left untouched so xterm's normal paste path keeps working.
       const handlePaste = (event: ClipboardEvent) => {
         const text = event.clipboardData?.getData("text") ?? "";
-        if (!text || !isRiskyPaste(text)) return; // safe → let xterm handle it
+        if (!text) return;
+        const session = useSessionStore.getState().sessions.get(sessionId);
+        const profile = session
+          ? useProfileStore
+              .getState()
+              .profiles.find((p) => p.id === session.profileId)
+          : undefined;
+        const environment = profile?.environment;
+        if (!isRiskyPaste(text) && !shouldWarnProductionPaste(environment, text))
+          return; // safe → let xterm handle it
         event.preventDefault();
         event.stopPropagation();
         const inst = terminalInstances.get(terminalId);

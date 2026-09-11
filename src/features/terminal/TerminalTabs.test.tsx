@@ -8,6 +8,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, act, fireEvent } from "@testing-library/react";
 import { useSessionStore } from "../../stores/sessionStore";
+import { useProfileStore } from "../../stores/profileStore";
+import { useToastStore } from "../../stores/toastStore";
 import type { SessionEntry } from "../../stores/sessionStore";
 
 // ─── Mocks ───────────────────────────────────────────────────────────────────
@@ -85,14 +87,33 @@ vi.mock("../../lib/i18n", () => ({
   useI18n: () => ({ t: (k: string) => k }),
 }));
 
-// Spy on the module-level clear API while keeping the rest of the hook real
-const { mockClearTerminal } = vi.hoisted(() => ({
+// Spy on useTerminal helpers while keeping the rest of the hook real
+const { mockClearTerminal, mockGetTerminalBufferText } = vi.hoisted(() => ({
   mockClearTerminal: vi.fn(),
+  mockGetTerminalBufferText: vi.fn(),
 }));
 vi.mock("./useTerminal", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./useTerminal")>();
-  return { ...actual, clearTerminal: mockClearTerminal };
+  return {
+    ...actual,
+    clearTerminal: mockClearTerminal,
+    getTerminalBufferText: mockGetTerminalBufferText,
+  };
 });
+
+const { mockSave } = vi.hoisted(() => ({
+  mockSave: vi.fn(),
+}));
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  save: mockSave,
+}));
+
+const { mockWriteTextFile } = vi.hoisted(() => ({
+  mockWriteTextFile: vi.fn(),
+}));
+vi.mock("@tauri-apps/plugin-fs", () => ({
+  writeTextFile: mockWriteTextFile,
+}));
 
 // Mock clipboard — jsdom does not implement it.
 Object.defineProperty(navigator, "clipboard", {
@@ -122,6 +143,22 @@ function makeSession(id: string): SessionEntry {
       },
     ],
     activeTerminalId: "term-1",
+  };
+}
+
+function makeProfile(
+  overrides: Partial<import("../../lib/types").ConnectionProfile> = {},
+): import("../../lib/types").ConnectionProfile {
+  return {
+    id: "profile-1",
+    name: "Test Box",
+    host: "192.168.1.1",
+    port: 22,
+    users: [],
+    tunnels: [],
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    ...overrides,
   };
 }
 
@@ -347,5 +384,125 @@ describe("TerminalTabs — info bar", () => {
   it("keeps the session id out of the visible text", () => {
     expect(screen.queryByText(/281ddd80/)).toBeNull();
     expect(chip().getAttribute("title")).toContain(sessionId);
+  });
+});
+
+describe("TerminalTabs — Environment Tagging", () => {
+  const sessionId = "env-session-id";
+
+  beforeEach(() => {
+    resetStore();
+    vi.clearAllMocks();
+    useSessionStore.setState({
+      sessions: new Map([[sessionId, makeSession(sessionId)]]),
+      activeSessionId: sessionId,
+    });
+  });
+
+  it("renders PROD badge when profile environment is production", () => {
+    useProfileStore.setState({
+      profiles: [makeProfile({ name: "Prod Box", environment: "production" })],
+    });
+
+    render(<TerminalTabs sessionId={sessionId} />);
+    const badge = document.querySelector(".terminal-env-badge-production");
+    expect(badge).not.toBeNull();
+    expect(badge?.textContent).toBe("PROD");
+  });
+
+  it("renders STAGE badge when profile environment is staging", () => {
+    useProfileStore.setState({
+      profiles: [makeProfile({ name: "Staging Box", environment: "staging" })],
+    });
+
+    render(<TerminalTabs sessionId={sessionId} />);
+    const badge = document.querySelector(".terminal-env-badge-staging");
+    expect(badge).not.toBeNull();
+    expect(badge?.textContent).toBe("STAGE");
+  });
+
+  it("renders DEV badge when profile environment is development", () => {
+    useProfileStore.setState({
+      profiles: [makeProfile({ name: "Dev Box", environment: "development" })],
+    });
+
+    render(<TerminalTabs sessionId={sessionId} />);
+    const badge = document.querySelector(".terminal-env-badge-development");
+    expect(badge).not.toBeNull();
+    expect(badge?.textContent).toBe("DEV");
+  });
+
+  it("does not render badge when environment is undefined", () => {
+    useProfileStore.setState({
+      profiles: [makeProfile({ name: "Plain Box" })],
+    });
+
+    render(<TerminalTabs sessionId={sessionId} />);
+    expect(document.querySelector(".terminal-env-badge")).toBeNull();
+  });
+});
+
+describe("TerminalTabs — Terminal Log Export", () => {
+  const sessionId = "export-session-id";
+
+  beforeEach(() => {
+    resetStore();
+    vi.clearAllMocks();
+    useSessionStore.setState({
+      sessions: new Map([[sessionId, makeSession(sessionId)]]),
+      activeSessionId: sessionId,
+    });
+  });
+
+  it("exports terminal buffer to file on click", async () => {
+    mockGetTerminalBufferText.mockReturnValue("line 1\nline 2\nline 3");
+    mockSave.mockResolvedValue("/path/to/exported.log");
+    mockWriteTextFile.mockResolvedValue(undefined);
+
+    render(<TerminalTabs sessionId={sessionId} />);
+
+    act(() => {
+      fireEvent.click(
+        document.querySelector<HTMLButtonElement>(".terminal-infobar-action")!,
+      );
+    });
+
+    const exportBtn = screen.getByRole("menuitem", {
+      name: "terminal.exportLog",
+    });
+    expect(exportBtn).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(exportBtn);
+    });
+
+    expect(mockGetTerminalBufferText).toHaveBeenCalledWith("term-1", true);
+    expect(mockSave).toHaveBeenCalled();
+    expect(mockWriteTextFile).toHaveBeenCalledWith(
+      "/path/to/exported.log",
+      "line 1\nline 2\nline 3",
+    );
+  });
+
+  it("warns when terminal buffer is empty", async () => {
+    mockGetTerminalBufferText.mockReturnValue("");
+    const showToastSpy = vi.spyOn(useToastStore.getState(), "showToast");
+
+    render(<TerminalTabs sessionId={sessionId} />);
+
+    act(() => {
+      fireEvent.click(
+        document.querySelector<HTMLButtonElement>(".terminal-infobar-action")!,
+      );
+    });
+
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("menuitem", { name: "terminal.exportLog" }),
+      );
+    });
+
+    expect(showToastSpy).toHaveBeenCalledWith("info", "terminal.exportLogEmpty");
+    expect(mockSave).not.toHaveBeenCalled();
   });
 });

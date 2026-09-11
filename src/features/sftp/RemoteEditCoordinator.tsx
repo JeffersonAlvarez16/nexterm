@@ -3,13 +3,14 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Channel } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { stat } from "@tauri-apps/plugin-fs";
+import { readTextFile, stat } from "@tauri-apps/plugin-fs";
 import { Dialog } from "../../components/ui/Dialog";
 import { Button } from "../../components/ui/Button";
 import { useI18n } from "../../lib/i18n";
 import { tauriInvoke } from "../../lib/tauri";
-import type { TransferEvent } from "../../lib/types";
+import type { FileContent, TransferEvent } from "../../lib/types";
 import { useRemoteEditStore } from "../../stores/remoteEditStore";
+import { RemoteDiffModal } from "./RemoteDiffModal";
 
 function normalizeMtime(value: unknown): number | null {
   if (typeof value === "number") return value;
@@ -41,12 +42,19 @@ export function RemoteEditCoordinator() {
   );
 
   const [actionError, setActionError] = useState<string | null>(null);
+  const [diffData, setDiffData] = useState<{
+    originalText: string;
+    modifiedText: string;
+    fileName: string;
+  } | null>(null);
+  const [loadingDiff, setLoadingDiff] = useState(false);
 
   const sessionList = useMemo(() => Object.values(sessions), [sessions]);
   const promptSession = promptSessionId ? sessions[promptSessionId] : null;
 
   useEffect(() => {
     setActionError(null);
+    setDiffData(null);
   }, [promptSessionId]);
 
   useEffect(() => {
@@ -165,6 +173,36 @@ export function RemoteEditCoordinator() {
     setPromptSessionId(null);
   }, [markSynced, promptSession, setPromptSessionId]);
 
+  const handleOpenDiff = useCallback(async () => {
+    if (!promptSession) return;
+    setActionError(null);
+    setLoadingDiff(true);
+    try {
+      const localContent = await readTextFile(promptSession.localPath);
+      let remoteContent = "";
+      try {
+        const fileData = await tauriInvoke<FileContent>("sftp_read_file", {
+          sessionId: promptSession.sessionId,
+          path: promptSession.remotePath,
+          maxLines: null,
+        });
+        remoteContent = fileData.content ?? "";
+      } catch {
+        remoteContent = "";
+      }
+
+      setDiffData({
+        originalText: remoteContent,
+        modifiedText: localContent,
+        fileName: promptSession.fileName,
+      });
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setLoadingDiff(false);
+    }
+  }, [promptSession]);
+
   const handleCancel = useCallback(() => {
     setActionError(null);
     setPromptSessionId(null);
@@ -174,37 +212,63 @@ export function RemoteEditCoordinator() {
   }, [clearCloseProtection, closingRequested, setPromptSessionId]);
 
   return (
-    <Dialog
-      open={promptSession !== null}
-      onClose={handleCancel}
-      title={t("sftp.remoteEdit.title")}
-      width="520px"
-    >
-      {promptSession && (
-        <div className="cd-stack">
-          <p>
-            {closingRequested
-              ? t("sftp.remoteEdit.closeMessage")
-              : t("sftp.remoteEdit.message", { name: promptSession.fileName })}
-          </p>
+    <>
+      <Dialog
+        open={promptSession !== null && diffData === null}
+        onClose={handleCancel}
+        title={t("sftp.remoteEdit.title")}
+        width="540px"
+      >
+        {promptSession && (
+          <div className="cd-stack">
+            <p>
+              {closingRequested
+                ? t("sftp.remoteEdit.closeMessage")
+                : t("sftp.remoteEdit.message", { name: promptSession.fileName })}
+            </p>
 
-          {actionError && <div className="error-message">{actionError}</div>}
+            {actionError && <div className="error-message">{actionError}</div>}
 
-          <div className="cd-actions">
-            <Button variant="ghost" onClick={handleCancel}>
-              {t("sftp.remoteEdit.cancel")}
-            </Button>
-            <Button variant="secondary" onClick={() => void handleDiscard()}>
-              {t("sftp.remoteEdit.discard")}
-            </Button>
-            <Button onClick={() => void handleUpload()} disabled={promptSession.syncing}>
-              {promptSession.syncing
-                ? t("sftp.remoteEdit.uploading", { name: promptSession.fileName })
-                : t("sftp.remoteEdit.upload")}
-            </Button>
+            <div className="cd-actions">
+              <Button variant="ghost" onClick={handleCancel}>
+                {t("sftp.remoteEdit.cancel")}
+              </Button>
+              <Button
+                variant="secondary"
+                onClick={() => void handleOpenDiff()}
+                disabled={promptSession.syncing || loadingDiff}
+              >
+                {loadingDiff ? "Loading Diff..." : "Review Diff"}
+              </Button>
+              <Button variant="secondary" onClick={() => void handleDiscard()}>
+                {t("sftp.remoteEdit.discard")}
+              </Button>
+              <Button onClick={() => void handleUpload()} disabled={promptSession.syncing}>
+                {promptSession.syncing
+                  ? t("sftp.remoteEdit.uploading", { name: promptSession.fileName })
+                  : t("sftp.remoteEdit.upload")}
+              </Button>
+            </div>
           </div>
-        </div>
+        )}
+      </Dialog>
+
+      {diffData && (
+        <RemoteDiffModal
+          open={true}
+          fileName={diffData.fileName}
+          originalText={diffData.originalText}
+          modifiedText={diffData.modifiedText}
+          onClose={() => setDiffData(null)}
+          onSave={() => {
+            setDiffData(null);
+            void handleUpload();
+          }}
+          saving={promptSession?.syncing ?? false}
+        />
       )}
-    </Dialog>
+    </>
   );
 }
+
+export { RemoteDiffModal };

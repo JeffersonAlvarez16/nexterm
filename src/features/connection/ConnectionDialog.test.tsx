@@ -756,4 +756,205 @@ describe("ConnectionDialog — user card state", () => {
       expect(document.querySelector("#jump-user")).toHaveValue("jumpuser");
     });
   });
+
+  describe("Environment Tagging", () => {
+    beforeEach(() => {
+      vi.clearAllMocks();
+      currentMockProfiles = STABLE_PROFILES;
+      mockTauriInvoke.mockImplementation((cmd: string) => {
+        if (cmd === "list_ssh_keys") return Promise.resolve([]);
+        return Promise.resolve(undefined);
+      });
+    });
+
+    it("renders the environment dropdown with options: Development, Staging, Production", async () => {
+      await renderDialogAndWaitForKeys();
+      const select = document.querySelector<HTMLSelectElement>(
+        "#profile-environment",
+      );
+      expect(select).not.toBeNull();
+
+      const options = Array.from(select?.options ?? []).map((opt) => ({
+        value: opt.value,
+        label: opt.text,
+      }));
+
+      expect(options).toEqual([
+        { value: "development", label: "Development" },
+        { value: "staging", label: "Staging" },
+        { value: "production", label: "Production" },
+      ]);
+    });
+
+    it("defaults to 'development' on a new profile", async () => {
+      await renderDialogAndWaitForKeys();
+      const select = document.querySelector<HTMLSelectElement>(
+        "#profile-environment",
+      );
+      expect(select?.value).toBe("development");
+    });
+
+    it("updates environment to 'staging' and saves in profile", async () => {
+      await renderDialogAndWaitForKeys();
+      const select = document.querySelector<HTMLSelectElement>(
+        "#profile-environment",
+      );
+      expect(select).not.toBeNull();
+
+      await act(async () => {
+        fireEvent.change(select!, { target: { value: "staging" } });
+      });
+      expect(select?.value).toBe("staging");
+
+      await act(async () => {
+        const nameInput =
+          document.querySelector<HTMLInputElement>("#profile-name");
+        const hostInput =
+          document.querySelector<HTMLInputElement>("#profile-host");
+        const userInput =
+          document.querySelector<HTMLInputElement>(".cd-user-row-input");
+        if (nameInput)
+          fireEvent.change(nameInput, { target: { value: "Staging Server" } });
+        if (hostInput)
+          fireEvent.change(hostInput, {
+            target: { value: "staging.example.com" },
+          });
+        if (userInput)
+          fireEvent.change(userInput, { target: { value: "deployer" } });
+      });
+
+      const saveBtn = screen.getByText("connection.save");
+      await act(async () => {
+        fireEvent.click(saveBtn);
+      });
+
+      await waitFor(() => {
+        expect(STABLE_SAVE).toHaveBeenCalledWith(
+          expect.objectContaining({
+            name: "Staging Server",
+            environment: "staging",
+          }),
+        );
+      });
+    });
+
+    it("updates environment to 'production' and saves in profile", async () => {
+      await renderDialogAndWaitForKeys();
+      const select = document.querySelector<HTMLSelectElement>(
+        "#profile-environment",
+      );
+      expect(select).not.toBeNull();
+
+      await act(async () => {
+        fireEvent.change(select!, { target: { value: "production" } });
+      });
+      expect(select?.value).toBe("production");
+
+      await act(async () => {
+        const nameInput =
+          document.querySelector<HTMLInputElement>("#profile-name");
+        const hostInput =
+          document.querySelector<HTMLInputElement>("#profile-host");
+        const userInput =
+          document.querySelector<HTMLInputElement>(".cd-user-row-input");
+        if (nameInput)
+          fireEvent.change(nameInput, { target: { value: "Prod Server" } });
+        if (hostInput)
+          fireEvent.change(hostInput, {
+            target: { value: "prod.example.com" },
+          });
+        if (userInput)
+          fireEvent.change(userInput, { target: { value: "root" } });
+      });
+
+      const saveBtn = screen.getByText("connection.save");
+      await act(async () => {
+        fireEvent.click(saveBtn);
+      });
+
+      await waitFor(() => {
+        expect(STABLE_SAVE).toHaveBeenCalledWith(
+          expect.objectContaining({
+            name: "Prod Server",
+            environment: "production",
+          }),
+        );
+      });
+    });
+
+    it("loads an existing profile with environment 'production'", async () => {
+      currentMockProfiles = [
+        {
+          id: "p-env-prod",
+          name: "Prod Database",
+          host: "db.prod.internal",
+          port: 22,
+          environment: "production",
+          users: [
+            {
+              id: "u-1",
+              username: "admin",
+              authMethod: { type: "password" },
+              isDefault: true,
+            },
+          ],
+          tunnels: [],
+          createdAt: "2026-01-01T00:00:00Z",
+          updatedAt: "2026-01-01T00:00:00Z",
+        },
+      ];
+
+      await act(async () => {
+        render(
+          <ConnectionDialog
+            open
+            onClose={vi.fn()}
+            editProfileId="p-env-prod"
+          />,
+        );
+      });
+
+      const select = document.querySelector<HTMLSelectElement>(
+        "#profile-environment",
+      );
+      expect(select?.value).toBe("production");
+    });
+
+    it("loads an existing legacy profile without environment as 'development'", async () => {
+      currentMockProfiles = [
+        {
+          id: "p-env-legacy",
+          name: "Legacy Server",
+          host: "legacy.example.com",
+          port: 22,
+          users: [
+            {
+              id: "u-1",
+              username: "admin",
+              authMethod: { type: "password" },
+              isDefault: true,
+            },
+          ],
+          tunnels: [],
+          createdAt: "2026-01-01T00:00:00Z",
+          updatedAt: "2026-01-01T00:00:00Z",
+        },
+      ];
+
+      await act(async () => {
+        render(
+          <ConnectionDialog
+            open
+            onClose={vi.fn()}
+            editProfileId="p-env-legacy"
+          />,
+        );
+      });
+
+      const select = document.querySelector<HTMLSelectElement>(
+        "#profile-environment",
+      );
+      expect(select?.value).toBe("development");
+    });
+  });
 });

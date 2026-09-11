@@ -22,7 +22,13 @@ import {
 import type { SearchResults } from "./useTerminal";
 import { FindBar } from "./FindBar";
 import { Dialog } from "../../components/ui/Dialog";
-import { isRiskyPaste, countCommandLines } from "./pasteSafety";
+import { useProfileStore } from "../../stores/profileStore";
+import {
+  isRiskyPaste,
+  countCommandLines,
+  shouldWarnProductionPaste,
+  isDangerousProductionCommand,
+} from "./pasteSafety";
 import { tauriInvoke } from "../../lib/tauri";
 import "../../styles/terminal.css";
 import "@xterm/xterm/css/xterm.css";
@@ -88,6 +94,12 @@ export function TerminalView({
   // session moves through connecting → connected → disconnected/error.
   const sessionState = useSessionStore(
     (s) => s.sessions.get(sessionId)?.state ?? "disconnected",
+  );
+  const profileId = useSessionStore(
+    (s) => s.sessions.get(sessionId)?.profileId,
+  );
+  const environment = useProfileStore((s) =>
+    s.profiles.find((p) => p.id === profileId)?.environment,
   );
   const statusMessage =
     typeof sessionState === "string"
@@ -267,7 +279,7 @@ export function TerminalView({
       try {
         const text = await navigator.clipboard.readText();
         if (!text) return;
-        if (isRiskyPaste(text)) {
+        if (isRiskyPaste(text) || shouldWarnProductionPaste(environment, text)) {
           setPendingPaste({ text, lineCount: countCommandLines(text) });
           return;
         }
@@ -276,7 +288,7 @@ export function TerminalView({
         // Clipboard read may fail (permission or empty) — silently ignore
       }
     },
-    [getActiveId, writeToTerminal],
+    [getActiveId, writeToTerminal, environment],
   );
 
   // Confirm a risky paste: write the held text, then clear the pending state.
@@ -335,13 +347,21 @@ export function TerminalView({
       <Dialog
         open={pendingPaste !== null}
         onClose={cancelPendingPaste}
-        title={t("terminal.paste.confirmTitle")}
+        title={
+          environment === "production" &&
+          isDangerousProductionCommand(pendingPaste?.text ?? "")
+            ? t("terminal.paste.dangerousProdTitle")
+            : t("terminal.paste.confirmTitle")
+        }
         width="440px"
       >
         <p className="delete-confirm-message">
-          {t("terminal.paste.confirmMessage", {
-            count: pendingPaste?.lineCount ?? 0,
-          })}
+          {environment === "production" &&
+          isDangerousProductionCommand(pendingPaste?.text ?? "")
+            ? t("terminal.paste.dangerousProdMessage")
+            : t("terminal.paste.confirmMessage", {
+                count: pendingPaste?.lineCount ?? 0,
+              })}
         </p>
         <div className="dialog-actions">
           <button

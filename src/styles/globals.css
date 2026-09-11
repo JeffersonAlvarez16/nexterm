@@ -3170,6 +3170,42 @@ body {
 	border-left: 1px solid var(--border-subtle);
 }
 
+/* Terminal environment tags (Production, Staging, Development) */
+.terminal-env-badge {
+	display: inline-flex;
+	align-items: center;
+	height: 18px;
+	padding: 0 6px;
+	border-radius: var(--radius-sm);
+	font-size: 10px;
+	font-weight: 700;
+	letter-spacing: 0.06em;
+	line-height: 1;
+	user-select: none;
+	flex-shrink: 0;
+}
+
+.terminal-env-badge-production,
+.terminal-env-badge-prod {
+	background-color: rgba(239, 68, 68, 0.18);
+	color: #ef4444;
+	border: 1px solid rgba(239, 68, 68, 0.5);
+}
+
+.terminal-env-badge-staging,
+.terminal-env-badge-stage {
+	background-color: rgba(245, 158, 11, 0.18);
+	color: #f59e0b;
+	border: 1px solid rgba(245, 158, 11, 0.5);
+}
+
+.terminal-env-badge-development,
+.terminal-env-badge-dev {
+	background-color: rgba(59, 130, 246, 0.18);
+	color: #3b82f6;
+	border: 1px solid rgba(59, 130, 246, 0.5);
+}
+
 /* Host chip — copies user@host on click; the session id lives in its tooltip. */
 .terminal-infobar-chip {
 	display: inline-flex;
@@ -11654,4 +11690,268 @@ dialog:has(> .quick-switcher) {
 	font-size: var(--fs-meta);
 	color: var(--text-muted);
 	white-space: nowrap;
+}
+
+/* ═══════════════════════════════════════════════════
+   SFTP Remote Diff Modal
+   ═══════════════════════════════════════════════════ */
+
+.diff-modal-dialog {
+	max-width: 92vw;
+	max-height: 88vh;
+	display: flex;
+	flex-direction: column;
+}
+
+.diff-modal-dialog .dialog-body-custom {
+	padding: 0;
+	display: flex;
+	flex-direction: column;
+	overflow: hidden;
+	height: 100%;
+}
+
+.diff-modal {
+	display: flex;
+	flex-direction: column;
+	width: 100%;
+	background-color: var(--bg-dialog);
+	border-radius: var(--radius-lg);
+	overflow: hidden;
+}
+
+/* ─── Diff Modal Header ──────────────────────────── */
+
+.diff-modal-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 16px;
+	padding: 12px 18px;
+	background-color: var(--bg-tertiary);
+	border-bottom: 1px solid var(--border);
+	flex-shrink: 0;
+}
+
+.diff-header-left {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	min-width: 0;
+	flex: 1;
+}
+
+.diff-header-title {
+	font-size: var(--fs-subhead, 14px);
+	font-weight: var(--fw-semibold, 600);
+	color: var(--text-primary);
+	margin: 0;
+	white-space: nowrap;
+}
+
+.diff-filename {
+	font-family: var(--font-mono);
+	font-size: 12px;
+	color: var(--text-secondary);
+	background-color: var(--bg-primary);
+	border: 1px solid var(--border-subtle);
+	padding: 2px 8px;
+	border-radius: var(--radius-sm);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	max-width: 320px;
+}
+
+.diff-stats {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	font-family: var(--font-mono);
+	font-size: 12px;
+	font-weight: 600;
+	flex-shrink: 0;
+}
+
+.diff-stat-added {
+	color: var(--success);
+	background-color: rgba(46, 160, 67, 0.15);
+	padding: 2px 8px;
+	border-radius: 4px;
+}
+
+.diff-stat-separator {
+	color: var(--text-muted);
+	opacity: 0.6;
+}
+
+.diff-stat-removed {
+	color: var(--danger);
+	background-color: rgba(248, 81, 73, 0.15);
+	padding: 2px 8px;
+	border-radius: 4px;
+}
+
+.diff-stat-label {
+	color: var(--text-muted);
+	font-weight: 400;
+	font-size: 11px;
+}
+
+.diff-close-btn {
+	color: var(--text-tertiary);
+	background: none;
+	border: none;
+	font-size: 20px;
+	cursor: pointer;
+	padding: 4px 8px;
+	line-height: 1;
+	border-radius: var(--radius-sm);
+	transition: color var(--transition-fast), background-color var(--transition-fast);
+}
+
+.diff-close-btn:hover {
+	color: var(--text-primary);
+	background-color: rgba(240, 246, 252, 0.08);
+}
+
+/* ─── Diff Body & Lines ──────────────────────────── */
+
+.diff-body {
+	flex: 1;
+	max-height: 60vh;
+	min-height: 240px;
+	overflow-y: auto;
+	overflow-x: auto;
+	background-color: var(--bg-primary);
+}
+
+.diff-line {
+	display: flex;
+	align-items: stretch;
+	font-family: var(--font-mono);
+	font-size: 12px;
+	line-height: 22px;
+	min-height: 22px;
+	width: 100%;
+	border-left: 3px solid transparent;
+	transition: background-color var(--transition-fast);
+}
+
+.diff-line:hover {
+	filter: brightness(1.04);
+}
+
+.diff-line-unchanged {
+	background-color: transparent;
+	color: var(--text-primary);
+}
+
+.diff-line-added {
+	background-color: rgba(46, 160, 67, 0.14);
+	color: var(--text-primary);
+	border-left-color: var(--success);
+}
+
+.diff-line-removed {
+	background-color: rgba(248, 81, 73, 0.14);
+	color: var(--text-primary);
+	border-left-color: var(--danger);
+}
+
+/* ─── Gutter & Content ───────────────────────────── */
+
+.diff-gutter {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	padding: 0 10px;
+	background-color: var(--bg-secondary);
+	border-right: 1px solid var(--border-subtle);
+	user-select: none;
+	flex-shrink: 0;
+	color: var(--text-tertiary);
+	font-size: 11px;
+}
+
+.diff-gutter-num {
+	display: inline-block;
+	width: 32px;
+	text-align: right;
+	font-variant-numeric: tabular-nums;
+	opacity: 0.65;
+}
+
+.diff-line-added .diff-gutter-mod {
+	color: var(--success);
+	opacity: 1;
+	font-weight: 600;
+}
+
+.diff-line-removed .diff-gutter-orig {
+	color: var(--danger);
+	opacity: 1;
+	font-weight: 600;
+}
+
+.diff-content {
+	display: flex;
+	align-items: center;
+	flex: 1;
+	padding: 0 12px;
+	white-space: pre;
+	overflow-x: auto;
+	color: inherit;
+}
+
+.diff-sign {
+	display: inline-block;
+	width: 16px;
+	font-weight: 700;
+	text-align: center;
+	user-select: none;
+	flex-shrink: 0;
+	margin-right: 6px;
+}
+
+.diff-line-added .diff-sign {
+	color: var(--success);
+}
+
+.diff-line-removed .diff-sign {
+	color: var(--danger);
+}
+
+.diff-line-unchanged .diff-sign {
+	color: transparent;
+}
+
+.diff-text {
+	white-space: pre;
+	flex: 1;
+}
+
+/* ─── Empty State ────────────────────────────────── */
+
+.diff-empty-state {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	min-height: 180px;
+	color: var(--text-tertiary);
+	font-size: 13px;
+	font-family: var(--font-mono);
+}
+
+/* ─── Diff Modal Footer ──────────────────────────── */
+
+.diff-modal-footer {
+	display: flex;
+	align-items: center;
+	justify-content: flex-end;
+	gap: 10px;
+	padding: 12px 18px;
+	background-color: var(--bg-tertiary);
+	border-top: 1px solid var(--border);
+	flex-shrink: 0;
 }

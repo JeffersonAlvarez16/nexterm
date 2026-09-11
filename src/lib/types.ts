@@ -37,11 +37,14 @@ export interface ProxyJumpConfig {
 
 // ─── Connection Profile ─────────────────────────────────
 
+export type EnvironmentTag = "development" | "staging" | "production";
+
 export interface ConnectionProfile {
   id: string;
   name: string;
   host: string;
   port: number;
+  environment?: EnvironmentTag;
   jumpHost?: ProxyJumpConfig;
   users: UserCredential[];
   startupDirectory?: string;

@@ -26,14 +26,19 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from "react";
+import { save } from "@tauri-apps/plugin-dialog";
+import { writeTextFile } from "@tauri-apps/plugin-fs";
 import { useSessionStore, type TerminalTab } from "../../stores/sessionStore";
+import { useProfileStore } from "../../stores/profileStore";
+import { useToastStore } from "../../stores/toastStore";
 import {
   usePaneLayoutStore,
   MAX_PANE_COUNT,
 } from "../../stores/paneLayoutStore";
 import { PaneSplitView } from "./PaneSplitView";
 import { TerminalView } from "./TerminalView";
-import { useTerminal, clearTerminal } from "./useTerminal";
+import { useTerminal, clearTerminal, getTerminalBufferText } from "./useTerminal";
+import { generateLogFilename } from "./terminalExport";
 import { useI18n } from "../../lib/i18n";
 import type { SessionId } from "../../lib/types";
 
@@ -195,10 +200,57 @@ export function TerminalTabs({
     );
   }, [hostLabel]);
 
+  const profile = useProfileStore((s) =>
+    s.profiles.find((p) => p.id === session?.profileId),
+  );
+  const environment = profile?.environment;
+
   const handleClearTerminal = useCallback(() => {
     if (!activeTerminalId || activeTerminalId.startsWith("pending-")) return;
     clearTerminal(activeTerminalId);
   }, [activeTerminalId]);
+
+  const handleExportLog = useCallback(async () => {
+    if (!activeTerminalId || activeTerminalId.startsWith("pending-")) {
+      useToastStore.getState().showToast("info", t("terminal.exportLogEmpty"));
+      return;
+    }
+    const bufferText = getTerminalBufferText(activeTerminalId, true);
+    if (!bufferText || !bufferText.trim()) {
+      useToastStore.getState().showToast("info", t("terminal.exportLogEmpty"));
+      return;
+    }
+
+    const defaultFilename = generateLogFilename({
+      host: session?.host,
+      username: session?.username,
+    });
+
+    try {
+      const filePath = await save({
+        defaultPath: defaultFilename,
+        filters: [{ name: "Log files", extensions: ["log", "txt"] }],
+      });
+
+      if (!filePath) return;
+
+      await writeTextFile(filePath, bufferText);
+      useToastStore
+        .getState()
+        .showToast("success", t("terminal.exportLogSuccess"));
+    } catch {
+      try {
+        await navigator.clipboard.writeText(bufferText);
+        useToastStore
+          .getState()
+          .showToast("info", t("terminal.exportLogCopied"));
+      } catch {
+        useToastStore
+          .getState()
+          .showToast("error", t("terminal.exportLogError"));
+      }
+    }
+  }, [activeTerminalId, session?.host, session?.username, t]);
 
   // Overflow menu dismissal — mirrors the sidebar's menu pattern.
   useEffect(() => {
@@ -604,6 +656,26 @@ export function TerminalTabs({
 
         {/* Connection info + secondary actions, right-aligned in the same bar */}
         <div className="terminal-tabbar-info">
+          {environment && (
+            <span
+              className={`terminal-env-badge terminal-env-badge-${environment} ${
+                environment === "production" ? "terminal-env-badge-prod" : ""
+              }`}
+              title={
+                environment === "production"
+                  ? t("terminal.envProduction")
+                  : environment === "staging"
+                    ? t("terminal.envStaging")
+                    : t("terminal.envDevelopment")
+              }
+            >
+              {environment === "production"
+                ? "PROD"
+                : environment === "staging"
+                  ? "STAGE"
+                  : "DEV"}
+            </span>
+          )}
           <button
             type="button"
             className="terminal-infobar-chip"
@@ -645,6 +717,17 @@ export function TerminalTabs({
                     {t("snippets.openSnippets")}
                   </button>
                 )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="terminal-tabbar-menu-item"
+                  onClick={() => {
+                    setOverflowOpen(false);
+                    void handleExportLog();
+                  }}
+                >
+                  {t("terminal.exportLog")}
+                </button>
                 <button
                   type="button"
                   role="menuitem"
