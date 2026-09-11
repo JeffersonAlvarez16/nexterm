@@ -18,6 +18,7 @@ import type {
   UserCredential,
   TestConnectionResult,
   KeyInfo,
+  ProxyJumpConfig,
 } from "../../lib/types";
 import { classifyTestResult, type TestTone } from "./testResult";
 import { normalizeStartupCommands } from "./startupCommands";
@@ -32,6 +33,16 @@ interface ConnectionDialogProps {
     password?: string,
     userId?: string,
   ) => void;
+}
+
+function defaultJumpHost(): ProxyJumpConfig {
+  return {
+    id: crypto.randomUUID(),
+    host: "",
+    port: DEFAULT_SSH_PORT,
+    user: "",
+    authMethod: { type: "password" },
+  };
 }
 
 /* ─── Icons (inline SVG to avoid deps) ──────────── */
@@ -212,6 +223,11 @@ export function ConnectionDialog({
   const [manualKeyUserIds, setManualKeyUserIds] = useState<Set<string>>(
     () => new Set(),
   );
+  // Bastion / Jump Host (ProxyJump) state
+  const [enableJumpHost, setEnableJumpHost] = useState(false);
+  const [jumpHost, setJumpHost] = useState<ProxyJumpConfig>(defaultJumpHost);
+  const [jumpPassword, setJumpPassword] = useState("");
+  const [jumpPassphrase, setJumpPassphrase] = useState("");
 
   // Distinct folders already in use, for the folder combobox suggestions.
   const existingFolders = Array.from(
@@ -241,12 +257,23 @@ export function ConnectionDialog({
           ...existing,
           users: existing.users.map((u) => ({ ...u })),
         });
+        if (existing.jumpHost) {
+          setEnableJumpHost(true);
+          setJumpHost({ ...existing.jumpHost });
+        } else {
+          setEnableJumpHost(false);
+          setJumpHost(defaultJumpHost());
+        }
       }
     } else {
       setProfile(newProfile());
+      setEnableJumpHost(false);
+      setJumpHost(defaultJumpHost());
     }
     setErrors({});
     setPasswords({});
+    setJumpPassword("");
+    setJumpPassphrase("");
     setTestingUser(null);
     setTestResults({});
     setManualKeyUserIds(new Set());
@@ -254,6 +281,10 @@ export function ConnectionDialog({
 
   function handleClose() {
     setPasswords({});
+    setJumpPassword("");
+    setJumpPassphrase("");
+    setEnableJumpHost(false);
+    setJumpHost(defaultJumpHost());
     setTestingUser(null);
     setTestResults({});
     setManualKeyUserIds(new Set());
@@ -360,6 +391,28 @@ export function ConnectionDialog({
       e["port"] = t("connection.portRange");
     }
 
+    if (enableJumpHost) {
+      if (!jumpHost.host.trim()) {
+        e["jumpHost"] = t("connection.jumpHostHostRequired");
+      }
+      if (!jumpHost.user.trim()) {
+        e["jumpUser"] = t("connection.jumpHostUserRequired");
+      }
+      if (
+        !Number.isInteger(jumpHost.port) ||
+        jumpHost.port < 1 ||
+        jumpHost.port > 65535
+      ) {
+        e["jumpPort"] = t("connection.jumpHostPortRange");
+      }
+      if (
+        jumpHost.authMethod.type === "publicKey" &&
+        !jumpHost.authMethod.privateKeyPath.trim()
+      ) {
+        e["jumpKeyPath"] = t("connection.keyPathRequired");
+      }
+    }
+
     if (profile.users.length === 0) {
       e["users"] = t("connection.atLeastOneUser");
     } else {
@@ -389,12 +442,37 @@ export function ConnectionDialog({
       const normalized = normalizeStartupCommands(
         profile.startupCommands ?? [],
       );
-      const id = await saveProfile({ ...profile, startupCommands: normalized });
+      const profileToSave: ConnectionProfile = {
+        ...profile,
+        startupCommands: normalized,
+        jumpHost: enableJumpHost ? jumpHost : undefined,
+      };
+      const id = await saveProfile(profileToSave);
       // Store ALL passwords that have content in vault
       for (const user of profile.users) {
         const pw = passwords[user.id];
         if (pw?.trim()) {
           await storeCredential(id, user.id, pw);
+        }
+      }
+      if (enableJumpHost) {
+        if (jumpHost.authMethod.type === "password" && jumpPassword.trim()) {
+          await tauriInvoke("store_credential", {
+            profileId: jumpHost.id,
+            userId: null,
+            credentialType: "password",
+            value: jumpPassword.trim(),
+          });
+        } else if (
+          jumpHost.authMethod.type === "publicKey" &&
+          jumpPassphrase.trim()
+        ) {
+          await tauriInvoke("store_credential", {
+            profileId: jumpHost.id,
+            userId: null,
+            credentialType: "passphrase",
+            value: jumpPassphrase.trim(),
+          });
         }
       }
       handleClose();
@@ -568,6 +646,205 @@ export function ConnectionDialog({
               className="cd-row-port"
             />
           </div>
+        </div>
+      </div>
+
+      {/* ─── Section: Bastion / Jump Host (ProxyJump) ─── */}
+      <div className="cd-section">
+        <div className="cd-section-label">
+          {t("connection.jumpHostSection")}
+        </div>
+        <div className="cd-section-content">
+          <label className="checkbox-label">
+            <input
+              type="checkbox"
+              checked={enableJumpHost}
+              onChange={(e) => setEnableJumpHost(e.target.checked)}
+            />
+            <span>{t("connection.jumpHostEnable")}</span>
+          </label>
+          <span className="cd-auth-hint">
+            {t("connection.jumpHostHint")}
+          </span>
+
+          {enableJumpHost && (
+            <div className="cd-jump-content">
+              <div className="cd-row">
+                <Input
+                  id="jump-host"
+                  label={t("connection.jumpHostHost")}
+                  value={jumpHost.host}
+                  error={errors["jumpHost"]}
+                  onChange={(e) =>
+                    setJumpHost((j) => ({ ...j, host: e.target.value }))
+                  }
+                  placeholder="bastion.example.com"
+                  className="cd-row-flex"
+                />
+                <Input
+                  id="jump-port"
+                  label={t("connection.jumpHostPort")}
+                  type="number"
+                  min={1}
+                  max={65535}
+                  value={String(jumpHost.port)}
+                  error={errors["jumpPort"]}
+                  onChange={(e) => {
+                    const parsed = parseInt(e.target.value, 10);
+                    setJumpHost((j) => ({
+                      ...j,
+                      port: Number.isNaN(parsed)
+                        ? DEFAULT_SSH_PORT
+                        : Math.min(65535, Math.max(1, parsed)),
+                    }));
+                  }}
+                  className="cd-row-port"
+                />
+              </div>
+
+              <div className="cd-row">
+                <Input
+                  id="jump-user"
+                  label={t("connection.jumpHostUser")}
+                  value={jumpHost.user}
+                  error={errors["jumpUser"]}
+                  onChange={(e) =>
+                    setJumpHost((j) => ({ ...j, user: e.target.value }))
+                  }
+                  placeholder="ec2-user"
+                  className="cd-row-flex"
+                />
+                <div className="input-group cd-row-flex">
+                  <label htmlFor="jump-auth-type" className="input-label">
+                    {t("connection.jumpHostAuthMethod")}
+                  </label>
+                  <select
+                    id="jump-auth-type"
+                    className="input"
+                    value={jumpHost.authMethod.type}
+                    onChange={(e) => {
+                      const type = e.target.value;
+                      if (type === "publicKey") {
+                        setJumpHost((j) => ({
+                          ...j,
+                          authMethod: {
+                            type: "publicKey",
+                            privateKeyPath: "",
+                            passphraseInKeychain: false,
+                          },
+                        }));
+                      } else {
+                        setJumpHost((j) => ({
+                          ...j,
+                          authMethod: { type: "password" },
+                        }));
+                      }
+                    }}
+                  >
+                    <option value="password">{t("connection.password")}</option>
+                    <option value="publicKey">{t("connection.publicKey")}</option>
+                  </select>
+                </div>
+              </div>
+
+              {jumpHost.authMethod.type === "password" ? (
+                <Input
+                  id="jump-password"
+                  type="password"
+                  label={t("connection.jumpHostPassword")}
+                  value={jumpPassword}
+                  onChange={(e) => setJumpPassword(e.target.value)}
+                  placeholder={t("connection.jumpHostPasswordPlaceholder")}
+                  reveal
+                  revealLabel={t("passwords.reveal")}
+                  hideLabel={t("passwords.hide")}
+                />
+              ) : (
+                <div className="cd-jump-key-row">
+                  <div className="cd-row">
+                    <Input
+                      id="jump-key-path"
+                      label={t("connection.jumpHostKeyPath")}
+                      value={jumpHost.authMethod.privateKeyPath}
+                      error={errors["jumpKeyPath"]}
+                      onChange={(e) => {
+                        const path = e.target.value;
+                        setJumpHost((j) => ({
+                          ...j,
+                          authMethod: {
+                            type: "publicKey",
+                            privateKeyPath: path,
+                            passphraseInKeychain:
+                              j.authMethod.type === "publicKey"
+                                ? j.authMethod.passphraseInKeychain
+                                : false,
+                          },
+                        }));
+                      }}
+                      placeholder="~/.ssh/id_ed25519"
+                      className="cd-row-flex"
+                    />
+                    <div
+                      className="input-group"
+                      style={{ alignSelf: "flex-end" }}
+                    >
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        onClick={async () => {
+                          const selected = await openFileDialog({
+                            title: t("connection.browseKey"),
+                            multiple: false,
+                            directory: false,
+                          });
+                          if (typeof selected === "string") {
+                            setJumpHost((j) => ({
+                              ...j,
+                              authMethod: {
+                                type: "publicKey",
+                                privateKeyPath: selected,
+                                passphraseInKeychain:
+                                  j.authMethod.type === "publicKey"
+                                    ? j.authMethod.passphraseInKeychain
+                                    : false,
+                              },
+                            }));
+                          }
+                        }}
+                      >
+                        {t("connection.browse")}
+                      </Button>
+                    </div>
+                  </div>
+                  <Input
+                    id="jump-passphrase"
+                    type="password"
+                    label={t("connection.jumpHostPassphrase")}
+                    value={jumpPassphrase}
+                    onChange={(e) => {
+                      const phrase = e.target.value;
+                      setJumpPassphrase(phrase);
+                      setJumpHost((j) => ({
+                        ...j,
+                        authMethod: {
+                          type: "publicKey",
+                          privateKeyPath:
+                            j.authMethod.type === "publicKey"
+                              ? j.authMethod.privateKeyPath
+                              : "",
+                          passphraseInKeychain: phrase.trim().length > 0,
+                        },
+                      }));
+                    }}
+                    placeholder={t("connection.jumpHostPassphrasePlaceholder")}
+                    reveal
+                    revealLabel={t("passwords.reveal")}
+                    hideLabel={t("passwords.hide")}
+                  />
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 

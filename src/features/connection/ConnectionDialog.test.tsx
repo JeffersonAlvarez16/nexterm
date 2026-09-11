@@ -649,4 +649,111 @@ describe("ConnectionDialog — user card state", () => {
     ).toBe("connection.usernameRequired");
     expect(STABLE_SAVE).not.toHaveBeenCalled();
   });
+
+  describe("Bastion / Jump Host (ProxyJump)", () => {
+    it("validates bastion host and username when enabled and saves properly", async () => {
+      await act(async () => {
+        render(<ConnectionDialog open onClose={vi.fn()} />);
+      });
+
+      // Fill valid main profile fields
+      await act(async () => {
+        fireEvent.change(document.querySelector("#profile-name")!, {
+          target: { value: "Protected Server" },
+        });
+        fireEvent.change(document.querySelector("#profile-host")!, {
+          target: { value: "10.0.0.5" },
+        });
+        fireEvent.change(
+          document.querySelector(".cd-user-row-username input")!,
+          {
+            target: { value: "ec2-user" },
+          },
+        );
+      });
+
+      // Enable jump host
+      const jumpCheckbox = screen.getByLabelText("connection.jumpHostEnable");
+      await act(async () => {
+        fireEvent.click(jumpCheckbox);
+      });
+
+      // Attempt save without bastion host or user
+      await act(async () => {
+        fireEvent.click(screen.getByText("connection.save"));
+      });
+
+      expect(STABLE_SAVE).not.toHaveBeenCalled();
+
+      // Enter jump host and user
+      await act(async () => {
+        fireEvent.change(document.querySelector("#jump-host")!, {
+          target: { value: "bastion.corp.internal" },
+        });
+        fireEvent.change(document.querySelector("#jump-user")!, {
+          target: { value: "bastion-admin" },
+        });
+      });
+
+      await act(async () => {
+        fireEvent.click(screen.getByText("connection.save"));
+      });
+
+      expect(STABLE_SAVE).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: "Protected Server",
+          host: "10.0.0.5",
+          jumpHost: expect.objectContaining({
+            host: "bastion.corp.internal",
+            user: "bastion-admin",
+            port: 22,
+          }),
+        }),
+      );
+    });
+
+    it("loads an existing profile with jumpHost configured", async () => {
+      currentMockProfiles = [
+        {
+          id: "p-jump-1",
+          name: "VPC Host",
+          host: "192.168.1.100",
+          port: 22,
+          jumpHost: {
+            id: "j-1",
+            host: "jump.example.com",
+            port: 2222,
+            user: "jumpuser",
+            authMethod: { type: "password" },
+          },
+          users: [
+            {
+              id: "u-1",
+              username: "ubuntu",
+              authMethod: { type: "password" },
+              isDefault: true,
+            },
+          ],
+          tunnels: [],
+          createdAt: "2026-01-01T00:00:00Z",
+          updatedAt: "2026-01-01T00:00:00Z",
+        },
+      ];
+
+      await act(async () => {
+        render(
+          <ConnectionDialog open onClose={vi.fn()} editProfileId="p-jump-1" />,
+        );
+      });
+
+      expect(
+        screen.getByLabelText("connection.jumpHostEnable"),
+      ).toBeChecked();
+      expect(document.querySelector("#jump-host")).toHaveValue(
+        "jump.example.com",
+      );
+      expect(document.querySelector("#jump-port")).toHaveValue(2222);
+      expect(document.querySelector("#jump-user")).toHaveValue("jumpuser");
+    });
+  });
 });

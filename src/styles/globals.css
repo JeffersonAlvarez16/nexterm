@@ -5014,6 +5014,23 @@ dialog::backdrop {
 	gap: 12px;
 }
 
+.cd-jump-content {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	padding: 12px;
+	background-color: var(--bg-primary);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-md);
+	margin-top: 4px;
+}
+
+.cd-jump-key-row {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+}
+
 /* ─── Conflict info table (file name / sizes / modified) ─── */
 
 .conflict-info {

@@ -21,6 +21,20 @@ export interface UserCredential {
   isDefault?: boolean;
 }
 
+// ─── Proxy Jump (Bastion) Config ────────────────────────
+
+export type JumpAuthConfig =
+  | { type: "password" }
+  | { type: "publicKey"; privateKeyPath: string; passphraseInKeychain: boolean };
+
+export interface ProxyJumpConfig {
+  id: string; // UUID
+  host: string;
+  port: number;
+  user: string;
+  authMethod: JumpAuthConfig;
+}
+
 // ─── Connection Profile ─────────────────────────────────
 
 export interface ConnectionProfile {
@@ -28,6 +42,7 @@ export interface ConnectionProfile {
   name: string;
   host: string;
   port: number;
+  jumpHost?: ProxyJumpConfig;
   users: UserCredential[];
   startupDirectory?: string;
   startupCommands?: string[];
