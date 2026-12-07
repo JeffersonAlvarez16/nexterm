@@ -102,7 +102,7 @@ interface DockerPanelProps {
 
 export function DockerPanel({ sessionId }: DockerPanelProps) {
   const { t } = useI18n();
-  const { refresh } = useDocker(sessionId);
+  const { refresh, error: listError } = useDocker(sessionId);
 
   const [removingId, setRemovingId] = useState<string | null>(null);
   const [logsModal, setLogsModal] = useState<LogsModalState | null>(null);
@@ -139,7 +139,7 @@ export function DockerPanel({ sessionId }: DockerPanelProps) {
 
   // ── docker not available ─────────────────────────────────────────────────
 
-  if (availability === false) {
+  if (!listError && availability === false) {
     return (
       <div className="docker-panel docker-unavailable" role="status">
         {t("docker.unavailable")}
@@ -149,7 +149,7 @@ export function DockerPanel({ sessionId }: DockerPanelProps) {
 
   // ── initial loading (availability unknown + loading) ─────────────────────
 
-  if (availability === undefined && loading) {
+  if (!listError && availability === undefined && loading) {
     return (
       <div className="docker-panel docker-loading" role="status">
         {t("docker.loading")}
@@ -267,6 +267,11 @@ export function DockerPanel({ sessionId }: DockerPanelProps) {
         >
           <RefreshIcon />
         </button>
+        {listError && (
+          <span className="docker-action-error" role="alert">
+            {listError}
+          </span>
+        )}
         {actionError && (
           <span className="docker-action-error" role="alert">
             {actionError}

@@ -9,7 +9,7 @@
 // Poll is stateless — no background Rust task. Each poll is a new
 // one-shot call. Mirrors useDocker exactly.
 
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 
 import { tauriInvoke } from "../../lib/tauri";
 import { useProxmoxStore } from "../../stores/proxmoxStore";
@@ -32,6 +32,10 @@ interface ListVmsResult {
 /** Slow poll interval (ms) while the panel is open. */
 const POLL_INTERVAL_MS = 10_000;
 
+// Retired IPC requests cannot be aborted. A reopened panel waits its turn
+// rather than overlapping the previous request for the same session.
+const sessionRequests = new Map<string, Promise<void>>();
+
 // ─── Hook ─────────────────────────────────────────────────────────────────────
 
 /**
@@ -52,18 +56,32 @@ export function useProxmox(sessionId: string) {
   const setVmAvailability = useProxmoxStore((s) => s.setVmAvailability);
   const setLoading = useProxmoxStore((s) => s.setLoading);
 
-  const mountedRef = useRef(false);
+  const [error, setError] = useState<string | null>(null);
+  const refreshRef = useRef<{ sessionId: string; run: () => Promise<void> } | null>(null);
 
-  const fetchAll = useCallback(async () => {
+  const refresh = useCallback(() => {
+    const current = refreshRef.current;
+    if (current?.sessionId === sessionId) return current.run();
+    return Promise.resolve();
+  }, [sessionId]);
+
+  useLayoutEffect(() => {
+    setError(null);
     if (!sessionId) return;
 
-    setLoading(sessionId, true);
-    try {
+    let active = true;
+    let inFlight: Promise<void> | undefined;
+    let queuedRefresh: Promise<void> | undefined;
+
+    async function fetchData() {
       // Fetch LXC containers and QEMU VMs in parallel.
       const [lxcResult, vmResult] = await Promise.allSettled([
         tauriInvoke<ListLxcResult>("proxmox_list_lxc", { sessionId }),
         tauriInvoke<ListVmsResult>("proxmox_list_vms", { sessionId }),
       ]);
+
+      if (!active) return;
+      const errors: string[] = [];
 
       // LXC result
       if (lxcResult.status === "fulfilled") {
@@ -75,7 +93,7 @@ export function useProxmox(sessionId: string) {
           setLxc(sessionId, lxcResult.value.containers);
         }
       } else {
-        console.error("[useProxmox] proxmox_list_lxc failed:", lxcResult.reason);
+        errors.push(String(lxcResult.reason));
       }
 
       // VM result
@@ -88,30 +106,55 @@ export function useProxmox(sessionId: string) {
           setVms(sessionId, vmResult.value.vms);
         }
       } else {
-        console.error("[useProxmox] proxmox_list_vms failed:", vmResult.reason);
+        errors.push(String(vmResult.reason));
       }
-    } finally {
-      setLoading(sessionId, false);
+      setError(errors.length > 0 ? errors.join("; ") : null);
     }
-  }, [sessionId, setLxc, setVms, setAvailability, setVmAvailability, setLoading]);
 
-  useEffect(() => {
-    if (!sessionId) return;
+    function fetchWhenIdle(): Promise<void> {
+      if (!active) return Promise.resolve();
+      const pending = sessionRequests.get(sessionId);
+      if (pending) return pending.then(fetchWhenIdle);
 
-    mountedRef.current = true;
-    void fetchAll();
+      const request = fetchData().finally(() => { sessionRequests.delete(sessionId); });
+      sessionRequests.set(sessionId, request);
+      return request;
+    }
 
-    const timer = setInterval(() => {
-      if (mountedRef.current) {
-        void fetchAll();
-      }
-    }, POLL_INTERVAL_MS);
+    function poll() {
+      if (!active || inFlight) return inFlight;
+      setLoading(sessionId, true);
+      inFlight = fetchWhenIdle().finally(() => {
+        inFlight = undefined;
+        if (active) setLoading(sessionId, false);
+      });
+      return inFlight;
+    }
+
+    refreshRef.current = {
+      sessionId,
+      run: () => {
+        if (!inFlight) return poll() ?? Promise.resolve();
+        // A lifecycle action may request newer data than the active poll has.
+        // Coalesce such refreshes into one follow-up instead of overlapping.
+        queuedRefresh ??= inFlight.then(() => {
+          queuedRefresh = undefined;
+          return poll();
+        });
+        return queuedRefresh;
+      },
+    };
+
+    void poll();
+    const timer = setInterval(poll, POLL_INTERVAL_MS);
 
     return () => {
-      mountedRef.current = false;
+      active = false;
+      refreshRef.current = null;
       clearInterval(timer);
+      if (inFlight) setLoading(sessionId, false);
     };
-  }, [sessionId, fetchAll]);
+  }, [sessionId, setLxc, setVms, setAvailability, setVmAvailability, setLoading]);
 
-  return { refresh: fetchAll };
+  return { refresh, error };
 }

@@ -426,9 +426,9 @@ function App() {
 
 	useEffect(() => {
 		if (!vaultReady || updateCheckDone.current) return;
-		updateCheckDone.current = true;
 
 		const timer = setTimeout(() => {
+			updateCheckDone.current = true;
 			void checkForUpdate();
 		}, 5000);
 

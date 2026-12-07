@@ -1,6 +1,6 @@
 // features/sftp/useSftpSearch.ts — Remote pane filter/search state
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import type { SearchResult } from "../../lib/types";
 import type { SearchMode } from "./filePaneTypes";
 import type { useSftp } from "./useSftp";
@@ -27,53 +27,59 @@ export function useSftpSearch({
 	const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
 	const [searchLoading, setSearchLoading] = useState(false);
 
-	// Reset to the snapshot of the workspace we just switched to
-	useEffect(() => {
-		setSearchMode(initialSearchMode ?? "filter");
-		setSearchQuery(initialSearchQuery ?? "");
+	const generation = useRef(0);
+	const { searchFiles, remotePane: { path } } = sftp;
+
+	const invalidateSearch = useCallback(() => {
+		generation.current++;
 		setSearchResults([]);
 		setSearchLoading(false);
+	}, []);
+
+	// Reset criteria only when switching workspaces, not when reconnecting or
+	// navigating to another directory within the same workspace.
+	useLayoutEffect(() => {
+		setSearchMode(initialSearchMode ?? "filter");
+		setSearchQuery(initialSearchQuery ?? "");
 	}, [workspaceKey]);
+
+	useLayoutEffect(() => {
+		invalidateSearch();
+		return () => { generation.current++; };
+	}, [workspaceKey, path, searchFiles, invalidateSearch]);
 
 	const handleSearchQueryChange = useCallback(
 		(query: string) => {
+			invalidateSearch();
 			setSearchQuery(query);
-			// In search mode, clear previous results when query changes
-			if (searchMode === "search") {
-				setSearchResults([]);
-			}
 		},
-		[searchMode],
+		[invalidateSearch],
 	);
 
 	const handleSearchModeChange = useCallback((mode: SearchMode) => {
+		invalidateSearch();
 		setSearchMode(mode);
-		setSearchResults([]);
-		setSearchLoading(false);
-	}, []);
+	}, [invalidateSearch]);
 
 	const handleSearchSubmit = useCallback(async () => {
 		if (!searchQuery.trim() || searchMode !== "search") return;
+		const request = ++generation.current;
 		setSearchLoading(true);
 		setSearchResults([]);
 		try {
-			const results = await sftp.searchFiles(
-				sftp.remotePane.path,
-				searchQuery.trim(),
-			);
-			setSearchResults(results);
+			const results = await searchFiles(path, searchQuery.trim());
+			if (generation.current === request) setSearchResults(results);
 		} catch (err) {
-			console.error("Search failed:", err);
+			if (generation.current === request) console.error("Search failed:", err);
 		} finally {
-			setSearchLoading(false);
+			if (generation.current === request) setSearchLoading(false);
 		}
-	}, [searchQuery, searchMode, sftp]);
+	}, [searchQuery, searchMode, path, searchFiles]);
 
 	const handleSearchClear = useCallback(() => {
+		invalidateSearch();
 		setSearchQuery("");
-		setSearchResults([]);
-		setSearchLoading(false);
-	}, []);
+	}, [invalidateSearch]);
 
 	return {
 		searchMode,

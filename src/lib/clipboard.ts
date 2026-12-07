@@ -114,7 +114,9 @@ export async function copySecret(
       if (current === null || current === text) {
         await writeClipboard("");
       }
-    })();
+    })().catch(() => {
+      // Auto-clear is best-effort; the clipboard may no longer be writable.
+    });
   }, timeoutMs);
 
   return cancelSecretClear;

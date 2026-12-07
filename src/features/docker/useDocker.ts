@@ -9,7 +9,7 @@
 // Poll is stateless — no background Rust task. Each poll is a new
 // docker_list_containers one-shot call.
 
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 
 import { tauriInvoke } from "../../lib/tauri";
 import { useDockerStore } from "../../stores/dockerStore";
@@ -26,6 +26,10 @@ interface ListContainersResult {
 
 /** Slow poll interval (ms) while the panel is open. */
 const POLL_INTERVAL_MS = 10_000;
+
+// Retired IPC requests cannot be aborted. A reopened panel waits its turn
+// rather than overlapping the previous request for the same session.
+const sessionRequests = new Map<string, Promise<void>>();
 
 // ─── Hook ─────────────────────────────────────────────────────────────────────
 
@@ -45,49 +49,89 @@ export function useDocker(sessionId: string) {
   const setAvailability = useDockerStore((s) => s.setAvailability);
   const setLoading = useDockerStore((s) => s.setLoading);
 
-  const mountedRef = useRef(false);
+  const [error, setError] = useState<string | null>(null);
+  const refreshRef = useRef<{ sessionId: string; run: () => Promise<void> } | null>(null);
 
-  const fetchContainers = useCallback(async () => {
+  const refresh = useCallback(() => {
+    const current = refreshRef.current;
+    if (current?.sessionId === sessionId) return current.run();
+    return Promise.resolve();
+  }, [sessionId]);
+
+  useLayoutEffect(() => {
+    setError(null);
     if (!sessionId) return;
 
-    setLoading(sessionId, true);
-    try {
-      const result = await tauriInvoke<ListContainersResult>(
-        "docker_list_containers",
-        { sessionId },
-      );
+    let active = true;
+    let inFlight: Promise<void> | undefined;
+    let queuedRefresh: Promise<void> | undefined;
 
-      if (result.dockerUnavailable) {
-        setAvailability(sessionId, false);
-        setContainers(sessionId, []);
-      } else {
-        setAvailability(sessionId, true);
-        setContainers(sessionId, result.containers);
+    async function fetchData() {
+      try {
+        const result = await tauriInvoke<ListContainersResult>(
+          "docker_list_containers",
+          { sessionId },
+        );
+
+        if (!active) return;
+        setError(null);
+
+        if (result.dockerUnavailable) {
+          setAvailability(sessionId, false);
+          setContainers(sessionId, []);
+        } else {
+          setAvailability(sessionId, true);
+          setContainers(sessionId, result.containers);
+        }
+      } catch (err) {
+        if (active) setError(String(err));
       }
-    } catch (err) {
-      console.error("[useDocker] docker_list_containers failed:", err);
-    } finally {
-      setLoading(sessionId, false);
     }
-  }, [sessionId, setContainers, setAvailability, setLoading]);
 
-  useEffect(() => {
-    if (!sessionId) return;
+    function fetchWhenIdle(): Promise<void> {
+      if (!active) return Promise.resolve();
+      const pending = sessionRequests.get(sessionId);
+      if (pending) return pending.then(fetchWhenIdle);
 
-    mountedRef.current = true;
-    void fetchContainers();
+      const request = fetchData().finally(() => { sessionRequests.delete(sessionId); });
+      sessionRequests.set(sessionId, request);
+      return request;
+    }
 
-    const timer = setInterval(() => {
-      if (mountedRef.current) {
-        void fetchContainers();
-      }
-    }, POLL_INTERVAL_MS);
+    function poll() {
+      if (!active || inFlight) return inFlight;
+      setLoading(sessionId, true);
+      inFlight = fetchWhenIdle().finally(() => {
+        inFlight = undefined;
+        if (active) setLoading(sessionId, false);
+      });
+      return inFlight;
+    }
+
+    refreshRef.current = {
+      sessionId,
+      run: () => {
+        if (!inFlight) return poll() ?? Promise.resolve();
+        // A lifecycle action may request newer data than the active poll has.
+        // Coalesce such refreshes into one follow-up instead of overlapping.
+        queuedRefresh ??= inFlight.then(() => {
+          queuedRefresh = undefined;
+          return poll();
+        });
+        return queuedRefresh;
+      },
+    };
+
+    void poll();
+    const timer = setInterval(poll, POLL_INTERVAL_MS);
 
     return () => {
-      mountedRef.current = false;
+      active = false;
+      refreshRef.current = null;
       clearInterval(timer);
+      if (inFlight) setLoading(sessionId, false);
     };
-  }, [sessionId, fetchContainers]);
+  }, [sessionId, setContainers, setAvailability, setLoading]);
 
-  return { refresh: fetchContainers };
+  return { refresh, error };
 }
