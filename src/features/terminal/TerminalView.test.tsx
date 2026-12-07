@@ -1,6 +1,7 @@
 // TerminalView.test.tsx — TDD: find-bar integration, right-click paste
 
 import { describe, it, expect, vi, beforeEach, afterEach, beforeAll } from "vitest";
+import { StrictMode } from "react";
 import {
   render,
   screen,
@@ -53,7 +54,9 @@ beforeAll(() => {
 // ── Mocks ────────────────────────────────────────────────────────────────────
 
 vi.mock("../../lib/tauri", () => ({
-  tauriInvoke: vi.fn().mockResolvedValue("term-id-test"),
+  tauriInvoke: vi.fn(async (cmd: string, args?: { sessionId?: string }) =>
+    cmd === "open_terminal" ? `term-${args?.sessionId}` : undefined,
+  ),
 }));
 
 vi.mock("@tauri-apps/api/core", () => {
@@ -66,14 +69,14 @@ vi.mock("@tauri-apps/api/core", () => {
 vi.mock("@xterm/xterm", () => {
   class MockTerminal {
     loadAddon = vi.fn();
-    open = vi.fn();
+    open = vi.fn((container: HTMLElement) => container.append(this.element));
     cols = 80;
     rows = 24;
     onData = vi.fn();
     onBinary = vi.fn();
     onSelectionChange = vi.fn();
     focus = vi.fn();
-    dispose = vi.fn();
+    dispose = vi.fn(() => this.element.remove());
     write = vi.fn();
     writeln = vi.fn();
     element = document.createElement("div");
@@ -128,12 +131,15 @@ vi.mock("../../lib/i18n", () => ({
 
 // Mock navigator.clipboard
 const mockClipboardReadText = vi.fn().mockResolvedValue("pasted text");
-Object.defineProperty(navigator, "clipboard", {
-  configurable: true,
-  value: {
-    writeText: vi.fn().mockResolvedValue(undefined),
-    readText: mockClipboardReadText,
-  },
+beforeEach(() => {
+  vi.mocked(tauriInvoke).mockReset();
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: vi.fn().mockResolvedValue(undefined),
+      readText: mockClipboardReadText,
+    },
+  });
 });
 
 import { TerminalView } from "./TerminalView";
@@ -309,10 +315,48 @@ describe("TerminalView — risky-paste confirmation focus", () => {
     await waitFor(() =>
       expect(tauriInvoke).toHaveBeenCalledWith("write_terminal", {
         sessionId: "sess-paste-focus",
-        terminalId: "term-id-test",
+        terminalId: "term-sess-paste-focus",
         data: Array.from(new TextEncoder().encode(paste)),
       }),
     );
+  });
+});
+
+describe("TerminalView — failed paste writes (S24)", () => {
+  afterEach(() => {
+    applyTerminalBehaviorSettings({ copyOnSelect: false, rightClickPaste: false });
+    mockClipboardReadText.mockResolvedValue("pasted text");
+  });
+
+  it.each(["single line", "multiple\nlines"])("logs a failed right-click paste: %s", async (paste) => {
+    applyTerminalBehaviorSettings({ copyOnSelect: false, rightClickPaste: true });
+    mockClipboardReadText.mockResolvedValue(paste);
+    const onOpened = vi.fn();
+    const { container } = render(
+      <TerminalView sessionId="sess-paste-failure" terminalId={null} onTerminalOpened={onOpened} active />,
+    );
+    await waitFor(() => expect(onOpened).toHaveBeenCalledWith("term-sess-paste-failure"));
+    const invoke = vi.mocked(tauriInvoke);
+    const error = new Error("paste write rejected");
+    invoke.mockClear().mockRejectedValueOnce(error);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      fireEvent.contextMenu(container.querySelector(".terminal-wrapper")!);
+      if (paste.includes("\n")) {
+        await userEvent.click(await screen.findByRole("button", { name: "terminal.paste.confirm" }));
+      }
+      await waitFor(() => expect(invoke.mock.calls).toEqual([[
+        "write_terminal", {
+          sessionId: "sess-paste-failure", terminalId: "term-sess-paste-failure",
+          data: Array.from(new TextEncoder().encode(paste)),
+        },
+      ]]));
+      expect(log).toHaveBeenCalledWith("[terminal] write_terminal failed:", "term-sess-paste-failure", error);
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    } finally {
+      log.mockRestore();
+    }
   });
 });
 
@@ -359,34 +403,75 @@ describe("TerminalView — screen-reader accessibility", () => {
 });
 
 describe("TerminalView — pending terminalId initialization", () => {
-  it("initializes and calls onTerminalOpened when terminalId starts with pending-", async () => {
+  it("initializes a pending tab once even when Strict Mode replays effects", async () => {
     const onOpened = vi.fn();
     render(
-      <TerminalView
-        sessionId="sess-pending"
-        terminalId="pending-abc-123"
-        onTerminalOpened={onOpened}
-        active={true}
-      />,
+      <StrictMode>
+        <TerminalView
+          sessionId="sess-pending"
+          terminalId="pending-abc-123"
+          onTerminalOpened={onOpened}
+          active={true}
+        />
+      </StrictMode>,
     );
-    await act(async () => {});
-    await waitFor(() => {
-      expect(onOpened).toHaveBeenCalledWith("term-id-test");
-    });
+    await waitFor(() => expect(onOpened).toHaveBeenCalledWith("term-sess-pending"));
+    expect(onOpened).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes and disposes a terminal that finishes opening after unmount (S21)", async () => {
+    const invoke = vi.mocked(tauriInvoke);
+    let finishOpen!: (id: string) => void;
+    const pending = new Promise<string>((resolve) => { finishOpen = resolve; });
+    invoke.mockClear().mockReturnValueOnce(pending);
+    const onOpened = vi.fn();
+    const { unmount } = render(
+      <TerminalView sessionId="sess-late" terminalId={null} onTerminalOpened={onOpened} active />,
+    );
+    const container = screen.getByRole("application");
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+      "open_terminal", expect.objectContaining({ sessionId: "sess-late" }),
+    ));
+    expect(container.childElementCount).toBe(1);
+
+    unmount();
+    await act(async () => finishOpen("term-orphan"));
+
+    expect(invoke.mock.calls).toEqual([
+      ["open_terminal", expect.objectContaining({ sessionId: "sess-late" })],
+      ["close_terminal", { sessionId: "sess-late", terminalId: "term-orphan" }],
+    ]);
+    expect(container).toBeEmptyDOMElement();
+    expect(onOpened).not.toHaveBeenCalled();
+  });
+
+  it("disposes a failed open, shows the error and allows retrying the same tab (S22)", async () => {
+    const invoke = vi.mocked(tauriInvoke);
+    invoke.mockClear()
+      .mockRejectedValueOnce(new Error("PTY unavailable"))
+      .mockResolvedValueOnce("term-retried");
+    const onOpened = vi.fn();
+    render(
+      <TerminalView sessionId="sess-retry" terminalId={null} onTerminalOpened={onOpened} active />,
+    );
+    await waitFor(() => expect(invoke).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("application")).toBeEmptyDOMElement();
+    expect(screen.getByRole("alert")).toHaveTextContent("terminal.status.error: PTY unavailable");
+    expect(onOpened).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole("button", { name: "sftp.retry" }));
+    await waitFor(() => expect(onOpened).toHaveBeenCalledWith("term-retried"));
+    expect(onOpened).toHaveBeenCalledTimes(1);
+    expect(invoke.mock.calls).toEqual([
+      ["open_terminal", expect.objectContaining({ sessionId: "sess-retry" })],
+      ["open_terminal", expect.objectContaining({ sessionId: "sess-retry" })],
+    ]);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("application").childElementCount).toBe(1);
   });
 });
 
 describe("TerminalView — production dangerous command paste safety", () => {
-  beforeEach(() => {
-    Object.defineProperty(navigator, "clipboard", {
-      configurable: true,
-      value: {
-        writeText: vi.fn().mockResolvedValue(undefined),
-        readText: mockClipboardReadText,
-      },
-    });
-  });
-
   afterEach(() => {
     applyTerminalBehaviorSettings({
       copyOnSelect: false,
@@ -532,7 +617,7 @@ describe("TerminalView — production dangerous command paste safety", () => {
     await waitFor(() =>
       expect(tauriInvoke).toHaveBeenCalledWith("write_terminal", {
         sessionId,
-        terminalId: "term-id-test",
+        terminalId: `term-${sessionId}`,
         data: Array.from(new TextEncoder().encode(paste)),
       }),
     );
