@@ -6,9 +6,11 @@
 // Fix: disconnect() calls disposeSessionTerminals(sessionId) before removeSession().
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { renderHook, act } from "@testing-library/react";
+import { render, renderHook, act } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
 import { I18nProvider } from "../../lib/i18n";
+import { Toaster } from "../../components/ui/Toaster";
+import { useToastStore } from "../../stores/toastStore";
 
 // ─── Mocks ───────────────────────────────────────────────────────────────────
 
@@ -42,34 +44,14 @@ vi.mock("../../lib/tauri", () => ({
 	},
 }));
 
-// Captured channel instance — populated by the Channel constructor mock.
-// Must use a regular function (not arrow) so `new Channel()` works.
-let lastChannelInstance: { onmessage: ((msg: unknown) => void) | null } = {
-	onmessage: null,
-};
+let lastChannelInstance: { onmessage?: (msg: unknown) => void };
 
-// Mock @tauri-apps/api/core
-vi.mock("@tauri-apps/api/core", () => {
-	// eslint-disable-next-line @typescript-eslint/no-unsafe-function-type
-	const ChannelMock: Function = vi.fn(function (this: unknown) {
-		lastChannelInstance = { onmessage: null };
-		Object.assign(this as object, lastChannelInstance);
-		// Proxy onmessage so assignments on `this` update lastChannelInstance
-		Object.defineProperty(this, "onmessage", {
-			set(v: ((msg: unknown) => void) | null) {
-				lastChannelInstance.onmessage = v;
-			},
-			get() {
-				return lastChannelInstance.onmessage;
-			},
-			configurable: true,
-		});
-	});
-	return {
-		Channel: ChannelMock,
-		invoke: vi.fn().mockResolvedValue(undefined),
-	};
-});
+vi.mock("@tauri-apps/api/core", () => ({
+	Channel: vi.fn(function (this: typeof lastChannelInstance) {
+		lastChannelInstance = this;
+	}),
+	invoke: vi.fn().mockResolvedValue(undefined),
+}));
 
 // ─── Store reset ──────────────────────────────────────────────────────────────
 
@@ -97,6 +79,7 @@ function resetStore() {
 	useSessionStore.setState({
 		sessions: new Map(),
 		activeSessionId: null,
+		startupPreview: null,
 	});
 	useWorkspaceStore.setState({ openSessions: [] });
 }
@@ -226,7 +209,7 @@ describe("useConnection — keyboardInteractiveChallenge event and respondMfa", 
 	beforeEach(() => {
 		mockDisposeSessionTerminals.mockClear();
 		vi.mocked(tauriInvoke).mockClear();
-		vi.mocked(tauriInvoke).mockResolvedValue("session-mfa-1" as never);
+		vi.mocked(tauriInvoke).mockResolvedValue(undefined);
 		resetStore();
 	});
 
@@ -234,47 +217,32 @@ describe("useConnection — keyboardInteractiveChallenge event and respondMfa", 
 		const profileId = "profile-mfa";
 		seedProfile(profileId);
 
+		const pending = deferConnect();
+		vi.mocked(tauriInvoke).mockReturnValueOnce(pending.promise);
 		const { result } = renderConnection();
-		await startConnect(result, profileId);
-
 		const sessionId = "s1";
 		act(() => {
-			fireChannelEvent({
-				event: "keyboardInteractiveChallenge",
-				data: {
-					sessionId,
-					name: "MFA",
-					instruction: "",
-					prompts: [{ text: "Code:", echo: false }],
-					round: 1,
-				},
-			});
+			void result.current.connect(profileId);
+			fireChannelEvent(mfaEvent(sessionId));
 		});
 
 		expect(result.current.mfaChallenge).not.toBeNull();
 		expect(result.current.mfaChallenge?.sessionId).toBe(sessionId);
 		expect(result.current.mfaChallenge?.prompts).toHaveLength(1);
+		await act(async () => pending.resolve(sessionId));
 	});
 
 	it("respondMfa calls tauriInvoke with nested responses shape and clears mfaChallenge", async () => {
 		const profileId = "profile-mfa-2";
 		seedProfile(profileId);
 
+		const pending = deferConnect();
+		vi.mocked(tauriInvoke).mockReturnValueOnce(pending.promise);
 		const { result } = renderConnection();
-		await startConnect(result, profileId);
-
 		const sessionId = "s1";
 		act(() => {
-			fireChannelEvent({
-				event: "keyboardInteractiveChallenge",
-				data: {
-					sessionId,
-					name: "MFA",
-					instruction: "",
-					prompts: [{ text: "Code:", echo: false }],
-					round: 1,
-				},
-			});
+			void result.current.connect(profileId);
+			fireChannelEvent(mfaEvent(sessionId));
 		});
 
 		expect(result.current.mfaChallenge).not.toBeNull();
@@ -294,6 +262,7 @@ describe("useConnection — keyboardInteractiveChallenge event and respondMfa", 
 		});
 
 		expect(result.current.mfaChallenge).toBeNull();
+		await act(async () => pending.resolve(sessionId));
 	});
 });
 
@@ -526,6 +495,170 @@ describe("useConnection — waitForPendingPassword gates sequential restores", (
 	});
 });
 
+// ─── Cancellation and concurrent connects ────────────────────────────────────
+
+function deferConnect() {
+	let resolve!: (sessionId: string) => void;
+	let reject!: (error: Error) => void;
+	const promise = new Promise<string>((res, rej) => {
+		resolve = res;
+		reject = rej;
+	});
+	return { promise, resolve, reject };
+}
+
+function hostKeyEvent(sessionId: string) {
+	return {
+		event: "hostKeyVerification",
+		data: {
+			sessionId,
+			host: "10.0.0.1",
+			port: 22,
+			status: { type: "unknown", fingerprint: "SHA256:test", keyType: "ssh-ed25519" },
+		},
+	};
+}
+
+function mfaEvent(sessionId: string) {
+	return {
+		event: "keyboardInteractiveChallenge",
+		data: {
+			sessionId,
+			name: "MFA",
+			instruction: "",
+			prompts: [{ text: "Code:", echo: false }],
+			round: 1,
+		},
+	};
+}
+
+describe("useConnection — attempt lifecycle", () => {
+	beforeEach(() => {
+		vi.mocked(tauriInvoke).mockReset().mockResolvedValue(undefined);
+		resetStore();
+		useProfileStore.setState({
+			profiles: [
+				{ ...makeProfile("profile-a"), startupCommands: ["whoami"] },
+				makeProfile("profile-b"),
+			],
+		});
+	});
+
+	it.each([
+		["host key", hostKeyEvent, "respond_host_key_verification", { response: "reject" }],
+		["MFA", mfaEvent, "respond_keyboard_interactive_challenge", { responses: { responses: [] } }],
+	] as const)("rejects a cancelled attempt's late %s without showing a prompt", async (_name, event, command, payload) => {
+		const pending = deferConnect();
+		vi.mocked(tauriInvoke).mockReturnValueOnce(pending.promise);
+		const onVaultLocked = vi.fn();
+		const { result } = renderConnection({ onVaultLocked });
+		let connect!: Promise<void>;
+		act(() => {
+			connect = result.current.connect("profile-a");
+		});
+
+		const onFinished = vi.fn();
+		void connect.then(onFinished);
+		await act(async () => result.current.cancelConnect());
+		act(() => fireChannelEvent(event("cancelled")));
+		expect(result.current.hostKeyRequest).toBeNull();
+		expect(result.current.mfaChallenge).toBeNull();
+		expect(tauriInvoke).toHaveBeenCalledWith(command, { sessionId: "cancelled", ...payload });
+		expect(onFinished).toHaveBeenCalledTimes(1);
+
+		await act(async () => pending.reject(new Error("Vault is locked")));
+		expect(onVaultLocked).not.toHaveBeenCalled();
+		expect(result.current.connectError).toBeNull();
+		expect(result.current.connecting).toBe(false);
+		expect(useSessionStore.getState().sessions.size).toBe(0);
+	});
+
+	it("rejects the MFA prompt already open when cancelled", async () => {
+		const pending = deferConnect();
+		vi.mocked(tauriInvoke).mockReturnValueOnce(pending.promise);
+		const { result } = renderConnection();
+		act(() => {
+			void result.current.connect("profile-a");
+			fireChannelEvent(mfaEvent("cancelled"));
+		});
+		expect(result.current.mfaChallenge?.sessionId).toBe("cancelled");
+
+		act(() => result.current.cancelConnect());
+		expect(result.current.mfaChallenge).toBeNull();
+		expect(tauriInvoke).toHaveBeenCalledWith("respond_keyboard_interactive_challenge", {
+			sessionId: "cancelled",
+			responses: { responses: [] },
+		});
+		await act(async () => pending.reject(new Error("MFA cancelled")));
+		expect(result.current.connectError).toBeNull();
+	});
+
+	it("closes a late successful session without publishing it or clearing the new attempt", async () => {
+		const cancelled = deferConnect();
+		const current = deferConnect();
+		vi.mocked(tauriInvoke)
+			.mockReturnValueOnce(cancelled.promise)
+			.mockReturnValueOnce(current.promise);
+		const { result } = renderConnection();
+		act(() => {
+			void result.current.connect("profile-a");
+			result.current.cancelConnect();
+			void result.current.connect("profile-b");
+		});
+
+		await act(async () => cancelled.resolve("cancelled"));
+		expect(tauriInvoke).toHaveBeenCalledWith("disconnect", { sessionId: "cancelled" });
+		expect(useSessionStore.getState().sessions.size).toBe(0);
+		expect(useSessionStore.getState().startupPreview).toBeNull();
+		expect(useWorkspaceStore.getState().openSessions).toEqual([]);
+		expect(result.current.connectingProfileId).toBe("profile-b");
+		expect(result.current.connecting).toBe(true);
+
+		await act(async () => current.resolve("current"));
+		expect([...useSessionStore.getState().sessions.keys()]).toEqual(["current"]);
+		expect(result.current.connecting).toBe(false);
+	});
+
+	it("serializes distinct profiles and keeps the active attempt's double-connect guard", async () => {
+		const first = deferConnect();
+		const second = deferConnect();
+		vi.mocked(tauriInvoke).mockImplementation(async (command, args) => {
+			if (command !== "connect") return;
+			return args?.profileId === "profile-a" ? first.promise : second.promise;
+		});
+		const { result } = renderConnection();
+		let queued!: Promise<void>;
+		act(() => {
+			void result.current.connect("profile-a");
+			queued = result.current.connect("profile-b");
+			fireChannelEvent(hostKeyEvent("first"));
+		});
+
+		expect(tauriInvoke).toHaveBeenCalledTimes(1);
+		expect(result.current.connectingProfileId).toBe("profile-a");
+		expect(result.current.hostKeyRequest?.sessionId).toBe("first");
+		act(() => result.current.respondHostKey("accept"));
+		expect(tauriInvoke).toHaveBeenLastCalledWith("respond_host_key_verification", {
+			sessionId: "first", response: "accept",
+		});
+
+		await act(async () => first.resolve("first"));
+		expect(result.current.connectingProfileId).toBe("profile-b");
+		expect(result.current.hostKeyRequest).toBeNull();
+		await act(async () => {
+			await result.current.connect("profile-b");
+		});
+		expect(vi.mocked(tauriInvoke).mock.calls.filter(([cmd]) => cmd === "connect")).toHaveLength(2);
+
+		await act(async () => {
+			second.resolve("second");
+			await queued;
+		});
+		expect([...useSessionStore.getState().sessions.keys()]).toEqual(["first", "second"]);
+		expect(result.current.connecting).toBe(false);
+	});
+});
+
 // ─── runStartupCommands ───────────────────────────────────────────────────────
 
 import { AppError, tauriInvoke } from "../../lib/tauri";
@@ -588,6 +721,10 @@ describe("useConnection — runStartupCommands", () => {
 	});
 
 	afterEach(() => {
+		act(() => {
+			const { toasts, dismissToast } = useToastStore.getState();
+			for (const toast of toasts) dismissToast(toast.id);
+		});
 		vi.useRealTimers();
 	});
 
@@ -646,11 +783,12 @@ describe("useConnection — runStartupCommands", () => {
 		expect(order).toEqual(["echo first", "echo second", "echo third"]);
 	});
 
-	it("resolves without calling write_terminal when activeTerminalId stays null (timeout path)", async () => {
+	it.each([null, "pending-some-uuid"])("notifies the user when activeTerminalId stays %s", async (terminalId) => {
 		vi.useFakeTimers();
-		seedSession(null);
+		seedSession(terminalId);
 
 		const { result } = renderConnection();
+		const toaster = render(createElement(I18nProvider, null, createElement(Toaster)));
 
 		const runPromise = act(async () => {
 			const p = result.current.runStartupCommands(SESSION_ID, ["whoami"]);
@@ -666,6 +804,7 @@ describe("useConnection — runStartupCommands", () => {
 			([cmd]) => cmd === "write_terminal",
 		);
 		expect(writeCalls).toHaveLength(0);
+		expect(toaster.getByRole("status")).toHaveTextContent("No terminal open. Click + to create one.");
 	});
 
 	it("does not throw when write_terminal rejects", async () => {
