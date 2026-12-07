@@ -932,17 +932,16 @@ impl PasswordStore {
 fn csv_field(value: &str) -> String {
     // [W-CSV] Formula injection neutralization (CWE-1236): prefix dangerous
     // leading characters with a single quote before any quoting step.
-    let neutralized: &str;
     let neutralized_owned: String;
-    if matches!(
+    let neutralized: &str = if matches!(
         value.chars().next(),
         Some('=' | '+' | '-' | '@' | '\t' | '\r')
     ) {
         neutralized_owned = format!("'{value}");
-        neutralized = &neutralized_owned;
+        &neutralized_owned
     } else {
-        neutralized = value;
-    }
+        value
+    };
 
     if neutralized.contains(',')
         || neutralized.contains('"')

@@ -1,0 +1,76 @@
+# NexTerm audit fixes + mobile remote control
+
+Fix the 38 findings from the 2026-12-07 static audit (high severity first), restore a green
+CI baseline, and design (then build) remote control of the desktop app from a phone.
+Branch: `fix/audit-2026-12`. Evidence paths are `file:line` at commit 08ef52a.
+
+## Specs
+
+- S0 — User request (verbatim): "revisa mi proyecto para ver y corregir todos los bugs y mejoras ya que hay full cosas mal y como tener una app para control desde el celular". User decisions: scope "Todo (38), por fases: altas primero"; mobile "Control remoto del escritorio".
+- S1 — CI baseline: `cargo clippy --all-targets -- -D warnings` passes (currently fails: `needless_late_init` at `src-tauri/src/passwords.rs:935` and a `try_update` suggestion near line 469 of some file). `tsc --noEmit`, `vitest`, `cargo fmt --check`, `cargo test` stay green.
+
+### Rust — data and secrets
+- S2 — Vault concurrency (`commands/vault.rs:104-110,126-128,154-167`): create/unlock/reset/writes serialized under one lock; create uses exclusive creation so an existing vault is never overwritten.
+- S3 — Vault transactional state (`vault.rs:325-328,352-360,363-390`): store/delete/change-password build the new state, persist atomically, and only then replace in-memory state; on disk failure memory is unchanged.
+- S4 — Keygen (`commands/keygen.rs:100-114,140-143`): private/public files created exclusively (no overwrite, no TOCTOU); if the second write fails the first file is removed.
+- S5 — Orphaned credentials on profile delete (`commands/profile.rs:108-113`, `commands/vault.rs:292-297`): result is not discarded; deletion while vault is locked is queued and applied on unlock, or the failure is reported.
+- S6 — Legacy credential keys (`commands/vault.rs:205-206,221-222,247-256`): has/delete use the same lookup policy as auth (legacy key migrated or included).
+- S7 — Profiles transactional (`commands/profile.rs:38-55,97-108`): memory updated only after disk save succeeds.
+- S8 — Password reveal grant (`commands/passwords.rs:437-459`): check+consume the grant in one critical section; concurrent reveals cannot both pass.
+- S9 — Stale reauth (`commands/passwords.rs:398-415`): grant bound to a store generation; lock/reset/password change in between invalidates it.
+
+### Rust — SSH core
+- S10 — SFTP download symlink escape (`ssh/sftp.rs:1060,1123`): recursive download never writes through a pre-existing symlink in the destination tree; such targets are rejected.
+- S11 — SFTP flush failure (`ssh/sftp.rs:1145`): every error exit of recursive download emits `TransferEvent::Failed`.
+- S12 — SOCKS5 handshake (`ssh/tunnel.rs:655,668`, `ssh/socks5.rs:96`): each handshake phase has a timeout and observes the cancellation token; concurrent connections are bounded; stopping the tunnel ends pending handshakes.
+- S13 — Global session mutex held during SSH I/O (`ssh/monitoring.rs:170-184`, `commands/tunnel.rs:203-217,251-268`, `commands/terminal.rs:25-38`): the global sessions lock is not held across network awaits; channel open has a timeout.
+- S14 — Tunnel lifecycle races (`commands/tunnel.rs:39-54,115-121,141-166,221-232`): ID reserved as Starting under the mutex; duplicate create/start rejected; removal during start cancels resources.
+- S15 — IPv6 tunnel addresses (`ssh/tunnel.rs:107,419,598`): bind/connect use `(host, port)` or `SocketAddr`, never `format!("{}:{}")`; `::1` works.
+- S16 — known_hosts (`ssh/known_hosts.rs:281-288,189-198`): any exact match among all entries wins before classifying `Changed`; fields parsed with `split_whitespace()` (repeated spaces/tabs).
+- S17 — Metrics process parsing (`ssh/metrics_parser.rs:344-347`): aligned `ps` output with repeated spaces keeps every row; name keeps its inner spaces.
+
+### Frontend — connection and terminal
+- S18 — Cancel connect (`features/connection/useConnection.ts:355,212`): cancel aborts the attempt (attempt id); late results/events (host key, MFA, addSession) are discarded and any session created after cancel is closed.
+- S19 — Concurrent connects (`useConnection.ts:153,193,198`): per-attempt auth state or global serialization; one attempt finishing never clears another's guard.
+- S20 — Startup commands (`useConnection.ts:377`): if no terminal appears, the user is informed (not silent console only).
+- S21 — Terminal open after unmount (`features/terminal/TerminalView.tsx:162`): late open result closes the orphan PTY/instance.
+- S22 — Open failure (`useTerminal.ts:538,571`): xterm disposed on failure, error shown, retry possible (`initializedRef` reset).
+- S23 — Reattach races (`useTerminal.ts:858,871`): generation check after await; no leaked ResizeObserver.
+- S24 — Unhandled write/resize rejections (`useTerminal.ts:455,598,617,1024`): `.catch` attached and logged/surfaced.
+
+### Frontend — SFTP, panels, app
+- S25 — Conflict check failure (`features/sftp/useSftpTransfers.ts:134-139,178-183`): transfer aborted and error shown; never transfer when the conflict could not be verified.
+- S26 — Transfer errors visible (`useSftpTransfers.ts:124-131,216-232`): every per-file failure surfaced to the user.
+- S27 — Concurrent conflict dialogs (`useSftpConflicts.ts:30-40`): queued; no lost resolver; pending resolved on unmount.
+- S28 — Remote edit sync (`RemoteEditCoordinator.ts:149-156`, `RemoteEditCoordinator.tsx:77,183-192`): edits made during upload stay dirty (version/hash compare); external change detection does not rely only on `mtime >`; diff view uses `remotePath` and shows errors instead of empty content.
+- S29 — Stale SFTP responses (`useSftp.ts:72-75,125-133,186-189,228-235`): session generation + per-request id; history index updated only on success.
+- S30 — Stale search results (`useSftpSearch.ts:32-36,58-64`): generation invalidation on criteria/session change.
+- S31 — Docker/Proxmox polling (`features/docker/useDocker.ts:53-80`, `features/proxmox/useProxmox.ts:60-104`): no overlapping requests/stale overwrite; errors shown in panel.
+- S32 — Transfer cancel (`stores/transferStore.ts:67-80`): cancel failure distinguished; terminal states not overwritten.
+- S33 — Update check (`App.tsx:425-429`): marked done when it fires, not when scheduled.
+- S34 — Clipboard clear (`lib/clipboard.ts:104-113`): rejection caught.
+
+### Mobile remote control
+- S35 — "Control remoto del escritorio": phone controls the desktop NexTerm (sessions, tunnels, metrics). Requires explicit pairing, strong auth, encryption, per-operation permissions, revocation; Tauri commands never exposed directly. First deliverable: design doc `docs/REMOTE_CONTROL.md` for user approval before implementation.
+
+## Tasks
+
+| ID | Specs | Route | Risk | Commit |
+|---|---|---|---|---|
+| T0 | S1 | worker | none | |
+| T1 | S2-S7 | worker | 1 | |
+| T2 | S8-S9 | worker | 2 | |
+| T3 | S10-S11 | worker | 2 | |
+| T4 | S12-S15 | worker | 4 | |
+| T5 | S16-S17 | worker | 2 | |
+| T6 | S18-S20 | worker | 4 | |
+| T7 | S21-S24 | worker | 4 | |
+| T8 | S25-S28 | worker | 1 | |
+| T9 | S29-S34 | worker | 4 | |
+| T10 | S35 | worker (design doc) | none | |
+
+## Log
+
+- L1 — User (verbatim): "revisa mi proyecto para ver y corregir todos los bugs y mejoras ya que hay full cosas mal y como tener una app para control desde el celular"
+- L2 — Baseline 2026-12-07: tsc OK; vitest 96 files / 1258 tests pass; cargo fmt OK; clippy FAILS (2 errors, rust 1.100 lints); cargo test pending.
+- L3 — User decisions: "Todo (38), por fases: altas primero"; "Control remoto del escritorio".

@@ -461,15 +461,15 @@ pub async fn handle_remote_forward_connection(
 ///
 /// `fetch_sub(1)` on an AtomicU32 wraps to u32::MAX when the counter is already 0.
 /// This can happen if a tunnel connection closes after the tunnel was already stopped.
-/// We use `fetch_update` with a CAS loop to guarantee the counter stays at 0 minimum.
+/// We use `try_update` with a CAS loop to guarantee the counter stays at 0 minimum.
 ///
 /// Returns the new value after decrement (saturated at 0).
 fn atomic_saturating_sub(counter: &AtomicU32, val: u32) -> u32 {
     let prev = counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             Some(current.saturating_sub(val))
         })
-        // fetch_update with a closure that always returns Some never fails
+        // try_update with a closure that always returns Some never fails
         .unwrap();
     prev.saturating_sub(val)
 }
