@@ -1,11 +1,11 @@
 // features/sftp/useSftpTransfers.ts — Upload / download entry-points
 //
 // Single-entry transfers (context menu), multi-selection transfers (toolbar)
-// and cross-pane drag & drop. Every entry-point resets the batch conflict
-// decision first, and multi-file loops stay sequential so the shared conflict
-// dialog is never contended by concurrent callers.
+// and cross-pane drag & drop. Each entry-point has its own batch decisions and
+// each multi-file loop resolves its conflicts sequentially.
 
 import { useCallback, useRef } from "react";
+import { useI18n } from "../../lib/i18n";
 import { tauriInvoke } from "../../lib/tauri";
 import type {
 	ConflictEntry,
@@ -13,12 +13,14 @@ import type {
 	FileEntry,
 	SessionId,
 } from "../../lib/types";
+import { useToastStore } from "../../stores/toastStore";
 import { processTransfersSequentially } from "./conflictBatch";
 import type { PaneSource } from "./sftp.types";
 import type { SftpConflictsApi } from "./useSftpConflicts";
 import type { useSftp } from "./useSftp";
 
 type SftpApi = ReturnType<typeof useSftp>;
+type ResolveConflict = ReturnType<SftpConflictsApi["beginOperation"]>;
 
 interface UseSftpTransfersParams {
 	sftp: SftpApi;
@@ -28,6 +30,11 @@ interface UseSftpTransfersParams {
 	remoteSelected: Set<string>;
 }
 
+function showTransferErrors(errors: string[]) {
+	// Keep a batch together so its failures cannot evict each other from the toast stack.
+	if (errors.length > 0) useToastStore.getState().showToast("error", errors.join("; "));
+}
+
 export function useSftpTransfers({
 	sftp,
 	sessionId,
@@ -35,12 +42,19 @@ export function useSftpTransfers({
 	localSelected,
 	remoteSelected,
 }: UseSftpTransfersParams) {
+	const { t } = useI18n();
+	const formatTransferError = useCallback(
+		(direction: "upload" | "download", { name }: FileEntry, error: unknown) => {
+			const title = t(direction === "upload" ? "sftp.uploadError" : "sftp.downloadError", { name });
+			return `${title}: ${error instanceof Error ? error.message : String(error)}`;
+		},
+		[t],
+	);
 	const {
 		askConflict,
 		beginOperation,
 		checkDownloadConflict,
 		checkUploadConflict,
-		resolveConflict,
 	} = conflicts;
 
 	// Tracks which pane a drag started from (set synchronously on dragstart,
@@ -56,6 +70,7 @@ export function useSftpTransfers({
 		async (
 			remotePath: string,
 			localDest: string,
+			resolveConflict: ResolveConflict,
 		): Promise<"skip" | "overwrite"> => {
 			const conflictEntries = await tauriInvoke<ConflictEntry[]>(
 				"sftp_check_conflicts",
@@ -80,7 +95,7 @@ export function useSftpTransfers({
 			const decision = await resolveConflict(folderConflictInfo);
 			return decision === "skip" ? "skip" : "overwrite";
 		},
-		[sessionId, resolveConflict],
+		[sessionId],
 	);
 
 	/**
@@ -92,6 +107,7 @@ export function useSftpTransfers({
 		async (
 			localPath: string,
 			remoteDest: string,
+			resolveConflict: ResolveConflict,
 		): Promise<"skip" | "overwrite"> => {
 			const conflictInfo = await checkUploadConflict(localPath, remoteDest);
 			if (!conflictInfo) return "overwrite";
@@ -99,7 +115,7 @@ export function useSftpTransfers({
 			const decision = await resolveConflict(conflictInfo);
 			return decision === "skip" ? "skip" : "overwrite";
 		},
-		[checkUploadConflict, resolveConflict],
+		[checkUploadConflict],
 	);
 
 	const isDirectoryEntry = (entry: FileEntry) =>
@@ -115,29 +131,23 @@ export function useSftpTransfers({
 		(entry: FileEntry) => {
 			const remoteDest = sftp.remotePane.path + "/" + entry.name;
 			const isDir = isDirectoryEntry(entry);
-			// Single-file op: reset so a stale _all decision from a prior batch cannot leak.
-			beginOperation();
+			// Give this transfer its own conflict decisions.
+			const resolveConflict = beginOperation();
 			void (async () => {
 				try {
 					if (isDir) {
-						const policy = await resolveUploadFolderPolicy(entry.path, remoteDest);
-						void sftp.uploadFolder(entry.path, remoteDest, policy);
+						const policy = await resolveUploadFolderPolicy(entry.path, remoteDest, resolveConflict);
+						await sftp.uploadFolder(entry.path, remoteDest, policy);
 					} else {
 						const conflictInfo = await checkUploadConflict(entry.path, remoteDest);
 						if (conflictInfo) {
 							const decision = await resolveConflict(conflictInfo);
 							if (decision === "skip") return;
 						}
-						void sftp.uploadFile(entry.path, remoteDest);
+						await sftp.uploadFile(entry.path, remoteDest);
 					}
 				} catch (err) {
-					console.error("Upload conflict check failed:", err);
-					// On conflict-check error, proceed with upload to avoid data loss
-					if (isDir) {
-						void sftp.uploadFolder(entry.path, remoteDest);
-					} else {
-						void sftp.uploadFile(entry.path, remoteDest);
-					}
+					showTransferErrors([formatTransferError("upload", entry, err)]);
 				}
 			})();
 		},
@@ -146,7 +156,7 @@ export function useSftpTransfers({
 			beginOperation,
 			resolveUploadFolderPolicy,
 			checkUploadConflict,
-			resolveConflict,
+			formatTransferError,
 		],
 	);
 
@@ -155,13 +165,13 @@ export function useSftpTransfers({
 		(entry: FileEntry) => {
 			const localDest = sftp.localPane.path + "/" + entry.name;
 			const isDir = isDirectoryEntry(entry);
-			// Single-file op: reset so a stale _all decision from a prior batch cannot leak.
-			beginOperation();
+			// Give this transfer its own conflict decisions.
+			const resolveConflict = beginOperation();
 			void (async () => {
 				try {
 					if (isDir) {
-						const policy = await resolveFolderPolicy(entry.path, localDest);
-						void sftp.downloadFolder(entry.path, localDest, policy);
+						const policy = await resolveFolderPolicy(entry.path, localDest, resolveConflict);
+						await sftp.downloadFolder(entry.path, localDest, policy);
 					} else {
 						const conflictInfo = await checkDownloadConflict(
 							entry.path,
@@ -172,16 +182,10 @@ export function useSftpTransfers({
 							const decision = await resolveConflict(conflictInfo);
 							if (decision === "skip") return;
 						}
-						void sftp.downloadFile(entry.path, localDest);
+						await sftp.downloadFile(entry.path, localDest);
 					}
 				} catch (err) {
-					console.error("Download conflict check failed:", err);
-					// On conflict-check error, proceed with download
-					if (isDir) {
-						void sftp.downloadFolder(entry.path, localDest);
-					} else {
-						void sftp.downloadFile(entry.path, localDest);
-					}
+					showTransferErrors([formatTransferError("download", entry, err)]);
 				}
 			})();
 		},
@@ -190,14 +194,13 @@ export function useSftpTransfers({
 			beginOperation,
 			resolveFolderPolicy,
 			checkDownloadConflict,
-			resolveConflict,
+			formatTransferError,
 		],
 	);
 
 	/** Upload every selected local entry (toolbar action). */
 	const uploadSelected = useCallback(() => {
-		// Reset batch decision: a stale _all from a prior operation must not leak into this batch.
-		beginOperation();
+		const resolveConflict = beginOperation();
 		const selectedEntries = [...localSelected]
 			.map((path) => sftp.localPane.entries.find((e) => e.path === path))
 			.filter((entry): entry is FileEntry => !!entry);
@@ -205,15 +208,15 @@ export function useSftpTransfers({
 		const fileEntries = selectedEntries.filter(isFileEntry);
 
 		void (async () => {
-			// Folders first: each one resolves its own policy before transferring, and the
-			// sequential loop keeps the shared conflict dialog uncontended.
+			const errors: string[] = [];
+			// Folders first: each one resolves its own policy before transferring.
 			for (const entry of folderEntries) {
 				const remoteDest = sftp.remotePane.path + "/" + entry.name;
 				try {
-					const policy = await resolveUploadFolderPolicy(entry.path, remoteDest);
+					const policy = await resolveUploadFolderPolicy(entry.path, remoteDest, resolveConflict);
 					await sftp.uploadFolder(entry.path, remoteDest, policy);
 				} catch (err) {
-					console.error(`Upload failed for ${entry.name}:`, err);
+					errors.push(formatTransferError("upload", entry, err));
 				}
 			}
 
@@ -229,10 +232,11 @@ export function useSftpTransfers({
 				},
 				{
 					onError: (entry, err) => {
-						console.error(`Upload failed for ${entry.name}:`, err);
+						errors.push(formatTransferError("upload", entry, err));
 					},
 				},
 			);
+			showTransferErrors(errors);
 		})();
 	}, [
 		localSelected,
@@ -241,22 +245,23 @@ export function useSftpTransfers({
 		resolveUploadFolderPolicy,
 		checkUploadConflict,
 		askConflict,
+		formatTransferError,
 	]);
 
 	/** Download every selected remote entry (toolbar action). */
 	const downloadSelected = useCallback(() => {
-		// Reset batch decision for a new multi-file transfer
-		beginOperation();
+		const resolveConflict = beginOperation();
 		const downloadEntries = [...remoteSelected]
 			.map((path) => sftp.remotePane.entries.find((e) => e.path === path))
 			.filter((entry): entry is FileEntry => !!entry);
 
 		void (async () => {
+			const errors: string[] = [];
 			for (const entry of downloadEntries) {
 				const localDest = sftp.localPane.path + "/" + entry.name;
 				try {
 					if (isDirectoryEntry(entry)) {
-						const policy = await resolveFolderPolicy(entry.path, localDest);
+						const policy = await resolveFolderPolicy(entry.path, localDest, resolveConflict);
 						await sftp.downloadFolder(entry.path, localDest, policy);
 					} else if (isFileEntry(entry)) {
 						const conflictInfo = await checkDownloadConflict(
@@ -271,9 +276,10 @@ export function useSftpTransfers({
 						await sftp.downloadFile(entry.path, localDest);
 					}
 				} catch (err) {
-					console.error(`Download failed for ${entry.name}:`, err);
+					errors.push(formatTransferError("download", entry, err));
 				}
 			}
+			showTransferErrors(errors);
 		})();
 	}, [
 		remoteSelected,
@@ -281,7 +287,7 @@ export function useSftpTransfers({
 		beginOperation,
 		resolveFolderPolicy,
 		checkDownloadConflict,
-		resolveConflict,
+		formatTransferError,
 	]);
 
 	const handleLocalDragStart = useCallback(() => {
@@ -298,14 +304,14 @@ export function useSftpTransfers({
 			// Ignore same-pane drops to avoid a bogus self-conflict.
 			if (dragSourceRef.current === "local") return;
 			// Dropped from remote → download (file or folder) with conflict checking.
-			// Sequential for...of prevents concurrent access to the shared conflict dialog.
-			beginOperation();
+			const resolveConflict = beginOperation();
 			void (async () => {
+				const errors: string[] = [];
 				for (const entry of entries) {
 					const localDest = sftp.localPane.path + "/" + entry.name;
 					try {
 						if (isDirectoryEntry(entry)) {
-							const policy = await resolveFolderPolicy(entry.path, localDest);
+							const policy = await resolveFolderPolicy(entry.path, localDest, resolveConflict);
 							await sftp.downloadFolder(entry.path, localDest, policy);
 						} else {
 							const conflictInfo = await checkDownloadConflict(
@@ -320,9 +326,10 @@ export function useSftpTransfers({
 							await sftp.downloadFile(entry.path, localDest);
 						}
 					} catch (err) {
-						console.error(`Drop download failed for ${entry.name}:`, err);
+						errors.push(formatTransferError("download", entry, err));
 					}
 				}
+				showTransferErrors(errors);
 			})();
 		},
 		[
@@ -330,7 +337,7 @@ export function useSftpTransfers({
 			beginOperation,
 			resolveFolderPolicy,
 			checkDownloadConflict,
-			resolveConflict,
+			formatTransferError,
 		],
 	);
 
@@ -340,20 +347,19 @@ export function useSftpTransfers({
 			// Ignore same-pane drops to avoid a bogus self-conflict.
 			if (dragSourceRef.current === "remote") return;
 			// Dropped from local → upload with conflict checking.
-			// Reset batch decision: a stale _all from a prior operation must not leak into this batch.
-			beginOperation();
-			// Sequential for...of prevents concurrent access to the shared conflict dialog.
+			const resolveConflict = beginOperation();
 			const folderEntries = entries.filter(isDirectoryEntry);
 			const fileEntries = entries.filter((entry) => !isDirectoryEntry(entry));
 
 			void (async () => {
+				const errors: string[] = [];
 				for (const entry of folderEntries) {
 					const remoteDest = sftp.remotePane.path + "/" + entry.name;
 					try {
-						const policy = await resolveUploadFolderPolicy(entry.path, remoteDest);
+						const policy = await resolveUploadFolderPolicy(entry.path, remoteDest, resolveConflict);
 						await sftp.uploadFolder(entry.path, remoteDest, policy);
 					} catch (err) {
-						console.error(`Remote DnD upload failed for ${entry.name}:`, err);
+						errors.push(formatTransferError("upload", entry, err));
 					}
 				}
 
@@ -372,10 +378,11 @@ export function useSftpTransfers({
 					},
 					{
 						onError: (entry, err) => {
-							console.error(`Remote DnD upload failed for ${entry.name}:`, err);
+							errors.push(formatTransferError("upload", entry, err));
 						},
 					},
 				);
+				showTransferErrors(errors);
 			})();
 		},
 		[
@@ -384,6 +391,7 @@ export function useSftpTransfers({
 			resolveUploadFolderPolicy,
 			checkUploadConflict,
 			askConflict,
+			formatTransferError,
 		],
 	);
 

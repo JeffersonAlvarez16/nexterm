@@ -1,6 +1,6 @@
 // features/sftp/RemoteEditCoordinator.tsx — Coordinates remote temp-file edits
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Channel } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { readTextFile, stat } from "@tauri-apps/plugin-fs";
@@ -22,6 +22,16 @@ function normalizeMtime(value: unknown): number | null {
     return value.getTime();
   }
   return null;
+}
+
+async function readLocalVersion(path: string) {
+  const { mtime, size, birthtime, dev, ino } = await stat(path);
+  const modified = normalizeMtime(mtime);
+  // Detect size changes and atomic replacements even if the editor preserves mtime.
+  return {
+    mtime: modified,
+    key: JSON.stringify([modified, size, normalizeMtime(birthtime), dev, ino]),
+  };
 }
 
 export function RemoteEditCoordinator() {
@@ -48,6 +58,7 @@ export function RemoteEditCoordinator() {
     fileName: string;
   } | null>(null);
   const [loadingDiff, setLoadingDiff] = useState(false);
+  const knownVersions = useRef(new Map<string, string>());
 
   const sessionList = useMemo(() => Object.values(sessions), [sessions]);
   const promptSession = promptSessionId ? sessions[promptSessionId] : null;
@@ -58,35 +69,42 @@ export function RemoteEditCoordinator() {
   }, [promptSessionId]);
 
   useEffect(() => {
-    const interval = window.setInterval(() => {
+    let active = true;
+    const poll = () => {
       const currentSessions = Object.values(useRemoteEditStore.getState().sessions);
+      const currentPaths = new Set(currentSessions.map((session) => session.localPath));
+      for (const path of knownVersions.current.keys()) {
+        if (!currentPaths.has(path)) knownVersions.current.delete(path);
+      }
       for (const session of currentSessions) {
-        if (session.syncing) continue;
-        void stat(session.localPath)
-          .then((metadata) => {
-            const mtime = normalizeMtime(metadata.mtime);
-            const latest = useRemoteEditStore.getState().sessions[session.id];
-            if (!latest) return;
-            if (latest.lastKnownMtime === null) {
-              updateMtime(session.id, mtime);
-              return;
-            }
-            if (
-              mtime !== null &&
-              latest.lastKnownMtime !== null &&
-              mtime > latest.lastKnownMtime &&
-              !latest.dirty
-            ) {
+        if (session.syncing || session.dirty) continue;
+        void readLocalVersion(session.localPath)
+          .then((version) => {
+            // Ignore a stat started before the session was removed, edited, or synced.
+            if (!active || useRemoteEditStore.getState().sessions[session.id] !== session) return;
+            const known = knownVersions.current.get(session.localPath);
+            const changed = known !== undefined
+              ? version.key !== known
+              : session.lastKnownMtime !== null && version.mtime !== session.lastKnownMtime;
+            if (changed) {
               markDirty(session.id);
+            } else if (known === undefined) {
+              knownVersions.current.set(session.localPath, version.key);
+              updateMtime(session.id, version.mtime);
             }
           })
           .catch(() => {
             // Temp file may have been removed by the editor or OS.
           });
       }
-    }, 1500);
+    };
+    poll();
+    const interval = window.setInterval(poll, 1500);
 
-    return () => window.clearInterval(interval);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
   }, [markDirty, updateMtime]);
 
   useEffect(() => {
@@ -139,39 +157,56 @@ export function RemoteEditCoordinator() {
     setPromptSessionId,
   ]);
 
+  const markCurrentSynced = useCallback((
+    id: string,
+    localPath: string,
+    version: Awaited<ReturnType<typeof readLocalVersion>> | null,
+  ) => {
+    const state = useRemoteEditStore.getState();
+    if (state.sessions[id]?.localPath !== localPath) return;
+    if (version) knownVersions.current.set(localPath, version.key);
+    else knownVersions.current.delete(localPath);
+    markSynced(id, version?.mtime ?? null);
+    if (state.promptSessionId === id) setPromptSessionId(null);
+  }, [markSynced, setPromptSessionId]);
+
   const handleUpload = useCallback(async () => {
-    if (!promptSession) return;
+    if (!promptSession || promptSession.syncing) return;
+    const { id, sessionId, localPath, remotePath } = promptSession;
     setActionError(null);
-    markSyncing(promptSession.id, true);
-    const channel = new Channel<TransferEvent>();
+    markSyncing(id, true);
 
     try {
+      const before = await readLocalVersion(localPath);
       await tauriInvoke<void>("sftp_upload", {
-        sessionId: promptSession.sessionId,
-        localPath: promptSession.localPath,
-        remotePath: promptSession.remotePath,
-        onProgress: channel,
+        sessionId,
+        localPath,
+        remotePath,
+        onProgress: new Channel<TransferEvent>(),
       });
-      const metadata = await stat(promptSession.localPath);
-      markSynced(promptSession.id, normalizeMtime(metadata.mtime));
-      setPromptSessionId(null);
+      const after = await readLocalVersion(localPath);
+      if (useRemoteEditStore.getState().sessions[id]?.localPath !== localPath) return;
+      if (before.key !== after.key) {
+        markSyncing(id, false);
+        return;
+      }
+      markCurrentSynced(id, localPath, after);
     } catch (error) {
-      markSyncing(promptSession.id, false);
+      if (useRemoteEditStore.getState().sessions[id]?.localPath !== localPath) return;
+      markSyncing(id, false);
       setActionError(error instanceof Error ? error.message : String(error));
     }
-  }, [markSynced, markSyncing, promptSession, setPromptSessionId]);
+  }, [markCurrentSynced, markSyncing, promptSession]);
 
   const handleDiscard = useCallback(async () => {
-    if (!promptSession) return;
+    if (!promptSession || promptSession.syncing) return;
+    const { id, localPath } = promptSession;
     setActionError(null);
-    try {
-      const metadata = await stat(promptSession.localPath);
-      markSynced(promptSession.id, normalizeMtime(metadata.mtime));
-    } catch {
-      markSynced(promptSession.id, null);
+    const version = await readLocalVersion(localPath).catch(() => null);
+    if (useRemoteEditStore.getState().sessions[id] === promptSession) {
+      markCurrentSynced(id, localPath, version);
     }
-    setPromptSessionId(null);
-  }, [markSynced, promptSession, setPromptSessionId]);
+  }, [markCurrentSynced, promptSession]);
 
   const handleOpenDiff = useCallback(async () => {
     if (!promptSession) return;
@@ -179,20 +214,14 @@ export function RemoteEditCoordinator() {
     setLoadingDiff(true);
     try {
       const localContent = await readTextFile(promptSession.localPath);
-      let remoteContent = "";
-      try {
-        const fileData = await tauriInvoke<FileContent>("sftp_read_file", {
-          sessionId: promptSession.sessionId,
-          path: promptSession.remotePath,
-          maxLines: null,
-        });
-        remoteContent = fileData.content ?? "";
-      } catch {
-        remoteContent = "";
-      }
+      const fileData = await tauriInvoke<FileContent>("sftp_read_file", {
+        sessionId: promptSession.sessionId,
+        remotePath: promptSession.remotePath,
+        maxLines: null,
+      });
 
       setDiffData({
-        originalText: remoteContent,
+        originalText: fileData.content,
         modifiedText: localContent,
         fileName: promptSession.fileName,
       });
@@ -227,7 +256,7 @@ export function RemoteEditCoordinator() {
                 : t("sftp.remoteEdit.message", { name: promptSession.fileName })}
             </p>
 
-            {actionError && <div className="error-message">{actionError}</div>}
+            {actionError && <div className="error-message" role="alert">{actionError}</div>}
 
             <div className="cd-actions">
               <Button variant="ghost" onClick={handleCancel}>
@@ -240,7 +269,7 @@ export function RemoteEditCoordinator() {
               >
                 {loadingDiff ? "Loading Diff..." : "Review Diff"}
               </Button>
-              <Button variant="secondary" onClick={() => void handleDiscard()}>
+              <Button variant="secondary" onClick={() => void handleDiscard()} disabled={promptSession.syncing}>
                 {t("sftp.remoteEdit.discard")}
               </Button>
               <Button onClick={() => void handleUpload()} disabled={promptSession.syncing}>

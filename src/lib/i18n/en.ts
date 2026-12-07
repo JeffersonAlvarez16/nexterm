@@ -407,6 +407,7 @@ export const en = {
   // SFTP drag & drop (PR2)
   "sftp.dropToUpload": "Drop files here to upload",
   "sftp.uploadError": "Failed to upload {name}",
+  "sftp.downloadError": "Failed to download {name}",
 
   // Context menu
   "ctx.open": "Open",

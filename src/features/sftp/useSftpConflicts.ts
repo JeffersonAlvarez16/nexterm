@@ -5,7 +5,7 @@
 // first conflict check so a stale skip_all / overwrite_all cannot leak across
 // operations.
 
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { tauriInvoke } from "../../lib/tauri";
 import type {
 	ConflictInfo,
@@ -16,33 +16,48 @@ import type {
 } from "../../lib/types";
 import { createBatchConflictResolver } from "./batchConflictResolver";
 
+interface PendingConflict {
+	info: ConflictInfo;
+	resolve: (resolution: ConflictResolution) => void;
+}
+
 export function useSftpConflicts(sessionId: SessionId) {
-	const [conflictDialog, setConflictDialog] = useState<ConflictInfo | null>(
-		null,
-	);
-	// Callback to resolve the pending conflict dialog (called by ConflictDialog buttons)
-	const conflictResolveRef = useRef<((r: ConflictResolution) => void) | null>(
-		null,
-	);
-	// Batch short-circuit: tracks skip_all / overwrite_all decisions per operation.
-	const conflictResolverRef = useRef(createBatchConflictResolver());
+	const [activeConflict, setActiveConflict] = useState<PendingConflict | null>(null);
+	const [queueVersion, notifyQueued] = useReducer((version: number) => version + 1, 0);
+	const pendingConflicts = useRef<PendingConflict[]>([]);
+	const mounted = useRef(true);
+
+	useEffect(() => {
+		mounted.current = true;
+		setActiveConflict(null);
+		return () => {
+			mounted.current = false;
+			for (const conflict of pendingConflicts.current.splice(0)) {
+				conflict.resolve("skip");
+			}
+		};
+	}, []);
+
+	useEffect(() => {
+		// Let the previous modal unmount before opening the next one, including
+		// when Escape has closed the native dialog but React still thinks it is open.
+		if (!activeConflict && pendingConflicts.current.length > 0) {
+			setActiveConflict(pendingConflicts.current[0]!);
+		}
+	}, [activeConflict, queueVersion]);
 
 	/**
 	 * Show the ConflictDialog for a single-file conflict and wait for the user
 	 * to pick Skip / Overwrite / Skip All / Overwrite All.
 	 *
-	 * Returns the chosen resolution. The caller (conflictResolverRef.resolve)
-	 * persists skip_all / overwrite_all so subsequent files in the same batch skip the dialog.
+	 * Returns the chosen resolution for the caller to apply within its own batch.
 	 */
 	const askConflict = useCallback(
 		(info: ConflictInfo): Promise<ConflictResolution> => {
+			if (!mounted.current) return Promise.resolve("skip");
 			return new Promise<ConflictResolution>((resolve) => {
-				conflictResolveRef.current = (resolution: ConflictResolution) => {
-					conflictResolveRef.current = null;
-					setConflictDialog(null);
-					resolve(resolution);
-				};
-				setConflictDialog(info);
+				pendingConflicts.current.push({ info, resolve });
+				notifyQueued();
 			});
 		},
 		[],
@@ -112,42 +127,30 @@ export function useSftpConflicts(sessionId: SessionId) {
 		[],
 	);
 
-	/**
-	 * Resolve conflict for a single transfer using batch decision (if active)
-	 * or by asking the user via the dialog. Returns whether to proceed ("overwrite")
-	 * or skip ("skip").
-	 */
-	const resolveConflict = useCallback(
-		(info: ConflictInfo): Promise<"skip" | "overwrite"> => {
-			return conflictResolverRef.current.resolve(info, askConflict);
-		},
-		[askConflict],
-	);
-
-	/** Reset the batch decision. Call at the top of every transfer entry-point. */
+	/** Give each transfer operation its own batch decisions and a shared dialog queue. */
 	const beginOperation = useCallback(() => {
-		conflictResolverRef.current.beginOperation();
-	}, []);
+		const resolver = createBatchConflictResolver();
+		return (info: ConflictInfo) => resolver.resolve(info, askConflict);
+	}, [askConflict]);
 
 	const resolveDialog = useCallback((resolution: ConflictResolution) => {
-		if (conflictResolveRef.current) {
-			conflictResolveRef.current(resolution);
-		}
-	}, []);
+		const queue = pendingConflicts.current;
+		if (!activeConflict || queue[0] !== activeConflict) return;
+		queue.shift();
+		setActiveConflict(null);
+		activeConflict.resolve(resolution);
+	}, [activeConflict]);
 
 	const closeDialog = useCallback(() => {
 		// Closing without picking = skip (safe default)
-		if (conflictResolveRef.current) {
-			conflictResolveRef.current("skip");
-		}
-	}, []);
+		resolveDialog("skip");
+	}, [resolveDialog]);
 
 	return {
-		conflictDialog,
+		conflictDialog: activeConflict?.info ?? null,
 		askConflict,
 		checkUploadConflict,
 		checkDownloadConflict,
-		resolveConflict,
 		beginOperation,
 		resolveDialog,
 		closeDialog,

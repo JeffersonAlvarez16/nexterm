@@ -418,6 +418,7 @@ export const es: Record<TranslationKey, string> = {
   // SFTP drag & drop (PR2)
   "sftp.dropToUpload": "Soltá los archivos acá para subir",
   "sftp.uploadError": "Error al subir {name}",
+  "sftp.downloadError": "Error al descargar {name}",
 
   // Context menu
   "ctx.open": "Abrir",
