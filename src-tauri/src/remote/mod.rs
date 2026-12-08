@@ -6,7 +6,6 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{self as async_io},
     net::{UnixListener, UnixStream},
     sync::Mutex,
     task::{JoinHandle, JoinSet},
@@ -15,6 +14,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 mod endpoint;
+mod flow;
+mod protocol;
+mod wire;
 use endpoint::{check_parent, check_peer, owned_socket, socket_path, uid, CONNECT_TIMEOUT};
 
 const MAX_PEERS: usize = 32;
@@ -169,7 +171,11 @@ async fn serve(listener: UnixListener, stop: CancellationToken) {
             _ = peers.join_next(), if !peers.is_empty() => {}
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) if check_peer(&stream, own_uid).is_ok() && peers.len() < MAX_PEERS => {
-                    peers.spawn(hold_peer(stream));
+                    // The UID gate does not authenticate a device. No wire message
+                    // can provision a channel or reach an application operation in N2.
+                    peers.spawn(protocol::run(stream, stop.clone(), protocol::Channels::default(), |_, _| {
+                        Err(protocol::Code::Unauthenticated)
+                    }));
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -186,11 +192,7 @@ async fn serve(listener: UnixListener, stop: CancellationToken) {
     peers.shutdown().await;
 }
 
-async fn hold_peer(mut stream: UnixStream) {
-    // N2 replaces this EOF watcher with framing. N1 consumes and discards input,
-    // emits no hello, and never makes the stream available to Tauri commands.
-    let _ = async_io::copy(&mut stream, &mut async_io::sink()).await;
-}
-
+#[cfg(test)]
+mod protocol_tests;
 #[cfg(test)]
 mod tests;

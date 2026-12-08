@@ -125,11 +125,11 @@ is sent over a previously open connection that bypassed verification.
   last explicit preference atomically to `app_data_dir()/remote/settings.json` (mode
   `0600`, `{"enabled":true}` or `{"enabled":false}`). Launch never starts the listener,
   even if the last preference was enabled. Disable closes only remote connections.
-- N1 holds up to 32 UID-checked peers, drains input only to observe EOF, and never emits
-  a hello or handles an operation. N2 replaces the EOF watcher with the `hello` /
-  `hello.ok` negotiation below. Pairing, the vault lock/reset and suspend lifecycle,
-  and production/biometric policy are not wired in N1. Do not ship this as access to
-  sessions or expose an enable switch before those gates are in place.
+- The listener holds up to 32 UID-checked peers. N2 replaces N1's EOF watcher with
+  the client-initiated `hello` / `hello.ok` negotiation below; it does not authenticate
+  peers or activate channels. Pairing, the vault lock/reset and suspend lifecycle,
+  and production/biometric policy are not wired in N1 or N2. Do not ship this as access
+  to sessions or expose an enable switch before those gates are in place.
 
 ### Pair and authenticate
 
@@ -221,36 +221,100 @@ output and filenames as untrusted data (no terminal-triggered clipboard or URL a
 
 ## Wire protocol (v1 draft)
 
-One full-duplex byte stream per bridge connection. Each frame is
-`[length:u32 BE][kind:u8][payload]`; length includes kind and payload, not the prefix.
-`kind=1` is bounded UTF-8 JSON;
-`kind=2` is binary: `channel:u32 BE`, `sequence:u64 BE`, then raw bytes. Channel IDs are
-allocated by the desktop and never reused on a connection. Sequences start at 1 per channel
-and direction. Reject bad lengths before allocation, unexpected kinds, invalid sequences,
-or binary frames before auth/channel setup. Control JSON never carries terminal or file bytes.
+### Framing and negotiation (N2)
 
-- The initial `hello`/`hello.ok` JSON exchanges supported versions and selects one before
-  pairing/auth; include the negotiation in the authenticated transcript. Reject incompatible
-  versions (`VERSION_UNSUPPORTED`), with no silent downgrade or transport fallback.
-- Post-auth JSON requests use a connection-unique `rid`; responses echo it with a result or
-  stable code. Example request: `{"type":"request","rid":"r1","op":"terminal.open","params":{"session":"s1","cols":80,"rows":24}}`.
-  The success response allocates a channel before output flows. JSON events and credit
-  updates carry that channel ID. Use typed `closed`, `error`, `progress` and terminal transfer
-  outcomes; end-of-stream identifies the final sequence on normal completion. Other codes
-  include `FORBIDDEN`, `SESSION_GONE`, `BACKPRESSURE`, `CANCELED` and `CONFLICT_CHANGED`.
-  Do not forward raw SSH errors or reveal unauthorized identifiers.
-- Start with ceilings of 64 KiB JSON, 32 KiB binary chunks, bounded outstanding requests and
-  256 KiB of queued data per stream, with aggregate per-device and global budgets. Both sides
-  grant byte credits per channel direction as data drains; no extra data beyond credit. Keep
-  a bounded control lane with priority and schedule data fairly so SFTP does not starve input
-  or cancel. Input acceptance means queued, not executed. On prolonged stall close the
-  affected stream with an explicit error; never silently skip a terminal byte or wait while
-  holding shared state. Bound PTY dimensions, input bursts, and parser/read deadlines.
-- Use heartbeats, idle expiry and jittered reconnect. v1 does **not** resume PTYs or partial
-  transfers: on channel loss, cancel owned work, clear queues, and close the old PTY. Reconnect
-  with a fresh challenge, re-list, then offer a new PTY or an explicit transfer retry. Do not
-  replay input, resize, confirmations or uploads. If the final transfer result was lost,
-  refresh destination state first. Policy changes take effect during an open connection.
+Each bridge connection is a full-duplex byte stream. Read exactly four prefix bytes, then
+`length` bytes; reads and writes may split anywhere or contain several frames. All binary
+integers are unsigned, big-endian. There is no delimiter, padding, checksum or compression.
+
+| Offset | Size | Field |
+| --- | ---: | --- |
+| 0 | 4 | `length` = byte count of kind + payload, excluding the prefix. Valid range: 2–65,537. |
+| 4 | 1 | `kind`: `1` = JSON control, `2` = binary data; no other kinds. |
+| 5 | `length - 1` | Payload, as specified below. |
+
+- Control: one UTF-8 JSON object, up to 65,536 **bytes**, no BOM. The string `type` is
+  required. Member order and JSON whitespace are insignificant; defined members must not
+  be repeated. Receivers ignore unrecognized members. Control never carries terminal or
+  file bytes. Channel IDs and credits in JSON are integer numbers, not strings.
+- Data: at offset 5, `channel` (4 bytes); at offset 9, `sequence` (8 bytes); at offset 17,
+  1–32,768 raw bytes. `length` for kind 2 is 14–32,781. Validate lengths before allocating
+  payloads. Desktop-allocated channel IDs start at 1, increase, and are never reused on
+  the connection. Sequence numbers start at 1 **per channel and direction**, increment by
+  one per data frame, and never wrap. Kotlin can use `UInt`/`ULong`; check lengths before
+  converting to an array size. Use binary streams, not line or character readers.
+- The client sends `{"type":"hello","versions":[1]}` as its first frame. `versions` is an
+  array of unsigned 32-bit version numbers. Wait for `{"type":"hello.ok","version":1}`
+  before sending any other frame. N2 supports only version 1 and never sends an unsolicited
+  hello. No overlap gives a fatal `VERSION_UNSUPPORTED`; never fall back to another transport
+  or silently downgrade. A non-hello first frame or a second hello is a `PROTOCOL_ERROR`.
+  N3 must bind the negotiation to the authenticated transcript; `hello.ok` is not auth.
+
+Examples (prefix and kind in hex; the text after `|` is exact UTF-8, not including `|`):
+
+```text
+00 00 00 20 01 | {"type":"hello","versions":[1]}
+00 00 00 20 01 | {"type":"hello.ok","version":1}
+00 00 00 28 01 | {"type":"credit","channel":7,"bytes":2}
+00 00 00 29 01 | {"type":"error","code":"PROTOCOL_ERROR"}
+00 00 00 0f 02 00 00 00 07 00 00 00 00 00 00 00 01 00 ff
+```
+
+The final example is data on channel 7, sequence 1, containing `00 ff`; it is only legal
+once channel 7 is authorized and at least two bytes of send credit have been granted.
+
+### Control, credit, and shutdown (N2)
+
+| Client control after hello | Desktop reply / effect |
+| --- | --- |
+| `{"type":"ping"}` | `{"type":"pong"}`. Send a ping when idle (e.g. every 15 seconds) and reconnect with jitter on loss. |
+| `{"type":"request","rid":"r1","op":"terminal.open","params":{"session":"s1","cols":80,"rows":24}}` | In N2, `{"type":"response","rid":"r1","error":{"code":"UNAUTHENTICATED"}}` for **every** operation. `rid` is a nonempty, connection-unique string of at most 64 UTF-8 bytes; `op` is a nonempty string; `params` is an optional object. N2 echoes IDs but has no outstanding application dispatch and does not deduplicate rejected IDs. |
+| `{"type":"credit","channel":7,"bytes":2}` | An additive grant to the receiver of this control (no reply). Either side sends this same control to grant the other side permission to send data. |
+| `{"type":"cancel","channel":7}` | Discard queued data for that channel and reply `{"type":"closed","channel":7,"code":"CANCELED"}`. |
+| `{"type":"close","channel":7}` | Discard queued data for that channel and reply `{"type":"closed","channel":7}`. This is not an application completion acknowledgment. |
+| Unrecognized `type` | Nonfatal `{"type":"error","code":"UNSUPPORTED"}`. |
+
+- N2's listener never opens a channel: well-formed credit/cancel/close controls receive
+  nonfatal `{"type":"error","code":"UNAUTHENTICATED"}` and binary data is a fatal
+  `PROTOCOL_ERROR`. An authorized desktop response allocates a channel before N4+ data
+  flows. The flow engine is exercised with pre-provisioned fake channels only in N2.
+- On an open channel, both directions begin with zero credit. Grant positive raw payload
+  bytes (no overhead) only for bounded sink capacity. Sending a frame deducts its entire
+  chunk from outstanding credit; the sender waits if the whole chunk does not fit. Each
+  grant is additive and outstanding credit cannot exceed 262,144 bytes per direction.
+  Replenish after confirmed sink admission frees capacity, not on packet receipt. A credit
+  grant is effective when written. Acceptance does not mean a remote command executed or
+  a file was committed. Excess credits, out-of-sequence data, data beyond credit, and
+  sending on an unknown/closed channel are fatal protocol errors.
+- Limits: 8 open channels per connection, 256 KiB or 64 queued chunks per channel, and
+  512 KiB of queued data per connection. At the N1 listener's 32-peer cap this is at most
+  16 MiB of queued payload plus framing/parser overhead and one selected frame per peer.
+  N3 must add budgets per authenticated device across connections. The desktop queues up
+  to 16 pending controls and dispatches no application requests in N2. One writer gives
+  queued controls priority, then sends one FIFO chunk per eligible channel in round-robin
+  channel order. One already-selected frame may go first. Cancel/close removes any unsent
+  selected frame for that channel; a partially written frame can finish before `closed`.
+  After sending cancel or close, send no further frames for that channel, but continue
+  reading and handle or discard any in-flight data until `closed`.
+- A head chunk blocked by credit for 10 seconds closes only that channel with
+  `{"type":"closed","channel":7,"code":"BACKPRESSURE"}`. A frame that cannot be written
+  in 5 seconds closes the connection, since skipping part of a frame would desynchronize
+  all channels. The desktop allows 5 seconds for the complete hello and 30 seconds for
+  each subsequent inbound frame (including idle time; partial reads do not reset it).
+- A bad length/kind, invalid JSON or control fields, truncated frame, or flow violation
+  produces a fatal `{"type":"error","code":"PROTOCOL_ERROR"}` followed by EOF. A read
+  deadline uses `TIMEOUT`; a full control queue uses `BACKPRESSURE`. The error write is
+  best-effort within 5 seconds: finish any partially sent frame first or close without
+  the error if transport progress is impossible. Clean EOF between frames, transport
+  failure, or local shutdown closes the connection without draining queued data.
+
+Application response results, `progress`, final sequence on successful end-of-stream,
+`FORBIDDEN`, `SESSION_GONE` and `CONFLICT_CHANGED` are for later units. Never forward raw
+SSH errors or reveal unauthorized identifiers; bound PTY dimensions and input bursts.
+v1 does **not** resume PTYs or partial transfers: on loss, clear queues and cancel owned
+work. Reconnect with a fresh challenge, re-list, and offer a new PTY or explicit transfer
+retry. Do not replay input, resize, confirmations or uploads. If the final transfer outcome
+was lost, refresh destination state first. Policy changes apply during an open connection.
 
 ## Launcher UI
 

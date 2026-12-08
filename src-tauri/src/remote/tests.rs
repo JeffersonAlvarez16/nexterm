@@ -1,4 +1,6 @@
+use super::protocol_tests::{control, read_control};
 use super::*;
+use serde_json::json;
 use std::{
     fs,
     os::unix::{
@@ -7,7 +9,10 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{io::AsyncReadExt, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    time::timeout,
+};
 
 fn data() -> (tempfile::TempDir, std::path::PathBuf) {
     // macOS SUN_LEN is 104; the runner\'s TMPDIR can itself be longer.
@@ -41,6 +46,14 @@ async fn remote_explicit_enable_disable_relaunch_and_modes() {
     assert!(timeout(Duration::from_millis(50), client.read(&mut buf))
         .await
         .is_err());
+    client
+        .write_all(&control(json!({"type":"hello","versions":[1]})))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_control(&mut client).await,
+        json!({"type":"hello.ok","version":1})
+    );
 
     state.disable(&data).await.unwrap();
     assert!(!path.exists());
