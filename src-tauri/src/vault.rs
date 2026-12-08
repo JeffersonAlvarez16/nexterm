@@ -522,14 +522,20 @@ impl Vault {
     }
 
     /// Atomically replace the vault file with owner-only permissions.
+    /// An error leaves the old file in place; once published, callers adopt
+    /// the replacement even if a warning is logged about its durability.
     fn save_credentials(&self, credentials: &HashMap<String, Vec<u8>>) -> Result<(), AppError> {
         let json = self.serialize(credentials)?;
         if let Some(parent) = self.file_path.parent() {
             Self::ensure_directory(parent)?;
         }
 
-        fs_secure::secure_write_durable(&self.file_path, json.as_bytes())
-            .map_err(|e| AppError::VaultError(format!("Failed to write vault: {e}")))
+        let outcome = fs_secure::secure_write_durable(&self.file_path, json.as_bytes())
+            .map_err(|e| AppError::VaultError(format!("Failed to write vault: {e}")))?;
+        if let fs_secure::ReplaceOutcome::DurabilityUnconfirmed(error) = outcome {
+            tracing::warn!(%error, "Vault replacement is visible, but durability is unconfirmed");
+        }
+        Ok(())
     }
 }
 

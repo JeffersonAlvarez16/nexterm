@@ -272,6 +272,8 @@ impl Gate {
                 key: pending.key,
             },
         );
+        // The vault only returns an error before publication. If the replacement
+        // is visible but not confirmed durable, it adopts it and logs a warning.
         if let Err(error) = registry.save(vault) {
             let _ = pending.reply.send(Err(Code::PairingDenied));
             return Err(error);

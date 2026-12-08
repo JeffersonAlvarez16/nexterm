@@ -61,11 +61,22 @@ pub fn secure_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_atomically(path, bytes, false)
 }
 
+/// Outcome once the replacement has become visible at the destination.
+pub enum ReplaceOutcome {
+    /// All sync steps supported by this writer succeeded.
+    Published,
+    /// Rename succeeded, but the parent directory could not be synced.
+    DurabilityUnconfirmed(io::Error),
+}
+
 /// Like `secure_write`, but on Unix sync the staged file before publication
-/// and the parent directory after it. If the directory sync fails, the new
-/// file is already visible but its durability is unconfirmed.
-pub fn secure_write_durable(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_atomically(path, bytes, true)
+/// and the parent directory after it. `Err` means rename did not succeed.
+pub fn secure_write_durable(path: &Path, bytes: &[u8]) -> io::Result<ReplaceOutcome> {
+    write_atomically(path, bytes, true)?;
+    Ok(match sync_parent_dir(path) {
+        Ok(()) => ReplaceOutcome::Published,
+        Err(error) => ReplaceOutcome::DurabilityUnconfirmed(error),
+    })
 }
 
 fn write_atomically(path: &Path, bytes: &[u8], durable: bool) -> io::Result<()> {
@@ -88,14 +99,25 @@ fn write_atomically(path: &Path, bytes: &[u8], durable: bool) -> io::Result<()> 
         return Err(e);
     }
 
-    if durable {
-        sync_parent_dir(path)?;
-    }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static FAIL_NEXT_PARENT_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn fail_next_parent_sync_for_test() {
+    FAIL_NEXT_PARENT_SYNC.set(true);
 }
 
 /// Sync the directory entry for a published file on Unix.
 pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    #[cfg(all(test, unix))]
+    if FAIL_NEXT_PARENT_SYNC.replace(false) {
+        return Err(io::Error::other("injected parent-directory sync failure"));
+    }
     if cfg!(unix) {
         let parent = path
             .parent()

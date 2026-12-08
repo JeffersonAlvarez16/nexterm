@@ -270,6 +270,141 @@ async fn n3_invitation_qr_double_redemption_wrong_code_and_denial() {
 }
 
 #[tokio::test]
+async fn rejected_approval_leaves_encrypted_vault_byte_identical() {
+    let desktop = Desktop::new().await;
+    let path = desktop.data.join("vault.json");
+    let before = std::fs::read(&path).unwrap();
+    let invite = desktop.invite().await;
+    let mut phone = desktop.peer().await;
+    let (proof, transcript) = invite.challenge(&mut phone, Uuid::new_v4()).await;
+    send(&mut phone, proof).await;
+    assert_eq!(
+        read_control(&mut phone).await,
+        json!({"type":"pair.pending"})
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let code = compare(&invite, &transcript);
+    let wrong = if code == "000000" { "000001" } else { "000000" };
+    let error = desktop.approve(invite.id, Some(wrong)).await.unwrap_err();
+    assert_eq!(error.to_string(), "Comparison code does not match");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    desktop.approve(invite.id, None).await.unwrap();
+    fatal(&mut phone, "PAIRING_DENIED").await;
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[tokio::test]
+async fn approval_before_rename_failure_denies_without_enrolling() {
+    let desktop = Desktop::new().await;
+    let path = desktop.data.join("vault.json");
+    let before = std::fs::read(&path).unwrap();
+    let invite = desktop.invite().await;
+    let mut phone = desktop.peer().await;
+    let (proof, transcript) = invite.challenge(&mut phone, Uuid::new_v4()).await;
+    send(&mut phone, proof).await;
+    assert_eq!(
+        read_control(&mut phone).await,
+        json!({"type":"pair.pending"})
+    );
+
+    let blocked = path.with_extension("json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    let write_error = std::fs::write(&blocked, b"").unwrap_err();
+    let error = desktop
+        .approve(invite.id, Some(&compare(&invite, &transcript)))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("Vault error: Failed to write vault: {write_error}")
+    );
+    fatal(&mut phone, "PAIRING_DENIED").await;
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(desktop.status().await["devices"], json!([]));
+    assert_eq!(desktop.status().await["pending"], Value::Null);
+}
+
+#[derive(Clone, Default)]
+struct WarningLog(Arc<StdMutex<Vec<u8>>>);
+
+impl io::Write for WarningLog {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn approval_after_rename_failure_enrolls_and_reports_unconfirmed_durability() {
+    let desktop = Desktop::new().await;
+    let path = desktop.data.join("vault.json");
+    let before = std::fs::read(&path).unwrap();
+    let invite = desktop.invite().await;
+    let mut phone = desktop.peer().await;
+    let id = Uuid::new_v4();
+    let (proof, transcript) = invite.challenge(&mut phone, id).await;
+    send(&mut phone, proof).await;
+    assert_eq!(
+        read_control(&mut phone).await,
+        json!({"type":"pair.pending"})
+    );
+
+    // The current-thread runtime executes approval on the thread with the fault and logger.
+    let warnings = WarningLog::default();
+    let output = warnings.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_target(false)
+        .with_level(false)
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || output.clone())
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    crate::fs_secure::fail_next_parent_sync_for_test();
+    let approval = desktop
+        .approve(invite.id, Some(&compare(&invite, &transcript)))
+        .await;
+    drop(guard);
+    let key = mac(
+        &mac(&[0; 32], &[&invite.seed]),
+        &[b"nexterm-v1/pair/key\0", &transcript, &[1]],
+    );
+    assert_ne!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(
+        read_control(&mut phone).await,
+        json!({"type":"pair.ok","proof":tag(&key, "pair/accept", &transcript)})
+    );
+    eof(&mut phone).await;
+    approval.unwrap();
+    assert_eq!(
+        String::from_utf8(warnings.0.lock().unwrap().clone()).unwrap(),
+        "Vault replacement is visible, but durability is unconfirmed error=injected parent-directory sync failure\n"
+    );
+
+    let devices = json!([{"id":id,"name":"My phone","connected":false}]);
+    assert_eq!(desktop.status().await["devices"], devices);
+    assert_eq!(desktop.status().await["pending"], Value::Null);
+    let device = Device {
+        desktop: invite.desktop,
+        id,
+        key,
+    };
+    let mut later = desktop.peer().await;
+    let proof = device.challenge(&mut later).await;
+    send(&mut later, proof).await;
+    assert_eq!(read_control(&mut later).await, json!({"type":"auth.ok"}));
+
+    desktop.app.remote.shutdown().await;
+    *desktop.app.vault.lock().await = Some(Vault::unlock(&desktop.data, "remote fixture").unwrap());
+    assert_eq!(desktop.status().await["devices"], devices);
+}
+
+#[tokio::test]
 async fn n3_expired_invitation_proof_and_pending_approval_store_nothing() {
     let desktop = Desktop::new().await;
     let gate = desktop.app.remote.gate().await.unwrap();

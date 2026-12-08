@@ -106,10 +106,13 @@ is sent over a previously open connection that bypassed verification.
   NexTerm user's effective UID. The existing SSH login must run the bridge as that same user.
   Mode bits are not the sole boundary. This check does not distinguish two processes under
   one UID, so the socket still requires device authentication.
-- The phone-to-Mac link is encrypted and authenticated by SSH, the hop to the app is local,
-  and NexTerm's existing SSH connection encrypts the Mac-to-target hop. A stolen Mac SSH
-  login alone does not grant this API, but same-UID malware, a compromised Mac or Android OS,
-  and actions taken with legitimate shell privileges are outside the protection offered here.
+- SSH with strict host-key verification (launcher L1) protects the phone-to-Mac network
+  path on both routes. The hop to the app is local, and NexTerm's existing SSH connection
+  encrypts the Mac-to-target hop. A stolen Mac SSH login alone does not grant this API.
+- A malicious process running as the same macOS user is outside the threat model: it can
+  already read that user's files and relay the local socket. v1 does not authenticate
+  individual frames after `auth.ok`. A compromised Mac or Android OS and actions taken
+  with legitimate shell privileges are also outside the protection offered here.
 
 ### N1 implementation contract
 
@@ -355,8 +358,11 @@ u32be(1) || D || I || X || clientNonce || serverNonce || u16be(nameUtf8ByteLengt
 - On local approval, desktop → `{"type":"pair.ok","proof":"TAG"}` then EOF. Verify the
   tag with the device key, role `pair/accept`, and `P`. The key is HKDF-SHA-256 with
   IKM `S`, salt 32 zero bytes, info `ASCII("nexterm-v1/pair/key") || 00 || P`, output
-  length 32. Do not persist the key on the phone until the acceptance verifies. A denied,
-  expired or disconnected request cannot be used again. Pair with a new `X` after revocation.
+  length 32. Do not persist the key on the phone until the acceptance verifies. A vault
+  write failure before the replacement becomes visible denies approval. If the replacement
+  is visible but the directory sync fails, NexTerm accepts the pairing and logs that
+  durability is unconfirmed. A denied, expired or disconnected request cannot be used
+  again. Pair with a new `X` after revocation.
 
 **Authentication transcript** `A` is `u32be(1) || D || E || X || clientNonce || serverNonce`.
 After `hello.ok`, an enrolled phone sends
