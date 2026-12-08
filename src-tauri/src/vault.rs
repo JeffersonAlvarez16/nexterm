@@ -360,10 +360,17 @@ impl Vault {
         self.commit_credentials(credentials)
     }
 
-    /// Delete all credentials matching a key prefix (e.g., "profile_id:").
-    pub fn delete_by_prefix(&mut self, prefix: &str) -> Result<(), AppError> {
+    /// Delete all credentials matching any key prefix in one atomic update.
+    pub fn delete_by_prefixes(&mut self, prefixes: &[impl AsRef<str>]) -> Result<(), AppError> {
+        if prefixes.is_empty() {
+            return Ok(());
+        }
         let mut credentials = self.credentials.clone();
-        credentials.retain(|k, _| !k.starts_with(prefix));
+        credentials.retain(|key, _| {
+            !prefixes
+                .iter()
+                .any(|prefix| key.starts_with(prefix.as_ref()))
+        });
         self.commit_credentials(credentials)
     }
 
@@ -492,6 +499,9 @@ impl Vault {
         let mut temp = tempfile::NamedTempFile::new_in(data_dir).map_err(write_error)?;
         fs_secure::harden_existing(temp.path()).map_err(write_error)?;
         temp.write_all(json.as_bytes()).map_err(write_error)?;
+        if cfg!(unix) {
+            temp.as_file().sync_all().map_err(write_error)?;
+        }
         temp.persist_noclobber(&self.file_path).map_err(|e| {
             if e.error.kind() == io::ErrorKind::AlreadyExists {
                 AppError::VaultError("Vault already exists".into())
@@ -499,7 +509,7 @@ impl Vault {
                 write_error(e.error)
             }
         })?;
-        Ok(())
+        fs_secure::sync_parent_dir(&self.file_path).map_err(write_error)
     }
 
     fn ensure_directory(dir: &Path) -> Result<(), AppError> {
@@ -518,7 +528,7 @@ impl Vault {
             Self::ensure_directory(parent)?;
         }
 
-        fs_secure::secure_write(&self.file_path, json.as_bytes())
+        fs_secure::secure_write_durable(&self.file_path, json.as_bytes())
             .map_err(|e| AppError::VaultError(format!("Failed to write vault: {e}")))
     }
 }
@@ -631,6 +641,20 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn t1b_create_and_replace_keep_vault_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(VAULT_FILE);
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let mut vault = Vault::create(dir.path(), "password").unwrap();
+        assert_eq!(mode(), 0o600);
+        vault.store("profile:password", "fixture").unwrap();
+        assert_eq!(mode(), 0o600);
+    }
+
     fn block_vault_write(dir: &Path) -> (Vec<u8>, PathBuf) {
         let before = std::fs::read(dir.join(VAULT_FILE)).unwrap();
         let blocker = dir.join("vault.json.tmp");
@@ -693,7 +717,7 @@ mod tests {
         let (before, _) = block_vault_write(dir.path());
 
         assert!(
-            matches!(vault.delete_by_prefix("profile:"), Err(AppError::VaultError(ref msg)) if msg.starts_with("Failed to write vault: "))
+            matches!(vault.delete_by_prefixes(&["profile:"]), Err(AppError::VaultError(ref msg)) if msg.starts_with("Failed to write vault: "))
         );
         for key in ["profile:password", "profile:other", "other:password"] {
             assert_eq!(

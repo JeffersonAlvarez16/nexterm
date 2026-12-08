@@ -58,20 +58,51 @@ fn tmp_path_for(path: &Path) -> PathBuf {
 /// On error, the temp file is best-effort removed so we don't leak
 /// `<path>.tmp` files on failure.
 pub fn secure_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomically(path, bytes, false)
+}
+
+/// Like `secure_write`, but on Unix sync the staged file before publication
+/// and the parent directory after it. If the directory sync fails, the new
+/// file is already visible but its durability is unconfirmed.
+pub fn secure_write_durable(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomically(path, bytes, true)
+}
+
+fn write_atomically(path: &Path, bytes: &[u8], durable: bool) -> io::Result<()> {
     let tmp = tmp_path_for(path);
 
     std::fs::write(&tmp, bytes)?;
 
-    if let Err(e) = platform::set_owner_only(&tmp) {
+    let publish = || {
+        platform::set_owner_only(&tmp)?;
+        if durable && cfg!(unix) {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&tmp)?
+                .sync_all()?;
+        }
+        std::fs::rename(&tmp, path)
+    };
+    if let Err(e) = publish() {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
 
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+    if durable {
+        sync_parent_dir(path)?;
     }
+    Ok(())
+}
 
+/// Sync the directory entry for a published file on Unix.
+pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    if cfg!(unix) {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::File::open(parent)?.sync_all()?;
+    }
     Ok(())
 }
 
