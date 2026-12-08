@@ -13,6 +13,8 @@ pub mod error;
 pub mod fs_secure;
 pub mod passwords;
 pub mod profile;
+#[cfg(all(desktop, unix))]
+mod remote;
 pub mod secure_mem;
 pub mod ssh;
 pub mod state;
@@ -238,6 +240,8 @@ pub fn run() {
         })
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
+            commands::remote::enable_remote_access,
+            commands::remote::disable_remote_access,
             // Profile CRUD
             commands::profile::save_profile,
             commands::profile::load_profiles,
@@ -343,6 +347,14 @@ pub fn run() {
             commands::proxmox::proxmox_rollback_snapshot,
             commands::proxmox::proxmox_delete_snapshot,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app, _event| {
+            #[cfg(all(desktop, unix))]
+            if matches!(_event, tauri::RunEvent::Exit) {
+                use tauri::Manager;
+                let state = _app.state::<AppState>();
+                tauri::async_runtime::block_on(state.remote.shutdown());
+            }
+        });
 }

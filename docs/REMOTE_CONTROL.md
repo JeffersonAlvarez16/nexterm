@@ -110,6 +110,27 @@ is sent over a previously open connection that bypassed verification.
   login alone does not grant this API, but same-UID malware, a compromised Mac or Android OS,
   and actions taken with legitimate shell privileges are outside the protection offered here.
 
+### N1 implementation contract
+
+- The default macOS install runs the fixed SSH exec command
+  `/Applications/NexTerm.app/Contents/MacOS/nexterm-remote-bridge` without arguments or a PTY.
+  This is a second Cargo binary; verify its inclusion, signature and noninteractive SSH
+  startup in the packaged macOS app before shipping. A missing binary is an SSH exec
+  failure; the bridge itself reports a missing or inactive socket on stderr and exits 1.
+- Both processes use the same app identifier and platform data directory. On macOS the
+  endpoint is `~/Library/Application Support/com.jeffersonalvarez.nexterm/remote/control.sock`.
+  The bridge does not create or remove anything, and closes on EOF in either direction.
+  Non-Unix builds report remote access as unsupported.
+- Local main-window commands `enable_remote_access` and `disable_remote_access` write the
+  last explicit preference atomically to `app_data_dir()/remote/settings.json` (mode
+  `0600`, `{"enabled":true}` or `{"enabled":false}`). Launch never starts the listener,
+  even if the last preference was enabled. Disable closes only remote connections.
+- N1 holds up to 32 UID-checked peers, drains input only to observe EOF, and never emits
+  a hello or handles an operation. N2 replaces the EOF watcher with the `hello` /
+  `hello.ok` negotiation below. Pairing, the vault lock/reset and suspend lifecycle,
+  and production/biometric policy are not wired in N1. Do not ship this as access to
+  sessions or expose an enable switch before those gates are in place.
+
 ### Pair and authenticate
 
 1. In the desktop UI, **Pair device** creates a QR with a desktop identifier, protocol

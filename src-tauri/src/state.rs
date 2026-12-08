@@ -69,6 +69,8 @@ pub struct AppState {
     /// session's SSH lock or awaiting I/O.
     pub sessions: SharedSessions,
     pub profiles: Mutex<Vec<ConnectionProfile>>,
+    #[cfg(all(desktop, unix))]
+    pub(crate) remote: crate::remote::RemoteAccess,
     /// `Arc` so the background auto-lock task can share the exact same vault
     /// mutex as the command handlers (one source of truth for the key).
     pub vault: Arc<Mutex<Option<Vault>>>,
@@ -117,6 +119,8 @@ impl Default for AppState {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             profiles: Mutex::new(Vec::new()),
+            #[cfg(all(desktop, unix))]
+            remote: Default::default(),
             vault: Arc::new(Mutex::new(None)),
             // The SSH credential vault never idle-locks (timeout 0): only the
             // independent password store enforces an inactivity lock. Locking

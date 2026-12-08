@@ -4,6 +4,19 @@ version = "0.5.0"
 description = "NexTerm — Cross-platform SSH client with terminal, SFTP, and tunneling"
 authors = ["Jefferson Alvarez"]
 edition = "2021"
+default-run = "nexterm"
+
+[[bin]]
+name = "nexterm"
+path = "src/main.rs"
+
+[[bin]]
+name = "nexterm-remote-bridge"
+path = "src/bin/nexterm-remote-bridge.rs"
+
+[[test]]
+name = "remote_bridge"
+path = "src/remote/bridge_process.rs"
 
 [lib]
 name = "nexterm_lib"
