@@ -5,6 +5,8 @@
 //
 // Credential storage is now handled by commands/vault.rs via the encrypted vault.
 
+use std::path::PathBuf;
+
 use serde::Serialize;
 use tauri::{Manager, State};
 use uuid::Uuid;
@@ -16,6 +18,7 @@ use rand::RngCore;
 use crate::error::AppError;
 use crate::profile::{self, AuthMethodConfig, ConnectionProfile, UserCredential};
 use crate::state::{AppState, SessionState};
+use crate::vault::Vault;
 
 // ─── Helpers ────────────────────────────────────────────
 
@@ -30,16 +33,24 @@ fn get_app_data_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
 pub async fn save_profile(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
+    profile_data: ConnectionProfile,
+) -> Result<Uuid, AppError> {
+    save_profile_at(&state, get_app_data_dir(&app).as_ref(), profile_data).await
+}
+
+async fn save_profile_at(
+    state: &AppState,
+    app_data_dir: Option<&PathBuf>,
     mut profile_data: ConnectionProfile,
 ) -> Result<Uuid, AppError> {
     profile_data.validate()?;
     profile_data.updated_at = chrono::Utc::now();
 
     let mut profiles = state.profiles.lock().await;
-    let app_data_dir = get_app_data_dir(&app);
 
-    // Check if updating existing or creating new
-    if let Some(existing) = profiles.iter_mut().find(|p| p.id == profile_data.id) {
+    // Check if updating existing or creating new.
+    let mut updated = profiles.clone();
+    if let Some(existing) = updated.iter_mut().find(|p| p.id == profile_data.id) {
         // Preserve display_order on update unless explicitly changed
         if profile_data.display_order == 0 && existing.display_order != 0 {
             profile_data.display_order = existing.display_order;
@@ -47,13 +58,14 @@ pub async fn save_profile(
         *existing = profile_data.clone();
     } else {
         // New profile — assign next available display_order
-        let max_order = profiles.iter().map(|p| p.display_order).max().unwrap_or(0);
+        let max_order = updated.iter().map(|p| p.display_order).max().unwrap_or(0);
         profile_data.display_order = max_order + 1;
         profile_data.created_at = chrono::Utc::now();
-        profiles.push(profile_data.clone());
+        updated.push(profile_data.clone());
     }
 
-    profile::save_profiles_to_disk(&profiles, app_data_dir.as_ref())?;
+    profile::save_profiles_to_disk(&updated, app_data_dir)?;
+    *profiles = updated;
 
     Ok(profile_data.id)
 }
@@ -79,6 +91,14 @@ pub async fn delete_profile(
     state: State<'_, AppState>,
     profile_id: Uuid,
 ) -> Result<(), AppError> {
+    delete_profile_at(&state, get_app_data_dir(&app).as_ref(), profile_id).await
+}
+
+async fn delete_profile_at(
+    state: &AppState,
+    app_data_dir: Option<&PathBuf>,
+    profile_id: Uuid,
+) -> Result<(), AppError> {
     // Check for active sessions using this profile before deleting
     {
         let sessions = state.sessions.lock().await;
@@ -95,29 +115,50 @@ pub async fn delete_profile(
     } // sessions lock dropped here before acquiring profiles lock
 
     let mut profiles = state.profiles.lock().await;
-    let app_data_dir = get_app_data_dir(&app);
 
-    let initial_len = profiles.len();
-    profiles.retain(|p| p.id != profile_id);
-
-    if profiles.len() == initial_len {
+    let mut updated = profiles.clone();
+    updated.retain(|p| p.id != profile_id);
+    if updated.len() == profiles.len() {
         return Err(AppError::ProfileError(format!(
             "Profile not found: {profile_id}"
         )));
     }
 
-    profile::save_profiles_to_disk(&profiles, app_data_dir.as_ref())?;
+    // Use the same lock order as export_profiles. Keeping the vault guard
+    // prevents a lock/reset between the check and credential cleanup.
+    let mut vault = state.vault.lock().await;
+    let unlocked = vault.as_mut().filter(|vault| vault.is_unlocked());
+    if unlocked.is_none() && app_data_dir.is_some_and(|dir| Vault::exists(dir)) {
+        return Err(AppError::VaultLocked);
+    }
 
-    // Clean up vault credentials for this profile (best-effort)
-    drop(profiles); // release profiles lock before acquiring vault lock
-    let _ = crate::commands::vault::delete_profile_credentials(&state, &profile_id).await;
+    profile::save_profiles_to_disk(&updated, app_data_dir)?;
+    *profiles = updated;
 
+    // Do not remove credentials if the profile save failed. If the separate
+    // vault write fails after the profile was saved, report the partial result.
+    if let Some(vault) = unlocked {
+        vault
+            .delete_by_prefix(&format!("{profile_id}:"))
+            .map_err(|e| {
+                AppError::ProfileError(format!(
+                    "Profile deleted, but failed to delete vault credentials: {e}"
+                ))
+            })?;
+    }
     Ok(())
 }
 
 #[tauri::command]
 pub async fn get_profile(
     state: State<'_, AppState>,
+    profile_id: Uuid,
+) -> Result<ConnectionProfile, AppError> {
+    get_profile_for(&state, profile_id).await
+}
+
+async fn get_profile_for(
+    state: &AppState,
     profile_id: Uuid,
 ) -> Result<ConnectionProfile, AppError> {
     let profiles = state.profiles.lock().await;
@@ -683,6 +724,193 @@ fn try_decrypt_export(
 mod tests {
     use super::*;
     use argon2::Argon2;
+
+    fn test_profile(name: &str) -> ConnectionProfile {
+        ConnectionProfile {
+            name: name.to_owned(),
+            host: "test.example".into(),
+            users: vec![UserCredential {
+                id: Uuid::new_v4(),
+                username: "test".into(),
+                auth_method: AuthMethodConfig::Password,
+                is_default: true,
+            }],
+            ..ConnectionProfile::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_failed_profile_create_does_not_publish_or_consume_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_owned();
+        let state = AppState::default();
+        let record = test_profile("new");
+        let blocker = data_dir.join("profiles.json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+
+        assert!(
+            matches!(save_profile_at(&state, Some(&data_dir), record.clone()).await, Err(AppError::ProfileError(ref msg)) if msg.starts_with("Failed to write profiles: "))
+        );
+        assert!(
+            matches!(get_profile_for(&state, record.id).await, Err(AppError::ProfileError(msg)) if msg == format!("Profile not found: {}", record.id))
+        );
+        assert!(profile::load_profiles_from_disk(Some(&data_dir))
+            .unwrap()
+            .is_empty());
+
+        std::fs::remove_dir(blocker).unwrap();
+        let next = save_profile_at(&state, Some(&data_dir), test_profile("next"))
+            .await
+            .unwrap();
+        assert_eq!(
+            get_profile_for(&state, next).await.unwrap().display_order,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_failed_profile_update_does_not_replace_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_owned();
+        let state = AppState::default();
+        let mut record = test_profile("original");
+        save_profile_at(&state, Some(&data_dir), record.clone())
+            .await
+            .unwrap();
+        let before = get_profile_for(&state, record.id).await.unwrap();
+        std::fs::create_dir(data_dir.join("profiles.json.tmp")).unwrap();
+        record.name = "updated".into();
+
+        assert!(
+            matches!(save_profile_at(&state, Some(&data_dir), record).await, Err(AppError::ProfileError(ref msg)) if msg.starts_with("Failed to write profiles: "))
+        );
+        let after = get_profile_for(&state, before.id).await.unwrap();
+        assert_eq!(after.name, before.name);
+        assert_eq!(after.updated_at, before.updated_at);
+        assert_eq!(after.display_order, before.display_order);
+        assert_eq!(
+            profile::load_profiles_from_disk(Some(&data_dir)).unwrap()[0].name,
+            before.name
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_failed_profile_delete_keeps_profile_and_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_owned();
+        let state = AppState::default();
+        let id = save_profile_at(&state, Some(&data_dir), test_profile("keep"))
+            .await
+            .unwrap();
+        let mut vault = Vault::create(&data_dir, "password").unwrap();
+        let key = format!("{id}:password");
+        vault.store(&key, "original").unwrap();
+        *state.vault.lock().await = Some(vault);
+        std::fs::create_dir(data_dir.join("profiles.json.tmp")).unwrap();
+
+        assert!(
+            matches!(delete_profile_at(&state, Some(&data_dir), id).await, Err(AppError::ProfileError(ref msg)) if msg.starts_with("Failed to write profiles: "))
+        );
+        assert_eq!(get_profile_for(&state, id).await.unwrap().name, "keep");
+        assert_eq!(
+            profile::load_profiles_from_disk(Some(&data_dir)).unwrap()[0].id,
+            id
+        );
+        assert!(state.vault.lock().await.as_ref().unwrap().has(&key));
+    }
+
+    #[tokio::test]
+    async fn audit_locked_vault_is_reported_without_deleting_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_owned();
+        let state = AppState::default();
+        let id = save_profile_at(&state, Some(&data_dir), test_profile("keep"))
+            .await
+            .unwrap();
+        let key = format!("{id}:password");
+        {
+            let mut vault = Vault::create(&data_dir, "password").unwrap();
+            vault.store(&key, "original").unwrap();
+        }
+
+        assert!(matches!(
+            delete_profile_at(&state, Some(&data_dir), id).await,
+            Err(AppError::VaultLocked)
+        ));
+        assert_eq!(get_profile_for(&state, id).await.unwrap().name, "keep");
+        assert_eq!(
+            profile::load_profiles_from_disk(Some(&data_dir)).unwrap()[0].id,
+            id
+        );
+        let vault = Vault::unlock(&data_dir, "password").unwrap();
+        assert!(vault.has(&key));
+
+        *state.vault.lock().await = Some(vault);
+        delete_profile_at(&state, Some(&data_dir), id)
+            .await
+            .unwrap();
+        assert!(get_profile_for(&state, id).await.is_err());
+        assert!(profile::load_profiles_from_disk(Some(&data_dir))
+            .unwrap()
+            .is_empty());
+        assert!(!Vault::unlock(&data_dir, "password").unwrap().has(&key));
+    }
+
+    #[tokio::test]
+    async fn profile_crud_preserves_display_order_and_deletes_without_a_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_owned();
+        let state = AppState::default();
+        let mut record = test_profile("original");
+        let id = save_profile_at(&state, Some(&data_dir), record.clone())
+            .await
+            .unwrap();
+        record.name = "updated".into();
+        save_profile_at(&state, Some(&data_dir), record)
+            .await
+            .unwrap();
+
+        let updated = get_profile_for(&state, id).await.unwrap();
+        assert_eq!(updated.name, "updated");
+        assert_eq!(updated.display_order, 1);
+        assert_eq!(
+            profile::load_profiles_from_disk(Some(&data_dir)).unwrap()[0].name,
+            "updated"
+        );
+
+        delete_profile_at(&state, Some(&data_dir), id)
+            .await
+            .unwrap();
+        assert!(get_profile_for(&state, id).await.is_err());
+        assert!(profile::load_profiles_from_disk(Some(&data_dir))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn audit_profile_credential_write_failure_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_owned();
+        let state = AppState::default();
+        let id = save_profile_at(&state, Some(&data_dir), test_profile("delete"))
+            .await
+            .unwrap();
+        let mut vault = Vault::create(&data_dir, "password").unwrap();
+        let key = format!("{id}:password");
+        vault.store(&key, "original").unwrap();
+        *state.vault.lock().await = Some(vault);
+        std::fs::create_dir(data_dir.join("vault.json.tmp")).unwrap();
+
+        assert!(
+            matches!(delete_profile_at(&state, Some(&data_dir), id).await, Err(AppError::ProfileError(ref msg)) if msg.starts_with("Profile deleted, but failed to delete vault credentials: "))
+        );
+        assert!(get_profile_for(&state, id).await.is_err());
+        assert!(profile::load_profiles_from_disk(Some(&data_dir))
+            .unwrap()
+            .is_empty());
+        assert!(state.vault.lock().await.as_ref().unwrap().has(&key));
+        assert!(Vault::unlock(&data_dir, "password").unwrap().has(&key));
+    }
 
     /// Build a valid RMKT export blob encrypted with a key derived the OLD way
     /// (legacy `Argon2::default()` params: m=19456, t=2, p=1), matching files

@@ -8,10 +8,11 @@
 // - `passphrase` is immediately wrapped in `Zeroizing` to wipe it on drop.
 // - Private key PEM returned from the pure function is `Zeroizing<String>`.
 // - NEVER log or expose `private_pem` in error messages.
-// - Overwrite protection: both `filename` and `filename.pub` are checked for
-//   existence BEFORE writing. If either exists, an error is returned.
+// - Both key files are published exclusively. If publishing the public key
+//   fails, the newly created private key is removed.
 
-use std::path::{Path, PathBuf};
+use std::io::{self, Write};
+use std::path::Path;
 
 use tokio::task;
 use zeroize::Zeroizing;
@@ -97,18 +98,13 @@ pub async fn generate_ssh_key(
     let priv_path = ssh_dir.join(filename);
     let pub_path = ssh_dir.join(format!("{filename}.pub"));
 
-    // ── Security: refuse to overwrite existing keys ──────────────────────
-    // Check both paths before writing. This must happen BEFORE generation to
-    // avoid generating a key we'll never write.
-    if priv_path.exists() || pub_path.exists() {
-        let existing = if priv_path.exists() {
-            priv_path.display().to_string()
-        } else {
-            pub_path.display().to_string()
-        };
-        return Err(AppError::KeyError(format!(
-            "Key already exists: {existing} — delete it first or choose a different filename"
-        )));
+    // Fast path to avoid generating an expensive key for an occupied name.
+    // The exclusive writes enforce this even if a path appears after the check.
+    if let Some(existing) = [&priv_path, &pub_path]
+        .into_iter()
+        .find(|path| path.exists())
+    {
+        return Err(key_exists_error(existing));
     }
 
     // Ensure ~/.ssh/ exists
@@ -117,10 +113,6 @@ pub async fn generate_ssh_key(
             .map_err(|e| AppError::KeyError(format!("Failed to create ~/.ssh/: {e}")))?;
     }
 
-    // Clone paths for the blocking closure (closures can't borrow across await)
-    let priv_path_c = priv_path.clone();
-    let pub_path_c = pub_path.clone();
-    let comment_c = comment.clone();
     // Move `passphrase_z` (Zeroizing<String>) into the blocking closure so the
     // passphrase never exists as a plain, non-zeroizing String copy on the heap.
     // We deref to &str only inside the closure, which is on the blocking thread.
@@ -130,17 +122,18 @@ pub async fn generate_ssh_key(
     // RSA generation is CPU-bound — always run in a blocking thread.
     let (private_pem, public_openssh) = task::spawn_blocking(move || {
         let pass_ref = passphrase_z_owned.as_deref().map(|s| s.as_str());
-        let output = generate_keypair(algorithm, &comment_c, pass_ref)?;
+        let output = generate_keypair(algorithm, &comment, pass_ref)?;
         Ok::<_, AppError>((output.private_pem, output.public_openssh))
     })
     .await
     .map_err(|e| AppError::KeyError(format!("Key generation task panicked: {e}")))??;
 
-    // ── Write private key (0600 via fs_secure) ───────────────────────────
-    fs_secure::secure_write(&priv_path_c, private_pem.as_bytes())?;
-
-    // ── Write public key (0644 via std::fs + explicit chmod on Unix) ──────
-    write_public_key(&pub_path_c, public_openssh.as_bytes())?;
+    write_keypair(
+        &priv_path,
+        &pub_path,
+        private_pem.as_bytes(),
+        public_openssh.as_bytes(),
+    )?;
 
     Ok(GenerateSshKeyResult {
         public_key_openssh: public_openssh,
@@ -149,22 +142,65 @@ pub async fn generate_ssh_key(
     })
 }
 
-// ─── Public Key Write ────────────────────────────────────
+fn key_exists_error(path: &Path) -> AppError {
+    AppError::KeyError(format!(
+        "Key already exists: {} — delete it first or choose a different filename",
+        path.display()
+    ))
+}
 
-/// Write a public key file with 0644 permissions (Unix) or default ACL (Windows/fallback).
-///
-/// `fs_secure::secure_write` uses 0600 which is too strict for the public key,
-/// so we use `std::fs::write` + `set_permissions` (Unix-only, cfg-gated).
-fn write_public_key(path: &PathBuf, content: &[u8]) -> Result<(), AppError> {
-    std::fs::write(path, content)?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o644);
-        std::fs::set_permissions(path, perms)?;
+fn write_keypair(
+    private_path: &Path,
+    public_path: &Path,
+    private: &[u8],
+    public: &[u8],
+) -> Result<(), AppError> {
+    write_key_exclusively(private_path, private, true)?;
+    if let Err(error) = write_public_key(public_path, public) {
+        if let Err(cleanup) = std::fs::remove_file(private_path) {
+            if cleanup.kind() != io::ErrorKind::NotFound {
+                return Err(AppError::KeyError(format!(
+                    "{error}; failed to remove newly created private key {}: {cleanup}",
+                    private_path.display()
+                )));
+            }
+        }
+        return Err(error);
     }
+    Ok(())
+}
 
+/// Write a public key with 0644 permissions on Unix or inherited ACL elsewhere.
+fn write_public_key(path: &Path, content: &[u8]) -> Result<(), AppError> {
+    write_key_exclusively(path, content, false)
+}
+
+fn write_key_exclusively(path: &Path, content: &[u8], private: bool) -> Result<(), AppError> {
+    let write_error =
+        |e| AppError::KeyError(format!("Failed to write key {}: {e}", path.display()));
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or_else(|| Path::new(".")))
+        .map_err(write_error)?;
+
+    if private {
+        fs_secure::harden_existing(temp.path()).map_err(write_error)?;
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let permissions = std::fs::Permissions::from_mode(0o644);
+            temp.as_file()
+                .set_permissions(permissions)
+                .map_err(write_error)?;
+        }
+    }
+    temp.write_all(content).map_err(write_error)?;
+    temp.persist_noclobber(path).map_err(|e| {
+        if e.error.kind() == io::ErrorKind::AlreadyExists {
+            key_exists_error(path)
+        } else {
+            write_error(e.error)
+        }
+    })?;
     Ok(())
 }
 
@@ -230,6 +266,47 @@ mod tests {
     }
 
     #[test]
+    fn audit_write_refuses_late_private_key_collision() {
+        let tmp = TempDir::new().unwrap();
+        let private = tmp.path().join("id_key");
+        let public = tmp.path().join("id_key.pub");
+        assert!(!private.exists());
+        fs::write(&private, "existing private key").unwrap();
+
+        assert!(
+            matches!(write_keypair(&private, &public, b"new private", b"new public"), Err(AppError::KeyError(ref msg)) if msg.starts_with("Key already exists: "))
+        );
+        assert_eq!(fs::read(private).unwrap(), b"existing private key");
+        assert!(!public.exists());
+    }
+
+    #[test]
+    fn audit_write_refuses_late_public_key_collision_and_rolls_back_private() {
+        let tmp = TempDir::new().unwrap();
+        let private = tmp.path().join("id_key");
+        let public = tmp.path().join("id_key.pub");
+        assert!(!public.exists());
+        fs::write(&public, "existing public key").unwrap();
+
+        assert!(
+            matches!(write_keypair(&private, &public, b"new private", b"new public"), Err(AppError::KeyError(ref msg)) if msg.starts_with("Key already exists: "))
+        );
+        assert!(!private.exists());
+        assert_eq!(fs::read(public).unwrap(), b"existing public key");
+    }
+
+    #[test]
+    fn audit_other_public_write_failure_rolls_back_private() {
+        let tmp = TempDir::new().unwrap();
+        let private = tmp.path().join("id_key");
+        let public = tmp.path().join("missing").join("id_key.pub");
+
+        assert!(write_keypair(&private, &public, b"new private", b"new public").is_err());
+        assert!(!private.exists());
+        assert!(!public.exists());
+    }
+
+    #[test]
     fn refuse_overwrite_when_private_key_exists() {
         // We test the logic directly since we can't call the async Tauri command
         // in a unit test without a Tauri context.
@@ -276,13 +353,13 @@ mod tests {
         let output = generate_keypair(KeyAlgorithm::Ed25519, "test@machine", None)
             .expect("Generation must succeed");
 
-        // Write private key (secure_write applies 0600)
-        fs_secure::secure_write(&priv_path, output.private_pem.as_bytes())
-            .expect("Private key write must succeed");
-
-        // Write public key
-        write_public_key(&pub_path, output.public_openssh.as_bytes())
-            .expect("Public key write must succeed");
+        write_keypair(
+            &priv_path,
+            &pub_path,
+            output.private_pem.as_bytes(),
+            output.public_openssh.as_bytes(),
+        )
+        .expect("Keypair write must succeed");
 
         assert!(priv_path.exists(), "Private key must exist");
         assert!(pub_path.exists(), "Public key must exist");

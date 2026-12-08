@@ -52,25 +52,33 @@ Branch: `fix/audit-2026-12`. Evidence paths are `file:line` at commit 08ef52a.
 
 ### Mobile remote control
 - S35 — "Control remoto del escritorio": phone controls the desktop NexTerm (sessions, tunnels, metrics). Requires explicit pairing, strong auth, encryption, per-operation permissions, revocation; Tauri commands never exposed directly. First deliverable: design doc `docs/REMOTE_CONTROL.md` for user approval before implementation.
+- S36 — Phone client is the user's existing Android app at `/Users/desarrollo/Documents/TWS/launcher` ("ya tengo una app revisa /Users/desarrollo/Documents/TWS/launcher"). User choices: integration "API local de NexTerm vía el SSH actual (recomendado)"; first release features "sftp" + "Terminal interactiva"; launcher repo may be modified "Sí, en una rama nueva" (no push). NexTerm exposes a local-only (Unix socket / loopback) versioned API, reached from the phone over its existing SSH to the Mac; vault never leaves the desktop. Launcher must also enable SSH host key verification (today `StrictHostKeyChecking` is off, `SshMac.kt:118`).
 
 ## Tasks
 
 | ID | Specs | Route | Risk | Commit |
 |---|---|---|---|---|
-| T0 | S1 | worker | none | |
-| T1 | S2-S7 | worker | 1 | |
+| T0 | S1 | worker | none | f2a30b4 |
+| T1 | S2-S7 | worker | 1 | see git log (fix(vault)) |
 | T2 | S8-S9 | worker | 2 | |
 | T3 | S10-S11 | worker | 2 | |
 | T4 | S12-S15 | worker | 4 | |
 | T5 | S16-S17 | worker | 2 | |
-| T6 | S18-S20 | worker | 4 | |
-| T7 | S21-S24 | worker | 4 | |
-| T8 | S25-S28 | worker | 1 | |
-| T9 | S29-S34 | worker | 4 | |
-| T10 | S35 | worker (design doc) | none | |
+| T6 | S18-S20 | worker | 4 | bc3c210 |
+| T7 | S21-S24 | worker | 4 | 69964a8 |
+| T8 | S25-S28 | worker | 1 | 8b2c6e0 (S28 partial) |
+| T9 | S29-S34 | worker | 4 | a5c3369 |
+| T8b | S28 (content hash) | worker | 2 | |
+| T6b | S19 | worker | 4 | f481420 |
+| T9b | S29,S31,S32 | worker | 4 | |
+| T10 | S35 | worker (design doc) | none | 0a50ab6 |
+| T11 | S36 | worker (design doc rev: local API over SSH) | none | |
 
 ## Log
 
 - L1 — User (verbatim): "revisa mi proyecto para ver y corregir todos los bugs y mejoras ya que hay full cosas mal y como tener una app para control desde el celular"
 - L2 — Baseline 2026-12-07: tsc OK; vitest 96 files / 1258 tests pass; cargo fmt OK; clippy FAILS (2 errors, rust 1.100 lints); cargo test pending.
+- L4 — T8: S28 partial; frontend cannot read temp edit files (capabilities/default.json allows metadata only). Decision (parent): do NOT widen fs capability; add T8b = Rust command returning SHA-256 of a file confined to the NexTerm edit temp dir, used by RemoteEditCoordinator for content comparison.
+- L5 — Verifiers: T7 PASS; T6 S19 FAIL (hung attempt blocks queue; lost error) -> T6b; T9 S29/S31/S32 regressions -> T9b; T8 S25-S27 PASS, S28 partial -> T8b.
+- L6 — User: mobile client = "ya tengo una app revisa /Users/desarrollo/Documents/TWS/launcher"; features "sftp" + "Terminal interactiva"; integration "API local de NexTerm vía el SSH actual (recomendado)"; launcher repo "Sí, en una rama nueva".
 - L3 — User decisions: "Todo (38), por fases: altas primero"; "Control remoto del escritorio".
