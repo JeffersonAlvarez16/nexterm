@@ -1,8 +1,8 @@
 # NexTerm remote control from Android
 
-**Status:** N1–N5 implement experimental transport, pairing, explicit session shares,
-phone terminals, and SFTP browse, stat and download. Protected terminals and downloads
-require desktop approval. Android integration and SFTP upload are not implemented here.
+**Status:** N1–N6 implement experimental transport, pairing, explicit session shares,
+phone terminals, and SFTP browse, stat, download and upload. Protected terminals and
+transfers, and all overwrites, require desktop approval. Android integration is separate.
 Scope and policy decisions are tracked in `odd/tasks/audit-fixes.md`, S35–S37.
 
 ## Recommendation and scope
@@ -184,7 +184,7 @@ host credentials, SSH config, usernames, or vault/password store state.
 | `sessions.read` | `sessions.list` | Only connected, explicitly shared sessions approved for this device. |
 | `terminal.use` | `terminal.open`, input data, `terminal.resize`, `terminal.close` | A new PTY on the existing SSH connection; one authenticated writer, owning device only; no desktop PTY attach, shell startup command or remote exec. |
 | `sftp.read` | `sftp.list`, `sftp.stat`, `sftp.download` | Metadata and regular-file reads with the shared session's SSH identity. |
-| `sftp.write` (also needs `sftp.read`; future) | `sftp.upload`, `sftp.confirmOverwrite` | Regular files only. Single-use, expiring overwrite confirmation. |
+| `sftp.write` | `sftp.upload` | Independent of `sftp.read`. Regular files only. Single-use desktop approval for protected sessions or overwrite. |
 | Transfer owner | `cancel` channel control | Cancels only the authenticated connection's transfer. |
 
 The desktop paste guard is not backend authorization. Use the desktop-owned profile's
@@ -192,7 +192,7 @@ The desktop paste guard is not backend authorization. Use the desktop-owned prof
 desktop approval for each protected phone PTY or upload and a separate Android biometric prompt
 for each new PTY or upload. L14 also requires single-use desktop approval for each protected
 download. Listing and stat require the explicit `sftp.read` grant but no per-request approval.
-Uploads and launcher-side biometrics are later work.
+Launcher-side biometrics are separate from desktop approval; no phone field asserts it.
 Invalidate affected work when the classification or share changes. Keep risky-paste confirmation
 in the phone UI for eligible PTYs; never try to parse shell bytes as a production safety filter.
 
@@ -200,8 +200,7 @@ Vault records, passwords, reusable SSH credentials, private keys and desktop acc
 secrets never get a wire representation. Terminal and SFTP data may nevertheless contain
 secrets accessible to the *target* SSH identity. SFTP shares have no NexTerm-defined root:
 the phone has the same target SFTP access as the SSH user on the desktop. The explicit
-per-device/session scope and per-download approval on protected sessions are NexTerm's
-controls. Use least-privilege SSH identities. Treat target output and filenames as untrusted
+per-device/session scopes and per-transfer approval are NexTerm's controls. Use least-privilege SSH identities. Treat target output and filenames as untrusted
 (no terminal-triggered clipboard or URL actions).
 
 ### SFTP transfer and overwrite rules
@@ -210,21 +209,28 @@ controls. Use least-privilege SSH identities. Treat target output and filenames 
   no NUL. Pass them unchanged to SFTP: the target resolves `.`/`..`, repeated separators and
   symlinks, just as for desktop SFTP. Validation is only for well-formedness, not confinement.
   Downloads require a regular file; listing may display symlinks and special-file metadata.
-- Stream bytes directly between the target's SFTP file handle and the phone; do not stage
-  them in NexTerm's local filesystem. Stage uploads in an exclusively created temporary
-  sibling on the target. Publish only after successful size/flush/close and a final policy
-  check, using an atomic no-clobber commit for a new file. Default to no overwrite.
-- For an existing destination, return `OVERWRITE_REQUIRED` with safe name/metadata and a
-  short-lived grant bound to device, session, destination revision and transfer. Prompt
-  explicitly in the launcher. Consume the grant once and revalidate at commit; if the file
-  changed or a check failed, refuse and require a new confirmation. Ordinary SFTP stat
-  followed by rename is not compare-and-replace. Require server-backed or enforced exclusive
-  commit semantics; otherwise refuse overwrite rather than deleting or truncating in place.
-- Report byte counts as accepted by the sink, separately from `completed` after commit.
-  Cancel/link loss closes only the transfer handle and discards staged data where possible.
-  A cancel racing commit returns the actual outcome; if the outcome cannot be known, report
-  `OUTCOME_UNKNOWN` and re-stat before retry. Report cleanup failures locally. Download to
-  phone staging and only publish after success; cancellation must not replace an existing file.
+- Stream bytes directly between the target's SFTP handle and the phone. NexTerm never
+  stages data locally. An upload opens an exclusively created temporary sibling on the
+  target and publishes after the exact declared size, acknowledged writes, `fsync` when
+  advertised, successful close, and a final policy check. The upload owns an SFTP subsystem
+  on the existing SSH connection; it does not close or change desktop SFTP transfers.
+- No overwrite by default: an existing destination (including a dangling symlink) yields
+  `EXISTS`. On a server advertising `hardlink@openssh.com` v1, atomically create the target
+  link then remove the temporary name. If not advertised, check the destination with
+  `lstat` and rename only on `NoSuchFile`. This fallback has a race between the check and
+  rename: a file created in that interval may be overwritten by some servers. An advertised
+  operation that fails is not silently retried using the fallback.
+- The phone must explicitly send `overwrite:true` to replace a file. First confirm the
+  destination in the launcher; this never substitutes for one desktop approval with path,
+  size and overwrite choice. With `posix-rename@openssh.com` v1, replace by atomic rename;
+  without it, remove the existing regular file then rename. The fallback is not atomic:
+  the old file can be lost even if the rename fails. Neither path provides revision-conditional
+  replacement; another writer may change the destination between checks and publication.
+- Report acknowledged bytes separately from successful publication. Cancel/link loss closes
+  only the transfer's resources and discards staged data where possible. A cancel racing
+  commit reports its actual outcome; if unknown, report `OUTCOME_UNKNOWN` and re-stat before
+  retry. Cleanup failures are logged locally without paths. Download to phone staging and
+  only publish after success; cancellation must not replace an existing file.
 
 ## Wire protocol (v1 draft)
 
@@ -393,7 +399,7 @@ stale proof cannot be accepted just because the watchdog has not run yet. Unlock
 and relaunching leave access off until the user explicitly enables it again. Revocation
 persists the removed device ID and disconnects its challenged or authenticated connection.
 
-`CONFLICT_CHANGED` is for a later unit. Never forward raw SSH errors.
+Never forward raw SSH errors.
 v1 does **not** resume PTYs or partial transfers: on loss, clear queues and cancel owned
 work. Reconnect with a fresh challenge, re-list, and offer a new PTY or explicit transfer
 retry. Do not replay input, resize, confirmations or uploads. If the final transfer outcome
@@ -516,6 +522,60 @@ Exact example frames (hex prefix and kind, then UTF-8 without a newline, or inli
 00 00 00 34 01 | {"channel":1,"code":"SESSION_GONE","type":"closed"}
 ```
 
+### SFTP upload (N6)
+
+For a live session share, enable **Allow uploads (SFTP)** for the specific device. It is
+unchecked by default and independent of the read selection. `sessions.list` includes
+`"sftpWrite":true` only when granted; omission means false. Revoking it invalidates the
+old alias and pending work as for other scopes.
+
+| `op` | `params` | Successful `result` |
+| --- | --- | --- |
+| `sftp.upload` | `{"session":"70533dda-8e87-40ab-a78c-356d9875f08a","path":"/tmp/report","size":2,"overwrite":false}` | `{"channel":1,"size":2}` |
+
+- `size` is a required unsigned 64-bit integer byte count (Kotlin `ULong`, never floating
+  point); zero is allowed. `overwrite` is an optional JSON boolean, default false.
+  Upload paths obey the absolute UTF-8 path rules above. The final component cannot be
+  empty, `.` or `..`; an existing replacement target must be a regular file.
+- Production and unclassified sessions always need desktop approval; development and
+  staging need it only if `overwrite` is true. N4's single-use grant is bound to the
+  request, link and share. The desktop shows device, session, path, exact size, and overwrite
+  yes/no. Wait for the response before sending any channel frames; keep sending `ping`
+  during the approval wait. Never send any approval field from the phone.
+- After the response, the desktop grants up to 32,768 bytes, replenished after a target
+  write is acknowledged, without granting more cumulatively than `size`. Only the phone
+  sends data, and only the desktop sends credit. `progress.bytes` counts acknowledged SFTP
+  writes, not publication. No end-of-data control is needed: the desktop begins publication
+  when it receives and writes exactly `size` bytes (immediately after open for size zero).
+  An early `close` or `cancel` requests cancellation; neither can declare success. Do not
+  send more data or controls while awaiting `closed`.
+- `closed` with no `code` and matching `finalSequence` and `bytes` means published (both
+  zero for an empty file). `warning:"TEMP_CLEANUP_FAILED"` on that success means the target
+  was published but the temporary name may remain. Before open, use the regular request
+  error shape; after open, `closed` carries the applicable code instead of success fields.
+  `EXISTS` means an existing destination blocked a no-overwrite upload, `CANCELED` means
+  no commit completed, and `DESTINATION_REMOVED` means non-atomic overwrite removed the
+  old file but did not publish the new one. `OUTCOME_UNKNOWN` means a mutating request had
+  no conclusive result. If the phone loses the link without the final outcome, it must
+  treat the upload as unknown, refresh destination state, and never replay automatically.
+  Other applicable errors include `SFTP_FAILED`, `NOT_A_FILE`, and the N2/N4 codes.
+
+Exact example frames (hex prefix and kind, then UTF-8 without a newline, or inline hex data):
+
+```text
+00 00 00 9d 01 | {"rid":"u1","type":"request","op":"sftp.upload","params":{"session":"70533dda-8e87-40ab-a78c-356d9875f08a","path":"/tmp/report","size":2,"overwrite":false}}
+00 00 00 3f 01 | {"result":{"channel":1,"size":2},"rid":"u1","type":"response"}
+00 00 00 28 01 | {"bytes":2,"channel":1,"type":"credit"}
+00 00 00 0f 02 00 00 00 01 00 00 00 00 00 00 00 01 00 ff
+00 00 00 2a 01 | {"bytes":2,"channel":1,"type":"progress"}
+00 00 00 3a 01 | {"bytes":2,"channel":1,"finalSequence":1,"type":"closed"}
+00 00 00 5a 01 | {"bytes":2,"channel":1,"finalSequence":1,"type":"closed","warning":"TEMP_CLEANUP_FAILED"}
+00 00 00 39 01 | {"error":{"code":"EXISTS"},"rid":"u1","type":"response"}
+00 00 00 2e 01 | {"channel":1,"code":"EXISTS","type":"closed"}
+00 00 00 37 01 | {"channel":1,"code":"OUTCOME_UNKNOWN","type":"closed"}
+00 00 00 3b 01 | {"channel":1,"code":"DESTINATION_REMOVED","type":"closed"}
+```
+
 ## Launcher UI
 
 Add NexTerm alongside existing Mac surfaces. Show pairing/approval, checked Mac identity,
@@ -558,7 +618,7 @@ interoperability gates pass. Finish NexTerm's socket contract before wiring the 
 5. **N5 — SFTP browse and download:** test bounded pages, path well-formedness and SSH
    path semantics, streaming progress/cancel, disconnect, approval and no desktop-local I/O.
 6. **N6 — SFTP upload:** test no-clobber races, overwrite denial/approval and stale grants,
-   unsupported commit guarantees, cancellation and final outcomes; preserve desktop transfers.
+   capability fallbacks, cancellation and final outcomes; preserve desktop transfers.
 
 ### Launcher units (new branch, no push)
 
@@ -578,7 +638,4 @@ interoperability gates pass. Finish NexTerm's socket contract before wiring the 
 1. Which Mac installation layout and minimum macOS/Android versions should v1 support?
    Can we guarantee a stable signed bridge path, a short enough socket path, and quiet SSH
    startup for the same Mac user running NexTerm?
-2. Which target SFTP servers can guarantee atomic no-clobber and compare-and-replace
-   for N6? Refuse overwrite on servers that cannot enforce it.
-3. Confirm re-enable after lock/suspend/restart, no stream resume in v1, and whether uploads
-   or new PTYs need an additional desktop approval or Android biometric step-up.
+2. Verify the documented SFTP capability paths against real targets before shipping.

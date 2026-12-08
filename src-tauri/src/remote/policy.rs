@@ -23,6 +23,8 @@ pub(super) struct SessionView {
     production: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     sftp_read: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    sftp_write: bool,
 }
 
 #[derive(Serialize)]
@@ -31,6 +33,8 @@ pub(super) struct LocalShare {
     session: Uuid,
     terminal: bool,
     sftp: bool,
+    #[serde(rename = "sftpWrite", skip_serializing_if = "std::ops::Not::not")]
+    sftp_write: bool,
 }
 
 #[derive(Clone)]
@@ -43,6 +47,7 @@ pub(super) struct Share {
     device: Uuid,
     pub(super) terminal: bool,
     pub(super) sftp: bool,
+    pub(super) sftp_write: bool,
 }
 
 impl Share {
@@ -63,6 +68,13 @@ pub(super) struct Policy {
     shares: Mutex<BTreeMap<Uuid, Share>>,
     #[cfg(test)]
     pub(super) fixture: Mutex<Option<(Uuid, super::n3_tests::TestSsh)>>,
+    #[cfg(test)]
+    pub(super) upload_fixture: Mutex<
+        Option<(
+            Uuid,
+            tokio::sync::mpsc::UnboundedSender<tokio::io::DuplexStream>,
+        )>,
+    >,
 }
 
 impl Policy {
@@ -72,6 +84,8 @@ impl Policy {
             shares: Mutex::default(),
             #[cfg(test)]
             fixture: Mutex::default(),
+            #[cfg(test)]
+            upload_fixture: Mutex::default(),
         }
     }
 
@@ -97,7 +111,7 @@ impl Policy {
         profiles: &[ConnectionProfile],
         device: Uuid,
         local: Uuid,
-        grant: Option<(bool, bool)>,
+        grant: Option<(bool, bool, bool)>,
     ) -> Result<(), Code> {
         let sessions = self.sessions.lock().await;
         let mut shares = self.shares.lock().unwrap();
@@ -105,7 +119,7 @@ impl Policy {
         let old = shares
             .iter()
             .find_map(|(&alias, s)| (s.device == device && s.local == local).then_some(alias));
-        if let Some((terminal, sftp)) = grant {
+        if let Some((terminal, sftp, sftp_write)) = grant {
             let session = sessions
                 .get(&local)
                 .filter(|s| self.target(s).is_some())
@@ -130,6 +144,7 @@ impl Policy {
                     device,
                     terminal,
                     sftp,
+                    sftp_write,
                 },
             );
         } else if let Some(old) = old {
@@ -173,6 +188,7 @@ impl Policy {
                 session: s.local,
                 terminal: s.terminal,
                 sftp: s.sftp,
+                sftp_write: s.sftp_write,
             })
             .collect()
     }
@@ -194,6 +210,7 @@ impl Policy {
                             host: session.profile.host.chars().take(128).collect(),
                             production: share.environment == Some(Environment::Production),
                             sftp_read: share.sftp,
+                            sftp_write: share.sftp_write,
                         },
                         share.clone(),
                     )

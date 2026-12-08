@@ -40,7 +40,7 @@ fn valid_name(name: &str) -> bool {
     (1..=255).contains(&name.len()) && !name.contains(['/', '\0']) && !matches!(name, "." | "..")
 }
 
-fn file_kind(attrs: &FileAttributes) -> &'static str {
+pub(super) fn file_kind(attrs: &FileAttributes) -> &'static str {
     // POSIX type is a field, not independent flags (e.g. a socket is not a file).
     match attrs.permissions.unwrap_or_default() & 0o170000 {
         0o100000 => "file",
@@ -179,6 +179,7 @@ pub(super) async fn start(
                     session_label,
                     request_id: rid.clone(),
                     download_path: Some(params.path.clone()),
+                    upload: None,
                 };
                 gate.terminal_ui
                     .ask(request, &fence, gate.approval_ttl())

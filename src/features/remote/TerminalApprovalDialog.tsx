@@ -10,6 +10,7 @@ interface Approval {
   device: string;
   sessionLabel: string;
   downloadPath?: string;
+  upload?: { path: string; size: string; overwrite: boolean };
 }
 
 interface ApprovalStatus {
@@ -82,14 +83,20 @@ function ApprovalPrompt({ pending, deviceName, refresh }: {
     }
   }
 
-  const title = t(pending.downloadPath ? "remote.downloadApprovalTitle" : "remote.terminalApprovalTitle");
+  const upload = pending.upload;
+  const title = t(upload ? "remote.uploadApprovalTitle" : pending.downloadPath ? "remote.downloadApprovalTitle" : "remote.terminalApprovalTitle");
   return (
     <Dialog open dismissable={false} title={title}
       aria-label={title} onClose={() => { void decide(false); }}>
-      <p>{t(pending.downloadPath ? "remote.downloadApprovalHint" : "remote.terminalApprovalHint")}</p>
+      <p>{t(upload ? "remote.uploadApprovalHint" : pending.downloadPath ? "remote.downloadApprovalHint" : "remote.terminalApprovalHint")}</p>
       <p><bdi>{deviceName}</bdi>{" — "}<bdi>{pending.sessionLabel}</bdi></p>
       {pending.downloadPath && <p style={{ overflowWrap: "anywhere" }}><bdi>{pending.downloadPath}</bdi></p>}
-      {error && <p role="alert">{t("remote.terminalApprovalError")}</p>}
+      {upload && <>
+        <p style={{ overflowWrap: "anywhere" }}><bdi>{upload.path}</bdi></p>
+        <p><bdi>{upload.size}</bdi>{" "}{t("remote.uploadBytes")}</p>
+        <p>{t(upload.overwrite ? "remote.uploadOverwriteYes" : "remote.uploadOverwriteNo")}</p>
+      </>}
+      {error && <p role="alert">{t(upload ? "remote.uploadApprovalError" : "remote.terminalApprovalError")}</p>}
       <div className="dialog-actions">
         <Button variant="secondary" data-autofocus="true" disabled={busy}
           onClick={() => void decide(false)}>{t("remote.deny")}</Button>

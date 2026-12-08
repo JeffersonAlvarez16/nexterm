@@ -147,7 +147,7 @@ pub async fn remote_pair_decide(
     }
 }
 
-/// A local grant to list a live session, optionally with terminal.use and sftp.read.
+/// A local grant to list a live session, optionally with terminal.use, sftp.read or sftp.write.
 #[tauri::command]
 pub async fn remote_share_session(
     window: Window,
@@ -156,6 +156,7 @@ pub async fn remote_share_session(
     session: Uuid,
     terminal: Option<bool>,
     sftp: Option<bool>,
+    sftp_write: Option<bool>,
 ) -> Result<(), AppError> {
     #[cfg(all(desktop, unix))]
     {
@@ -168,13 +169,14 @@ pub async fn remote_share_session(
                 &profiles,
                 device,
                 session,
-                terminal.map(|terminal| (terminal, sftp.unwrap_or(false))),
+                terminal
+                    .map(|terminal| (terminal, sftp.unwrap_or(false), sftp_write.unwrap_or(false))),
             )
             .await
     }
     #[cfg(not(all(desktop, unix)))]
     {
-        let _ = (window, state, device, session, terminal, sftp);
+        let _ = (window, state, device, session, terminal, sftp, sftp_write);
         Err(unsupported())
     }
 }

@@ -1,5 +1,5 @@
 import { beforeAll, afterEach, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { SettingsDialog } from "../settings/SettingsDialog";
 import { useSessionStore, type SessionEntry } from "../../stores/sessionStore";
@@ -63,6 +63,55 @@ it("sets a share for the selected device and connected session only", async () =
   await waitFor(() => expect(mock).toHaveBeenCalledWith("remote_share_session", {
     device: "d1", session: "s1", terminal: false, sftp: true,
   }));
+});
+
+it("toggles upload independently of read for the selected device", async () => {
+  const session: SessionEntry = {
+    id: "s1", profileId: "p1", profileName: "Box", host: "box.test", port: 22,
+    userId: "u1", username: "user", connectedAt: 1, state: "connected",
+    terminals: [], activeTerminalId: null,
+  };
+  useSessionStore.setState({ sessions: new Map([[session.id, session]]) });
+  const mock = vi.mocked(invoke).mockImplementation(async cmd => cmd === "remote_status" ? {
+    enabled: true, unlocked: true, invite: null, pending: null,
+    devices: [{ id: "d1", name: "Tablet", connected: true }, { id: "d2", name: "Phone", connected: true }],
+    shares: [{ device: "d1", session: "s1", terminal: false, sftp: true },
+      { device: "d2", session: "s1", terminal: true, sftpWrite: true }],
+  } : undefined);
+  render(<RemoteSettings />);
+  const tabletRow = (await screen.findByText("Tablet")).closest("li")!;
+  const phoneRow = screen.getByText("Phone").closest("li")!;
+  const tablet = within(tabletRow).getByRole("checkbox", { name: "remote.shareUpload" });
+  const phone = within(phoneRow).getByRole("checkbox", { name: "remote.shareUpload" });
+  expect(tablet).not.toBeChecked();
+  expect(phone).toBeChecked();
+  fireEvent.click(tablet);
+  await waitFor(() => expect(mock).toHaveBeenCalledWith("remote_share_session", {
+    device: "d1", session: "s1", terminal: false, sftp: true, sftpWrite: true,
+  }));
+  await waitFor(() => expect(phone).toBeEnabled());
+  fireEvent.click(phone);
+  await waitFor(() => expect(mock).toHaveBeenCalledWith("remote_share_session", {
+    device: "d2", session: "s1", terminal: true, sftp: false, sftpWrite: false,
+  }));
+});
+
+it.each([false, true])("shows the upload path, size and overwrite choice (%s)", async overwrite => {
+  vi.mocked(listen).mockResolvedValue(() => {});
+  vi.mocked(invoke).mockImplementation(async cmd => cmd === "remote_status" ? {
+    devices: [{ id: "phone", name: "My phone" }],
+    terminalApprovals: [{
+      id: "upload", device: "phone", sessionLabel: "Production box",
+      upload: { path: "/target/report", size: "9007199254741001", overwrite },
+    }],
+  } : undefined);
+  render(<TerminalApprovalDialog />);
+  expect(await screen.findByRole("dialog", { name: "remote.uploadApprovalTitle" })).toBeInTheDocument();
+  expect(screen.getByText("/target/report")).toBeInTheDocument();
+  expect(screen.getByText("9007199254741001")).toBeInTheDocument();
+  expect(screen.getByText(overwrite ? "remote.uploadOverwriteYes" : "remote.uploadOverwriteNo")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "remote.approve" }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("remote_terminal_decide", { id: "upload", approve: true }));
 });
 
 it("approves with the entered comparison code, denies, and revokes via local IPC", async () => {

@@ -153,6 +153,7 @@ pub(super) async fn start(
         session_label: session_label.clone(),
         request_id: rid.clone(),
         download_path: None,
+        upload: None,
     });
     let pty = Pty {
         pending: Some(rid),

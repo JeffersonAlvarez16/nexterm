@@ -148,7 +148,7 @@ async fn grant_files(desktop: &Desktop, device: &Device, session: Uuid) {
             &profiles,
             device.id,
             session,
-            Some((false, true)),
+            Some((false, true, false)),
         )
         .await
         .unwrap();
@@ -175,6 +175,9 @@ async fn n5_metadata_pages_access_and_validation() {
     let reply = read_control(&mut phone).await;
     assert_eq!(reply["result"]["sessions"][0]["sftpRead"], true);
     let alias = &reply["result"]["sessions"][0]["id"];
+    assert!(reply["result"]["sessions"][0].get("sftpWrite").is_none());
+    request!(&mut phone,"read-only","sftp.upload",{"session":alias,"path":PATH,"size":4});
+    terminal_error(&mut phone, "read-only", "FORBIDDEN").await;
     for (rid, path, limit) in [
         ("relative", "foo", 1),
         ("nul", "/a\0", 1),

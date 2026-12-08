@@ -52,6 +52,16 @@ pub(super) struct ApprovalRequest {
     pub(super) request_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) download_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) upload: Option<UploadApproval>,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct UploadApproval {
+    pub(super) path: String,
+    // Decimal text avoids rounding u64 values in the desktop WebView.
+    pub(super) size: String,
+    pub(super) overwrite: bool,
 }
 
 #[derive(Clone, Serialize)]

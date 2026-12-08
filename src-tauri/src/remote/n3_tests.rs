@@ -1,6 +1,8 @@
 //! Fake phone implementing the published transcript independently of the desktop.
 #[path = "n5_tests.rs"]
 mod n5_tests;
+#[path = "n6_tests.rs"]
+mod n6_tests;
 
 use super::{
     protocol_tests::{control, read_control},
@@ -841,7 +843,7 @@ async fn grant(desktop: &Desktop, device: &Device, id: Uuid, terminal: Option<bo
             &profiles,
             device.id,
             id,
-            terminal.map(|terminal| (terminal, false)),
+            terminal.map(|terminal| (terminal, false, false)),
         )
         .await
         .unwrap();

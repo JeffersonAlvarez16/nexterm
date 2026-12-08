@@ -70,32 +70,34 @@ async fn t4c_slow_sftp_channel_open_does_not_block_a_new_terminal() {
     );
 }
 
-/// Open an SFTP subsystem on an existing SSH session.
-///
-/// Opens a new session channel, requests the "sftp" subsystem,
-/// and initializes the russh_sftp SftpSession.
-///
-/// Returns a shared SFTP session ready for file operations.
+pub(crate) async fn open_sftp_stream(
+    ssh_handle: &SharedSshHandle,
+    cancel: &CancellationToken,
+) -> Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static, AppError> {
+    let channel = with_sftp_open(
+        ssh_handle,
+        cancel,
+        SSH_REQUEST_TIMEOUT,
+        async |ssh: &crate::state::SshHandle| {
+            ssh.channel_open_session().await.map_err(AppError::Ssh)
+        },
+    )
+    .await?;
+    // The channel is independent of the session lock from here on.
+    channel
+        .request_subsystem(true, "sftp")
+        .await
+        .map_err(|e| AppError::Sftp(format!("Failed to request SFTP subsystem: {e}")))?;
+    Ok(channel.into_stream())
+}
+
+/// Open a shared desktop SFTP subsystem on an existing SSH session.
 pub async fn open_sftp(
     ssh_handle: &SharedSshHandle,
     cancel: &CancellationToken,
 ) -> Result<Arc<SftpSession>, AppError> {
     let sftp = ssh_request(cancel, SSH_REQUEST_TIMEOUT, async {
-        let channel = with_sftp_open(
-            ssh_handle,
-            cancel,
-            SSH_REQUEST_TIMEOUT,
-            async |ssh: &crate::state::SshHandle| {
-                ssh.channel_open_session().await.map_err(AppError::Ssh)
-            },
-        )
-        .await?;
-        // The channel is independent of the session lock from here on.
-        channel
-            .request_subsystem(true, "sftp")
-            .await
-            .map_err(|e| AppError::Sftp(format!("Failed to request SFTP subsystem: {e}")))?;
-        SftpSession::new(channel.into_stream())
+        SftpSession::new(open_sftp_stream(ssh_handle, cancel).await?)
             .await
             .map_err(|e| AppError::Sftp(format!("Failed to initialize SFTP session: {e}")))
     })

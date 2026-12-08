@@ -27,6 +27,7 @@ mod protocol;
 mod sftp;
 mod suspend;
 mod terminal;
+mod upload;
 mod wire;
 use endpoint::{check_parent, check_peer, owned_socket, socket_path, uid, CONNECT_TIMEOUT};
 use pairing::{Gate, Registry, VaultHandle};
@@ -168,7 +169,7 @@ impl RemoteAccess {
         profiles: &[ConnectionProfile],
         device: Uuid,
         session: Uuid,
-        grant: Option<(bool, bool)>,
+        grant: Option<(bool, bool, bool)>,
     ) -> Result<(), AppError> {
         let vault = vault.lock().await;
         let gate = self.live_gate().await?;

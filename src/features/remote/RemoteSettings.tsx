@@ -13,7 +13,7 @@ interface Status {
   invite: string | null;
   pending: Pending | null;
   devices: { id: string; name: string; connected: boolean }[];
-  shares?: { device: string; session: string; terminal: boolean; sftp?: boolean }[];
+  shares?: { device: string; session: string; terminal: boolean; sftp?: boolean; sftpWrite?: boolean }[];
   terminals?: { id: string; device: string; sessionLabel: string; openedAt: number }[];
 }
 
@@ -113,7 +113,8 @@ export function RemoteSettings() {
               {state.enabled && liveSessions.map(session => {
                 const share = state.shares?.find(s => s.device === device.id && s.session === session.id);
                 return (
-                  <label key={session.id} className="input-label">
+                  <div key={session.id}>
+                  <label className="input-label">
                     <bdi>{session.profileName} ({session.host})</bdi>{" "}
                     <select className="input" disabled={busy} value={share ? share.sftp ? (share.terminal ? "terminal-files" : "files") : (share.terminal ? "terminal" : "read") : "none"}
                       onChange={event => {
@@ -122,6 +123,7 @@ export function RemoteSettings() {
                           device: device.id, session: session.id,
                           terminal: choice === "none" ? null : choice.startsWith("terminal"),
                           ...(choice.endsWith("files") ? { sftp: true } : {}),
+                          ...(choice !== "none" && share?.sftpWrite ? { sftpWrite: true } : {}),
                         }));
                       }}>
                       <option value="none">{t("remote.shareNone")}</option>
@@ -131,6 +133,18 @@ export function RemoteSettings() {
                       <option value="terminal-files">{t("remote.shareTerminalFiles")}</option>
                     </select>
                   </label>
+                  <label className="checkbox-label">
+                    <input type="checkbox" checked={share?.sftpWrite ?? false} disabled={busy || !share}
+                      onChange={event => {
+                        const sftpWrite = event.target.checked;
+                        void act(() => invoke("remote_share_session", {
+                          device: device.id, session: session.id, terminal: share?.terminal,
+                          sftp: share?.sftp ?? false, sftpWrite,
+                        }));
+                      }} />
+                    {t("remote.shareUpload")}
+                  </label>
+                  </div>
                 );
               })}
             </li>

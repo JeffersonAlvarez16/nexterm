@@ -5,6 +5,7 @@ use super::{
     policy::Share,
     sftp::{self, Download},
     terminal::{self, Input, Output, Pty},
+    upload::{self, Upload},
     wire::{self, Control, Frame, ReadError, DATA_OFFSET, VERSION},
 };
 use serde_json::{json, Value};
@@ -76,12 +77,16 @@ impl Packet {
     }
 
     fn downloaded(id: u32, download: &Download) -> Self {
-        Self(
-            wire::control(
-                json!({"type":"closed","channel":id,"finalSequence":download.sequence,"bytes":download.bytes}),
-            ),
-            Effect::Closed(id),
-        )
+        Self::transferred(id, download.sequence, download.bytes, false)
+    }
+
+    fn transferred(id: u32, sequence: u64, bytes: u64, cleanup_warning: bool) -> Self {
+        let mut value =
+            json!({"type":"closed","channel":id,"finalSequence":sequence,"bytes":bytes});
+        if cleanup_warning {
+            value["warning"] = json!("TEMP_CLEANUP_FAILED");
+        }
+        Self(wire::control(value), Effect::Closed(id))
     }
 }
 
@@ -152,6 +157,18 @@ impl Writer {
             }
         }
         true
+    }
+
+    fn discard_grants(&mut self, discard: impl Fn(u32) -> bool) {
+        let stale = |packet: &Packet| matches!(packet.1, Effect::Grant(id, _) if discard(id));
+        self.controls.retain(|packet| !stale(packet));
+        if self
+            .writing
+            .as_ref()
+            .is_some_and(|w| w.sent == 0 && stale(&w.packet))
+        {
+            self.writing = None;
+        }
     }
 
     fn select(&mut self, ready: bool, channels: &mut Channels) -> Result<(), Code> {
@@ -264,6 +281,7 @@ async fn drive(
         let next = timeout(deadline, wire::read(&mut rx));
         tokio::pin!(next);
         loop {
+            writer.discard_grants(|id| app.uploads.get(&id).is_some_and(|u| !u.fence.live()));
             if let Err(code) = app
                 .finish_drained(&mut channels, &mut writer)
                 .and_then(|()| writer.select(ready, &mut channels))
@@ -297,6 +315,11 @@ async fn drive(
                         break 'connection code;
                     }
                 }
+                Some((id, event)) = app.upload_events.recv() => {
+                    if let Err(code) = app.upload_output(id, event, &mut channels, &mut writer) {
+                        break 'connection code;
+                    }
+                }
                 result = async {
                     match security.as_mut() {
                         Some(peer) => peer.notification().await,
@@ -315,7 +338,9 @@ async fn drive(
                                 }
                             }
                             let fence = match writing.packet.1 {
-                                Effect::Open(id) | Effect::Data(id) | Effect::Grant(id, _) => app.ptys.get(&id).map(|p| p.share.clone()),
+                                Effect::Open(id) | Effect::Grant(id, _) => app.ptys.get(&id).map(|p| p.share.clone())
+                                    .or_else(|| app.uploads.get(&id).map(|u| u.fence.share.clone())),
+                                Effect::Data(id) => app.ptys.get(&id).map(|p| p.share.clone()),
                                 _ => None,
                             };
                             let projection = match &writing.packet.1 {
@@ -340,6 +365,10 @@ async fn drive(
                             if let Some(download) = app.downloads.get_mut(&id) {
                                 download.pending.take();
                                 download.acknowledge();
+                            }
+                            if let Some(upload) = app.uploads.get_mut(&id) {
+                                upload.pending.take();
+                                if let Some(written) = upload.opened.take() { let _ = written.send(()); }
                             }
                         }
                         if let Effect::Data(id) = packet.1 {
@@ -386,6 +415,7 @@ async fn drive(
     // A write can be parked in the OS when the machine sleeps. Test the fence
     // on every poll, including a fatal writer finishing a partial frame.
     app.ptys.clear();
+    app.uploads.clear();
     let _ = while_live(&live, writer.fatal(&mut tx, error)).await;
 }
 
@@ -509,6 +539,28 @@ async fn dispatch(
                         }
                     }
                 }
+                "sftp.upload" => match channels.open() {
+                    Ok(id) => match upload::start(
+                        peer,
+                        device,
+                        params,
+                        rid.clone(),
+                        id,
+                        app.upload_sender.clone(),
+                    )
+                    .await
+                    {
+                        Ok(upload) => {
+                            app.uploads.insert(id, upload);
+                            return Ok(None);
+                        }
+                        Err(code) => {
+                            channels.close(id)?;
+                            Err(code)
+                        }
+                    },
+                    Err(code) => Err(code),
+                },
                 _ => Err(Code::Unsupported),
             };
             Packet::response(rid, result)
@@ -534,6 +586,12 @@ async fn dispatch(
             if channels.provisioned() || security.as_ref().is_some_and(|p| p.device().is_some()) {
                 let id = channel.get();
                 let code = matches!(control, Control::Cancel { .. }).then_some(Code::Canceled);
+                if let Some(upload) = app.uploads.get_mut(&id).filter(|u| u.pending.is_none()) {
+                    upload.stop(Code::Canceled);
+                    // The worker owns cleanup and reports what actually happened if
+                    // this races a commit that was already sent to the SFTP server.
+                    return Ok(None);
+                }
                 if app.download_announced(id) {
                     app.downloads.remove(&id);
                     channels.desktop_close(id)?;
@@ -561,6 +619,18 @@ async fn dispatch(
                     channels.accept(id, sequence, len)?;
                     return Ok(None);
                 }
+                if let Some(upload) = app.uploads.get_mut(&id).filter(|u| u.pending.is_none()) {
+                    channels.accept(id, sequence, len)?;
+                    if upload.fence.live()
+                        && matches!(
+                            upload.input.try_send(data),
+                            Err(mpsc::error::TrySendError::Full(_))
+                        )
+                    {
+                        upload.stop(Code::Backpressure);
+                    }
+                    return Ok(None);
+                }
                 let pty = app.announced(id)?;
                 channels.accept(id, sequence, len)?;
                 if pty.ended || pty.closing() {
@@ -586,6 +656,9 @@ async fn dispatch(
 struct Application {
     ptys: BTreeMap<u32, Pty>,
     downloads: BTreeMap<u32, Download>,
+    uploads: BTreeMap<u32, Upload>,
+    upload_sender: mpsc::Sender<(u32, upload::Event)>,
+    upload_events: mpsc::Receiver<(u32, upload::Event)>,
     file_sender: mpsc::Sender<(u32, sftp::Event)>,
     file_events: mpsc::Receiver<(u32, sftp::Event)>,
     requests: HashSet<String>,
@@ -597,7 +670,11 @@ impl Default for Application {
     fn default() -> Self {
         let (sender, events) = mpsc::channel(8);
         let (file_sender, file_events) = mpsc::channel(8);
+        let (upload_sender, upload_events) = mpsc::channel(8);
         Self {
+            uploads: BTreeMap::new(),
+            upload_sender,
+            upload_events,
             ptys: BTreeMap::new(),
             downloads: BTreeMap::new(),
             file_sender,
@@ -705,6 +782,69 @@ impl Application {
             Some(code) => Packet::closed(id, Some(code)),
             None => Packet::downloaded(id, &download),
         })
+    }
+
+    fn upload_output(
+        &mut self,
+        id: u32,
+        event: upload::Event,
+        channels: &mut Channels,
+        writer: &mut Writer,
+    ) -> Result<(), Code> {
+        let upload = self.uploads.get_mut(&id).expect("active upload");
+        match event {
+            upload::Event::Opened(size, credit, ack) => {
+                if !upload.fence.live() {
+                    return Ok(());
+                }
+                upload.opened = Some(ack);
+                let rid = upload.pending.clone().expect("one upload open");
+                let mut response = Packet::response(rid, Ok(json!({"channel":id,"size":size})));
+                response.1 = Effect::Open(id);
+                writer.respond(response)?;
+                if credit > 0 {
+                    writer.respond(Packet::credit(id, credit))?;
+                }
+                Ok(())
+            }
+            upload::Event::Wrote(bytes, grant) => {
+                if !upload.fence.live() {
+                    return Ok(());
+                }
+                writer.respond(Packet::json(
+                    json!({"type":"progress","channel":id,"bytes":bytes}),
+                ))?;
+                if grant > 0 {
+                    writer.respond(Packet::credit(id, grant))?;
+                }
+                Ok(())
+            }
+            upload::Event::End(result) => {
+                let mut upload = self.uploads.remove(&id).unwrap();
+                let result = result.map_err(|code| {
+                    if code == Code::Canceled {
+                        upload.stopped.unwrap_or(code)
+                    } else {
+                        code
+                    }
+                });
+                if let Some(rid) = upload.pending.take().filter(|_| writer.discard_open(id)) {
+                    writer.discard_grants(|channel| channel == id);
+                    channels.close(id)?;
+                    return writer.respond(Packet::response(
+                        rid,
+                        Err(result.err().unwrap_or(Code::SftpFailed)),
+                    ));
+                }
+                channels.desktop_close(id)?;
+                writer.respond(match result {
+                    Ok(value) => {
+                        Packet::transferred(id, value.sequence, value.bytes, value.cleanup_warning)
+                    }
+                    Err(code) => Packet::closed(id, Some(code)),
+                })
+            }
+        }
     }
 
     fn resize(&self, params: Value) -> Result<Value, Code> {
