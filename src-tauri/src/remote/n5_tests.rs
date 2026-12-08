@@ -138,22 +138,6 @@ async fn files(
     (id, sftp, rx)
 }
 
-async fn grant_files(desktop: &Desktop, device: &Device, session: Uuid) {
-    let profiles = desktop.app.profiles.lock().await;
-    desktop
-        .app
-        .remote
-        .share_session(
-            &desktop.app.vault,
-            &profiles,
-            device.id,
-            session,
-            Some((false, true, false)),
-        )
-        .await
-        .unwrap();
-}
-
 macro_rules! request {
     ($phone:expr, $rid:expr, $op:expr, $($params:tt)+) => {
         send($phone, json!({"type":"request","rid":$rid,"op":$op,"params":$($params)+})).await
@@ -164,20 +148,13 @@ macro_rules! request {
 async fn n5_metadata_pages_access_and_validation() {
     let desktop = Desktop::new().await;
     let device = desktop.pair().await;
-    let (session, sftp, mut events) = files(&desktop, None).await;
+    let (_, sftp, mut events) = files(&desktop, None).await;
     let mut phone = authenticate(&desktop, &device).await;
-    grant(&desktop, &device, session, Some(false)).await;
-    let alias = terminal_alias(&mut phone).await;
-    request!(&mut phone,"scope","sftp.stat",{"session":alias,"path":PATH});
-    terminal_error(&mut phone, "scope", "FORBIDDEN").await;
-    grant_files(&desktop, &device, session).await;
     request!(&mut phone, "files-alias", "sessions.list", {});
     let reply = read_control(&mut phone).await;
     assert_eq!(reply["result"]["sessions"][0]["sftpRead"], true);
+    assert_eq!(reply["result"]["sessions"][0]["sftpWrite"], true);
     let alias = &reply["result"]["sessions"][0]["id"];
-    assert!(reply["result"]["sessions"][0].get("sftpWrite").is_none());
-    request!(&mut phone,"read-only","sftp.upload",{"session":alias,"path":PATH,"size":4});
-    terminal_error(&mut phone, "read-only", "FORBIDDEN").await;
     for (rid, path, limit) in [
         ("relative", "foo", 1),
         ("nul", "/a\0", 1),
@@ -226,7 +203,6 @@ async fn n5_credit_progress_cancel_and_disconnect() {
     let device = desktop.pair().await;
     let (session, sftp, mut events) =
         files(&desktop, Some(crate::profile::Environment::Staging)).await;
-    grant_files(&desktop, &device, session).await;
     let mut phone = authenticate(&desktop, &device).await;
     let alias = terminal_alias(&mut phone).await;
     for rid in ["success", "cancel", "disconnect"] {
@@ -273,8 +249,7 @@ async fn n5_protected_download_approval_is_single_use() {
     for env in [Some(crate::profile::Environment::Production), None] {
         let desktop = Desktop::new().await;
         let device = desktop.pair().await;
-        let (session, _, mut events) = files(&desktop, env).await;
-        grant_files(&desktop, &device, session).await;
+        let (_, _, mut events) = files(&desktop, env).await;
         let mut phone = authenticate(&desktop, &device).await;
         let alias = terminal_alias(&mut phone).await;
         let mut previous = None;

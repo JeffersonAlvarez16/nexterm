@@ -1,9 +1,10 @@
 import { beforeAll, afterEach, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { SettingsDialog } from "../settings/SettingsDialog";
 import { useSessionStore, type SessionEntry } from "../../stores/sessionStore";
 import { RemoteSettings } from "./RemoteSettings";
+import { PairingApprovalDialog } from "./PairingApprovalDialog";
 import { TerminalApprovalDialog } from "./TerminalApprovalDialog";
 import { listen } from "@tauri-apps/api/event";
 
@@ -15,7 +16,7 @@ vi.mock("../terminal/useTerminal", () => ({
   applyFontSizeToAllTerminals: vi.fn(),
 }));
 vi.mock("../../lib/i18n", () => ({
-  useI18n: () => ({ t: (key: string) => key, locale: "en", setLocale: vi.fn() }),
+  useI18n: () => ({ t: (key: string) => key === "remote.approvalTitle" ? "Allow {name}?" : key, locale: "en", setLocale: vi.fn() }),
 }));
 
 beforeAll(() => {
@@ -58,63 +59,38 @@ it("can disable remote access while the vault is locked without permitting enrol
   expect(toggle).toBeDisabled();
 });
 
-it("sets a share for the selected device and connected session only", async () => {
-  const session: SessionEntry = {
-    id: "s1", profileId: "p1", profileName: "Box", host: "box.test", port: 22,
-    userId: "u1", username: "user", connectedAt: 1, state: "connected",
-    terminals: [], activeTerminalId: null,
-  };
-  useSessionStore.setState({ sessions: new Map([
-    [session.id, session], ["s2", { ...session, id: "s2", state: "disconnected" }],
-  ]) });
-  const mock = vi.mocked(invoke).mockImplementation(async cmd => cmd === "remote_status" ? {
-    enabled: true, unlocked: true, invite: null, pending: null,
-    devices: [{ id: "d1", name: "Tablet", connected: true }],
-  } : undefined);
-  render(<RemoteSettings />);
-  const share = await screen.findByRole("combobox");
-  expect(share).toHaveValue("none");
-  fireEvent.change(share, { target: { value: "terminal" } });
-  await waitFor(() => expect(mock).toHaveBeenCalledWith("remote_share_session", {
-    device: "d1", session: "s1", terminal: true,
-  }));
-  await waitFor(() => expect(share).toBeEnabled());
-  expect(screen.getByRole("option", { name: "remote.shareFiles" })).toBeInTheDocument();
-  fireEvent.change(share, { target: { value: "files" } });
-  await waitFor(() => expect(mock).toHaveBeenCalledWith("remote_share_session", {
-    device: "d1", session: "s1", terminal: false, sftp: true,
-  }));
-});
-
-it("toggles upload independently of read for the selected device", async () => {
+it("pairs with a QR and offers only the toggle, device revocation and terminal close", async () => {
   const session: SessionEntry = {
     id: "s1", profileId: "p1", profileName: "Box", host: "box.test", port: 22,
     userId: "u1", username: "user", connectedAt: 1, state: "connected",
     terminals: [], activeTerminalId: null,
   };
   useSessionStore.setState({ sessions: new Map([[session.id, session]]) });
-  const mock = vi.mocked(invoke).mockImplementation(async cmd => cmd === "remote_status" ? {
-    enabled: true, unlocked: true, invite: null, pending: null,
-    devices: [{ id: "d1", name: "Tablet", connected: true }, { id: "d2", name: "Phone", connected: true }],
-    shares: [{ device: "d1", session: "s1", terminal: false, sftp: true },
-      { device: "d2", session: "s1", terminal: true, sftpWrite: true }],
-  } : undefined);
+  let invite: string | null = null;
+  let devices = [{ id: "d1", name: "Tablet", connected: true }];
+  vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+    if (cmd === "remote_status") return { enabled: true, unlocked: true, invite, pending: null, devices };
+    if (cmd === "remote_pair_invite") {
+      invite = "qr";
+      return { id: invite, svg: '<svg viewBox="0 0 4 4"><path d="M0 0h1v1z"/></svg>' };
+    }
+    if (cmd === "remote_pair_decide" && args && "id" in args && args.id === invite) invite = null;
+    if (cmd === "remote_revoke") devices = [];
+    return undefined;
+  });
   render(<RemoteSettings />);
-  const tabletRow = (await screen.findByText("Tablet")).closest("li")!;
-  const phoneRow = screen.getByText("Phone").closest("li")!;
-  const tablet = within(tabletRow).getByRole("checkbox", { name: "remote.shareUpload" });
-  const phone = within(phoneRow).getByRole("checkbox", { name: "remote.shareUpload" });
-  expect(tablet).not.toBeChecked();
-  expect(phone).toBeChecked();
-  fireEvent.click(tablet);
-  await waitFor(() => expect(mock).toHaveBeenCalledWith("remote_share_session", {
-    device: "d1", session: "s1", terminal: false, sftp: true, sftpWrite: true,
-  }));
-  await waitFor(() => expect(phone).toBeEnabled());
-  fireEvent.click(phone);
-  await waitFor(() => expect(mock).toHaveBeenCalledWith("remote_share_session", {
-    device: "d2", session: "s1", terminal: true, sftp: false, sftpWrite: false,
-  }));
+  expect(await screen.findByRole("list", { name: "remote.devices" })).toHaveTextContent("Tablet");
+  expect(screen.getAllByRole("checkbox")).toHaveLength(1);
+  expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "remote.pair" }));
+  expect(await screen.findByRole("img", { name: "remote.inviteQr" })).toBeInTheDocument();
+  await waitFor(() => expect(screen.getByRole("button", { name: "general.cancel" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "general.cancel" }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("remote_pair_decide", { id: "qr", approve: false }));
+  await waitFor(() => expect(screen.queryByRole("img")).not.toBeInTheDocument());
+  fireEvent.click(screen.getByRole("button", { name: "remote.revoke" }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("remote_revoke", { id: "d1" }));
+  await waitFor(() => expect(screen.queryByText("Tablet")).not.toBeInTheDocument());
 });
 
 it.each([false, true])("shows the upload path, size and overwrite choice (%s)", async overwrite => {
@@ -135,36 +111,51 @@ it.each([false, true])("shows the upload path, size and overwrite choice (%s)", 
   await waitFor(() => expect(invoke).toHaveBeenCalledWith("remote_terminal_decide", { id: "upload", approve: true }));
 });
 
-it("approves with the entered comparison code, denies, and revokes via local IPC", async () => {
-  vi.stubEnv("DEV", true);
-  vi.stubEnv("VITE_EXPERIMENTAL_REMOTE", "1");
-  let pending: { id: string; name: string; code: string } | null = {
-    id: "invite-1", name: "Phone", code: "731092",
-  };
-  const devices = [{ id: "device-1", name: "Tablet", connected: true }];
-  const mock = vi.mocked(invoke).mockImplementation(async (cmd, args) => {
-    if (cmd === "remote_status") return { enabled: true, unlocked: true, invite: null, pending, devices: [...devices] };
-    if (cmd === "remote_pair_decide") {
-      pending = args && "code" in args ? { id: "invite-2", name: "Other phone", code: "296292" } : null;
-    }
-    if (cmd === "remote_revoke") devices.length = 0;
+it("prompts outside Settings and approves in one tap with an optional visual code", async () => {
+  let pending: { id: string; name: string; code: string } | null = null;
+  let changed: (() => void) | undefined;
+  const unlisten = vi.fn();
+  vi.mocked(listen).mockImplementation(async (event, handler, options) => {
+    expect(event).toBe("remote-pairing-changed");
+    expect(options?.target).toEqual({ kind: "WebviewWindow", label: "main" });
+    changed = () => handler({ event, id: 0, payload: undefined });
+    return unlisten;
+  });
+  vi.mocked(invoke).mockImplementation(async cmd => {
+    if (cmd === "remote_status") return { pending };
+    if (cmd === "remote_pair_decide") pending = null;
     return undefined;
   });
-  render(<SettingsDialog open onClose={() => {}} />);
-  expect(await screen.findByText("remote.title")).toBeInTheDocument();
-  expect(await screen.findByText("731092")).toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "remote.approve" })).toBeDisabled();
-  fireEvent.change(screen.getByLabelText("remote.codeInput"), { target: { value: "731092" } });
-  fireEvent.click(screen.getByRole("button", { name: "remote.approve" }));
-  await waitFor(() => expect(mock).toHaveBeenCalledWith("remote_pair_decide", { id: "invite-1", code: "731092", name: "Phone" }));
-  expect(await screen.findByText("296292")).toBeInTheDocument();
-  await waitFor(() => expect(screen.getByRole("button", { name: "remote.deny" })).toBeEnabled());
+  const view = render(<PairingApprovalDialog />);
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("remote_status"));
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  pending = { id: "invite-1", name: "Phone", code: "731092" };
+  await act(async () => changed?.());
+  expect(await screen.findByRole("dialog", { name: /^Allow .*Phone.*\?$/ })).toBeInTheDocument();
+  expect(screen.getByText("731092")).toBeInTheDocument();
+  expect(screen.queryAllByRole("textbox")).toHaveLength(0);
+  const allow = screen.getByRole("button", { name: "remote.pairAllow" });
+  expect(allow).toBeEnabled();
+  fireEvent.click(allow);
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("remote_pair_decide", { id: "invite-1", approve: true }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+
+  pending = { id: "invite-2", name: "Other phone", code: "029621" };
+  await act(async () => changed?.());
+  expect(await screen.findByText("029621")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "remote.deny" }));
-  await waitFor(() => expect(mock).toHaveBeenCalledWith("remote_pair_decide", { id: "invite-2" }));
-  await waitFor(() => expect(screen.getByRole("button", { name: "remote.revoke" })).toBeEnabled());
-  fireEvent.click(screen.getByRole("button", { name: "remote.revoke" }));
-  await waitFor(() => expect(mock).toHaveBeenCalledWith("remote_revoke", { id: "device-1" }));
-  await waitFor(() => expect(screen.queryByText("Tablet")).not.toBeInTheDocument());
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("remote_pair_decide", { id: "invite-2", approve: false }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+
+  pending = { id: "invite-3", name: "Expired phone", code: "296291" };
+  await act(async () => changed?.());
+  expect(await screen.findByText("296291")).toBeInTheDocument();
+  pending = null;
+  await act(async () => changed?.());
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "remote_pair_decide")).toHaveLength(2);
+  view.unmount();
+  expect(unlisten).toHaveBeenCalledOnce();
 });
 
 it("prompts outside settings and decides each request independently", async () => {

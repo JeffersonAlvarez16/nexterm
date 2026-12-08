@@ -29,10 +29,12 @@ mod sftp;
 mod terminal;
 mod upload;
 mod wire;
+pub(crate) use desktop::ApprovalChange;
 use device_store::DeviceStore;
 use endpoint::{check_parent, check_peer, owned_socket, socket_path, uid, CONNECT_TIMEOUT};
 use pairing::{Gate, Registry, VaultHandle};
 pub(crate) use pairing::{InvitationView, RemoteStatus};
+use policy::Policy;
 
 const MAX_PEERS: usize = 32;
 pub(crate) const EXPERIMENTAL_AVAILABLE: bool = cfg!(all(debug_assertions, target_os = "macos"));
@@ -80,13 +82,21 @@ impl RemoteAccess {
         data: &Path,
         vault: VaultHandle,
         sessions: SharedSessions,
-        changed: impl Fn() + Send + Sync + 'static,
+        profiles: &[ConnectionProfile],
+        changed: impl Fn(ApprovalChange) + Send + Sync + 'static,
     ) -> Result<(), AppError> {
         let mut active = self.active.lock().await;
         self.store().prepare();
         if load_setting(&data.join("remote"))? {
-            self.start(&mut active, data, vault, sessions, changed, false)
-                .await?;
+            self.start(
+                &mut active,
+                data,
+                vault,
+                Policy::new(sessions, profiles),
+                changed,
+                false,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -98,7 +108,7 @@ impl RemoteAccess {
         vault: VaultHandle,
         sessions: SharedSessions,
     ) -> Result<(), AppError> {
-        self.enable_with_notifications(data, vault, sessions, || {})
+        self.enable_with_notifications(data, vault, sessions, &[], |_| {})
             .await
     }
 
@@ -107,14 +117,22 @@ impl RemoteAccess {
         data: &Path,
         vault: VaultHandle,
         sessions: SharedSessions,
-        changed: impl Fn() + Send + Sync + 'static,
+        profiles: &[ConnectionProfile],
+        changed: impl Fn(ApprovalChange) + Send + Sync + 'static,
     ) -> Result<(), AppError> {
         // Lock order: shared vault, listener slot, then gate state.
         let guard = vault.lock().await;
         unlocked(guard.as_ref())?;
         let mut active = self.active.lock().await;
-        self.start(&mut active, data, vault.clone(), sessions, changed, true)
-            .await
+        self.start(
+            &mut active,
+            data,
+            vault.clone(),
+            Policy::new(sessions, profiles),
+            changed,
+            true,
+        )
+        .await
     }
 
     async fn start(
@@ -122,8 +140,8 @@ impl RemoteAccess {
         active: &mut Option<Listener>,
         data: &Path,
         vault: VaultHandle,
-        sessions: SharedSessions,
-        changed: impl Fn() + Send + Sync + 'static,
+        policy: Policy,
+        changed: impl Fn(ApprovalChange) + Send + Sync + 'static,
         persist: bool,
     ) -> Result<(), AppError> {
         if active.as_ref().is_some_and(|listener| listener.gate.live()) {
@@ -133,7 +151,7 @@ impl RemoteAccess {
         let gate = Arc::new(Gate::new(
             vault,
             self.store().clone(),
-            sessions,
+            policy,
             desktop::Desktop::new(changed),
         ));
         let path = socket_path(data)?;
@@ -209,15 +227,11 @@ impl RemoteAccess {
         &self,
         vault: &VaultHandle,
         id: Uuid,
-        code: Option<&str>,
-        name: Option<&str>,
+        approve: bool,
     ) -> Result<(), AppError> {
         let vault = vault.lock().await;
         Registry::require_migrated(unlocked(vault.as_ref())?)?;
-        self.gate()
-            .await
-            .ok_or_else(inactive)?
-            .decide(id, code, name)
+        self.gate().await.ok_or_else(inactive)?.decide(id, approve)
     }
 
     pub(crate) async fn decide_terminal(
@@ -242,32 +256,6 @@ impl RemoteAccess {
     pub(crate) async fn revoke(&self, id: Uuid) -> Result<(), AppError> {
         let active = self.active.lock().await;
         pairing::revoke(active.as_ref().map(|l| &l.gate), self.store().as_ref(), id)
-    }
-
-    pub(crate) async fn share_session(
-        &self,
-        vault: &VaultHandle,
-        profiles: &[ConnectionProfile],
-        device: Uuid,
-        session: Uuid,
-        grant: Option<(bool, bool, bool)>,
-    ) -> Result<(), AppError> {
-        let vault = vault.lock().await;
-        unlocked(vault.as_ref())?;
-        let active = self.active.lock().await;
-        let gate = active
-            .as_ref()
-            .map(|l| &l.gate)
-            .filter(|g| g.live())
-            .ok_or_else(inactive)?;
-        let registry = Registry::load(self.store().as_ref())?
-            .filter(|r| r.key(device).is_some())
-            .ok_or_else(|| AppError::Other("Unknown remote device".into()))?;
-        drop(registry);
-        gate.policy
-            .set(profiles, device, session, grant)
-            .await
-            .map_err(|_| AppError::Other("Cannot change remote session share".into()))
     }
 
     pub(crate) async fn sync_profiles(&self, profiles: &[ConnectionProfile]) {

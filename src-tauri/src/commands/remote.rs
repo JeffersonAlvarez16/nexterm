@@ -33,14 +33,17 @@ fn unsupported() -> AppError {
 }
 
 #[cfg(all(desktop, unix))]
-fn approval_notifier(app: AppHandle) -> impl Fn() + Send + Sync + 'static {
+fn approval_notifier(
+    app: AppHandle,
+) -> impl Fn(crate::remote::ApprovalChange) + Send + Sync + 'static {
+    use crate::remote::ApprovalChange;
     use tauri::{Emitter, EventTarget};
-    move || {
-        let _ = app.emit_to(
-            EventTarget::webview_window("main"),
-            "remote-terminal-approvals-changed",
-            (),
-        );
+    move |change| {
+        let event = match change {
+            ApprovalChange::Operation => "remote-terminal-approvals-changed",
+            ApprovalChange::Pairing => "remote-pairing-changed",
+        };
+        let _ = app.emit_to(EventTarget::webview_window("main"), event, ());
     }
 }
 
@@ -66,8 +69,16 @@ pub(crate) fn restore_at_startup(app: AppHandle) {
     let vault = state.vault.clone();
     let sessions = state.sessions.clone();
     tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        let profiles = state.profiles.lock().await;
         if let Err(error) = remote
-            .restore_with_notifications(&data, vault, sessions, approval_notifier(app))
+            .restore_with_notifications(
+                &data,
+                vault,
+                sessions,
+                &profiles,
+                approval_notifier(app.clone()),
+            )
             .await
         {
             tracing::warn!(%error, "Could not restore remote access");
@@ -84,12 +95,14 @@ pub async fn enable_remote_access(
     #[cfg(all(desktop, unix))]
     {
         let data = local_data_dir(&app, &window)?;
+        let profiles = state.profiles.lock().await;
         state
             .remote
             .enable_with_notifications(
                 &data,
                 state.vault.clone(),
                 state.sessions.clone(),
+                &profiles,
                 approval_notifier(app),
             )
             .await
@@ -162,54 +175,16 @@ pub async fn remote_pair_decide(
     window: Window,
     state: State<'_, AppState>,
     id: Uuid,
-    code: Option<String>,
-    name: Option<String>,
+    approve: bool,
 ) -> Result<(), AppError> {
     #[cfg(all(desktop, unix))]
     {
         local_window(&window)?;
-        state
-            .remote
-            .decide(&state.vault, id, code.as_deref(), name.as_deref())
-            .await
+        state.remote.decide(&state.vault, id, approve).await
     }
     #[cfg(not(all(desktop, unix)))]
     {
-        let _ = (window, state, id, code, name);
-        Err(unsupported())
-    }
-}
-
-/// A local grant to list a live session, optionally with terminal.use, sftp.read or sftp.write.
-#[tauri::command]
-pub async fn remote_share_session(
-    window: Window,
-    state: State<'_, AppState>,
-    device: Uuid,
-    session: Uuid,
-    terminal: Option<bool>,
-    sftp: Option<bool>,
-    sftp_write: Option<bool>,
-) -> Result<(), AppError> {
-    #[cfg(all(desktop, unix))]
-    {
-        local_window(&window)?;
-        let profiles = state.profiles.lock().await;
-        state
-            .remote
-            .share_session(
-                &state.vault,
-                &profiles,
-                device,
-                session,
-                terminal
-                    .map(|terminal| (terminal, sftp.unwrap_or(false), sftp_write.unwrap_or(false))),
-            )
-            .await
-    }
-    #[cfg(not(all(desktop, unix)))]
-    {
-        let _ = (window, state, device, session, terminal, sftp, sftp_write);
+        let _ = (window, state, id, approve);
         Err(unsupported())
     }
 }

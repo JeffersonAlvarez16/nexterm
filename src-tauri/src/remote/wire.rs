@@ -156,6 +156,18 @@ fn prefix(kind: u8, len: usize) -> Vec<u8> {
 pub(super) fn control(value: Value) -> Vec<u8> {
     let json = value.to_string();
     debug_assert!(json.len() <= MAX_JSON);
+    control_json(&json)
+}
+
+pub(super) fn bounded_control(value: Value) -> Result<Vec<u8>, Code> {
+    let json = value.to_string();
+    if json.len() > MAX_JSON {
+        return Err(Code::Backpressure);
+    }
+    Ok(control_json(&json))
+}
+
+fn control_json(json: &str) -> Vec<u8> {
     let mut bytes = prefix(CONTROL, json.len());
     bytes.extend_from_slice(json.as_bytes());
     bytes

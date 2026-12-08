@@ -1,7 +1,7 @@
 # NexTerm remote control from Android
 
-**Status:** N1–N7 implement experimental macOS transport, persistent enablement, pairing,
-explicit session shares, phone terminals, and SFTP browse, stat, download and upload.
+**Status:** N1–N8 implement experimental macOS transport, persistent enablement, one-tap pairing,
+access to connected sessions, phone terminals, and SFTP browse, stat, download and upload.
 Protected terminals and transfers, and all overwrites, require desktop approval.
 Android integration is separate.
 Scope and policy decisions are tracked in `odd/tasks/audit-fixes.md`, S35–S37.
@@ -22,7 +22,7 @@ Android launcher → JSch / SSH to Mac → nexterm-remote-bridge → Unix socket
                                                              └─ SFTP subsystem
 ```
 
-- v1: list live, explicitly shared NexTerm sessions; open a dedicated interactive PTY on
+- v1: list all connected NexTerm sessions; open a dedicated interactive PTY on
   an already-connected target; browse, stat, download, and upload individual files via
   that target's SFTP subsystem. Show progress, support cancel, and confirm overwrites.
 - Keep desktop PTYs private. No new target connections, arbitrary exec API, tunnel control,
@@ -112,7 +112,7 @@ is sent over a previously open connection that bypassed verification.
   path on both routes. The hop to the app is local, and NexTerm's existing SSH connection
   encrypts the Mac-to-target hop. A stolen Mac SSH login alone does not grant this API.
 - Anyone with access to the Mac user session can use paired-device access while the
-  SSH vault is locked. The vault lock no longer protects live shares from paired phones
+  SSH vault is locked. The vault lock does not remove access to connected sessions from paired phones
   or someone acting with their access. Stop remote access explicitly or revoke the device
   if it should no longer have access. The device registry is outside the vault and is not
   encrypted by NexTerm. Owner-only permissions protect it from other local users; a malicious
@@ -150,8 +150,8 @@ is sent over a previously open connection that bypassed verification.
 
 ### Pair and authenticate
 
-1. In the desktop UI, **Pair device** creates a QR with a desktop identifier, protocol
-   version, invitation ID and a one-use 256-bit random seed (proposed TTL: 90 seconds).
+1. In the desktop UI, **Pair phone** creates a QR with a desktop identifier, protocol
+   version, invitation ID and a one-use 256-bit random seed (90-second TTL).
    The phone uses only the already verified Mac connection and checks the invitation's
    desktop ID; the QR cannot redirect SSH or specify a command. Do not send the seed on
    the wire or use a short comparison code as the shared key.
@@ -159,10 +159,11 @@ is sent over a previously open connection that bypassed verification.
    transcript: version, desktop and invite IDs, proposed device ID, and both nonces. Use
    distinct role labels and an unambiguous byte encoding. Atomically reserve the invite
    on the first valid proof. Both UIs show a short code derived from that transcript.
-3. Compare the code and approve locally in NexTerm. The desktop user enters the phone's
-   code and can set the device name. N3 grants no operation scopes or session shares; those
-   belong to N4 and later. Derive a distinct device key with HKDF-SHA-256 from the seed and
-   transcript. Before sending authenticated acceptance, the desktop stores the desktop ID,
+3. NexTerm asks **Allow <device name>?** in its main window, even if Settings is closed.
+   Select **Allow** or **Deny**. The six-digit code is available for an optional visual check;
+   no code entry or name edit is required. Only approve a phone you expect to pair.
+   Derive a distinct device key with HKDF-SHA-256 from the seed and transcript. Before
+   sending authenticated acceptance, the desktop stores the desktop ID,
    device keys, metadata and revocation IDs together in `remote/devices.json`. L3 stores
    the independently derived phone copy in Android Keystore-backed storage. Burn the seed
    on valid proof, denial, timeout or cancel.
@@ -173,8 +174,9 @@ is sent over a previously open connection that bypassed verification.
    and bind the resulting authorization to that connection. No bearer credential travels in
    an exec argument or frame; the bridge is a byte relay, not an authentication endpoint.
 
-Show paired and connected devices, scopes, active work, and **Revoke** in desktop settings.
-Revoking a device invalidates its challenges and grants, disconnects it, closes its PTYs,
+The experimental **Remote access** panel contains an enable/disable switch, **Pair phone**
+with a QR, paired phones with **Revoke**, and active phone terminals with **Close terminal**.
+Revoking a device invalidates its challenges and session aliases, disconnects it, closes its PTYs,
 and cancels its transfers. Re-pairing uses a new key. Global disable, vault reset, or quit
 invalidate the current epoch for all devices. Vault reset removes the device keys and
 revocations from the registry, leaving an empty marker so an old Keychain item cannot be
@@ -200,34 +202,39 @@ New enrollment waits until the vault migration is complete.
 
 ## Authorization and production safety
 
-Dispatch a closed set of typed operations. Check device scope, live session share, session
-and connection generations, enablement epoch and resource ownership on each operation,
-including data frames and before side effects or delivery. Return opaque session aliases,
-user-approved labels and environment badges. Do not enumerate unshared sessions or expose
-host credentials, SSH config, usernames, or vault/password store state.
+Every authenticated paired phone gets the four scopes below for every connected session,
+including sessions connected later. Existing paired phones get the same default automatically;
+there is no session-share configuration to migrate and no need to pair again.
+
+Dispatch a closed set of typed operations. Check device authentication, live session alias,
+session and connection generations, enablement epoch, and resource ownership on each
+operation, including data frames and before side effects or delivery. Return only opaque
+session aliases, profile labels, hosts, and environment badges. Do not expose host
+credentials, SSH config, usernames, or vault/password store state.
 
 | Scope | Operations | Limits |
 | --- | --- | --- |
-| `sessions.read` | `sessions.list` | Only connected, explicitly shared sessions approved for this device. |
+| `sessions.read` | `sessions.list` | All connected sessions with a live SSH connection. |
 | `terminal.use` | `terminal.open`, input data, `terminal.resize`, `terminal.close` | A new PTY on the existing SSH connection; one authenticated writer, owning device only; no desktop PTY attach, shell startup command or remote exec. |
-| `sftp.read` | `sftp.list`, `sftp.stat`, `sftp.download` | Metadata and regular-file reads with the shared session's SSH identity. |
-| `sftp.write` | `sftp.upload` | Independent of `sftp.read`. Regular files only. Single-use desktop approval for protected sessions or overwrite. |
+| `sftp.read` | `sftp.list`, `sftp.stat`, `sftp.download` | Metadata and regular-file reads with the connected session's SSH identity. |
+| `sftp.write` | `sftp.upload` | Regular files only. Single-use desktop approval for protected sessions or overwrite. |
 | Transfer owner | `cancel` channel control | Cancels only the authenticated connection's transfer. |
 
 The desktop paste guard is not backend authorization. Use the desktop-owned profile's
 `environment`. Treat production and unclassified sessions as protected. S37 requires explicit
 desktop approval for each protected phone PTY or upload and a separate Android biometric prompt
 for each new PTY or upload. L14 also requires single-use desktop approval for each protected
-download. Listing and stat require the explicit `sftp.read` grant but no per-request approval.
+download. Listing and stat do not require per-request approval.
 Launcher-side biometrics are separate from desktop approval; no phone field asserts it.
-Invalidate affected work when the classification or share changes. Keep risky-paste confirmation
+Invalidate affected work when the classification changes or the session disconnects. Keep risky-paste confirmation
 in the phone UI for eligible PTYs; never try to parse shell bytes as a production safety filter.
 
 Vault records, passwords, reusable SSH credentials, private keys and desktop access to
 secrets never get a wire representation. Terminal and SFTP data may nevertheless contain
-secrets accessible to the *target* SSH identity. SFTP shares have no NexTerm-defined root:
-the phone has the same target SFTP access as the SSH user on the desktop. The explicit
-per-device/session scopes and per-transfer approval are NexTerm's controls. Use least-privilege SSH identities. Treat target output and filenames as untrusted
+secrets accessible to the *target* SSH identity. Remote SFTP has no NexTerm-defined root:
+the phone has the same target SFTP access as the SSH user on the desktop. Pair only trusted
+phones, revoke access when it is no longer needed, and use least-privilege SSH identities.
+Treat target output and filenames as untrusted
 (no terminal-triggered clipboard or URL actions).
 
 ### SFTP transfer and overwrite rules
@@ -386,8 +393,10 @@ u32be(1) || D || I || X || clientNonce || serverNonce || u16be(nameUtf8ByteLengt
   consumes the invitation; a second peer cannot redeem it even if already challenged.
 - Desktop → `{"type":"pair.pending"}`. At this point both sides display the same six ASCII
   digits, the unsigned big-endian first four bytes of `tag(S, pair/code, P)` modulo 1,000,000,
-  left-padded with zeros. The desktop user enters the phone's code. A mismatch stores
-  nothing and leaves the request pending. The phone may send `ping` during the wait.
+  left-padded with zeros. The desktop displays the code without asking the user to type it.
+  A phone can still display it; an optional extra code field in the phone's proof is ignored.
+  The protocol messages, proofs and key derivation are unchanged. The phone may send `ping`
+  during the wait.
 - On local approval, desktop → `{"type":"pair.ok","proof":"TAG"}` then EOF. Verify the
   tag with the device key, role `pair/accept`, and `P`. The key is HKDF-SHA-256 with
   IKM `S`, salt 32 zero bytes, info `ASCII("nexterm-v1/pair/key") || 00 || P`, output
@@ -419,7 +428,7 @@ connection slot; the listener retains the 32-peer cap and permits up to 32 enrol
 the panel, activate these IPC commands, or auto-start the listener. Explicit enablement
 and enrollment require an unlocked SSH vault; restoring enablement on launch, disabling
 access, and revoking devices do not. Each listener start gets a fresh random epoch.
-Restart restores the listener, not old links, terminals, transfers, or session shares.
+Restart restores the listener, not old links, terminals, transfers, or session aliases.
 Revocation persists the removed device ID and disconnects its challenged or authenticated
 connection without affecting other devices.
 
@@ -429,7 +438,7 @@ work. Reconnect with a fresh challenge, re-list, and offer a new PTY or explicit
 retry. Do not replay input, resize, confirmations or uploads. If the final transfer outcome
 was lost, refresh destination state first. Policy changes apply during an open connection.
 
-### Session shares and terminals (N4)
+### Connected sessions and terminals (N4, N8)
 
 After a valid `auth.start` for the current desktop, the desktop sends one of these fatal
 kind 1 controls then EOF if the device cannot start authentication. `DEVICE_BUSY` means the
@@ -442,25 +451,25 @@ authentication failures (including wrong desktop or incorrect proof) retain `UNA
 00 00 00 26 01 | {"code":"DEVICE_BUSY","type":"error"}
 ```
 
-The desktop user grants **List only** (`sessions.read`) or **List and terminal**
-(`sessions.read` + `terminal.use`) for each live session and paired device in **Remote access**.
-No share is implicit in pairing. Grants live in the current enablement only; disconnecting,
-changing a session's classification, or removing/changing its share invalidates the alias.
-There are at most 32 shares per device. No session identifier from local IPC is on the wire.
+Every connected session is automatically visible with terminal and SFTP access. An alias is
+specific to the paired device and enablement epoch. Disconnecting or changing a session's
+classification invalidates its old alias; after a classification change, the next list returns
+a fresh alias. No session identifier from local IPC is on the wire.
 
 | Phone control after `auth.ok` | Desktop success |
 | --- | --- |
-| `{"type":"request","rid":"s1","op":"sessions.list"}` | `{"type":"response","rid":"s1","result":{"sessions":[{"id":"70533dda-8e87-40ab-a78c-356d9875f08a","profileLabel":"Build box","host":"build.example","production":false}]}}` |
+| `{"type":"request","rid":"s1","op":"sessions.list"}` | `{"type":"response","rid":"s1","result":{"sessions":[{"id":"70533dda-8e87-40ab-a78c-356d9875f08a","profileLabel":"Build box","host":"build.example","production":false,"sftpRead":true,"sftpWrite":true}]}}` |
 | `{"type":"request","rid":"t1","op":"terminal.open","params":{"session":"70533dda-8e87-40ab-a78c-356d9875f08a","cols":80,"rows":24}}` | `{"type":"response","rid":"t1","result":{"channel":1}}` then `{"type":"credit","channel":1,"bytes":32768}`. |
 | `{"type":"request","rid":"t2","op":"terminal.resize","params":{"channel":1,"cols":92,"rows":28}}` | `{"type":"response","rid":"t2","result":{}}` when queued. |
 | `{"type":"close","channel":1}` | `{"type":"closed","channel":1}`. `cancel` uses `CANCELED` as in N2. |
 
 - `sessions.list` has no defined parameters. It returns an empty `sessions` array if nothing
-  is currently shared and connected. `id` is an opaque UUID. `profileLabel` and `host` are
+  is currently connected. If the response would exceed the v1 JSON frame limit, NexTerm
+  returns `BACKPRESSURE` rather than a partial list. `id` is an opaque UUID. `profileLabel` and `host` are
   at most 128 Unicode scalar values each. `production` is true for the `production` tag only;
   an unclassified session is also protected even though this flag is false. No username,
   credentials, startup commands, or SSH configuration are returned.
-- `terminal.open` needs a terminal share and allocates a new PTY on the existing SSH connection.
+- `terminal.open` uses the device's session alias and allocates a new PTY on the existing SSH connection.
   Integer `cols` is 1–512 and `rows` is 1–256 for open and resize. Do not send channel controls or
   data before the successful response. Phone → desktop raw input uses the desktop's credits;
   desktop → phone raw SSH data (including extended data) requires separate credits from the phone.
@@ -470,12 +479,11 @@ There are at most 32 shares per device. No session identifier from local IPC is 
   wait up to 60 seconds for approval in the experimental desktop UI, even when Settings is
   closed. Keep sending `ping` while waiting: the 30-second inbound-frame deadline still
   applies. The connection remains usable; other requests can finish first and are matched
-  by `rid`. The desktop decision is bound to that exact connection, device, share and
+  by `rid`. The desktop decision is bound to that exact connection, device, session alias and
   request ID, and can only be used once. No SSH channel opens before approval. Disconnect,
   revocation, disable or vault reset cancels the request and closes the link without an
-  application response. The desktop still requires vault unlock to decide approvals and
-  change session shares. A changed share or lost target while the link remains
-  alive returns `SESSION_GONE`.
+  application response. The desktop still requires vault unlock to decide approvals.
+  Reclassification or a lost target cancels in-flight work with `SESSION_GONE` while the link remains alive.
 - In Settings, **Close terminal** targets one listed phone PTY, discards its queued output
   and sends `closed` with `CANCELED` on that channel. Other phone and desktop PTYs are
   unaffected. A partially written frame can finish first. Valid credit and already-credited
@@ -483,8 +491,8 @@ There are at most 32 shares per device. No session identifier from local IPC is 
   issued for it.
 - Application errors have exactly the shape `{"type":"response","rid":"t1","error":{"code":"FORBIDDEN"}}`.
   Codes: `UNAUTHENTICATED` before `auth.ok`; `UNSUPPORTED` for an unknown operation;
-  `INVALID_PARAMS` for missing/invalid values; `FORBIDDEN` without the matching terminal share;
-  `SESSION_GONE` if the shared session or requested resize channel is no longer live;
+  `INVALID_PARAMS` for missing/invalid values; `FORBIDDEN` without a matching device session alias;
+  `SESSION_GONE` if the target session or requested resize channel is no longer live;
   `APPROVAL_DENIED` after an explicit desktop denial; `APPROVAL_TIMEOUT` if no decision arrives
   within 60 seconds; `TERMINAL_FAILED` for SSH open/PTY/shell failures; `BACKPRESSURE` at capacity.
   No approval fields are defined on the socket; phone parameters cannot approve an open.
@@ -506,9 +514,8 @@ kind, then UTF-8 without a trailing newline; JSON member order is insignificant 
 
 ### SFTP browse and download (N5)
 
-Grant **List and files (SFTP)** or **List, terminal and files (SFTP)** to opt in per
-session and device. `sessions.list` includes `"sftpRead":true` only for those shares.
-An absent member means false. Existing list-only and terminal grants do not confer file access.
+Every listed session includes `"sftpRead":true`. For compatibility with older desktops,
+the phone still interprets an absent field as false.
 
 | `op` | `params` | Successful `result` |
 | --- | --- | --- |
@@ -549,10 +556,9 @@ Exact example frames (hex prefix and kind, then UTF-8 without a newline, or inli
 
 ### SFTP upload (N6)
 
-For a live session share, enable **Allow uploads (SFTP)** for the specific device. It is
-unchecked by default and independent of the read selection. `sessions.list` includes
-`"sftpWrite":true` only when granted; omission means false. Revoking it invalidates the
-old alias and pending work as for other scopes.
+Every listed session includes `"sftpWrite":true`. For compatibility with older desktops,
+the phone still interprets an absent field as false. Device revocation cancels pending
+work and removes access to all sessions.
 
 | `op` | `params` | Successful `result` |
 | --- | --- | --- |
@@ -564,7 +570,7 @@ old alias and pending work as for other scopes.
   empty, `.` or `..`; an existing replacement target must be a regular file.
 - Production and unclassified sessions always need desktop approval; development and
   staging need it only if `overwrite` is true. N4's single-use grant is bound to the
-  request, link and share. The desktop shows device, session, path, exact size, and overwrite
+  request, link and session alias. The desktop shows device, session, path, exact size, and overwrite
   yes/no. Wait for the response before sending any channel frames; keep sending `ping`
   during the approval wait. Never send any approval field from the phone.
 - After the response, the desktop grants up to 32,768 bytes, replenished after a target
@@ -604,7 +610,7 @@ Exact example frames (hex prefix and kind, then UTF-8 without a newline, or inli
 ## Launcher UI
 
 Add NexTerm alongside existing Mac surfaces. Show pairing/approval, checked Mac identity,
-shared session labels and badges, then only the Terminal and Files tabs allowed by policy.
+connected session labels and badges, then the Terminal and Files tabs advertised by the desktop.
 Own the bridge and its flows outside Views so rotation doesn't leak channels or replay work;
 explicit exit closes owned work, and revoked/offline/disabled states offer no stale actions.
 
@@ -636,8 +642,8 @@ interoperability gates pass. Finish NexTerm's socket contract before wiring the 
 2. **N2 — Framing and flow control:** test short reads, malformed lengths, mixed streams,
    credit limits, fair scheduling, responsive cancel and bounded shutdown with fake peers.
 3. **N3 — Local pairing and lifecycle:** test expired/replayed proofs, double redemption,
-   wrong comparison code, denial, relaunch, explicit enablement, and lock/suspend/revoke races.
-4. **N4 — Session policy and terminal:** test share filtering, no SSH I/O under the sessions
+   comparison code display, denial, relaunch, explicit enablement, and lock/suspend/revoke races.
+4. **N4 — Session policy and terminal:** test alias isolation, no SSH I/O under the sessions
    lock, late-open cleanup, per-request protected-session approval, desktop close isolation,
    raw byte fidelity and desktop IPC parity.
 5. **N5 — SFTP browse and download:** test bounded pages, path well-formedness and SSH
@@ -646,6 +652,8 @@ interoperability gates pass. Finish NexTerm's socket contract before wiring the 
    capability fallbacks, cancellation and final outcomes; preserve desktop transfers.
 7. **N7 — Persistent enablement:** verify launch with a locked vault, wake, revocation, reset,
    and migration from Keychain and the vault to the device registry file.
+8. **N8 — Desktop simplification:** verify one-tap approval, automatic session access for existing
+   and newly paired phones, and unchanged protected-operation and overwrite approvals.
 
 ### Launcher units (new branch, no push)
 

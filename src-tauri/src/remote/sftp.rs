@@ -145,10 +145,7 @@ pub(super) async fn start(
         return Err(Code::InvalidParams);
     }
     let (gate, stop) = peer.guard();
-    let (share, _, session_label) = gate
-        .policy
-        .resolve(device, params.session, |s| s.sftp)
-        .await?;
+    let (share, _, session_label) = gate.policy.resolve(device, params.session).await?;
     let link = peer.lease();
     let permit = link
         .work_slots

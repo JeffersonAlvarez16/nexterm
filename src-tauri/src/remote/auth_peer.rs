@@ -187,6 +187,7 @@ impl Peer {
                 let (expires, reply) =
                     state.reserve(id, name, transcript, &decode(&proof)?, self.link.clone())?;
                 self.phase = Phase::Approval { expires, reply };
+                gate.terminal_ui.pairing_changed();
                 Ok(json!({"type":"pair.pending"}))
             }
             (

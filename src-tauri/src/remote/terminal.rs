@@ -132,10 +132,7 @@ pub(super) async fn start(
     output: mpsc::Sender<(u32, Output)>,
 ) -> Result<Pty, Code> {
     dimensions(params.cols, params.rows)?;
-    let (share, ssh, session_label) = gate
-        .policy
-        .resolve(device, params.session, |s| s.terminal)
-        .await?;
+    let (share, ssh, session_label) = gate.policy.resolve(device, params.session).await?;
     let permit = link
         .work_slots
         .clone()

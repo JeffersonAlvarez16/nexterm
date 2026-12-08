@@ -90,10 +90,7 @@ pub(super) async fn start(
     }
     let temporary = format!("{directory}/.nexterm-upload-{}", Uuid::new_v4());
     let (gate, stop) = peer.guard();
-    let (share, target, session_label) = gate
-        .policy
-        .resolve(device, params.session, |s| s.sftp_write)
-        .await?;
+    let (share, target, session_label) = gate.policy.resolve(device, params.session).await?;
     let fence = Fence {
         share,
         stop: stop.child_token(),

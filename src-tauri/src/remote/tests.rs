@@ -36,7 +36,7 @@ async fn remote_explicit_enable_disable_relaunch_and_modes() {
     let state = RemoteAccess::default();
     let locked = Arc::new(Mutex::new(None));
     state
-        .restore_with_notifications(&data, locked.clone(), Default::default(), || {})
+        .restore_with_notifications(&data, locked.clone(), Default::default(), &[], |_| {})
         .await
         .unwrap();
     let vault = test_vault(&data);
@@ -85,7 +85,7 @@ async fn remote_explicit_enable_disable_relaunch_and_modes() {
     );
 
     state
-        .restore_with_notifications(&data, locked.clone(), Default::default(), || {})
+        .restore_with_notifications(&data, locked.clone(), Default::default(), &[], |_| {})
         .await
         .unwrap();
     assert!(!path.exists());
@@ -97,7 +97,7 @@ async fn remote_explicit_enable_disable_relaunch_and_modes() {
     drop(state);
     let relaunched = RemoteAccess::default();
     relaunched
-        .restore_with_notifications(&data, locked, Default::default(), || {})
+        .restore_with_notifications(&data, locked, Default::default(), &[], |_| {})
         .await
         .unwrap();
     let mut client = UnixStream::connect(&path).await.unwrap();

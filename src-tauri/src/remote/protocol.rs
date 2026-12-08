@@ -471,10 +471,14 @@ async fn dispatch(
             let params = Value::Object(params);
             let result = match op.as_str() {
                 "sessions.list" => {
-                    let (sessions, shares) = gate.policy.list(device).await;
-                    let mut reply = Packet::response(rid, Ok(json!({"sessions":sessions})));
-                    reply.1 = Effect::Projection(shares);
-                    return Ok(Some(reply));
+                    let (sessions, shares) = gate.policy.list(device, &peer.stop()).await;
+                    let reply = wire::bounded_control(json!({
+                        "type":"response","rid":rid,"result":{"sessions":sessions}
+                    }));
+                    return Ok(Some(match reply {
+                        Ok(bytes) => Packet(bytes, Effect::Projection(shares)),
+                        Err(code) => Packet::response(rid, Err(code)),
+                    }));
                 }
                 "terminal.open" => match serde_json::from_value(params) {
                     Ok(params) => match channels.open() {

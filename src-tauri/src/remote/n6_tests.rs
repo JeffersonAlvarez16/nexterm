@@ -187,21 +187,6 @@ impl Handler for Server {
     }
 }
 
-async fn grant_write(desktop: &Desktop, device: &Device, id: Uuid, write: bool) {
-    desktop
-        .app
-        .remote
-        .share_session(
-            &desktop.app.vault,
-            &desktop.app.profiles.lock().await,
-            device.id,
-            id,
-            Some((false, false, write)),
-        )
-        .await
-        .unwrap();
-}
-
 async fn setup(
     env: Option<Environment>,
     extensions: bool,
@@ -235,7 +220,6 @@ async fn setup(
     });
     let gate = desktop.app.remote.gate().await.unwrap();
     *gate.policy.upload_fixture.lock().unwrap() = Some((session, tx));
-    grant_write(&desktop, &device, session, true).await;
     let phone = authenticate(&desktop, &device).await;
     (desktop, device, session, phone, disk, cleanups)
 }
@@ -249,7 +233,7 @@ async fn alias(phone: &mut UnixStream) -> Value {
     let reply = read_control(phone).await;
     let session = &reply["result"]["sessions"][0];
     assert_eq!(session["sftpWrite"], true);
-    assert!(session.get("sftpRead").is_none());
+    assert_eq!(session["sftpRead"], true);
     session["id"].clone()
 }
 
@@ -363,14 +347,14 @@ async fn decide(desktop: &Desktop, id: Uuid, allow: bool) -> Result<(), crate::e
 }
 
 #[tokio::test]
-async fn n6_approval_denial_single_use_and_share_revocation() {
+async fn n6_approval_denial_single_use_and_session_disconnect() {
     for (env, ext, overwrite) in [
         (Some(Environment::Development), false, true),
         (Some(Environment::Staging), true, true),
         (Some(Environment::Production), true, false),
         (None, false, false),
     ] {
-        let (desktop, device, session, mut phone, disk, _) = setup(env, ext).await;
+        let (desktop, _, session, mut phone, disk, _) = setup(env, ext).await;
         let a = alias(&mut phone).await;
         let initial = overwrite.then(|| vec![9]);
         disk.lock().unwrap().target = initial.clone();
@@ -404,7 +388,9 @@ async fn n6_approval_denial_single_use_and_share_revocation() {
         assert_eq!(disk.lock().unwrap().target, Some(vec![]));
         upload(&mut phone, "stale", &a, 0, true).await;
         let stale = pending(&desktop, "stale", true).await;
-        grant_write(&desktop, &device, session, false).await;
+        desktop.app.sessions.lock().await[&session]
+            .cancel_token
+            .cancel();
         assert!(decide(&desktop, stale, true).await.is_err());
         terminal_error(&mut phone, "stale", "SESSION_GONE").await;
         assert_eq!(disk.lock().unwrap().target, Some(vec![]));

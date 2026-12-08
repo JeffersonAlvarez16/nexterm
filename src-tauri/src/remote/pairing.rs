@@ -16,10 +16,10 @@ use super::{
     desktop::{ApprovalView, Desktop, TerminalView},
     device_store::DeviceStore,
     pair_crypto::{encode, random, Key, Transcript},
-    policy::{LocalShare, Policy},
+    policy::Policy,
     wire::{Code, VERSION},
 };
-use crate::{error::AppError, state::SharedSessions, vault::Vault};
+use crate::{error::AppError, vault::Vault};
 
 pub(super) type VaultHandle = Arc<tokio::sync::Mutex<Option<Vault>>>;
 const INVITE_TTL: Duration = Duration::from_secs(90);
@@ -99,8 +99,6 @@ pub(crate) struct RemoteStatus {
         skip_serializing_if = "std::ops::Not::not"
     )]
     devices_unavailable: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    shares: Vec<LocalShare>,
     #[serde(rename = "terminalApprovals")]
     terminal_approvals: Vec<ApprovalView>,
     terminals: Vec<TerminalView>,
@@ -198,7 +196,7 @@ impl Gate {
     pub(super) fn new(
         vault: VaultHandle,
         store: Arc<dyn DeviceStore>,
-        sessions: SharedSessions,
+        policy: Policy,
         terminal_ui: Desktop,
     ) -> Self {
         Self {
@@ -208,7 +206,7 @@ impl Gate {
             epoch: Uuid::new_v4(),
             desktop: Uuid::new_v4(),
             stop: CancellationToken::new(),
-            policy: Policy::new(sessions),
+            policy,
             terminal_ui: Arc::new(terminal_ui),
             #[cfg(test)]
             elapsed_for_test: 0.into(),
@@ -245,7 +243,11 @@ impl Gate {
     pub(super) fn invalidate(&self) {
         let mut state = self.data.lock().unwrap();
         self.stop.cancel();
+        let pending = state.pending.is_some();
         *state = State::default();
+        if pending {
+            self.terminal_ui.pairing_changed();
+        }
     }
 
     pub(super) fn state(&self) -> Result<MutexGuard<'_, State>, Code> {
@@ -253,7 +255,9 @@ impl Gate {
         if !self.live() {
             return Err(Code::Unauthenticated);
         }
-        data.expire(self.now());
+        if data.expire(self.now()) {
+            self.terminal_ui.pairing_changed();
+        }
         Ok(data)
     }
 
@@ -290,14 +294,9 @@ impl Gate {
         })
     }
 
-    pub(super) fn decide(
-        &self,
-        id: Uuid,
-        code: Option<&str>,
-        name: Option<&str>,
-    ) -> Result<(), AppError> {
+    pub(super) fn decide(&self, id: Uuid, approve: bool) -> Result<(), AppError> {
         let mut state = self.state().map_err(local_error)?;
-        if code.is_none() && state.invite.as_ref().is_some_and(|i| i.id == id) {
+        if !approve && state.invite.as_ref().is_some_and(|i| i.id == id) {
             state.invite = None;
             return Ok(());
         }
@@ -306,18 +305,13 @@ impl Gate {
             .as_ref()
             .filter(|p| p.view.id == id)
             .ok_or_else(|| local_error(Code::PairingExpired))?;
-        let Some(code) = code else {
+        if !approve {
             let pending = state.pending.take().unwrap();
             tracing::info!(device_id = %pending.transcript.device, "Remote pairing denied");
             let _ = pending.reply.send(Err(Code::PairingDenied));
+            self.terminal_ui.pairing_changed();
             return Ok(());
-        };
-        if code != pending.view.code {
-            return Err(AppError::Other("Comparison code does not match".into()));
         }
-        let name = name
-            .filter(|n| valid_name(n))
-            .ok_or_else(|| AppError::Other("Invalid device name".into()))?;
         let mut registry = Registry::load(self.store.as_ref())?.unwrap_or_else(|| Registry {
             desktop: pending.desktop,
             devices: BTreeMap::new(),
@@ -332,13 +326,14 @@ impl Gate {
             return Err(local_error(Code::PairingExpired));
         }
         let pending = state.pending.take().unwrap();
+        self.terminal_ui.pairing_changed();
         let proof = pending
             .transcript
             .tag(&pending.key, b"nexterm-v1/pair/accept\0");
         registry.devices.insert(
             device,
             Device {
-                name: name.into(),
+                name: pending.view.name,
                 key: pending.key,
             },
         );
@@ -354,7 +349,7 @@ impl Gate {
 }
 
 impl State {
-    fn expire(&mut self, now: Instant) {
+    fn expire(&mut self, now: Instant) -> bool {
         if self
             .invite
             .as_ref()
@@ -362,14 +357,15 @@ impl State {
         {
             self.invite = None;
         }
-        if self
+        let pending_expired = self
             .pending
             .as_ref()
-            .is_some_and(|p| now >= p.expires || p.reply.is_closed())
-        {
+            .is_some_and(|p| now >= p.expires || p.reply.is_closed());
+        if pending_expired {
             self.pending = None;
         }
         self.peers.retain(|_, link| link.strong_count() > 0);
+        pending_expired
     }
 
     pub(super) fn reserve(
@@ -441,7 +437,6 @@ pub(super) fn status(
     let live = gate.as_ref().filter(|g| g.live());
     RemoteStatus {
         devices_unavailable,
-        shares: live.map_or_else(Vec::new, |g| g.policy.local()),
         terminal_approvals: live.map_or_else(Vec::new, |g| g.terminal_ui.approvals()),
         terminals: live.map_or_else(Vec::new, |g| g.terminal_ui.terminals()),
         enabled: state.is_some(),

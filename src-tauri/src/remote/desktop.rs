@@ -17,8 +17,14 @@ use uuid::Uuid;
 use super::{policy::Share, wire::Code};
 use crate::error::AppError;
 
+#[derive(Clone, Copy)]
+pub(crate) enum ApprovalChange {
+    Operation,
+    Pairing,
+}
+
 pub(super) struct Desktop {
-    changed: Box<dyn Fn() + Send + Sync>,
+    changed: Box<dyn Fn(ApprovalChange) + Send + Sync>,
     pending: Mutex<BTreeMap<Uuid, Pending>>,
     active: Mutex<BTreeMap<Uuid, Active>>,
 }
@@ -100,12 +106,16 @@ struct Active {
 }
 
 impl Desktop {
-    pub(super) fn new(changed: impl Fn() + Send + Sync + 'static) -> Self {
+    pub(super) fn new(changed: impl Fn(ApprovalChange) + Send + Sync + 'static) -> Self {
         Self {
             changed: Box::new(changed),
             pending: Mutex::default(),
             active: Mutex::default(),
         }
+    }
+
+    pub(super) fn pairing_changed(&self) {
+        (self.changed)(ApprovalChange::Pairing);
     }
 
     pub(super) async fn ask(
@@ -127,7 +137,7 @@ impl Desktop {
             },
         );
         let _registration = PendingRegistration { desktop: self, id };
-        (self.changed)();
+        (self.changed)(ApprovalChange::Operation);
         tokio::select! {
             biased;
             _ = fence.canceled() => Err(Code::SessionGone),
@@ -226,7 +236,7 @@ struct PendingRegistration<'a> {
 impl Drop for PendingRegistration<'_> {
     fn drop(&mut self) {
         self.desktop.pending.lock().unwrap().remove(&self.id);
-        (self.desktop.changed)();
+        (self.desktop.changed)(ApprovalChange::Operation);
     }
 }
 

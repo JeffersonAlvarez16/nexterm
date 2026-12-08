@@ -26,6 +26,7 @@ struct Desktop {
     data: PathBuf,
     app: AppState,
     approval_changed: Arc<tokio::sync::Notify>,
+    pairing_changed: Arc<tokio::sync::Notify>,
     store: Arc<device_store::MemoryStore>,
 }
 
@@ -55,6 +56,7 @@ impl Desktop {
             data,
             app,
             approval_changed: Arc::default(),
+            pairing_changed: Arc::default(),
             store,
         };
         this.enable().await;
@@ -63,13 +65,19 @@ impl Desktop {
 
     async fn enable(&self) {
         let changed = self.approval_changed.clone();
+        let pairing = self.pairing_changed.clone();
+        let profiles = self.app.profiles.lock().await;
         self.app
             .remote
             .enable_with_notifications(
                 &self.data,
                 self.app.vault.clone(),
                 self.app.sessions.clone(),
-                move || changed.notify_one(),
+                &profiles,
+                move |event| match event {
+                    ApprovalChange::Operation => changed.notify_one(),
+                    ApprovalChange::Pairing => pairing.notify_one(),
+                },
             )
             .await
             .unwrap();
@@ -111,11 +119,8 @@ impl Desktop {
         Invitation { desktop, id, seed }
     }
 
-    async fn approve(&self, id: Uuid, code: Option<&str>) -> Result<(), AppError> {
-        self.app
-            .remote
-            .decide(&self.app.vault, id, code, Some("My phone"))
-            .await
+    async fn decide_pairing(&self, id: Uuid, approve: bool) -> Result<(), AppError> {
+        self.app.remote.decide(&self.app.vault, id, approve).await
     }
 
     async fn pair(&self) -> Device {
@@ -133,7 +138,7 @@ impl Desktop {
             self.status().await["pending"],
             json!({"id":invite.id,"name":"Phone","code":code})
         );
-        self.approve(invite.id, Some(&code)).await.unwrap();
+        self.decide_pairing(invite.id, true).await.unwrap();
         let key = mac(
             &mac(&[0; 32], &[&invite.seed]),
             &[b"nexterm-v1/pair/key\0", &transcript, &[1]],
@@ -262,30 +267,70 @@ async fn fatal(stream: &mut UnixStream, code: &str) {
 }
 
 #[tokio::test]
-async fn n3_invitation_qr_double_redemption_wrong_code_and_denial() {
+async fn n8_pairing_approves_without_entering_code() {
+    let desktop = Desktop::new().await;
+    let invite = desktop.invite().await;
+    let mut phone = desktop.peer().await;
+    let device = Uuid::new_v4();
+    let (mut proof, transcript) = invite.challenge(&mut phone, device).await;
+    let proof_code = compare(&invite, &transcript);
+    proof["code"] = json!(proof_code);
+    send(&mut phone, proof).await;
+    assert_eq!(
+        read_control(&mut phone).await,
+        json!({"type":"pair.pending"})
+    );
+    timeout(Duration::from_secs(2), desktop.pairing_changed.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        desktop.status().await["pending"],
+        json!({"id":invite.id,"name":"Phone","code":proof_code})
+    );
+    assert_eq!(desktop.status().await["devices"], json!([]));
+    desktop.decide_pairing(invite.id, true).await.unwrap();
+    let key = mac(
+        &mac(&[0; 32], &[&invite.seed]),
+        &[b"nexterm-v1/pair/key\0", &transcript, &[1]],
+    );
+    assert_eq!(
+        read_control(&mut phone).await,
+        json!({"type":"pair.ok","proof":tag(&key, "pair/accept", &transcript)})
+    );
+    eof(&mut phone).await;
+    timeout(Duration::from_secs(2), desktop.pairing_changed.notified())
+        .await
+        .unwrap();
+    let status = desktop.status().await;
+    assert_eq!(
+        status["devices"],
+        json!([{"id":device,"name":"Phone","connected":false}])
+    );
+    assert_eq!(status["pending"], Value::Null);
+    assert_eq!(
+        desktop
+            .decide_pairing(invite.id, true)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "The pairing invitation expired or is no longer pending"
+    );
+    assert_eq!(desktop.status().await, status);
+}
+
+#[tokio::test]
+async fn n3_invitation_qr_double_redemption_and_denial() {
     let desktop = Desktop::new().await;
     let invite = desktop.invite().await;
     let mut a = desktop.peer().await;
     let mut b = desktop.peer().await;
-    let (proof_a, t) = invite.challenge(&mut a, Uuid::new_v4()).await;
+    let (proof_a, _) = invite.challenge(&mut a, Uuid::new_v4()).await;
     let (proof_b, _) = invite.challenge(&mut b, Uuid::new_v4()).await;
     send(&mut a, proof_a).await;
     assert_eq!(read_control(&mut a).await, json!({"type":"pair.pending"}));
     send(&mut b, proof_b).await;
     fatal(&mut b, "PAIRING_EXPIRED").await;
-    let before = desktop.status().await;
-    let code = compare(&invite, &t);
-    let wrong = if code == "000000" { "000001" } else { "000000" };
-    assert_eq!(
-        desktop
-            .approve(invite.id, Some(wrong))
-            .await
-            .unwrap_err()
-            .to_string(),
-        "Comparison code does not match"
-    );
-    assert_eq!(desktop.status().await, before);
-    desktop.approve(invite.id, None).await.unwrap();
+    desktop.decide_pairing(invite.id, false).await.unwrap();
     fatal(&mut a, "PAIRING_DENIED").await;
     let mut later = desktop.peer().await;
     send(&mut later, json!({"type":"pair.start","desktopId":invite.desktop,"inviteId":invite.id,"deviceId":Uuid::new_v4(),"name":"Phone","clientNonce":B64.encode([0; 32])})).await;
@@ -301,19 +346,14 @@ async fn rejected_approval_leaves_encrypted_vault_byte_identical() {
     let before = std::fs::read(&path).unwrap();
     let invite = desktop.invite().await;
     let mut phone = desktop.peer().await;
-    let (proof, transcript) = invite.challenge(&mut phone, Uuid::new_v4()).await;
+    let (proof, _) = invite.challenge(&mut phone, Uuid::new_v4()).await;
     send(&mut phone, proof).await;
     assert_eq!(
         read_control(&mut phone).await,
         json!({"type":"pair.pending"})
     );
     assert_eq!(std::fs::read(&path).unwrap(), before);
-    let code = compare(&invite, &transcript);
-    let wrong = if code == "000000" { "000001" } else { "000000" };
-    let error = desktop.approve(invite.id, Some(wrong)).await.unwrap_err();
-    assert_eq!(error.to_string(), "Comparison code does not match");
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-    desktop.approve(invite.id, None).await.unwrap();
+    desktop.decide_pairing(invite.id, false).await.unwrap();
     fatal(&mut phone, "PAIRING_DENIED").await;
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
@@ -325,7 +365,7 @@ async fn failed_device_store_commit_denies_approval_without_enrolling() {
     let before = std::fs::read(&path).unwrap();
     let invite = desktop.invite().await;
     let mut phone = desktop.peer().await;
-    let (proof, transcript) = invite.challenge(&mut phone, Uuid::new_v4()).await;
+    let (proof, _) = invite.challenge(&mut phone, Uuid::new_v4()).await;
     send(&mut phone, proof).await;
     assert_eq!(
         read_control(&mut phone).await,
@@ -333,10 +373,7 @@ async fn failed_device_store_commit_denies_approval_without_enrolling() {
     );
 
     desktop.store.fail_write.store(true, Ordering::Relaxed);
-    let error = desktop
-        .approve(invite.id, Some(&compare(&invite, &transcript)))
-        .await
-        .unwrap_err();
+    let error = desktop.decide_pairing(invite.id, true).await.unwrap_err();
     assert_eq!(error.to_string(), "Injected device store write failure");
     fatal(&mut phone, "PAIRING_DENIED").await;
     assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -351,7 +388,7 @@ async fn n3_expired_invitation_proof_and_pending_approval_store_nothing() {
     for pending in [false, true] {
         let invite = desktop.invite().await;
         let mut phone = desktop.peer().await;
-        let (proof, transcript) = invite.challenge(&mut phone, Uuid::new_v4()).await;
+        let (proof, _) = invite.challenge(&mut phone, Uuid::new_v4()).await;
         if pending {
             send(&mut phone, proof.clone()).await;
             assert_eq!(
@@ -361,10 +398,14 @@ async fn n3_expired_invitation_proof_and_pending_approval_store_nothing() {
         }
         gate.elapsed_for_test.fetch_add(91, Ordering::Relaxed);
         if pending {
-            assert!(desktop
-                .approve(invite.id, Some(&compare(&invite, &transcript)))
-                .await
-                .is_err());
+            assert_eq!(
+                desktop
+                    .decide_pairing(invite.id, true)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                "The pairing invitation expired or is no longer pending"
+            );
         } else {
             send(&mut phone, proof).await;
         }
@@ -392,13 +433,14 @@ async fn n7_paired_device_authenticates_after_restart_without_vault_unlock() {
             &desktop.data,
             desktop.app.vault.clone(),
             desktop.app.sessions.clone(),
-            || {},
+            &[],
+            |_| {},
         )
         .await
         .unwrap();
     assert_eq!(
         desktop.status().await,
-        json!({"enabled":true,"unlocked":false,"invite":null,"pending":null,"devices":[{"id":device.id,"name":"My phone","connected":false}],"terminalApprovals":[],"terminals":[]})
+        json!({"enabled":true,"unlocked":false,"invite":null,"pending":null,"devices":[{"id":device.id,"name":"Phone","connected":false}],"terminalApprovals":[],"terminals":[]})
     );
     let mut phone = desktop.peer().await;
     let proof = device.challenge(&mut phone).await;
@@ -424,7 +466,7 @@ async fn n7_paired_device_authenticates_after_restart_without_vault_unlock() {
     fatal(&mut next, "UNAUTHENTICATED").await;
     assert_eq!(
         desktop.status().await["devices"],
-        json!([{"id":device.id,"name":"My phone","connected":false}])
+        json!([{"id":device.id,"name":"Phone","connected":false}])
     );
 }
 
@@ -551,6 +593,7 @@ async fn n7_first_unlock_migrates_legacy_devices_and_revocations_once() {
         data,
         app,
         approval_changed: Arc::default(),
+        pairing_changed: Arc::default(),
         store,
     };
     fixture.enable().await;
@@ -593,7 +636,8 @@ async fn n7_reset_closes_links_clears_devices_and_prevents_restart() {
             &desktop.data,
             desktop.app.vault.clone(),
             desktop.app.sessions.clone(),
-            || {},
+            &[],
+            |_| {},
         )
         .await
         .unwrap();
@@ -657,7 +701,7 @@ async fn n4_unknown_device_does_not_affect_known_device() {
 }
 
 #[tokio::test]
-async fn n4_unshared_sessions_are_not_exposed_or_opened() {
+async fn n4_sessions_without_a_live_target_are_not_exposed_or_opened() {
     let desktop = Desktop::new().await;
     let device = desktop.pair().await;
     let mut phone = desktop.peer().await;
@@ -687,6 +731,90 @@ async fn n4_unshared_sessions_are_not_exposed_or_opened() {
         list,
         json!({"type":"response","rid":"list","result":{"sessions":[]}})
     );
+}
+
+#[tokio::test]
+async fn n8_existing_device_lists_current_and_new_sessions_without_grants() {
+    use crate::profile::Environment;
+    let desktop = Desktop::new().await;
+    let device = desktop.pair().await;
+    desktop.app.remote.shutdown().await;
+    desktop.enable().await;
+    let (local, mut ssh, _) = fixture(&desktop, Some(Environment::Production), false).await;
+    let mut phone = authenticate(&desktop, &device).await;
+    let list = |rid| json!({"type":"request","rid":rid,"op":"sessions.list"});
+    send(&mut phone, list("initial")).await;
+    let first = read_control(&mut phone).await;
+    let alias = first["result"]["sessions"][0]["id"].clone();
+    assert_ne!(alias, json!(local));
+    assert_eq!(
+        first,
+        json!({"type":"response","rid":"initial","result":{"sessions":[
+            {"id":alias,"profileLabel":"Fixture","host":"target.invalid","production":true,
+             "sftpRead":true,"sftpWrite":true}
+        ]}})
+    );
+    let (new_local, _, _) = fixture(&desktop, Some(Environment::Development), false).await;
+    send(&mut phone, list("updated")).await;
+    let updated = read_control(&mut phone).await;
+    let rows = updated["result"]["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.contains(&first["result"]["sessions"][0]));
+    let new = rows.iter().find(|row| row["id"] != alias).unwrap();
+    assert_ne!(new["id"], json!(new_local));
+    assert_eq!(
+        *new,
+        json!({"id":new["id"],"profileLabel":"Fixture","host":"target.invalid",
+        "production":false,"sftpRead":true,"sftpWrite":true})
+    );
+
+    let approval = pending_terminal(&desktop, &mut phone, &device, "protected", &alias).await;
+    assert!(ssh.try_recv().is_err());
+    desktop
+        .app
+        .remote
+        .decide_terminal(&desktop.app.vault, approval, false)
+        .await
+        .unwrap();
+    terminal_error(&mut phone, "protected", "APPROVAL_DENIED").await;
+    assert!(ssh.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn n8_session_list_keeps_large_responses_within_the_v1_wire_limit() {
+    let desktop = Desktop::new().await;
+    let device = desktop.pair().await;
+    let (original, _, _) = fixture(&desktop, None, false).await;
+    let mut phone = authenticate(&desktop, &device).await;
+    let gate = desktop.app.remote.gate().await.unwrap();
+    let list = |rid| json!({"type":"request","rid":rid,"op":"sessions.list"});
+
+    for (rid, count) in [("fits", 35), ("overflow", 65)] {
+        {
+            let mut sessions = desktop.app.sessions.lock().await;
+            let mut fixtures = gate.policy.fixture.lock().unwrap();
+            let ssh = fixtures[&original].clone();
+            for _ in 0..count {
+                let id = Uuid::new_v4();
+                let mut session = crate::state::test_connected_session(id);
+                session.profile.name = "🌐".repeat(128);
+                session.profile.host = "🌐".repeat(128);
+                fixtures.insert(id, ssh.clone());
+                sessions.insert(id, session);
+            }
+        }
+
+        send(&mut phone, list(rid)).await;
+        if rid == "fits" {
+            let visible = read_control(&mut phone).await;
+            assert_eq!(visible["rid"], rid);
+            assert_eq!(visible["result"]["sessions"].as_array().unwrap().len(), 36);
+        } else {
+            terminal_error(&mut phone, rid, "BACKPRESSURE").await;
+            send(&mut phone, json!({"type":"ping"})).await;
+            assert_eq!(read_control(&mut phone).await, json!({"type":"pong"}));
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -836,18 +964,22 @@ async fn fixture(
     assert!(client.authenticate_none("fixture").await.unwrap().success());
     let id = Uuid::new_v4();
     let mut session = crate::state::test_connected_session(id);
+    session.profile.id = Uuid::new_v4();
     session.profile.name = "Fixture".into();
     session.profile.host = "target.invalid".into();
     session.profile.environment = environment;
-    desktop
-        .app
-        .profiles
-        .lock()
-        .await
-        .push(session.profile.clone());
-    desktop.app.sessions.lock().await.insert(id, session);
+    {
+        let mut profiles = desktop.app.profiles.lock().await;
+        profiles.push(session.profile.clone());
+        desktop.app.remote.sync_profiles(&profiles).await;
+    }
     let gate = desktop.app.remote.gate().await.unwrap();
-    *gate.policy.fixture.lock().unwrap() = Some((id, TestSsh(Arc::new(Mutex::new(client)))));
+    gate.policy
+        .fixture
+        .lock()
+        .unwrap()
+        .insert(id, TestSsh(Arc::new(Mutex::new(client))));
+    desktop.app.sessions.lock().await.insert(id, session);
     (id, rx, send)
 }
 
@@ -859,22 +991,6 @@ async fn authenticate(desktop: &Desktop, device: &Device) -> UnixStream {
     phone
 }
 
-async fn grant(desktop: &Desktop, device: &Device, id: Uuid, terminal: Option<bool>) {
-    let profiles = desktop.app.profiles.lock().await;
-    desktop
-        .app
-        .remote
-        .share_session(
-            &desktop.app.vault,
-            &profiles,
-            device.id,
-            id,
-            terminal.map(|terminal| (terminal, false, false)),
-        )
-        .await
-        .unwrap();
-}
-
 async fn event(rx: &mut mpsc::UnboundedReceiver<&'static str>, expected: &str) {
     assert_eq!(
         timeout(Duration::from_secs(2), rx.recv()).await.unwrap(),
@@ -883,7 +999,7 @@ async fn event(rx: &mut mpsc::UnboundedReceiver<&'static str>, expected: &str) {
 }
 
 #[tokio::test]
-async fn n4_share_scope_pty_bytes_resize_and_eof() {
+async fn n4_device_alias_isolation_pty_bytes_resize_and_eof() {
     use super::protocol_tests::{binary, read_wire};
     let desktop = Desktop::new().await;
     let device = desktop.pair().await;
@@ -896,33 +1012,14 @@ async fn n4_share_scope_pty_bytes_resize_and_eof() {
     .await;
     let mut other = authenticate(&desktop, &stranger).await;
     let mut phone = authenticate(&desktop, &device).await;
-    grant(&desktop, &device, id, Some(false)).await;
-    let list = |rid| json!({"type":"request","rid":rid,"op":"sessions.list"});
-    send(&mut other, list("other")).await;
-    assert_eq!(
-        read_control(&mut other).await,
-        json!({"type":"response","rid":"other","result":{"sessions":[]}})
-    );
-    let open = |rid, alias: Value| json!({"type":"request","rid":rid,"op":"terminal.open","params":{"session":alias,"cols":80,"rows":24}});
-    send(&mut phone, list("read")).await;
-    let visible = read_control(&mut phone).await;
-    let alias = visible["result"]["sessions"][0]["id"].clone();
+    let alias = terminal_alias(&mut phone).await;
+    let other_alias = terminal_alias(&mut other).await;
+    assert_ne!(alias, other_alias);
     assert_ne!(alias, json!(id));
-    assert_eq!(
-        visible,
-        json!({"type":"response","rid":"read","result":{"sessions":[{"id":alias,"profileLabel":"Fixture","host":"target.invalid","production":false}]}})
-    );
-    send(&mut phone, open("read-only", alias)).await;
-    assert_eq!(
-        read_control(&mut phone).await,
-        json!({"type":"response","rid":"read-only","error":{"code":"FORBIDDEN"}})
-    );
+    send(&mut other, terminal_open("other-device", &alias)).await;
+    terminal_error(&mut other, "other-device", "FORBIDDEN").await;
     assert!(ssh.try_recv().is_err());
-
-    grant(&desktop, &device, id, Some(true)).await;
-    send(&mut phone, list("write")).await;
-    let alias = read_control(&mut phone).await["result"]["sessions"][0]["id"].clone();
-    send(&mut phone, open("open", alias)).await;
+    send(&mut phone, terminal_open("open", &alias)).await;
     event(&mut ssh, "open").await;
     event(&mut ssh, "shell").await;
     let reply = read_control(&mut phone).await;
@@ -969,9 +1066,8 @@ async fn n4_share_scope_pty_bytes_resize_and_eof() {
 async fn n4_classification_change_and_late_open_cleanup_outside_sessions_lock() {
     let desktop = Desktop::new().await;
     let device = desktop.pair().await;
-    let (id, mut ssh, release) = fixture(&desktop, None, true).await;
+    let (_, mut ssh, release) = fixture(&desktop, None, true).await;
     let mut phone = authenticate(&desktop, &device).await;
-    grant(&desktop, &device, id, Some(true)).await;
     let list = |rid| json!({"type":"request","rid":rid,"op":"sessions.list"});
     let open = |rid, alias: Value| json!({"type":"request","rid":rid,"op":"terminal.open","params":{"session":alias,"cols":80,"rows":24,"approved":true}});
     send(&mut phone, list("protected")).await;
@@ -984,22 +1080,18 @@ async fn n4_classification_change_and_late_open_cleanup_outside_sessions_lock() 
     desktop.app.remote.sync_profiles(&profiles).await;
     drop(profiles);
     terminal_error(&mut phone, "denied", "SESSION_GONE").await;
-    send(&mut phone, list("invalidated")).await;
-    assert_eq!(
-        read_control(&mut phone).await["result"]["sessions"],
-        json!([])
-    );
-    grant(&desktop, &device, id, Some(true)).await;
+    send(&mut phone, open("old-alias", alias.clone())).await;
+    terminal_error(&mut phone, "old-alias", "FORBIDDEN").await;
     send(&mut phone, list("production")).await;
     let production = read_control(&mut phone).await;
     assert_eq!(production["result"]["sessions"][0]["production"], true);
+    assert_ne!(production["result"]["sessions"][0]["id"], alias);
 
-    // Reopen only after a deliberate local reclassification and a new grant.
+    // Reclassifying rotates the alias; staging can open without prompting.
     let mut profiles = desktop.app.profiles.lock().await;
     profiles[0].environment = Some(crate::profile::Environment::Staging);
     desktop.app.remote.sync_profiles(&profiles).await;
     drop(profiles);
-    grant(&desktop, &device, id, Some(true)).await;
     send(&mut phone, list("staging")).await;
     let alias = read_control(&mut phone).await["result"]["sessions"][0]["id"].clone();
     send(&mut phone, open("late", alias)).await;
@@ -1076,13 +1168,12 @@ async fn opened_terminal(phone: &mut UnixStream, rid: &str) -> u32 {
 async fn n4_desktop_approval_is_explicit_and_single_use() {
     let desktop = Desktop::new().await;
     let device = desktop.pair().await;
-    let (session, mut ssh, _) = fixture(
+    let (_, mut ssh, _) = fixture(
         &desktop,
         Some(crate::profile::Environment::Production),
         false,
     )
     .await;
-    grant(&desktop, &device, session, Some(true)).await;
     let mut phone = authenticate(&desktop, &device).await;
     let alias = terminal_alias(&mut phone).await;
 
@@ -1146,8 +1237,7 @@ async fn n4_unclassified_approval_timeout_opens_nothing() {
     let gate = desktop.app.remote.gate().await.unwrap();
     gate.approval_ttl_ms.store(250, Ordering::Relaxed);
     let device = desktop.pair().await;
-    let (session, mut ssh, _) = fixture(&desktop, None, false).await;
-    grant(&desktop, &device, session, Some(true)).await;
+    let (_, mut ssh, _) = fixture(&desktop, None, false).await;
     let mut phone = authenticate(&desktop, &device).await;
     let alias = terminal_alias(&mut phone).await;
     let id = pending_terminal(&desktop, &mut phone, &device, "timeout", &alias).await;
@@ -1170,8 +1260,7 @@ async fn n4_disconnect_and_lifecycle_cancel_pending_terminal_approval() {
     for reason in ["disconnect", "disable", "revoke", "reset"] {
         let desktop = Desktop::new().await;
         let device = desktop.pair().await;
-        let (session, mut ssh, _) = fixture(&desktop, None, false).await;
-        grant(&desktop, &device, session, Some(true)).await;
+        let (_, mut ssh, _) = fixture(&desktop, None, false).await;
         let mut phone = authenticate(&desktop, &device).await;
         let alias = terminal_alias(&mut phone).await;
         let id = pending_terminal(&desktop, &mut phone, &device, "canceled", &alias).await;
@@ -1205,7 +1294,6 @@ async fn n4_desktop_close_only_closes_the_selected_phone_channel() {
     let device = desktop.pair().await;
     let (session, mut ssh, _) =
         fixture(&desktop, Some(crate::profile::Environment::Staging), false).await;
-    grant(&desktop, &device, session, Some(true)).await;
     let mut phone = authenticate(&desktop, &device).await;
     let alias = terminal_alias(&mut phone).await;
     send(&mut phone, terminal_open("one", &alias)).await;
