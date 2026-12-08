@@ -19,6 +19,8 @@ Branch: `fix/audit-2026-12`. Evidence paths are `file:line` at commit 08ef52a.
 - S8 — Password reveal grant (`commands/passwords.rs:437-459`): check+consume the grant in one critical section; concurrent reveals cannot both pass.
 - S9 — Stale reauth (`commands/passwords.rs:398-415`): grant bound to a store generation; lock/reset/password change in between invalidates it.
 
+- S37 — Remote control policy (user, verbatim choices): production sessions "Todo, con confirmación en la PC" (every phone terminal or upload on a production session needs desktop approval); biometric on Android "Sí, siempre" before every new terminal or upload.
+
 ### Rust — SSH core
 - S10 — SFTP download symlink escape (`ssh/sftp.rs:1060,1123`): recursive download never writes through a pre-existing symlink in the destination tree; such targets are rejected.
 - S11 — SFTP flush failure (`ssh/sftp.rs:1145`): every error exit of recursive download emits `TransferEvent::Failed`.
@@ -72,7 +74,10 @@ Branch: `fix/audit-2026-12`. Evidence paths are `file:line` at commit 08ef52a.
 | T6b | S19 | worker | 4 | f481420 |
 | T9b | S29,S31,S32 | worker | 4 | |
 | T10 | S35 | worker (design doc) | none | 0a50ab6 |
-| T11 | S36 | worker (design doc rev: local API over SSH) | none | |
+| T11 | S36 | worker (design doc rev: local API over SSH) | none | 0bae1b4 |
+| T1b | S3,S5,S7 | worker | 1 | |
+| N1-N6 | S36,S37 | worker per unit (docs/REMOTE_CONTROL.md) | 2 | |
+| L1-L5 | S36,S37 | worker per unit, launcher repo branch | 2 | |
 
 ## Log
 
@@ -81,4 +86,6 @@ Branch: `fix/audit-2026-12`. Evidence paths are `file:line` at commit 08ef52a.
 - L4 — T8: S28 partial; frontend cannot read temp edit files (capabilities/default.json allows metadata only). Decision (parent): do NOT widen fs capability; add T8b = Rust command returning SHA-256 of a file confined to the NexTerm edit temp dir, used by RemoteEditCoordinator for content comparison.
 - L5 — Verifiers: T7 PASS; T6 S19 FAIL (hung attempt blocks queue; lost error) -> T6b; T9 S29/S31/S32 regressions -> T9b; T8 S25-S27 PASS, S28 partial -> T8b.
 - L6 — User: mobile client = "ya tengo una app revisa /Users/desarrollo/Documents/TWS/launcher"; features "sftp" + "Terminal interactiva"; integration "API local de NexTerm vía el SSH actual (recomendado)"; launcher repo "Sí, en una rama nueva".
+- L7 — User approved docs/REMOTE_CONTROL.md (0bae1b4): "Aprobado, implementar"; production sessions: "Todo, con confirmación en la PC"; Android biometric step-up: "Sí, siempre" (every new terminal or upload).
+- L8 — T1 verifier: S2,S4,S6 PASS; S3 FAIL (no fsync of file+dir on create/replace, vault.rs:490-520, fs_secure/mod.rs:61-77); S5 FAIL (bastion secret stored under jumpHost.id not deleted, ConnectionDialog.tsx:468-485 vs commands/profile.rs:139-149); S7 FAIL (import_profiles and reorder_profiles mutate memory before save, commands/profile.rs:180-193,553-560). Probes in /tmp/nexterm-t1.IQ6Nhuif. -> T1b.
 - L3 — User decisions: "Todo (38), por fases: altas primero"; "Control remoto del escritorio".
