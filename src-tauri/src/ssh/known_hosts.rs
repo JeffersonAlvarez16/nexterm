@@ -176,34 +176,26 @@ pub fn parse_known_hosts_str(contents: &str) -> KnownHostsDb {
             continue;
         }
 
-        // A line may begin with a `@revoked` / `@cert-authority` marker. Parse
-        // it off, then parse the REMAINING `hostpattern keytype keydata` as a
-        // normal entry.
-        let (marker, rest) = match line.split_once(char::is_whitespace) {
-            Some(("@revoked", rest)) => (Marker::Revoked, rest.trim_start()),
-            Some(("@cert-authority", rest)) => (Marker::CertAuthority, rest.trim_start()),
-            _ => (Marker::None, line),
+        let mut fields = line.split_whitespace();
+        let (marker, host_pattern) = match fields.next() {
+            Some("@revoked") => (Marker::Revoked, fields.next()),
+            Some("@cert-authority") => (Marker::CertAuthority, fields.next()),
+            host_pattern => (Marker::None, host_pattern),
         };
 
-        // Format: hostname key-type base64-key [comment]
-        let parts: Vec<&str> = rest.splitn(3, char::is_whitespace).collect();
-        if parts.len() < 3 {
+        // Ignore anything after the key, including trailing comments.
+        let (Some(host_pattern), Some(key_type), Some(key_data)) =
+            (host_pattern, fields.next(), fields.next())
+        else {
             continue; // malformed line
-        }
-
-        let host_pattern = parts[0].to_string();
-        let key_type = parts[1].to_string();
-        // The base64 key may have a trailing comment — take only the key
-        let key_data = parts[2].split_whitespace().next().unwrap_or("").to_string();
-
-        let is_hashed = host_pattern.starts_with("|1|");
+        };
 
         entries.push(KnownHostEntry {
             marker,
-            host_pattern,
-            key_type,
-            key_data,
-            is_hashed,
+            host_pattern: host_pattern.to_string(),
+            key_type: key_type.to_string(),
+            key_data: key_data.to_string(),
+            is_hashed: host_pattern.starts_with("|1|"),
         });
     }
 
@@ -255,9 +247,9 @@ pub fn classify_host_key(
         }
     }
 
-    // Check all entries that match this host
-    let mut found_host = false;
-    let mut different_type_entry: Option<&KnownHostEntry> = None;
+    // Check all entries that match this host before falling back to Changed.
+    let mut same_type_entry = None;
+    let mut different_type_entry = None;
 
     for entry in &db.entries {
         // Marked entries are NOT literal host keys for normal matching:
@@ -276,52 +268,31 @@ pub fn classify_host_key(
             continue;
         }
 
-        found_host = true;
-
-        // Same key type — compare key data
         if entry.key_type == incoming_type {
             if entry.key_data == incoming_b64 {
                 return HostKeyStatus::Trusted;
-            } else {
-                // KEY CHANGED — potential MITM
-                let old_fp = fingerprint_from_base64(&entry.key_data);
-                return HostKeyStatus::Changed {
-                    old_fingerprint: old_fp,
-                    new_fingerprint: incoming_fp,
-                    key_type: incoming_type,
-                    old_key_type: None,
-                };
             }
+            same_type_entry.get_or_insert(entry);
         } else {
-            // Host matched but with a different key type — remember it
             different_type_entry = Some(entry);
         }
     }
 
-    if let Some(entry) = different_type_entry {
-        // Host exists but the server now presents a key of a DIFFERENT type than
-        // the one we trusted. While this can be a legitimate algorithm upgrade
-        // (e.g. ssh-rsa → ssh-ed25519), it can EQUALLY be a MITM presenting an
-        // attacker-controlled key under a new algorithm. We therefore treat it
-        // as a key change that requires explicit user verification — never auto-trust.
-        let old_fp = fingerprint_from_base64(&entry.key_data);
+    if let Some(entry) = same_type_entry.or(different_type_entry) {
+        // Prefer the first same-type mismatch for the warning. A change of
+        // algorithm still requires explicit verification, just like a key change.
+        let old_key_type = (entry.key_type != incoming_type).then(|| entry.key_type.clone());
         HostKeyStatus::Changed {
-            old_fingerprint: old_fp,
+            old_fingerprint: fingerprint_from_base64(&entry.key_data),
             new_fingerprint: incoming_fp,
             key_type: incoming_type,
-            old_key_type: Some(entry.key_type.clone()),
+            old_key_type,
         }
-    } else if !found_host {
-        // Unknown host
+    } else {
         HostKeyStatus::Unknown {
             fingerprint: incoming_fp,
             key_type: incoming_type,
         }
-    } else {
-        // Host was found with a matching key type — already returned early
-        // inside the loop (Trusted or Changed). This branch is logically
-        // unreachable, but Rust cannot prove it statically.
-        HostKeyStatus::Trusted
     }
 }
 
@@ -640,14 +611,18 @@ mod tests {
     }
 
     #[test]
-    fn parse_known_hosts_line() {
-        let line = "example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@machine";
-        let parts: Vec<&str> = line.splitn(3, char::is_whitespace).collect();
-        assert_eq!(parts[0], "example.com");
-        assert_eq!(parts[1], "ssh-ed25519");
-        // Third part includes key + comment
-        let key_data = parts[2].split_whitespace().next().unwrap();
-        assert_eq!(key_data, "AAAAC3NzaC1lZDI1NTE5AAAAITest");
+    fn parse_accepts_repeated_whitespace_in_hashed_entry() {
+        let key = ed25519_pubkey([6; 32]);
+        let hashed = hashed_host_part("example.com", b"some-fixed-salt!");
+        let contents = format!(
+            "  # a comment\n\n  {hashed}  \tssh-ed25519\t\t{}  trailing comment\n",
+            key_b64(&key)
+        );
+        let db = parse_known_hosts_str(&contents);
+
+        assert_eq!(db.entries.len(), 1);
+        let status = classify_host_key(&db, "example.com", 22, &key);
+        assert!(matches!(status, HostKeyStatus::Trusted), "got {status:?}");
     }
 
     // ─── Test helpers: deterministic Ed25519 keys ──────────
@@ -795,6 +770,49 @@ mod tests {
             classify_host_key(&db, "example.com", 22, &key),
             HostKeyStatus::Trusted
         ));
+    }
+
+    #[test]
+    fn classify_exact_match_after_same_type_mismatch() {
+        let other_key = ed25519_pubkey([5; 32]);
+        let key = ed25519_pubkey([6; 32]);
+        let contents = format!(
+            "example.com ssh-ed25519 {}\nexample.com ssh-ed25519 {}\n",
+            key_b64(&other_key),
+            key_b64(&key)
+        );
+        let db = parse_known_hosts_str(&contents);
+
+        let status = classify_host_key(&db, "example.com", 22, &key);
+        assert!(matches!(status, HostKeyStatus::Trusted), "got {status:?}");
+    }
+
+    #[test]
+    fn classify_no_exact_match_reports_first_same_type_mismatch() {
+        let old_key = ed25519_pubkey([5; 32]);
+        let other_key = ed25519_pubkey([6; 32]);
+        let key = ed25519_pubkey([7; 32]);
+        let contents = format!(
+            "example.com ssh-ed25519 {}\nexample.com ssh-ed25519 {}\n",
+            key_b64(&old_key),
+            key_b64(&other_key)
+        );
+        let db = parse_known_hosts_str(&contents);
+
+        match classify_host_key(&db, "example.com", 22, &key) {
+            HostKeyStatus::Changed {
+                old_fingerprint,
+                new_fingerprint,
+                key_type,
+                old_key_type,
+            } => {
+                assert_eq!(old_fingerprint, fingerprint(&old_key));
+                assert_eq!(new_fingerprint, fingerprint(&key));
+                assert_eq!(key_type, "ssh-ed25519");
+                assert_eq!(old_key_type, None);
+            }
+            status => panic!("expected Changed, got {status:?}"),
+        }
     }
 
     // ─── Fix A: hash-aware rewrite on accepted key change ──
