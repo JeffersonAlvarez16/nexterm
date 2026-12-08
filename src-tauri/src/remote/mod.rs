@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::{error::AppError, profile::ConnectionProfile, state::SharedSessions, vault::Vault};
 
 mod auth_peer;
+mod desktop;
 mod endpoint;
 mod flow;
 mod pair_crypto;
@@ -36,11 +37,23 @@ const MAX_PEERS: usize = 32;
 pub(crate) struct RemoteAccess(Mutex<Option<Listener>>);
 
 impl RemoteAccess {
-    pub(crate) async fn enable(
+    #[cfg(test)]
+    async fn enable(
         &self,
         data: &Path,
         vault: VaultHandle,
         sessions: SharedSessions,
+    ) -> Result<(), AppError> {
+        self.enable_with_notifications(data, vault, sessions, || {})
+            .await
+    }
+
+    pub(crate) async fn enable_with_notifications(
+        &self,
+        data: &Path,
+        vault: VaultHandle,
+        sessions: SharedSessions,
+        changed: impl Fn() + Send + Sync + 'static,
     ) -> Result<(), AppError> {
         // Lock order: shared vault, listener slot, then a short gate-state lock.
         let guard = vault.lock().await;
@@ -51,7 +64,12 @@ impl RemoteAccess {
         }
         stop_listener(active.take()).await;
         let desktop = Registry::load(unlocked)?.map_or_else(Uuid::new_v4, |state| state.desktop);
-        let gate = Arc::new(Gate::new(vault.clone(), desktop, sessions)?);
+        let gate = Arc::new(Gate::new(
+            vault.clone(),
+            desktop,
+            sessions,
+            desktop::Desktop::new(changed),
+        )?);
         let path = socket_path(data)?;
         let parent = path.parent().expect("socket has a parent");
         check_parent(parent, true)?;
@@ -118,6 +136,25 @@ impl RemoteAccess {
             .decide(vault.as_mut().unwrap(), id, code, name)
     }
 
+    pub(crate) async fn decide_terminal(
+        &self,
+        vault: &VaultHandle,
+        id: Uuid,
+        approve: bool,
+    ) -> Result<(), AppError> {
+        let vault = vault.lock().await;
+        unlocked(vault.as_ref())?;
+        self.live_gate().await?.terminal_ui.decide(id, approve)
+    }
+
+    pub(crate) async fn close_terminal(&self, id: Uuid) -> Result<(), AppError> {
+        self.live_gate().await?.terminal_ui.close(id)
+    }
+
+    async fn live_gate(&self) -> Result<Arc<Gate>, AppError> {
+        self.gate().await.filter(|g| g.live()).ok_or_else(inactive)
+    }
+
     pub(crate) async fn revoke(&self, vault: &VaultHandle, id: Uuid) -> Result<(), AppError> {
         let mut vault = vault.lock().await;
         unlocked(vault.as_ref())?;
@@ -133,11 +170,7 @@ impl RemoteAccess {
         grant: Option<bool>,
     ) -> Result<(), AppError> {
         let vault = vault.lock().await;
-        let gate = self
-            .gate()
-            .await
-            .filter(|g| g.live())
-            .ok_or_else(inactive)?;
+        let gate = self.live_gate().await?;
         let registry = Registry::load(unlocked(vault.as_ref())?)?
             .filter(|r| r.key(device).is_some())
             .ok_or_else(|| AppError::Other("Unknown remote device".into()))?;

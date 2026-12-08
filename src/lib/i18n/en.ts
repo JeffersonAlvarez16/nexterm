@@ -549,6 +549,11 @@ export const en = {
   "remote.shareNone": "Not shared",
   "remote.shareRead": "List only",
   "remote.shareTerminal": "List and terminal",
+  "remote.terminalApprovalTitle": "Allow a phone terminal?",
+  "remote.terminalApprovalHint": "This session is production or unclassified. Approve only if you expect this request. Approval applies to one terminal.",
+  "remote.terminalApprovalError": "Could not decide this terminal request.",
+  "remote.activeTerminals": "Active phone terminals",
+  "remote.closeTerminal": "Close terminal",
   "remote.error": "Could not manage remote access.",
   "remote.approvalError": "Could not approve pairing. Check the code, device name, and invitation expiry.",
 

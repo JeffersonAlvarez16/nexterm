@@ -43,12 +43,21 @@ pub async fn enable_remote_access(
 ) -> Result<(), AppError> {
     #[cfg(all(desktop, unix))]
     {
+        use tauri::{Emitter, EventTarget};
+        let data = local_data_dir(&app, &window)?;
         state
             .remote
-            .enable(
-                &local_data_dir(&app, &window)?,
+            .enable_with_notifications(
+                &data,
                 state.vault.clone(),
                 state.sessions.clone(),
+                move || {
+                    let _ = app.emit_to(
+                        EventTarget::webview_window("main"),
+                        "remote-terminal-approvals-changed",
+                        (),
+                    );
+                },
             )
             .await
     }
@@ -159,6 +168,46 @@ pub async fn remote_share_session(
     #[cfg(not(all(desktop, unix)))]
     {
         let _ = (window, state, device, session, terminal);
+        Err(unsupported())
+    }
+}
+
+#[tauri::command]
+pub async fn remote_terminal_decide(
+    window: Window,
+    state: State<'_, AppState>,
+    id: Uuid,
+    approve: bool,
+) -> Result<(), AppError> {
+    #[cfg(all(desktop, unix))]
+    {
+        local_window(&window)?;
+        state
+            .remote
+            .decide_terminal(&state.vault, id, approve)
+            .await
+    }
+    #[cfg(not(all(desktop, unix)))]
+    {
+        let _ = (window, state, id, approve);
+        Err(unsupported())
+    }
+}
+
+#[tauri::command]
+pub async fn remote_terminal_close(
+    window: Window,
+    state: State<'_, AppState>,
+    id: Uuid,
+) -> Result<(), AppError> {
+    #[cfg(all(desktop, unix))]
+    {
+        local_window(&window)?;
+        state.remote.close_terminal(id).await
+    }
+    #[cfg(not(all(desktop, unix)))]
+    {
+        let _ = (window, state, id);
         Err(unsupported())
     }
 }

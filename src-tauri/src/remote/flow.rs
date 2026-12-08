@@ -45,6 +45,9 @@ impl Channel {
 #[derive(Default)]
 pub(super) struct Channels {
     open: BTreeMap<u32, Channel>,
+    // Bounded by the connection's request-ID limit. Retain just the credit and
+    // sequence state needed to validate frames already in flight at desktop close.
+    desktop_closed: BTreeMap<u32, Channel>,
     last_id: u32,
     last_sent: u32,
     bytes: usize,
@@ -67,6 +70,17 @@ impl Channels {
 
     pub(super) fn contains(&self, id: u32) -> bool {
         self.open.contains_key(&id)
+    }
+
+    pub(super) fn desktop_closed(&self, id: u32) -> bool {
+        self.desktop_closed.contains_key(&id)
+    }
+
+    fn receiving(&mut self, id: u32) -> Result<&mut Channel, Code> {
+        self.open
+            .get_mut(&id)
+            .or_else(|| self.desktop_closed.get_mut(&id))
+            .ok_or(Code::ProtocolError)
     }
 
     pub(super) fn queue(&mut self, id: u32, bytes: Vec<u8>) -> Result<(), Code> {
@@ -95,19 +109,18 @@ impl Channels {
     }
 
     pub(super) fn credit(&mut self, id: u32, bytes: u32) -> Result<(), Code> {
-        let channel = self.open.get_mut(&id).ok_or(Code::ProtocolError)?;
+        let channel = self.receiving(id)?;
         Self::add_credit(&mut channel.tx_credit, bytes)?;
         channel.update_stall();
         Ok(())
     }
 
     pub(super) fn grant(&mut self, id: u32, bytes: u32) -> Result<(), Code> {
-        let channel = self.open.get_mut(&id).ok_or(Code::ProtocolError)?;
-        Self::add_credit(&mut channel.rx_credit, bytes)
+        Self::add_credit(&mut self.receiving(id)?.rx_credit, bytes)
     }
 
     pub(super) fn accept(&mut self, id: u32, seq: u64, len: u32) -> Result<(), Code> {
-        let channel = self.open.get_mut(&id).ok_or(Code::ProtocolError)?;
+        let channel = self.receiving(id)?;
         if channel.rx_sequence.checked_add(1) != Some(seq) || len > channel.rx_credit {
             return Err(Code::ProtocolError);
         }
@@ -138,9 +151,32 @@ impl Channels {
         Ok(Some((id, wire::data(id, sequence, &chunk))))
     }
 
-    pub(super) fn close(&mut self, id: u32) -> Result<(), Code> {
+    fn remove(&mut self, id: u32) -> Result<Channel, Code> {
         let channel = self.open.remove(&id).ok_or(Code::ProtocolError)?;
         self.bytes -= channel.bytes;
+        Ok(channel)
+    }
+
+    pub(super) fn close(&mut self, id: u32) -> Result<(), Code> {
+        self.remove(id).map(drop)
+    }
+
+    pub(super) fn desktop_close(&mut self, id: u32) -> Result<(), Code> {
+        let Channel {
+            rx_credit,
+            rx_sequence,
+            tx_credit,
+            ..
+        } = self.remove(id)?;
+        self.desktop_closed.insert(
+            id,
+            Channel {
+                rx_credit,
+                rx_sequence,
+                tx_credit,
+                ..Channel::default()
+            },
+        );
         Ok(())
     }
 

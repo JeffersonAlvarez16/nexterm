@@ -279,7 +279,7 @@ async fn drive(
                     match writer.writing.as_mut() {
                         Some(writing) => {
                             let fence = match writing.packet.1 {
-                                Effect::Data(id) | Effect::Grant(id, _) => app.ptys.get(&id).map(|p| p.share.clone()),
+                                Effect::Open(id) | Effect::Data(id) | Effect::Grant(id, _) => app.ptys.get(&id).map(|p| p.share.clone()),
                                 _ => None,
                             };
                             let projection = match &writing.packet.1 {
@@ -298,10 +298,12 @@ async fn drive(
                         let packet = writer.writing.take().expect("finished frame").packet;
                         if matches!(packet.1, Effect::Finish) { return; }
                         if let Effect::Open(id) = packet.1 {
-                            if let Some(pty) = app.ptys.get_mut(&id) { pty.announced = true; }
+                            if let (Some(pty), Some((gate, _))) = (app.ptys.get_mut(&id), &guard) {
+                                pty.announce(&gate.terminal_ui, id);
+                            }
                         }
                         if let Effect::Grant(id, bytes) = packet.1 {
-                            if channels.contains(id) {
+                            if channels.contains(id) || channels.desktop_closed(id) {
                                 if let Err(code) = channels.grant(id, bytes) {
                                     break 'connection code;
                                 }
@@ -317,10 +319,13 @@ async fn drive(
                         None => pending().await,
                     }
                 } => {
-                    app.ptys.remove(&id);
-                    if let Err(code) = channels.close(id)
-                        .and_then(|()| writer.respond(Packet::closed(id, Some(Code::Backpressure))))
-                    {
+                    let closed = if app.ptys.get(&id).is_some_and(Pty::closing) {
+                        app.desktop_close(id, &mut channels)
+                    } else {
+                        app.ptys.remove(&id);
+                        channels.close(id).map(|()| Packet::closed(id, Some(Code::Backpressure)))
+                    };
+                    if let Err(code) = closed.and_then(|packet| writer.respond(packet)) {
                         break 'connection code;
                     }
                 }
@@ -430,10 +435,11 @@ async fn dispatch(
                 return Err(Code::ProtocolError);
             }
             if channels.provisioned() || security.as_ref().is_some_and(|p| p.device().is_some()) {
-                if security.is_some() {
-                    app.announced(channel.get())?;
+                let id = channel.get();
+                if security.is_some() && !channels.desktop_closed(id) {
+                    app.announced(id)?;
                 }
-                channels.credit(channel.get(), bytes.get())?;
+                channels.credit(id, bytes.get())?;
                 return Ok(None);
             }
             Packet::error(Code::Unauthenticated)
@@ -442,7 +448,12 @@ async fn dispatch(
             if channels.provisioned() || security.as_ref().is_some_and(|p| p.device().is_some()) {
                 let id = channel.get();
                 if security.is_some() {
-                    app.announced(id)?;
+                    if channels.desktop_closed(id) {
+                        return Ok(None);
+                    }
+                    if app.announced(id)?.closing() {
+                        return Ok(Some(app.desktop_close(id, channels)?));
+                    }
                     app.ptys.remove(&id);
                 }
                 channels.close(id)?;
@@ -455,9 +466,13 @@ async fn dispatch(
         Frame::Data(id, sequence, data) => {
             let len = data.len() as u32;
             if security.is_some() {
+                if channels.desktop_closed(id) {
+                    channels.accept(id, sequence, len)?;
+                    return Ok(None);
+                }
                 let pty = app.announced(id)?;
                 channels.accept(id, sequence, len)?;
-                if pty.ended {
+                if pty.ended || pty.closing() {
                     return Ok(None);
                 }
                 if pty.input.try_send(Input::Data(data)).is_err() {
@@ -511,7 +526,7 @@ impl Application {
         let pty = self
             .announced(resize.channel)
             .ok()
-            .filter(|p| !p.ended)
+            .filter(|p| !p.ended && !p.closing())
             .ok_or(Code::SessionGone)?;
         pty.input
             .try_send(Input::Resize(resize.cols, resize.rows))
@@ -532,6 +547,9 @@ impl Application {
         let Some(pty) = self.ptys.get_mut(&id) else {
             return Ok(());
         };
+        if pty.announced && pty.closing() {
+            return writer.respond(self.desktop_close(id, channels)?);
+        }
         let code = match event {
             Output::Opened => {
                 let rid = pty.pending.take().expect("one open result");
@@ -557,7 +575,7 @@ impl Application {
                 if let Some(code) = code {
                     code
                 } else {
-                    pty.ended = true;
+                    pty.end();
                     return Ok(());
                 }
             }
@@ -567,7 +585,16 @@ impl Application {
         writer.respond(Packet::closed(id, Some(code)))
     }
 
+    fn desktop_close(&mut self, id: u32, channels: &mut Channels) -> Result<Packet, Code> {
+        self.ptys.remove(&id);
+        channels.desktop_close(id)?;
+        Ok(Packet::closed(id, Some(Code::Canceled)))
+    }
+
     fn finish_drained(&mut self, channels: &mut Channels, writer: &mut Writer) -> Result<(), Code> {
+        while let Some((&id, _)) = self.ptys.iter().find(|(_, p)| p.announced && p.closing()) {
+            writer.respond(self.desktop_close(id, channels)?)?;
+        }
         while let Some((&id, _)) = self.ptys.iter().find(|(_, pty)| !pty.share.live()) {
             self.output(id, Output::End(Some(Code::SessionGone)), channels, writer)?;
         }

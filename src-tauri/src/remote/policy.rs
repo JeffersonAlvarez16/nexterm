@@ -42,6 +42,13 @@ pub(super) struct Share {
 }
 
 impl Share {
+    pub(super) fn requires_approval(&self) -> bool {
+        !matches!(
+            self.environment,
+            Some(Environment::Development | Environment::Staging)
+        )
+    }
+
     pub(super) fn live(&self) -> bool {
         !self.stop.is_cancelled() && !self.session_stop.is_cancelled()
     }
@@ -177,7 +184,7 @@ impl Policy {
                     (
                         SessionView {
                             id,
-                            profile_label: session.profile.name.chars().take(128).collect(),
+                            profile_label: session_label(session),
                             host: session.profile.host.chars().take(128).collect(),
                             production: share.environment == Some(Environment::Production),
                         },
@@ -192,7 +199,7 @@ impl Policy {
         &self,
         device: Uuid,
         alias: Uuid,
-    ) -> Result<(Share, Target), Code> {
+    ) -> Result<(Share, Target, String), Code> {
         let sessions = self.sessions.lock().await;
         let share = self
             .shares
@@ -202,17 +209,15 @@ impl Policy {
             .filter(|s| s.device == device && s.terminal)
             .cloned()
             .ok_or(Code::Forbidden)?;
-        let target = sessions
+        let session = sessions
             .get(&share.local)
             .filter(|_| share.live())
-            .and_then(|s| self.target(s))
             .ok_or(Code::SessionGone)?;
-        if !matches!(
-            share.environment,
-            Some(Environment::Development | Environment::Staging)
-        ) {
-            return Err(Code::ApprovalRequired);
-        }
-        Ok((share, target))
+        let target = self.target(session).ok_or(Code::SessionGone)?;
+        Ok((share, target, session_label(session)))
     }
+}
+
+fn session_label(session: &SessionHandle) -> String {
+    session.profile.name.chars().take(128).collect()
 }

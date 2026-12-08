@@ -564,6 +564,11 @@ export const es: Record<TranslationKey, string> = {
   "remote.shareNone": "Sin compartir",
   "remote.shareRead": "Solo listar",
   "remote.shareTerminal": "Listar y usar terminal",
+  "remote.terminalApprovalTitle": "¿Permitir una terminal desde el teléfono?",
+  "remote.terminalApprovalHint": "Esta sesión es de producción o no está clasificada. Aprueba solo si esperas esta solicitud. La aprobación se aplica a una sola terminal.",
+  "remote.terminalApprovalError": "No se pudo resolver la solicitud de terminal.",
+  "remote.activeTerminals": "Terminales de teléfono activas",
+  "remote.closeTerminal": "Cerrar terminal",
   "remote.error": "No se pudo administrar el acceso remoto.",
   "remote.approvalError": "No se pudo aprobar la vinculación. Verifica el código, el nombre y la vigencia de la invitación.",
 

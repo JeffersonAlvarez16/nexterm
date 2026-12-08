@@ -1,8 +1,8 @@
 # NexTerm remote control from Android
 
-**Status:** N1–N3 and the first part of N4 implement experimental transport, pairing,
-explicit session shares and non-production phone terminals. Desktop production approval,
-the active-terminal Close action, and SFTP are not implemented here.
+**Status:** N1–N4 implement experimental transport, pairing, explicit session shares,
+phone terminals, desktop approval for protected terminal opens, and local PTY close.
+Android integration (including biometric prompts) and SFTP are not implemented here.
 Scope and policy decisions are tracked in `odd/tasks/audit-fixes.md`, S35–S37.
 
 ## Recommendation and scope
@@ -191,8 +191,9 @@ host credentials, SSH config, usernames, or vault/password store state.
 The desktop paste guard is not backend authorization. Use the desktop-owned profile's
 `environment`. Treat production and unclassified sessions as protected. S37 requires explicit
 desktop approval for each protected phone PTY or upload and a separate Android biometric prompt
-for each new PTY or upload. Until desktop approval is implemented, protected PTY opens are denied.
-Allow listing/stat/download only if explicitly granted, with a warning about sensitive data.
+for each new PTY or upload. Desktop approval for protected PTYs is implemented below;
+uploads and launcher-side biometrics are later work. Allow listing/stat/download only if
+explicitly granted, with a warning about sensitive data.
 Invalidate affected work when the classification or share changes. Keep risky-paste confirmation
 in the phone UI for eligible PTYs; never try to parse shell bytes as a production safety filter.
 
@@ -401,7 +402,7 @@ work. Reconnect with a fresh challenge, re-list, and offer a new PTY or explicit
 retry. Do not replay input, resize, confirmations or uploads. If the final transfer outcome
 was lost, refresh destination state first. Policy changes apply during an open connection.
 
-### Session shares and terminals (N4, first part)
+### Session shares and terminals (N4)
 
 After a valid `auth.start` for the current desktop, the desktop sends one of these fatal
 kind 1 controls then EOF if the device cannot start authentication. `DEVICE_BUSY` means the
@@ -438,19 +439,42 @@ There are at most 32 shares per device. No session identifier from local IPC is 
   desktop → phone raw SSH data (including extended data) requires separate credits from the phone.
   After clean SSH EOF, the desktop drains queued output before `closed`, subject to N2 deadlines.
   On phone EOF, discard queued data and close its PTYs only, including SSH channels that open late.
+- Development and staging opens need no desktop prompt. Production and unclassified opens
+  wait up to 60 seconds for approval in the experimental desktop UI, even when Settings is
+  closed. Keep sending `ping` while waiting: the 30-second inbound-frame deadline still
+  applies. The connection remains usable; other requests can finish first and are matched
+  by `rid`. The desktop decision is bound to that exact connection, device, share and
+  request ID, and can only be used once. No SSH channel opens before approval. Disconnect,
+  revocation, disable, vault lock/reset or suspend cancels the request and closes the link
+  without an application response. A changed share or lost target while the link remains
+  alive returns `SESSION_GONE`.
+- In Settings, **Close terminal** targets one listed phone PTY, discards its queued output
+  and sends `closed` with `CANCELED` on that channel. Other phone and desktop PTYs are
+  unaffected. A partially written frame can finish first. Valid credit and already-credited
+  input in flight on the canceled channel are validated and discarded; no new credit is
+  issued for it.
 - Application errors have exactly the shape `{"type":"response","rid":"t1","error":{"code":"FORBIDDEN"}}`.
   Codes: `UNAUTHENTICATED` before `auth.ok`; `UNSUPPORTED` for an unknown operation;
   `INVALID_PARAMS` for missing/invalid values; `FORBIDDEN` without the matching terminal share;
   `SESSION_GONE` if the shared session or requested resize channel is no longer live;
-  `APPROVAL_REQUIRED` for production/unclassified opens in this build (no phone parameter can
-  override this); `TERMINAL_FAILED` for SSH open/PTY/shell failures; `BACKPRESSURE` at capacity.
-  As in N2, JSON member order is insignificant. No approval fields are defined on the socket.
+  `APPROVAL_DENIED` after an explicit desktop denial; `APPROVAL_TIMEOUT` if no decision arrives
+  within 60 seconds; `TERMINAL_FAILED` for SSH open/PTY/shell failures; `BACKPRESSURE` at capacity.
+  No approval fields are defined on the socket; phone parameters cannot approve an open.
   After open, terminal failure or policy loss may instead send `closed` with `TERMINAL_FAILED`
   or `SESSION_GONE`. Reconnect and re-list if a policy change interrupts a frame.
 - Eight PTYs per authenticated device/link, including pending opens and cleanup. Up to 4,096
   authenticated request IDs per connection; reuse is a fatal `PROTOCOL_ERROR` and exhaustion
   is fatal `BACKPRESSURE`. Credit grants bound input bytes; a 16-entry PTY input queue bounds
   tiny frames/resizes, and exhaustion closes that PTY with `BACKPRESSURE` for a data frame.
+
+Exact desktop frames for request ID `t1` and desktop close of channel `1` (hex length and
+kind, then UTF-8 without a trailing newline; JSON member order is insignificant to receivers):
+
+```text
+00 00 00 42 01 | {"error":{"code":"APPROVAL_DENIED"},"rid":"t1","type":"response"}
+00 00 00 43 01 | {"error":{"code":"APPROVAL_TIMEOUT"},"rid":"t1","type":"response"}
+00 00 00 30 01 | {"channel":1,"code":"CANCELED","type":"closed"}
+```
 
 ## Launcher UI
 
@@ -489,7 +513,8 @@ interoperability gates pass. Finish NexTerm's socket contract before wiring the 
 3. **N3 — Local pairing and lifecycle:** test expired/replayed proofs, double redemption,
    wrong comparison code, denial, relaunch, explicit enablement, and lock/suspend/revoke races.
 4. **N4 — Session policy and terminal:** test share filtering, no SSH I/O under the sessions
-   lock, late-open cleanup, production refusal, raw byte fidelity and desktop IPC parity.
+   lock, late-open cleanup, per-request protected-session approval, desktop close isolation,
+   raw byte fidelity and desktop IPC parity.
 5. **N5 — SFTP browse and download:** test bounded pages, confinement under path races,
    streaming progress/cancel, session disconnect and no desktop-local file access.
 6. **N6 — SFTP upload:** test no-clobber races, overwrite denial/approval and stale grants,

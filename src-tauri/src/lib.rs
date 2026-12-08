@@ -263,6 +263,8 @@ pub fn run() {
             commands::remote::remote_pair_decide,
             commands::remote::remote_revoke,
             commands::remote::remote_share_session,
+            commands::remote::remote_terminal_decide,
+            commands::remote::remote_terminal_close,
             // Profile CRUD
             commands::profile::save_profile,
             commands::profile::load_profiles,

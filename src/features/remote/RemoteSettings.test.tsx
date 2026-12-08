@@ -1,9 +1,13 @@
 import { beforeAll, afterEach, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { SettingsDialog } from "../settings/SettingsDialog";
 import { useSessionStore, type SessionEntry } from "../../stores/sessionStore";
 import { RemoteSettings } from "./RemoteSettings";
+import { TerminalApprovalDialog } from "./TerminalApprovalDialog";
+import { listen } from "@tauri-apps/api/event";
+
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), isTauri: () => true }));
 vi.mock("../terminal/useTerminal", () => ({
@@ -85,4 +89,78 @@ it("approves with the entered comparison code, denies, and revokes via local IPC
   fireEvent.click(screen.getByRole("button", { name: "remote.revoke" }));
   await waitFor(() => expect(mock).toHaveBeenCalledWith("remote_revoke", { id: "device-1" }));
   await waitFor(() => expect(screen.queryByText("Tablet")).not.toBeInTheDocument());
+});
+
+it("prompts outside settings and decides each request independently", async () => {
+  const pending = [
+    { id: "one", device: "phone", sessionLabel: "Production box" },
+    { id: "two", device: "phone", sessionLabel: "Unclassified box" },
+  ];
+  const status = {
+    devices: [{ id: "phone", name: "My phone" }],
+    terminalApprovals: [] as typeof pending,
+  };
+  const unlisten = vi.fn();
+  let changed: (() => void) | undefined;
+  vi.mocked(listen).mockImplementation(async (event, handler, options) => {
+    expect(event).toBe("remote-terminal-approvals-changed");
+    expect(options?.target).toEqual({ kind: "WebviewWindow", label: "main" });
+    changed = () => handler({ event, id: 0, payload: undefined });
+    return unlisten;
+  });
+  vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+    if (cmd === "remote_status") return { ...status, terminalApprovals: [...status.terminalApprovals] };
+    if (cmd === "remote_terminal_decide") {
+      status.terminalApprovals = status.terminalApprovals.filter(row => row.id !== (args && "id" in args ? args.id : undefined));
+      changed?.();
+    }
+    return undefined;
+  });
+  const view = render(<TerminalApprovalDialog />);
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("remote_status"));
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  status.terminalApprovals = pending;
+  await act(async () => { changed?.(); });
+  expect(await screen.findByText("Production box")).toBeInTheDocument();
+  expect(screen.getByText("My phone")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "remote.approve" }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("remote_terminal_decide", { id: "one", approve: true }));
+  expect(await screen.findByText("Unclassified box")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "remote.deny" }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("remote_terminal_decide", { id: "two", approve: false }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+
+  status.terminalApprovals = [{ id: "three", device: "phone", sessionLabel: "Canceled box" }];
+  await act(async () => { changed?.(); });
+  expect(await screen.findByText("Canceled box")).toBeInTheDocument();
+  status.terminalApprovals = [];
+  await act(async () => { changed?.(); });
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "remote_terminal_decide")).toHaveLength(2);
+  view.unmount();
+  expect(unlisten).toHaveBeenCalledOnce();
+});
+
+it("lists active phone terminals and closes exactly the selected one", async () => {
+  const openedAt = 1700000000000;
+  let terminals = [
+    { id: "one", device: "d1", sessionLabel: "One", openedAt },
+    { id: "two", device: "d1", sessionLabel: "Two", openedAt },
+  ];
+  vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+    if (cmd === "remote_status") return {
+      enabled: true, unlocked: true, invite: null, pending: null, terminals,
+      devices: [{ id: "d1", name: "Tablet", connected: true }],
+    };
+    if (cmd === "remote_terminal_close") terminals = terminals.filter(row => row.id !== (args && "id" in args ? args.id : undefined));
+    return undefined;
+  });
+  render(<RemoteSettings />);
+  const row = (await screen.findByText("One")).closest("li")!;
+  expect(row).toHaveTextContent("Tablet");
+  expect(row.querySelector("time")).toHaveAttribute("datetime", new Date(openedAt).toISOString());
+  fireEvent.click(row.querySelector("button")!);
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("remote_terminal_close", { id: "one" }));
+  await waitFor(() => expect(screen.queryByText("One")).not.toBeInTheDocument());
+  expect(screen.getByText("Two")).toBeInTheDocument();
 });

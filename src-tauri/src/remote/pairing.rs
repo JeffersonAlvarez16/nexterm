@@ -14,6 +14,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{
+    desktop::{ApprovalView, Desktop, TerminalView},
     pair_crypto::{encode, random, Key, Transcript},
     policy::{LocalShare, Policy},
     suspend::SuspendFence,
@@ -34,8 +35,11 @@ pub(super) struct Gate {
     pub(super) stop: CancellationToken,
     pub(super) suspend: SuspendFence,
     pub(super) policy: Policy,
+    pub(super) terminal_ui: Arc<Desktop>,
     #[cfg(test)]
     pub(super) elapsed_for_test: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    pub(super) approval_ttl_ms: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
@@ -91,6 +95,9 @@ pub(crate) struct RemoteStatus {
     devices: Vec<DeviceView>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     shares: Vec<LocalShare>,
+    #[serde(rename = "terminalApprovals")]
+    terminal_approvals: Vec<ApprovalView>,
+    terminals: Vec<TerminalView>,
 }
 
 #[derive(Serialize)]
@@ -158,6 +165,7 @@ impl Gate {
         vault: VaultHandle,
         desktop: Uuid,
         sessions: SharedSessions,
+        terminal_ui: Desktop,
     ) -> io::Result<Self> {
         Ok(Self {
             data: Mutex::default(),
@@ -167,9 +175,22 @@ impl Gate {
             stop: CancellationToken::new(),
             suspend: SuspendFence::new()?,
             policy: Policy::new(sessions),
+            terminal_ui: Arc::new(terminal_ui),
             #[cfg(test)]
             elapsed_for_test: 0.into(),
+            #[cfg(test)]
+            approval_ttl_ms: 60_000.into(),
         })
+    }
+
+    pub(super) fn approval_ttl(&self) -> Duration {
+        #[cfg(test)]
+        return Duration::from_millis(
+            self.approval_ttl_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        #[cfg(not(test))]
+        Duration::from_secs(60)
     }
 
     pub(super) fn now(&self) -> Instant {
@@ -384,11 +405,11 @@ pub(super) fn status(
                 .collect()
         })
         .unwrap_or_default();
+    let live = gate.as_ref().filter(|g| g.live());
     Ok(RemoteStatus {
-        shares: gate
-            .as_ref()
-            .filter(|g| g.live())
-            .map_or_else(Vec::new, |g| g.policy.local()),
+        shares: live.map_or_else(Vec::new, |g| g.policy.local()),
+        terminal_approvals: live.map_or_else(Vec::new, |g| g.terminal_ui.approvals()),
+        terminals: live.map_or_else(Vec::new, |g| g.terminal_ui.terminals()),
         enabled: state.is_some(),
         unlocked: vault.is_some(),
         invite: state.as_ref().and_then(|s| s.invite.as_ref().map(|i| i.id)),
@@ -406,7 +427,6 @@ pub(super) fn revoke(gate: Option<Arc<Gate>>, vault: &mut Vault, id: Uuid) -> Re
     registry.revoked.insert(id);
     registry.save(vault)?;
     if let Some(gate) = gate {
-        gate.policy.revoke_device(id);
         if let Some(link) = gate
             .data
             .lock()
@@ -417,6 +437,7 @@ pub(super) fn revoke(gate: Option<Arc<Gate>>, vault: &mut Vault, id: Uuid) -> Re
         {
             link.stop.cancel();
         }
+        gate.policy.revoke_device(id);
     }
     tracing::info!(device_id = %id, "Remote device revoked");
     Ok(())

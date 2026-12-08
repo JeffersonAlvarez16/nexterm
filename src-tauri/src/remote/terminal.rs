@@ -16,6 +16,7 @@ use crate::{
 };
 
 use super::{
+    desktop::{ActiveRegistration, ApprovalRequest, Desktop, Fence},
     pairing::{Gate, Link},
     policy::Share,
     wire::{Code, MAX_CHUNK},
@@ -84,6 +85,35 @@ pub(super) struct Pty {
     pub(super) share: Share,
     pub(super) input: mpsc::Sender<Input>,
     stop: CancellationToken,
+    device: Uuid,
+    session_label: String,
+    registration: Option<ActiveRegistration>,
+}
+
+impl Pty {
+    pub(super) fn announce(&mut self, desktop: &Arc<Desktop>, id: u32) {
+        self.announced = true;
+        if !self.ended {
+            self.registration = Some(desktop.track(
+                self.device,
+                self.session_label.clone(),
+                id,
+                Fence {
+                    share: self.share.clone(),
+                    stop: self.stop.clone(),
+                },
+            ));
+        }
+    }
+
+    pub(super) fn end(&mut self) {
+        self.ended = true;
+        self.registration.take();
+    }
+
+    pub(super) fn closing(&self) -> bool {
+        self.stop.is_cancelled()
+    }
 }
 
 impl Drop for Pty {
@@ -102,7 +132,7 @@ pub(super) async fn start(
     output: mpsc::Sender<(u32, Output)>,
 ) -> Result<Pty, Code> {
     dimensions(params.cols, params.rows)?;
-    let (share, ssh) = gate.policy.terminal(device, params.session).await?;
+    let (share, ssh, session_label) = gate.policy.terminal(device, params.session).await?;
     let permit = link
         .terminal_slots
         .clone()
@@ -110,19 +140,36 @@ pub(super) async fn start(
         .map_err(|_| Code::Backpressure)?;
     let (input, mut commands) = mpsc::channel(16);
     let stop = link.stop.child_token();
+    let fence = Fence {
+        share: share.clone(),
+        stop: stop.clone(),
+    };
+    let approval = share.requires_approval().then(|| ApprovalRequest {
+        device,
+        session: params.session,
+        session_label: session_label.clone(),
+        request_id: rid.clone(),
+    });
     let pty = Pty {
         pending: Some(rid),
         input,
-        stop: stop.clone(),
+        stop,
         ended: false,
         announced: false,
         share: share.clone(),
+        device,
+        session_label,
+        registration: None,
     };
     tokio::spawn(async move {
         // Keep the device slot until the late-open/close path has finished.
         let (_lease, _permit) = (link, permit);
         let result = async {
-            if stop.is_cancelled() || !gate.live() || !share.live() {
+            if let Some(request) = approval {
+                if !gate.live() || !fence.live() { return Err(Code::SessionGone); }
+                gate.terminal_ui.ask(request, &fence, gate.approval_ttl()).await?;
+            }
+            if !gate.live() || !fence.live() {
                 return Err(Code::SessionGone);
             }
             // Don't drop an in-flight channel-open future when the phone leaves:
@@ -130,7 +177,7 @@ pub(super) async fn start(
             let mut channel = ssh.open(&share.session_stop).await?;
             let result = tokio::select! {
                 biased;
-                _ = canceled(&share, &stop) => Err(Code::SessionGone),
+                _ = fence.canceled() => Err(Code::SessionGone),
                 result = async {
                     if !gate.live() { return Err(Code::SessionGone); }
                     ssh_request(&share.session_stop, SSH_REQUEST_TIMEOUT,
@@ -138,7 +185,7 @@ pub(super) async fn start(
                         .await.map_err(|_| Code::TerminalFailed)?;
                     emit(&output, id, Output::Opened).await?;
                     loop {
-                        if !gate.live() || !share.live() || stop.is_cancelled() { return Err(Code::SessionGone); }
+                        if !gate.live() || !fence.live() { return Err(Code::SessionGone); }
                         tokio::select! {
                             command = commands.recv() => match command {
                                 Some(Input::Data(data)) => {
@@ -171,12 +218,4 @@ pub(super) async fn start(
 
 async fn emit(output: &mpsc::Sender<(u32, Output)>, id: u32, event: Output) -> Result<(), Code> {
     output.send((id, event)).await.map_err(|_| Code::Canceled)
-}
-
-async fn canceled(share: &Share, stop: &CancellationToken) {
-    tokio::select! {
-        _ = share.stop.cancelled() => {},
-        _ = share.session_stop.cancelled() => {},
-        _ = stop.cancelled() => {},
-    }
 }

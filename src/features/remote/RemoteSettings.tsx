@@ -14,6 +14,7 @@ interface Status {
   pending: Pending | null;
   devices: { id: string; name: string; connected: boolean }[];
   shares?: { device: string; session: string; terminal: boolean }[];
+  terminals?: { id: string; device: string; sessionLabel: string; openedAt: number }[];
 }
 
 function InviteQr({ source, label }: { source: string; label: string }) {
@@ -30,7 +31,7 @@ function InviteQr({ source, label }: { source: string; label: string }) {
 }
 
 export function RemoteSettings() {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const sessions = useSessionStore(s => s.sessions);
   const liveSessions = [...sessions.values()].filter(s => s.state === "connected");
   const [state, setState] = useState<Status>();
@@ -132,6 +133,26 @@ export function RemoteSettings() {
             </li>
           ))}
         </ul>
+      )}
+      {state?.enabled && !!state.terminals?.length && (
+        <>
+          <h4>{t("remote.activeTerminals")}</h4>
+          <ul aria-label={t("remote.activeTerminals")}>
+            {state.terminals.map(terminal => (
+              <li key={terminal.id}>
+                <bdi>{state.devices.find(device => device.id === terminal.device)?.name ?? terminal.device}</bdi>
+                {" — "}<bdi>{terminal.sessionLabel}</bdi>{" — "}
+                <time dateTime={new Date(terminal.openedAt).toISOString()}>
+                  {new Date(terminal.openedAt).toLocaleString(locale)}
+                </time>{" "}
+                <Button size="sm" variant="secondary" disabled={busy}
+                  onClick={() => void act(() => invoke("remote_terminal_close", { id: terminal.id }))}>
+                  {t("remote.closeTerminal")}
+                </Button>
+              </li>
+            ))}
+          </ul>
+        </>
       )}
       {pending && (
         <ApproveDialog key={pending.id} pending={pending} busy={busy} error={error}

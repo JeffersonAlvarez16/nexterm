@@ -1,0 +1,97 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { Button } from "../../components/ui/Button";
+import { Dialog } from "../../components/ui/Dialog";
+import { useI18n } from "../../lib/i18n";
+
+interface Approval {
+  id: string;
+  device: string;
+  sessionLabel: string;
+}
+
+interface ApprovalStatus {
+  devices: { id: string; name: string }[];
+  terminalApprovals: Approval[];
+}
+
+export function TerminalApprovalDialog() {
+  const [status, setStatus] = useState<ApprovalStatus>();
+  const revision = useRef(0);
+  const mounted = useRef(false);
+
+  const refresh = useCallback(async () => {
+    if (!mounted.current) return;
+    const request = ++revision.current;
+    const result = await invoke<ApprovalStatus>("remote_status").catch(() => undefined);
+    if (request === revision.current) setStatus(result);
+  }, []);
+
+  useEffect(() => {
+    mounted.current = true;
+    // Subscribe before the first snapshot to cover both already-pending requests
+    // and new requests/cancellations during the snapshot.
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void listen("remote-terminal-approvals-changed", () => {
+      if (active) void refresh();
+    }, { target: { kind: "WebviewWindow", label: "main" } }).then(stop => {
+      if (!active) {
+        stop();
+        return;
+      }
+      unlisten = stop;
+      void refresh();
+    }, () => {});
+    return () => {
+      active = false;
+      mounted.current = false;
+      revision.current++;
+      unlisten?.();
+    };
+  }, [refresh]);
+
+  const pending = status?.terminalApprovals?.[0];
+  if (!pending) return null;
+  const deviceName = status?.devices.find(device => device.id === pending.device)?.name ?? pending.device;
+  return <ApprovalPrompt key={pending.id} pending={pending} deviceName={deviceName} refresh={refresh} />;
+}
+
+function ApprovalPrompt({ pending, deviceName, refresh }: {
+  pending: Approval;
+  deviceName: string;
+  refresh: () => Promise<void>;
+}) {
+  const { t } = useI18n();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(false);
+
+  async function decide(approve: boolean) {
+    if (busy) return;
+    setBusy(true);
+    setError(false);
+    try {
+      await invoke("remote_terminal_decide", { id: pending.id, approve });
+    } catch {
+      setError(true);
+    } finally {
+      await refresh();
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog open dismissable={false} title={t("remote.terminalApprovalTitle")}
+      aria-label={t("remote.terminalApprovalTitle")} onClose={() => { void decide(false); }}>
+      <p>{t("remote.terminalApprovalHint")}</p>
+      <p><bdi>{deviceName}</bdi>{" — "}<bdi>{pending.sessionLabel}</bdi></p>
+      {error && <p role="alert">{t("remote.terminalApprovalError")}</p>}
+      <div className="dialog-actions">
+        <Button variant="secondary" data-autofocus="true" disabled={busy}
+          onClick={() => void decide(false)}>{t("remote.deny")}</Button>
+        <Button disabled={busy} onClick={() => void decide(true)}>{t("remote.approve")}</Button>
+      </div>
+    </Dialog>
+  );
+}
