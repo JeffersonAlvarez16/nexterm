@@ -26,6 +26,14 @@ const INITIAL_PANE_STATE: PaneState = {
   historyIndex: -1,
 };
 
+type Pane = "local" | "remote";
+
+interface DirectoryNavigation {
+  generation: number;
+  path: string;
+  pending: boolean;
+}
+
 interface UseSftpOptions {
   initialLocalPane?: WorkspacePaneSnapshot;
   initialRemotePane?: WorkspacePaneSnapshot;
@@ -65,6 +73,11 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
   const activeScope = useRef<typeof scope | null>(null);
   const generation = useRef(0);
   const directoryRequest = useRef({ local: 0, remote: 0 });
+  const directoryNavigation = useRef<Partial<Record<Pane, DirectoryNavigation>>>({});
+  const visiblePaths = useRef({ local: localPane.path, remote: remotePane.path });
+  useLayoutEffect(() => {
+    visiblePaths.current = { local: localPane.path, remote: remotePane.path };
+  }, [localPane.path, remotePane.path]);
 
   useLayoutEffect(() => {
     activeScope.current = scope;
@@ -124,12 +137,20 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
 
   const loadDirectory = useCallback(
     async (
-      pane: "local" | "remote",
+      pane: Pane,
       target: string | (() => Promise<string>),
-      historyIndex?: number,
+      position?: number | "refresh",
     ) => {
       if (activeScope.current !== scope) return;
       const startedIn = generation.current;
+      const previous = directoryNavigation.current[pane];
+      const navigation = position === "refresh" ? undefined : {
+        generation: startedIn,
+        path: previous?.generation === startedIn ? previous.path : visiblePaths.current[pane],
+        pending: true,
+      };
+      if (navigation) directoryNavigation.current[pane] = navigation;
+
       const request = ++directoryRequest.current[pane];
       const isCurrent = () => generation.current === startedIn && directoryRequest.current[pane] === request;
       const setPane = pane === "remote" ? setRemotePane : setLocalPane;
@@ -142,18 +163,22 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
           ? tauriInvoke<FileEntry[]>("sftp_list_dir", { sessionId: scope.sessionId, path })
           : tauriInvoke<FileEntry[]>("list_local_dir", { path }));
         if (!isCurrent()) return;
+        if (navigation) navigation.path = path;
         setPane((prev) => {
-          const history = historyIndex === undefined
+          if (position === "refresh") return { ...prev, entries, loading: false, error: null };
+          const history = position === undefined
             ? [...prev.history.slice(0, prev.historyIndex + 1), path]
             : prev.history;
           return {
             path, entries, loading: false, error: null, history,
-            historyIndex: historyIndex ?? history.length - 1,
+            historyIndex: position ?? history.length - 1,
           };
         });
       } catch (err) {
         if (!isCurrent()) return;
         setPane((prev) => ({ ...prev, loading: false, error: String(err) }));
+      } finally {
+        if (navigation) navigation.pending = false;
       }
     },
     [scope],
@@ -228,29 +253,25 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
     });
   }, [loadDirectory]);
 
-  const visiblePanes = useRef({ local: localPane, remote: remotePane });
-  useLayoutEffect(() => {
-    visiblePanes.current = { local: localPane, remote: remotePane };
-  }, [localPane, remotePane]);
-
-  const refreshPane = useCallback((pane: "local" | "remote") => {
-    const { path, historyIndex } = visiblePanes.current[pane];
-    if (path) void loadDirectory(pane, path, historyIndex);
+  const refreshPane = useCallback((pane: Pane) => {
+    const navigation = directoryNavigation.current[pane];
+    const current = navigation?.generation === generation.current ? navigation : undefined;
+    if (current?.pending) return;
+    const path = current?.path ?? visiblePaths.current[pane];
+    if (path) void loadDirectory(pane, path, "refresh");
   }, [loadDirectory]);
 
   const refreshRemote = useCallback(() => refreshPane("remote"), [refreshPane]);
   const refreshLocal = useCallback(() => refreshPane("local"), [refreshPane]);
 
-  // Mutation/transfer callbacks can outlive the pane they started from.
-  const capturePaneRefresh = useCallback((pane: "local" | "remote") => {
+  // Navigation retires callbacks from the old directory, but same-directory
+  // refreshes still compete by request ID: the last mutation must refresh too.
+  const capturePaneRefresh = useCallback((pane: Pane) => {
     const startedIn = generation.current;
-    const request = directoryRequest.current[pane];
+    const navigation = directoryNavigation.current[pane];
+    if (navigation?.generation === startedIn && navigation.pending) return () => {};
     return () => {
-      if (
-        generation.current === startedIn &&
-        directoryRequest.current[pane] === request &&
-        !visiblePanes.current[pane].loading
-      ) {
+      if (generation.current === startedIn && directoryNavigation.current[pane] === navigation) {
         refreshPane(pane);
       }
     };

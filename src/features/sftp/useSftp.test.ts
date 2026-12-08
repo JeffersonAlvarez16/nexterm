@@ -1,11 +1,12 @@
 import { act, renderHook } from "@testing-library/react";
 import { useEffect } from "react";
 import { expect, it, vi } from "vitest";
-import type { FileEntry } from "../../lib/types";
+import type { FileEntry, TransferEvent } from "../../lib/types";
 import { tauriInvoke } from "../../lib/tauri";
 import { useSftp } from "./useSftp";
 
 vi.mock("../../lib/tauri", () => ({ tauriInvoke: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({ Channel: class {} }));
 const invoke = vi.mocked(tauriInvoke);
 
 function deferred<T>() {
@@ -80,6 +81,79 @@ it("does not navigate back to a stale path when a directory mutation finishes", 
 
   expect(result.current.remotePane).toMatchObject({
     path: "/after", history: ["/before", "/after"], historyIndex: 1, error: null,
+  });
+});
+
+it("refreshes after both same-directory mutations and ignores the older refresh", async () => {
+  const finishB = deferred<void>();
+  const olderListing = deferred<FileEntry[]>();
+  const entries: FileEntry[] = [];
+  const addFolder = (path: string) => entries.push({
+    name: path.split("/").pop()!, path, fileType: "directory", size: 0,
+    permissions: 0, permissionsStr: "", modified: null, accessed: null, owner: null, group: null,
+  });
+  let listings = 0;
+  invoke.mockReset().mockImplementation(async (command, args) => {
+    if (command === "sftp_list_dir") {
+      return ++listings === 2 ? olderListing.promise : [...entries];
+    }
+    const path = String(args?.path);
+    if (path === "/parent/b") await finishB.promise;
+    addFolder(path);
+  });
+  const { result } = renderHook(() => useSftp("session"));
+  await act(() => result.current.listRemoteDir("/parent"));
+  act(() => { void result.current.mkdirRemote("/parent/b"); });
+  await act(() => result.current.mkdirRemote("/parent/a"));
+  expect(result.current.remotePane.loading).toBe(true);
+  const olderEntries = [...entries];
+
+  await act(async () => finishB.resolve(undefined));
+  expect(result.current.remotePane).toEqual({
+    path: "/parent", entries, loading: false, error: null,
+    history: ["/parent"], historyIndex: 0,
+  });
+  expect(result.current.remotePane.entries.map(({ name }) => name)).toEqual(["a", "b"]);
+  expect(invoke.mock.calls.filter(([command]) => command === "sftp_list_dir")).toEqual(
+    Array.from({ length: 3 }, () => ["sftp_list_dir", { sessionId: "session", path: "/parent" }]),
+  );
+
+  await act(async () => olderListing.resolve(olderEntries));
+  expect(result.current.remotePane.entries.map(({ name }) => name)).toEqual(["a", "b"]);
+});
+
+it.each([
+  ["deleteRemote", "sftp_delete", "remote", "/remote/source", false],
+  ["renameRemote", "sftp_rename", "remote", "/remote/source", "/remote/destination"],
+  ["uploadFile", "sftp_upload", "remote", "/local/source", "/remote/destination"],
+  ["uploadFolder", "sftp_upload_folder", "remote", "/local/source", "/remote/destination"],
+  ["downloadFile", "sftp_download", "local", "/remote/source", "/local/destination"],
+  ["downloadFolder", "sftp_download_folder", "local", "/remote/source", "/local/destination"],
+] as const)("%s still refreshes only its destination pane without changing history", async (...row) => {
+  const [operation, command, pane, source, target] = row;
+  const list = pane === "local" ? "list_local_dir" : "sftp_list_dir";
+  const path = `/${pane}`;
+  const listArgs = pane === "local" ? { path } : { path, sessionId: "session" };
+  invoke.mockReset().mockResolvedValue([]);
+  const { result } = renderHook(() => useSftp("session"));
+  await act(() => pane === "local" ? result.current.listLocalDir(path) : result.current.listRemoteDir(path));
+  invoke.mockClear();
+
+  await act(async () => {
+    if (operation === "deleteRemote") {
+      await result.current.deleteRemote(source, target);
+    } else {
+      await result.current[operation](source, target);
+    }
+    const [, args] = invoke.mock.calls[0]!;
+    const channel = args?.onProgress as { onmessage: (event: TransferEvent) => void } | undefined;
+    channel?.onmessage({ event: "completed", data: { transferId: "test-transfer" } });
+  });
+
+  expect(invoke.mock.calls.map(([name]) => name)).toEqual([command, list]);
+  expect(invoke).toHaveBeenLastCalledWith(list, listArgs);
+  expect(result.current[`${pane}Pane`]).toEqual({
+    path, entries: [], loading: false, error: null, history: [path], historyIndex: 0,
   });
 });
 

@@ -80,9 +80,16 @@ export const useTransferStore = create<TransferStoreState>((set, get) => ({
     }
     set((state) => {
       const existing = state.transfers.get(transferId);
-      if (existing?.status !== "active") return state;
+      // The transfer channel can report the backend's cancellation before
+      // the cancel IPC is acknowledged. Keep every other terminal outcome.
+      if (
+        existing?.status !== "active" &&
+        !(existing?.status === "failed" && existing.error === "Transfer cancelled")
+      ) return state;
+      const cancelled: TransferProgress = { ...existing, status: "cancelled" };
+      delete cancelled.error;
       const next = new Map(state.transfers);
-      next.set(transferId, { ...existing, status: "cancelled" });
+      next.set(transferId, cancelled);
       return { transfers: next };
     });
   },

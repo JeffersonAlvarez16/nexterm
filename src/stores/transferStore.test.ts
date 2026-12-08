@@ -54,6 +54,35 @@ it.each(["completed", "failed"] as const)("does not replace a %s transfer when c
   expect(useToastStore.getState().toasts).toEqual([]);
 });
 
+it("marks a successfully cancelled transfer cancelled when its notification arrives first", async () => {
+  const cancel = deferred<void>();
+  invoke.mockReturnValueOnce(cancel.promise);
+  const done = store().cancelTransfer(id, "session");
+  store().failTransfer(id, "Transfer cancelled");
+  cancel.resolve();
+  await done;
+
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("sftp_cancel_transfer", { transferId: id, sessionId: "session" });
+  expect(store().transfers.get(id)).toEqual({ ...active, status: "cancelled" });
+  expect(store().activeCount()).toBe(0);
+  expect(store().overallProgress()).toBe(0);
+  expect(useToastStore.getState().toasts).toEqual([]);
+});
+
+it("keeps the failure notification when cancellation is rejected", async () => {
+  const cancel = deferred<void>();
+  invoke.mockReturnValueOnce(cancel.promise);
+  const done = store().cancelTransfer(id, "session");
+  store().failTransfer(id, "Transfer cancelled");
+  cancel.reject("Transfer not found");
+  await done;
+
+  expect(store().transfers.get(id)).toEqual({ ...active, status: "failed", error: "Transfer cancelled" });
+  expect(store().activeCount()).toBe(0);
+  expect(store().overallProgress()).toBe(0);
+  expect(useToastStore.getState().toasts).toEqual([]);
+});
+
 it("marks an active transfer cancelled and ignores later transfer events", async () => {
   invoke.mockResolvedValueOnce(undefined);
   await store().cancelTransfer(id, "session");

@@ -32,9 +32,26 @@ interface ListVmsResult {
 /** Slow poll interval (ms) while the panel is open. */
 const POLL_INTERVAL_MS = 10_000;
 
-// Retired IPC requests cannot be aborted. A reopened panel waits its turn
-// rather than overlapping the previous request for the same session.
+// Give the backend commands time to report their own timeouts first.
+const LIST_TIMEOUT_MS = 30_000;
+
+// IPC cannot be aborted. Keep a single live poll per session until it
+// settles or times out; a reply after the deadline is ignored.
 const sessionRequests = new Map<string, Promise<void>>();
+
+async function withListTimeout<T>(request: Promise<T>, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      request,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(`Proxmox ${label} list request timed out`), LIST_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 // ─── Hook ─────────────────────────────────────────────────────────────────────
 
@@ -76,8 +93,8 @@ export function useProxmox(sessionId: string) {
     async function fetchData() {
       // Fetch LXC containers and QEMU VMs in parallel.
       const [lxcResult, vmResult] = await Promise.allSettled([
-        tauriInvoke<ListLxcResult>("proxmox_list_lxc", { sessionId }),
-        tauriInvoke<ListVmsResult>("proxmox_list_vms", { sessionId }),
+        withListTimeout(tauriInvoke<ListLxcResult>("proxmox_list_lxc", { sessionId }), "LXC"),
+        withListTimeout(tauriInvoke<ListVmsResult>("proxmox_list_vms", { sessionId }), "VM"),
       ]);
 
       if (!active) return;

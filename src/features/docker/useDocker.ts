@@ -27,8 +27,11 @@ interface ListContainersResult {
 /** Slow poll interval (ms) while the panel is open. */
 const POLL_INTERVAL_MS = 10_000;
 
-// Retired IPC requests cannot be aborted. A reopened panel waits its turn
-// rather than overlapping the previous request for the same session.
+// Give the backend command time to report its own timeout first.
+const LIST_TIMEOUT_MS = 30_000;
+
+// IPC cannot be aborted. Keep a single live poll per session until it
+// settles or times out; a reply after the deadline is ignored.
 const sessionRequests = new Map<string, Promise<void>>();
 
 // ─── Hook ─────────────────────────────────────────────────────────────────────
@@ -67,11 +70,14 @@ export function useDocker(sessionId: string) {
     let queuedRefresh: Promise<void> | undefined;
 
     async function fetchData() {
+      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        const result = await tauriInvoke<ListContainersResult>(
-          "docker_list_containers",
-          { sessionId },
-        );
+        const result = await Promise.race([
+          tauriInvoke<ListContainersResult>("docker_list_containers", { sessionId }),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject("Docker container list request timed out"), LIST_TIMEOUT_MS);
+          }),
+        ]);
 
         if (!active) return;
         setError(null);
@@ -85,6 +91,8 @@ export function useDocker(sessionId: string) {
         }
       } catch (err) {
         if (active) setError(String(err));
+      } finally {
+        clearTimeout(timer);
       }
     }
 
