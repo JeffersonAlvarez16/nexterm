@@ -70,6 +70,12 @@ pub struct AppState {
     /// `pw_reauth`. `None` means no active grant. Guarded by a synchronous mutex
     /// because every access is a trivial read/write with no `.await`.
     pub pw_reveal_grant: Arc<StdMutex<Option<(String, Instant)>>>,
+    /// Generation paired with a present grant. Both are published and read
+    /// under `passwords` then `pw_reveal_grant`; a cleared grant has no generation.
+    pub(crate) pw_reveal_store_generation: AtomicU64,
+    /// Lock/reset/rekey epoch, updated under `passwords` even if a blocking
+    /// command has temporarily taken the store out of its slot.
+    pub(crate) passwords_reauth_epoch: AtomicU64,
 }
 
 impl Default for AppState {
@@ -88,6 +94,8 @@ impl Default for AppState {
                 PW_DEFAULT_IDLE_TIMEOUT_SECS,
             )),
             pw_reveal_grant: Arc::new(StdMutex::new(None)),
+            pw_reveal_store_generation: AtomicU64::new(0),
+            passwords_reauth_epoch: AtomicU64::new(0),
         }
     }
 }

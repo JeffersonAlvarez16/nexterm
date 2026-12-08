@@ -38,6 +38,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use rand::rngs::OsRng;
@@ -183,11 +184,17 @@ struct StoreEntry {
 /// insufficient privileges may prevent it (a warning is logged), and it reduces
 /// but does not eliminate swap exposure.
 pub struct PasswordStore {
+    generation: u64,
     file_path: PathBuf,
     derived_key: Option<LockedKey>,
     salt: [u8; SALT_SIZE],
     kdf_params: KdfParams,
     entries: BTreeMap<String, StoreEntry>,
+}
+
+fn next_store_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Drop for PasswordStore {
@@ -261,6 +268,7 @@ impl PasswordStore {
         let derived_key = crypto::derive_key(master_password, &salt, &kdf_params)?;
 
         let store = PasswordStore {
+            generation: next_store_generation(),
             file_path,
             derived_key: Some(LockedKey::new(*derived_key)),
             salt,
@@ -330,6 +338,7 @@ impl PasswordStore {
         }
 
         let store = PasswordStore {
+            generation: next_store_generation(),
             file_path,
             // Move the verified key bytes into a LockedKey (best-effort mlock +
             // zero-on-drop). The Zeroizing `derived_key` source is wiped on drop.
@@ -356,6 +365,11 @@ impl PasswordStore {
     /// Whether the store is unlocked (has a derived key in memory).
     pub fn is_unlocked(&self) -> bool {
         self.derived_key.is_some()
+    }
+
+    /// In-memory identity of this unlock and key revision, never persisted.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Verify a candidate master password against the currently-unlocked store
@@ -644,6 +658,7 @@ impl PasswordStore {
         self.salt = new_salt;
         self.kdf_params = new_kdf_params;
         self.derived_key = Some(LockedKey::new(*new_key));
+        self.generation = next_store_generation();
         self.entries = new_entries;
 
         self.save_to_disk()

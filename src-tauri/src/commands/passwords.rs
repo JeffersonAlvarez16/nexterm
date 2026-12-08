@@ -24,6 +24,7 @@
 // - `pw_lock` and `pw_reset` clear the grant so a revealed-then-locked store
 //   can never be revealed again without a new re-auth.
 
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use tauri::{Manager, State};
@@ -31,7 +32,7 @@ use tauri::{Manager, State};
 use crate::error::AppError;
 use crate::passwords::{
     generate_password, verify_reauth_candidate, MetaInput, PasswordEntryInput, PasswordEntryMeta,
-    PasswordStore, SecretInput,
+    PasswordStore, ReauthSnapshot, SecretInput,
 };
 use crate::state::AppState;
 
@@ -162,16 +163,25 @@ pub async fn pw_unlock(
 
 #[tauri::command]
 pub async fn pw_lock(state: State<'_, AppState>) -> Result<(), AppError> {
-    let mut guard = state.passwords.lock().await;
-    if let Some(ref mut store) = *guard {
-        store.lock(); // zeroize the derived key
-    }
-    *guard = None;
-    drop(guard);
+    lock_store(&state).await
+}
 
-    // Locking MUST also clear any outstanding reveal grant.
-    *state.pw_reveal_grant.lock().unwrap() = None;
+async fn lock_store(state: &AppState) -> Result<(), AppError> {
+    let mut guard = state.passwords.lock().await;
+    clear_store(state, &mut guard);
     Ok(())
+}
+
+// The caller holds the store mutex. Dropping the store zeroizes its key.
+fn clear_store(state: &AppState, slot: &mut Option<PasswordStore>) {
+    *slot = None;
+    invalidate_reauth(state);
+}
+
+// The caller holds the store mutex. Cancel pending re-auth and revoke any grant.
+fn invalidate_reauth(state: &AppState) {
+    state.passwords_reauth_epoch.fetch_add(1, Ordering::Relaxed);
+    *state.pw_reveal_grant.lock().unwrap() = None;
 }
 
 #[tauri::command]
@@ -182,8 +192,11 @@ pub async fn pw_set_idle_timeout(state: State<'_, AppState>, secs: u64) -> Resul
 
 #[tauri::command]
 pub async fn pw_reset(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), AppError> {
-    let data_dir = get_app_data_dir(&app)?;
+    reset_store(&state, &get_app_data_dir(&app)?).await
+}
 
+async fn reset_store(state: &AppState, data_dir: &std::path::Path) -> Result<(), AppError> {
+    let mut guard = state.passwords.lock().await;
     // 1. Delete passwords.json (and any lingering atomic-write temp file).
     //    NEVER touch vault.json — the SSH vault is fully independent.
     let pw_path = data_dir.join("passwords.json");
@@ -197,20 +210,21 @@ pub async fn pw_reset(app: tauri::AppHandle, state: State<'_, AppState>) -> Resu
     }
 
     // 2. Clear the in-memory store (zeroize key) and the reveal grant.
-    let mut guard = state.passwords.lock().await;
-    if let Some(ref mut store) = *guard {
-        store.lock();
-    }
-    *guard = None;
-    drop(guard);
-
-    *state.pw_reveal_grant.lock().unwrap() = None;
+    clear_store(state, &mut guard);
     Ok(())
 }
 
 #[tauri::command]
 pub async fn pw_change_master(
     state: State<'_, AppState>,
+    old_password: String,
+    new_password: String,
+) -> Result<(), AppError> {
+    change_master(&state, old_password, new_password).await
+}
+
+async fn change_master(
+    state: &AppState,
     old_password: String,
     new_password: String,
 ) -> Result<(), AppError> {
@@ -229,6 +243,7 @@ pub async fn pw_change_master(
         guard.take().ok_or(AppError::VaultLocked)?
     };
 
+    let previous_generation = store.generation();
     let result = tokio::task::spawn_blocking(move || {
         let res = store.change_master_password(&old_password, &new_password);
         // Return the store regardless of outcome so the caller can reinstate it
@@ -248,17 +263,16 @@ pub async fn pw_change_master(
         }
     };
 
-    // Reinstate the store (mutated on success, untouched on failure).
+    // Reinstate the store. Revoke for an actual key rotation even if saving
+    // later failed, but preserve the grant if the old password was wrong.
     let mut guard = state.passwords.lock().await;
+    if store.generation() != previous_generation {
+        invalidate_reauth(state);
+    }
     *guard = Some(store);
-    drop(guard);
-
     res?;
 
-    // Rotating the master password counts as use; also invalidate any reveal
-    // grant since the key the grant was issued under is gone.
     state.passwords_auto_lock.record_activity();
-    *state.pw_reveal_grant.lock().unwrap() = None;
     Ok(())
 }
 
@@ -372,8 +386,8 @@ fn grant_authorizes(grant: Option<&(String, Instant)>, requested_id: &str, now: 
 
 /// Re-authenticate to mint a fresh reveal grant for ONE specific entry.
 /// Verifies `master_password` against the unlocked store (re-derives the key and
-/// constant-time-compares it) and, on success, records `(id, now)` in
-/// `state.pw_reveal_grant`. Returns the grant TTL in seconds so the frontend can
+/// constant-time-compares it) and, on success, records a grant for that entry
+/// and store generation. Returns the grant TTL in seconds so the frontend can
 /// show/track the countdown.
 ///
 /// The grant is BOTH single-use and id-bound: `pw_reveal` consumes it and
@@ -383,7 +397,8 @@ fn grant_authorizes(grant: Option<&(String, Instant)>, requested_id: &str, now: 
 /// FIX #6: the memory-hard Argon2id derivation runs on a blocking thread and is
 /// NOT performed while the async `passwords` mutex is held. We lock only briefly
 /// to snapshot (salt, kdf, current-key copy), drop the guard, derive + compare
-/// off-lock, then re-lock only to record the grant.
+/// off-lock, then re-lock to confirm the same store generation is still unlocked
+/// before issuing the grant.
 ///
 /// A wrong password maps to [`AppError::VaultWrongPassword`] and does NOT touch
 /// the existing grant.
@@ -393,26 +408,66 @@ pub async fn pw_reauth(
     master_password: String,
     id: String,
 ) -> Result<u64, AppError> {
-    // Brief lock: snapshot the cheap material, confirm unlocked, then release.
-    let snapshot = {
-        let guard = state.passwords.lock().await;
-        let store = guard.as_ref().ok_or(AppError::VaultLocked)?;
-        store.reauth_snapshot()?
-    };
+    let (snapshot, generation) = begin_reauth(&state).await?;
 
     // Expensive derive + constant-time compare OFF the async lock.
-    let ok =
+    let verified =
         tokio::task::spawn_blocking(move || verify_reauth_candidate(&snapshot, &master_password))
             .await
             .map_err(|e| AppError::VaultError(format!("Re-auth task failed: {e}")))??;
+    finish_reauth(&state, id, verified, generation).await
+}
 
-    if !ok {
+#[derive(PartialEq, Eq)]
+struct ReauthGeneration {
+    store: u64,
+    reauth_epoch: u64,
+}
+
+impl ReauthGeneration {
+    // The caller holds the shared store mutex.
+    fn capture(state: &AppState, store: &PasswordStore) -> Self {
+        Self {
+            store: store.generation(),
+            reauth_epoch: state.passwords_reauth_epoch.load(Ordering::Relaxed),
+        }
+    }
+}
+
+async fn begin_reauth(state: &AppState) -> Result<(ReauthSnapshot, ReauthGeneration), AppError> {
+    let guard = state.passwords.lock().await;
+    let store = guard.as_ref().ok_or(AppError::VaultLocked)?;
+    Ok((
+        store.reauth_snapshot()?,
+        ReauthGeneration::capture(state, store),
+    ))
+}
+
+async fn finish_reauth(
+    state: &AppState,
+    id: String,
+    verified: bool,
+    generation: ReauthGeneration,
+) -> Result<u64, AppError> {
+    if !verified {
         return Err(AppError::VaultWrongPassword);
     }
 
-    // Bind the grant to this exact entry id and stamp it now (single-use:
-    // consumed by the next successful pw_reveal).
-    *state.pw_reveal_grant.lock().unwrap() = Some((id, Instant::now()));
+    let guard = state.passwords.lock().await;
+    let store = guard
+        .as_ref()
+        .filter(|store| store.is_unlocked())
+        .ok_or(AppError::VaultLocked)?;
+    if generation != ReauthGeneration::capture(state, store) {
+        return Err(AppError::RevealNotAuthorized);
+    }
+
+    // Publish the id, timestamp and verified store generation together.
+    let mut grant = state.pw_reveal_grant.lock().unwrap();
+    state
+        .pw_reveal_store_generation
+        .store(generation.store, Ordering::Relaxed);
+    *grant = Some((id, Instant::now()));
     state.passwords_auto_lock.record_activity();
     Ok(REVEAL_GRANT_TTL_SECS)
 }
@@ -420,7 +475,8 @@ pub async fn pw_reauth(
 /// Reveal one entry's password. Requires, in order:
 ///   1. an active, unexpired reveal grant (from `pw_reauth`) that is BOTH fresh
 ///      AND bound to THIS exact `id`, else [`AppError::RevealNotAuthorized`];
-///   2. the store to be unlocked, else [`AppError::VaultLocked`].
+///   2. the same store generation to be unlocked, else [`AppError::VaultLocked`]
+///      if locked or [`AppError::RevealNotAuthorized`] if the generation changed.
 ///
 /// FIX #3: the grant is SINGLE-USE and id-bound. After a successful
 /// `store.reveal`, the grant is cleared (`= None`), so every reveal needs a
@@ -434,29 +490,30 @@ pub async fn pw_reauth(
 /// lone copy is unavoidable and accepted.
 #[tauri::command]
 pub async fn pw_reveal(state: State<'_, AppState>, id: String) -> Result<String, AppError> {
-    // 1. Grant check FIRST — never reveal without a fresh, id-bound re-auth.
-    {
-        let grant = state.pw_reveal_grant.lock().unwrap();
-        if !grant_authorizes(grant.as_ref(), &id, Instant::now()) {
-            return Err(AppError::RevealNotAuthorized);
-        }
+    reveal(&state, &id).await
+}
+
+async fn reveal(state: &AppState, id: &str) -> Result<String, AppError> {
+    // Take the store lock before the grant lock, just like re-auth and auto-lock.
+    // Keep both through the checked reveal and consumption as one operation.
+    let guard = state.passwords.lock().await;
+    let mut grant = state.pw_reveal_grant.lock().unwrap();
+    if !grant_authorizes(grant.as_ref(), id, Instant::now()) {
+        return Err(AppError::RevealNotAuthorized);
+    }
+    let store = guard.as_ref().ok_or(AppError::VaultLocked)?;
+    if store.generation() != state.pw_reveal_store_generation.load(Ordering::Relaxed) {
+        return Err(AppError::RevealNotAuthorized);
     }
 
-    // 2. Store must be unlocked. `reveal` returns a Zeroizing<String>; move its
+    // `reveal` returns a Zeroizing<String>; move its
     //    single owned String out for IPC. `std::mem::take` swaps the inner
     //    String out for an empty one, so there is NO extra clone of the
     //    plaintext — the password exists in exactly one owned String, which is
     //    handed to Tauri. The now-empty Zeroizing wrapper is dropped immediately.
-    let guard = state.passwords.lock().await;
-    let store = guard.as_ref().ok_or(AppError::VaultLocked)?;
-    let mut revealed = store.reveal(&id)?;
+    let mut revealed = store.reveal(id)?;
     let password = std::mem::take(&mut *revealed);
-    drop(revealed);
-    drop(guard);
-
-    // 3. Consume the grant — single-use. Even if the same id is requested again,
-    //    a fresh pw_reauth is required.
-    *state.pw_reveal_grant.lock().unwrap() = None;
+    *grant = None;
 
     state.passwords_auto_lock.record_activity();
     Ok(password)
@@ -579,6 +636,142 @@ pub async fn pw_generate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MASTER: &str = "first master password";
+    const NEW_MASTER: &str = "second master password";
+    const SECRET: &str = "entry password";
+
+    async fn unlocked_store() -> (tempfile::TempDir, AppState, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = PasswordStore::create(dir.path(), MASTER).unwrap();
+        let id = store
+            .add(&PasswordEntryInput {
+                title: "example".into(),
+                username: "someone".into(),
+                url: String::new(),
+                category: String::new(),
+                password: SECRET.into(),
+                notes: String::new(),
+            })
+            .unwrap();
+        let state = AppState::default();
+        *state.passwords.lock().await = Some(store);
+        (dir, state, id)
+    }
+
+    #[tokio::test]
+    async fn concurrent_reveals_use_one_grant_only_once() {
+        let (_dir, state, id) = unlocked_store().await;
+        let (snapshot, generation) = begin_reauth(&state).await.unwrap();
+        let verified = verify_reauth_candidate(&snapshot, MASTER).unwrap();
+        assert_eq!(
+            finish_reauth(&state, id.clone(), verified, generation)
+                .await
+                .unwrap(),
+            REVEAL_GRANT_TTL_SECS
+        );
+
+        // Both calls reach their first await while the store is still held.
+        let guard = state.passwords.lock().await;
+        let (first, second, ()) = tokio::join!(biased;
+            reveal(&state, &id),
+            reveal(&state, &id),
+            async { drop(guard) },
+        );
+        assert_eq!(first.unwrap(), SECRET);
+        assert!(
+            matches!(second, Err(AppError::RevealNotAuthorized)),
+            "{second:?}"
+        );
+        assert!(matches!(
+            reveal(&state, &id).await,
+            Err(AppError::RevealNotAuthorized)
+        ));
+    }
+
+    #[tokio::test]
+    async fn reauth_cannot_mint_grant_after_lock_and_reopen() {
+        let (dir, state, id) = unlocked_store().await;
+        let (snapshot, generation) = begin_reauth(&state).await.unwrap();
+        lock_store(&state).await.unwrap();
+        *state.passwords.lock().await = Some(PasswordStore::unlock(dir.path(), MASTER).unwrap());
+
+        let verified = verify_reauth_candidate(&snapshot, MASTER).unwrap();
+        let result = finish_reauth(&state, id.clone(), verified, generation).await;
+        assert!(
+            matches!(result, Err(AppError::RevealNotAuthorized)),
+            "{result:?}"
+        );
+        assert!(matches!(
+            reveal(&state, &id).await,
+            Err(AppError::RevealNotAuthorized)
+        ));
+    }
+
+    #[tokio::test]
+    async fn reauth_cannot_mint_grant_after_reset() {
+        let (dir, state, id) = unlocked_store().await;
+        let (snapshot, generation) = begin_reauth(&state).await.unwrap();
+        reset_store(&state, dir.path()).await.unwrap();
+        assert!(!PasswordStore::exists(dir.path()));
+
+        let verified = verify_reauth_candidate(&snapshot, MASTER).unwrap();
+        let result = finish_reauth(&state, id.clone(), verified, generation).await;
+        assert!(matches!(result, Err(AppError::VaultLocked)), "{result:?}");
+        assert!(matches!(
+            reveal(&state, &id).await,
+            Err(AppError::RevealNotAuthorized)
+        ));
+    }
+
+    #[tokio::test]
+    async fn reauth_cannot_mint_grant_after_master_password_change() {
+        let (_dir, state, id) = unlocked_store().await;
+        let (snapshot, generation) = begin_reauth(&state).await.unwrap();
+        change_master(&state, MASTER.into(), NEW_MASTER.into())
+            .await
+            .unwrap();
+
+        let verified = verify_reauth_candidate(&snapshot, MASTER).unwrap();
+        let result = finish_reauth(&state, id.clone(), verified, generation).await;
+        assert!(
+            matches!(result, Err(AppError::RevealNotAuthorized)),
+            "{result:?}"
+        );
+        assert!(matches!(
+            reveal(&state, &id).await,
+            Err(AppError::RevealNotAuthorized)
+        ));
+    }
+
+    #[tokio::test]
+    async fn rejected_auth_operations_keep_the_existing_grant() {
+        let (_dir, state, id) = unlocked_store().await;
+        let (snapshot, generation) = begin_reauth(&state).await.unwrap();
+        let verified = verify_reauth_candidate(&snapshot, MASTER).unwrap();
+        assert_eq!(
+            finish_reauth(&state, id.clone(), verified, generation)
+                .await
+                .unwrap(),
+            REVEAL_GRANT_TTL_SECS
+        );
+
+        let (snapshot, generation) = begin_reauth(&state).await.unwrap();
+        let verified = verify_reauth_candidate(&snapshot, NEW_MASTER).unwrap();
+        assert!(matches!(
+            finish_reauth(&state, "other entry".into(), verified, generation).await,
+            Err(AppError::VaultWrongPassword)
+        ));
+        assert!(matches!(
+            change_master(&state, NEW_MASTER.into(), MASTER.into()).await,
+            Err(AppError::VaultWrongPassword)
+        ));
+        assert!(matches!(
+            reveal(&state, "other entry").await,
+            Err(AppError::RevealNotAuthorized)
+        ));
+        assert_eq!(reveal(&state, &id).await.unwrap(), SECRET);
+    }
 
     // ─── Reveal grant authorization (FIX #3: single-use + id-bound) ──
 
