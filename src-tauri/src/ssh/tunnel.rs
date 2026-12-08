@@ -543,17 +543,20 @@ pub async fn handle_remote_forward_connection(
 ///
 /// `fetch_sub(1)` on an AtomicU32 wraps to u32::MAX when the counter is already 0.
 /// This can happen if a tunnel connection closes after the tunnel was already stopped.
-/// We use `try_update` with a CAS loop to guarantee the counter stays at 0 minimum.
+/// We use an explicit CAS loop (portable across toolchains: `fetch_update` is
+/// deprecated on newer Rust and `try_update` is unstable on older Rust) to
+/// guarantee the counter stays at 0 minimum.
 ///
 /// Returns the new value after decrement (saturated at 0).
 fn atomic_saturating_sub(counter: &AtomicU32, val: u32) -> u32 {
-    let prev = counter
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-            Some(current.saturating_sub(val))
-        })
-        // try_update with a closure that always returns Some never fails
-        .unwrap();
-    prev.saturating_sub(val)
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current.saturating_sub(val);
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => current = actual,
+        }
+    }
 }
 
 // ─── Bidirectional Proxy ────────────────────────────────
