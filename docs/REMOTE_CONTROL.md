@@ -1,270 +1,300 @@
-# NexTerm remote control from a phone
+# NexTerm remote control from Android
 
-**Status:** Proposed for approval (ODD audit-fixes T10 / S35). No implementation is approved by this document.
+**Status:** Proposed for approval — `odd/tasks/audit-fixes.md`, T11 / S35–S36 (L6).
+This is a design, not approval to implement or change either app.
 
-## Goals and non-goals
+## Recommendation and scope
 
-- Let a paired phone see explicitly shared, connected desktop SSH sessions, use a terminal on them,
-  view summary metrics, and start or stop desktop-approved tunnel configurations.
-- Keep the desktop as the SSH client, policy authority, and place to approve or revoke devices.
-  Make access from outside the LAN and read-only SFTP browsing separate opt-ins, not MVP requirements.
-- Do not mirror the desktop screen or control the OS. Do not expose arbitrary SSH connection setup,
-  host-key acceptance, MFA responses, profile management, file transfers, or a general command API.
-- Do not export vault material, SSH credentials, or keys. A shell can still display secrets accessible
-  to its SSH identity; terminal access is not equivalent to a read-only dashboard.
+Add a **NexTerm** screen to the existing Kotlin Android launcher. Reuse its authenticated
+SSH session to the Mac (direct or over its embedded Tailscale `tsnet` route). Run a fixed
+`nexterm-remote-bridge` command on a separate, non-PTY JSch exec channel. The bridge relays
+bytes to a local-only Unix socket owned by the running NexTerm app. NexTerm, not the bridge
+or phone, approves devices, authorizes operations, and owns the upstream SSH connections.
 
-## Threat model
+```text
+Android launcher → JSch / SSH to Mac → nexterm-remote-bridge → Unix socket → NexTerm
+                                                                            │
+                                                         existing SSH session to target
+                                                             ├─ new phone-owned PTY
+                                                             └─ SFTP subsystem
+```
 
-| Threat | Design response and limits |
+- v1: list live, explicitly shared NexTerm sessions; open a dedicated interactive PTY on
+  an already-connected target; browse, stat, download, and upload individual files via
+  that target's SFTP subsystem. Show progress, support cancel, and confirm overwrites.
+- Keep desktop PTYs private. No new target connections, arbitrary exec API, tunnel control,
+  metrics, screen sharing, recursive transfers, or desktop filesystem access in v1. Tunnels
+  and metrics remain future S35 work; each needs its own scopes and review.
+- No HTTP/TCP listener, PWA, new mobile app, cloud relay, or additional Tailscale service.
+  The launcher repository is `/Users/desarrollo/Documents/TWS/launcher`. Future launcher
+  implementation belongs on a new branch, without pushing. This design changes only NexTerm docs.
+
+## Fit with the repositories
+
+- NexTerm's `src-tauri/src/lib.rs` manages `AppState`, starts the idle/suspend watchdog,
+  and registers local Tauri IPC. Add the socket service alongside IPC; do not expose
+  `generate_handler!`, change Tauri capabilities, or forward arbitrary invoke names.
+- `src-tauri/src/state.rs` holds live SSH handles, PTYs, SFTP state and cancellation,
+  plus the SSH vault and independent password store. Publish a narrow session projection,
+  not `SessionInfo`, `SessionHandle`, a profile, or an authentication struct.
+- `src-tauri/src/commands/terminal.rs` passes a per-PTY `tauri::ipc::Channel<TerminalEvent>`
+  to `src-tauri/src/ssh/terminal.rs`. The SSH channel task emits raw SSH data and extended
+  data as `Output`, plus `Closed` and `Error`; these are not global Tauri events. Add a
+  transport-neutral sink with the current Tauri channel as one adapter and the socket as
+  another. Keep the existing desktop emulator and its IPC behavior.
+- `src-tauri/src/commands/sftp.rs` uses `src-tauri/src/ssh/sftp.rs` and tracks transfer
+  progress and cancel. Reuse list/stat and the SFTP channel logic, not Tauri handlers that
+  take a desktop local path. Add streaming adapters on the existing target SSH connection;
+  do not open a second authenticated SSH session to the target or close desktop-owned SFTP.
+- Fix the S13-style lock boundary for reused paths before exposure: terminal open and lazy
+  SFTP subsystem open currently await under the sessions mutex. Resolve handles and capture
+  generation under the lock; perform bounded I/O outside it; recheck policy and generation
+  before publishing resources. Reclaim late opens and never hold that lock on queue waits.
+- Launcher uses Kotlin Views/ViewBinding. `MacConnection.kt` builds `SshMac` with an optional
+  `TailnetSocketFactory`; `SshMac.kt` already opens exec, PTY, and SFTP channels. Its list,
+  download and upload operate against the Mac itself (upload currently overwrites), not
+  against a NexTerm target. Reuse the SSH connection and UI patterns, not those SFTP calls.
+- `MacSshTransport` drives `TerminalSession` in `terminal-emulator` and renders through
+  `terminal-view`. Launcher `hook/README.md` provides a Unix socket, kernel peer UID and
+  HMAC device-key precedent; `mac-screen/README.md` documents a loopback service forwarded
+  over SSH. Reuse their locality and lifecycle patterns, not their keys or protocols.
+
+## Phone-to-socket transport
+
+| Option | Assessment |
 | --- | --- |
-| LAN peer or malicious Wi-Fi/DNS | Authenticate the HTTPS endpoint before loading the client; validate the paired desktop identity before device authentication. Apply origin checks, replay protection, and connection limits. A peer can still disrupt availability. |
-| Stolen phone | Require possession of its device key and local user verification for sensitive actions; cap session and write-lease lifetimes. Revoke from the desktop. An unlocked stolen phone may retain its already-granted access until expiry or revocation. |
-| Malicious or compromised relay | A future relay sees routing metadata and ciphertext, not application data or keys; it can drop, delay, or correlate traffic. It must not deliver executable client code. |
-| Hostile SSH output or websites | Treat terminal bytes, filenames, and metadata as untrusted display data. No clipboard/title/link side effects from terminal output; no cross-origin control. |
-| Desktop malware or compromised phone OS/browser | Out of scope, as are a compromised desktop administrator and attacks on SSH targets after legitimate shell access. Neither pairing nor TLS protects a compromised endpoint. |
+| OpenSSH `direct-streamlocal@openssh.com` | Direct Unix socket forwarding avoids a helper. It depends on compatible JSch client support and Mac `sshd` allowing stream-local forwards. The launcher pins `com.github.mwiede:jsch:2.27.3`; `ChannelDirectStreamLocal` in that Android artifact was not verified, and the launcher has no existing call site. Do not depend on it or enable forwarding globally. |
+| JSch `ChannelExec` + `nexterm-remote-bridge` | **Choose for v1.** The launcher already uses `ChannelExec` on its live session, including over `tsnet`. No extra SSH connection or stream-local forwarding permission is needed. The trade-off is shipping and locating a small Mac executable and reliably handling two-way binary I/O. |
 
-## Fit with the current code
+- Bundle/sign the bridge with NexTerm and expose a stable, documented absolute command path
+  that noninteractive SSH can run. Send a fixed command with no phone-supplied arguments,
+  shell interpolation, arbitrary endpoint or socket path. Do not allocate an SSH PTY.
+- Bridge and desktop resolve the same fixed socket name under the NexTerm app data directory.
+  The bridge checks expected ownership, node type and desktop peer UID, then copies bytes
+  concurrently in both directions. Keep stdout binary-only; drain bounded, non-secret stderr
+  separately. Fail visibly for missing bridge, wrong owner, noisy shell startup, or a missing
+  listener. EOF and deadline failures clean up this channel, not the shared JSch session.
+- The bridge holds no credentials or policy and never starts NexTerm, enables remote access,
+  uses `sudo`, or falls back to TCP. Test EOF, partial writes, both directions under load,
+  and sibling SSH channels staying responsive on a real Mac over direct and `tsnet` routes.
 
-- `src-tauri/src/lib.rs` manages `AppState`, installs the watchdog in `setup`, and registers
-  local IPC through `generate_handler!`. The new controller would live beside IPC, not behind
-  an invocation bridge. `src-tauri/tauri.conf.json` has a desktop IPC-oriented CSP;
-  `src-tauri/capabilities/default.json` applies to `main`. Leave both boundaries intact.
-  Serve a separate phone build without Tauri APIs, desktop assets, or plugin permissions.
-- `src-tauri/src/state.rs` holds shared session handles (terminal, tunnel, monitoring and SFTP state),
-  profiles, the SSH vault and a separate password store. `commands/connection.rs` builds a broad
-  `SessionInfo`; the remote API needs a narrower projection, not that struct on the wire.
-- `commands/terminal.rs` passes a `Channel<TerminalEvent>` into `ssh/terminal.rs`. The PTY task
-  owns the SSH channel and sends bytes from normal and extended data as `Output`, plus `Closed`
-  and `Error` events. This is a per-terminal IPC channel, **not** a global Tauri event broadcast.
-  `src/features/terminal/useTerminal.ts` converts the bytes to `Uint8Array` for xterm.js.
-  Keep that adapter and introduce a typed, transport-neutral sink at the PTY source.
-- `commands/monitoring.rs` uses its own `Channel<MetricEvent>`; `ssh/monitoring.rs` replaces the
-  existing session sampler on start. Fan out one sampler rather than restarting it from a phone.
-  `commands/tunnel.rs` already defines tunnel lifecycle operations; extract a shared service around
-  those transitions. In a later SFTP slice, reuse the directory/stat service, not the transfer or
-  desktop file-opening commands in `commands/sftp.rs`.
-- Treat S13/S14 (session-lock and tunnel lifecycle work) as prerequisites to exposing those paths.
-  Acquire handles and validate IDs under the shared lock, release it before SSH I/O or queue waits,
-  then recheck generation and authorization before committing results. Preserve desktop behavior.
+### Verify the Mac host key first
 
-## Architecture decision
+Replace `StrictHostKeyChecking=no` (`app/src/main/java/app/olauncher/mac/SshMac.kt:118`)
+with strict verification against an app-managed known-host store. Key pins by configured
+Mac host identity and SSH port, not a transient forwarded address. Bind both dial routes to
+one pin only when they refer to the same configured Mac; do not infer identity from Tailscale.
 
-| Option | Benefits | Costs and decision |
+On first use (including existing unpinned setups), capture the offered key during SSH key
+exchange and halt before sending credentials. Show the key type and SHA-256 fingerprint;
+ask the user to compare it with the Mac's fingerprint from a trusted local source. Only after
+explicit confirmation, pin that exact key and reconnect with strict checks. Do not trust the
+key from a second connection automatically. A changed key blocks every route with no accept
+prompt; provide a separate, deliberate reset/re-enrollment flow. No bridge or pairing data
+is sent over a previously open connection that bypassed verification.
+
+## Local listener, pairing, and lifecycle
+
+- macOS first. In NexTerm settings, **Remote access** is off by default and off at launch.
+  Enabling requires a local action and an initialized, unlocked SSH vault. Bind only
+  `app_data_dir()/remote/control.sock`, with an owner-only `0700` parent and `0600` socket
+  before accepting clients. Reject wrong owner, unsafe parents and symlinks; fail closed if
+  the path exceeds the OS Unix-socket limit. Remove only a verified stale owned socket under
+  the single-instance lock, or this instance's socket on shutdown; never substitute `/tmp`.
+- Read the kernel peer UID on accept (macOS `getpeereid` or equivalent) and allow only the
+  NexTerm user's effective UID. The existing SSH login must run the bridge as that same user.
+  Mode bits are not the sole boundary. This check does not distinguish two processes under
+  one UID, so the socket still requires device authentication.
+- The phone-to-Mac link is encrypted and authenticated by SSH, the hop to the app is local,
+  and NexTerm's existing SSH connection encrypts the Mac-to-target hop. A stolen Mac SSH
+  login alone does not grant this API, but same-UID malware, a compromised Mac or Android OS,
+  and actions taken with legitimate shell privileges are outside the protection offered here.
+
+### Pair and authenticate
+
+1. In the desktop UI, **Pair device** creates a QR with a desktop identifier, protocol
+   version, invitation ID and a one-use 256-bit random seed (proposed TTL: 90 seconds).
+   The phone uses only the already verified Mac connection and checks the invitation's
+   desktop ID; the QR cannot redirect SSH or specify a command. Do not send the seed on
+   the wire or use a short comparison code as the shared key.
+2. Over the socket, prove possession of the seed with HMAC-SHA-256 over a fresh pairing
+   transcript: version, desktop and invite IDs, proposed device ID, and both nonces. Use
+   distinct role labels and an unambiguous byte encoding. Atomically reserve the invite
+   on the first valid proof. Both UIs show a short code derived from that transcript.
+3. Compare the code and approve locally in NexTerm. Set the device name, operation scopes
+   and permitted shared sessions. Derive a distinct per-device HMAC key with HKDF-SHA-256
+   from the seed and transcript; send acceptance authenticated with that key only after
+   approval. Persist the key in Android Keystore-backed storage and macOS Keychain; keep
+   policy in a separate owner-only registry. Burn the seed on use, denial, timeout or cancel.
+4. Each new bridge connection negotiates the version and exchanges fresh random nonces.
+   Both sides prove possession of the device key using role-separated HMACs over a canonical
+   transcript binding the version, desktop and device IDs, nonces and enablement epoch.
+   Compare proofs in constant time, accept one response per challenge under a short deadline,
+   and bind the resulting authorization to that connection. No bearer credential travels in
+   an exec argument or frame; the bridge is a byte relay, not an authentication endpoint.
+
+Show paired and connected devices, scopes, active work, and **Revoke** in desktop settings.
+Revoking a device invalidates its challenges and grants, disconnects it, closes its PTYs,
+and cancels its transfers. Re-pairing uses a new key. Global disable, vault lock/reset,
+suspend or quit invalidate an enablement epoch before cleanup for all devices. Wire manual
+and watchdog paths into the same gate; suspend disables remote access even if the SSH vault
+remains unlocked. Reject stale connections on wake before new side effects; unlocking alone
+does not re-enable. Never stop unrelated desktop resources. Use bounded handshake attempts,
+connections, and streams; log action category, device ID and outcome, not proofs, paths,
+filenames, terminal content, or file bytes.
+
+## Authorization and production safety
+
+Dispatch a closed set of typed operations. Check device scope, live session share, session
+and connection generations, enablement epoch and resource ownership on each operation,
+including data frames and before side effects or delivery. Return opaque session aliases,
+user-approved labels and environment badges. Do not enumerate unshared sessions or expose
+host credentials, SSH config, usernames, or vault/password store state.
+
+| Scope | Operations | Limits |
 | --- | --- | --- |
-| A. Embedded Rust `axum` HTTPS/WSS + bundled phone PWA | Same desktop process and state, local traffic, no client install, no data-plane service | LAN only; browser TLS onboarding and mobile testing are release gates. **Recommend for Phase 1** with browser-trusted TLS as described below. |
-| B. Optional cloud rendezvous/relay or private overlay | Reaches a desktop off-LAN without router port forwarding | Opt-in Phase 2. Workers/Durable Objects can match outbound connections and forward opaque ciphertext; adds uptime, abuse, metadata, and cost obligations. Tailscale offers encrypted private routing with simpler operations, but users must install and trust the overlay/control plane. Keep application authorization either way. |
-| C. Tauri mobile companion (iOS/Android) | Native networking can enforce QR certificate pins; OS keystore and biometric UX | Adds signing, store distribution, permissions, and platform maintenance. Use as the Phase 1 fallback if strict self-signed pinning is mandatory or browser onboarding fails; preferred first client for an untrusted cloud relay. No mobile SSH stack or vault. |
+| `sessions.read` | `sessions.list` | Only connected, explicitly shared sessions approved for this device. |
+| `terminal.use` | `terminal.open`, input data, `terminal.resize`, `terminal.close` | A new PTY on the existing SSH connection; one authenticated writer, owning device only; no desktop PTY attach, shell startup command or remote exec. |
+| `sftp.read` | `sftp.list`, `sftp.stat`, `sftp.download` | Paginated browsing and regular-file reads beneath a desktop-approved target root. |
+| `sftp.write` (also needs `sftp.read`) | `sftp.upload`, `sftp.confirmOverwrite` | Regular files only under the approved root. Single-use, expiring overwrite confirmation. |
+| Transfer owner | `transfer.cancel` | Only the authenticated owner's transfer; the desktop can also cancel it. |
 
-Phase 1: one explicitly selected interface, a separate phone PWA, and only already-connected
-sessions. No automatic discovery, router configuration, or WAN listener. Phase 1 can ship in
-read-only then control slices behind the same security gate. Phase 2 is independently approved;
-prefer a private overlay for a small self-hosted audience. If a NexTerm relay is justified, carry
-an audited authenticated end-to-end channel between paired desktop and phone (e.g. a reviewed
-Noise implementation with paired static keys, fresh ephemeral keys, transcript binding, and replay
-protection). Both dial out over TLS; relay TLS and routing tickets are not E2EE authentication.
-Relay only the authorized app protocol, never a generic network tunnel. Use an independently
-installed client; a PWA fetched from an untrusted relay would let it replace the JavaScript and
-read decrypted data. Do not ship browser relay mode without an independent code-trust solution.
+The desktop paste guard is not backend authorization. Store a desktop-owned classification
+for the share; the current Rust profile has no frontend `environment` field. Treat production
+and unclassified sessions as protected: **deny phone PTY creation and uploads**, including
+input and resize on a previously open PTY when policy changes. Allow listing/stat/download
+only if explicitly granted, with a warning about sensitive data. Invalidate affected work
+when the classification or share changes. Keep risky-paste confirmation in the phone UI
+for eligible PTYs; never try to parse shell bytes as a production safety filter.
 
-### TLS onboarding: browser trust is not certificate pinning
+Vault records, passwords, reusable SSH credentials, private keys and desktop access to
+secrets never get a wire representation. Terminal and SFTP data may nevertheless contain
+secrets accessible to the *target* SSH identity. Show that risk when sharing; a writable
+shell is not confined by the SFTP root. Use least-privilege identities, and treat target
+output and filenames as untrusted data (no terminal-triggered clipboard or URL actions).
 
-- **PWA default:** use a browser-trusted certificate for a stable, per-desktop DNS hostname that
-  resolves to the selected private IP on the LAN. Prototype DNS-01 issuance/renewal and private or
-  split DNS. Neither issuance nor renewal should require inbound Internet access. Use a random
-  hostname label (public certificates can expose it through transparency logs), and do not ship
-  shared DNS credentials. The listener must fail closed if the certificate or interface is invalid.
-- A normal Safari/Chrome PWA cannot inspect the TLS peer certificate or override validation with
-  a QR fingerprint. A self-signed `https://192.168.x.y` plus a warning click-through is **not** a
-  supported path. An independently installed, verified trust anchor might suit managed phones,
-  but is not app-enforced pinning and is not the consumer onboarding path.
-- In the PWA, pin the desktop **application signing key** from the QR in browser storage after
-  TLS validation and still require a signed fresh challenge. This adds desktop identity continuity;
-  it does not replace Web PKI or protect a first load whose trusted origin serves malicious code.
-- **Native option:** present a self-signed desktop TLS certificate, pin its SHA-256 SPKI from the QR
-  before trusting any TLS payload, and require proof of the separate desktop signing key. Put this
-  validation in the native networking layer, not the webview. Never accept arbitrary certificates
-  on mismatch. Identity or pinned TLS key changes require local re-pairing; routine PWA certificate
-  renewal need not rotate the application key. QR pinning does not silently fall back to Web PKI.
+### SFTP transfer and overwrite rules
 
-## Pairing and device lifecycle
-
-1. On the desktop, unlock the SSH vault, select an eligible LAN interface and enable remote access.
-   Open **Pair phone**. Show the canonical HTTPS origin, SHA-256 desktop signing-key fingerprint,
-   and an expiring QR (suggested 90 seconds) with protocol version and a random, one-use token.
-   For native self-signed mode also include the TLS SPKI fingerprint. Use a URL fragment for the
-   bootstrap data; strip it from history immediately and never send it in a query, referrer, or log.
-2. The phone loads the client only through the appropriate TLS trust path, checks the signed
-   server challenge against the QR pin, and creates its own key. Use a non-exportable P-256 Web
-   Crypto key per browser profile and store the handle in IndexedDB; native uses the OS keystore.
-   Prove possession over a fresh nonce, origin, version, and pairing transcript. For the browser,
-   also enroll a WebAuthn credential with user verification for step-up; use the exact RP hostname.
-   A potentially synced passkey alone is not the device identity. Clearing browser storage requires
-   re-pairing.
-3. Atomically reserve the token for the first valid attempt. Both screens show a short comparison
-   code derived from the transcript. The person checks the physical phone and approves locally,
-   selects scopes and eligible profiles, and gives the device a name. Expiry, denial, and cancel
-   burn the token; no access token is issued to a pending device. A stolen scan can deny pairing,
-   but cannot bypass the desktop approval and code check.
-4. Persist the pairing ID, keys/credential verifier, scopes, approved profiles, and revocation state
-   in a separate owner-only Desktop device registry; protect the desktop identity private key in
-   the OS credential store. Show online devices, last-seen time, scopes, and revoke/disable actions
-   on the desktop. Revoke immediately across sockets, leases, subscriptions and outstanding grants;
-   keep a revocation record, and require a new pairing rather than resurrecting a revoked key.
-
-## Authentication, enablement, and revocation
-
-- Off at launch and by default. Bind an exact address on a chosen non-public LAN interface, not
-  `0.0.0.0` or `::`; show the address/port and require explicit re-enable after address/interface
-  change, vault lock/reset, suspend, quit, or app restart. Do not alter the firewall automatically.
-- Hook both the manual vault commands and `lib.rs` watchdog into a common remote-disable gate.
-  Suspend also disables remote access even where the current watchdog leaves the SSH vault unlocked.
-  Phase 1 requires an initialized, unlocked SSH vault. Do not consult the independent password store.
-  Atomically invalidate an enablement epoch before canceling remote work and closing the listener;
-  recheck at dispatch and before side effects. Unlocking alone does not restart it. Keep the desktop's
-  own SSH lifecycle unchanged. Work already sent to the SSH server cannot be recalled.
-- Authenticate each WSS connection with a signed, one-use challenge (include the socket challenge,
-  paired identity, protocol version, and desktop origin). Require a registered key, current epoch,
-  and exact browser `Origin`/expected HTTP host. Validate native clients with the same proof and
-  an explicit native handshake path; a missing `Origin` is never a browser bypass. No CORS,
-  wildcard origin, cookie auth, URL bearer tokens, or HTTP fallback. Limit unauthenticated time.
-- Issue an opaque random session token (start with a five-minute TTL), held only in phone memory,
-  tied to the authenticated socket, device and epoch. Renewal and reconnect need a fresh signed
-  challenge. Enforce an idle timeout and a maximum control lifetime before user verification;
-  backgrounding the phone should drop write control and require it to be reacquired.
-- For starting or stopping a tunnel, opening a phone PTY, or acquiring terminal write control,
-  require fresh WebAuthn user verification (native: biometric/device PIN-gated proof) over a server challenge bound to
-  device, operation, target, and parameters. Any confirmation grant is single-use, short-lived,
-  and invalidated by policy changes or revocation. The phone never submits a desktop password.
-- Rate-limit unauthenticated handshakes and pairing by source and globally; limit authenticated
-  requests, streams, and bytes per device. Log device ID, action category, target alias and outcome,
-  not tokens, proofs, paths, terminal content, raw metrics, or SSH credentials. No phone-side
-  persistence of session payloads; cache only static PWA assets, if needed for installation.
-
-## Authorization and safety
-
-Every request passes a closed, typed dispatcher. Validate current device scope, desktop opt-in,
-selected resource membership and generation (including on subscription delivery); unshared IDs
-must not be enumerable. Resource IDs are opaque aliases resolved within the allowed session,
-not filesystem paths, Tauri command names, or user-supplied network destinations.
-
-| Scope | Wire operations | Desktop service and additional constraints |
-| --- | --- | --- |
-| `sessions.read` | `sessions.list` | Project sanitized aliases and status from connected, explicitly shared sessions; no auth/profile structs or SSH usernames by default. |
-| `metrics.read` | `metrics.subscribe`, `metrics.unsubscribe` | Share the monitoring sampler. Publish latest CPU, memory and network summaries; no process command lines, kill, or client-supplied shell commands. |
-| `terminal.view` | `terminal.subscribe`, `terminal.unsubscribe` | Access only an explicitly shared PTY or one owned by this device; live bytes only for desktop PTYs, no historical scrollback. |
-| `terminal.control` (also needs `.view`) | `terminal.open`, `terminal.acquire`, `terminal.input`, `terminal.resize`, `terminal.close` | Open a dedicated phone PTY on an eligible SSH session. Single expiring writer lease; deny remote write/resize/close on desktop PTYs in Phase 1. Desktop can terminate the phone PTY at any time. |
-| `tunnels.read` / `tunnels.control` | `tunnels.list` / `tunnels.start`, `tunnels.stop` | Inspect or toggle only explicitly approved tunnel configurations through the shared lifecycle. Bind approval to the configuration revision. Default control to fixed-target loopback local forwards; no create/remove, host/port changes, SOCKS, or remote forwarding in Phase 1. Confirm both start and disruption-causing stop. |
-| `sftp.browse` (optional later) | `sftp.list`, `sftp.stat` | Metadata only under a desktop-selected remote root. Use canonical, session-scoped handles; deny symlink traversal and fail closed if root confinement cannot be guaranteed. No local paths, downloads, or file mutations. |
-
-Keep existing desktop production/paste and destructive-operation dialogs. The desktop paste guard
-in `src/features/terminal/TerminalView.tsx` is not backend authorization. Define a locally owned
-classification for remote policy; the Rust `ConnectionProfile` does not currently store the
-frontend `environment` field. Treat unclassified targets as protected for mutations. Block remote
-terminal input, resize and tunnel mutations on production in Phase 1; don't attempt to distinguish
-safe commands from arbitrary PTY bytes. On eligible non-production sessions the PWA retains risky
-paste confirmation; also apply desktop confirmation where configured for disruptive operations.
-Capture confirmation on a named target and revalidate before execution. Do not offer a paste or
-command-filter bypass for production. There is no remote `ssh_exec`, vault/password manager,
-known-host approval, keygen, Docker/Proxmox action, or desktop filesystem API. Never serialize
-vault state or reusable SSH credentials. A writable shell gives the SSH user's privileges; prefer
-least-privilege SSH identities and show that warning when granting terminal control.
+- Use opaque server-issued directory/file handles scoped to device, session generation and
+  root, and a single validated name for a new child. Reject traversal, absolute input paths,
+  symlinks and special files. Canonicalize authoritative target paths and enforce component
+  containment. Check again at use/commit. Canonicalize-then-open alone loses races: require
+  server-enforced beneath-root resolution with no symlink following, or enforce that no
+  concurrent actor can substitute any traversed component or leaf between check and use.
+  If the configured target cannot provide that guarantee, do not enable its SFTP share.
+- Stream bytes directly between the target's SFTP file handle and the phone; do not stage
+  them in NexTerm's local filesystem. Stage uploads in an exclusively created temporary
+  sibling on the target. Publish only after successful size/flush/close and a final policy
+  check, using an atomic no-clobber commit for a new file. Default to no overwrite.
+- For an existing destination, return `OVERWRITE_REQUIRED` with safe name/metadata and a
+  short-lived grant bound to device, session, destination revision and transfer. Prompt
+  explicitly in the launcher. Consume the grant once and revalidate at commit; if the file
+  changed or a check failed, refuse and require a new confirmation. Ordinary SFTP stat
+  followed by rename is not compare-and-replace. Require server-backed or enforced exclusive
+  commit semantics; otherwise refuse overwrite rather than deleting or truncating in place.
+- Report byte counts as accepted by the sink, separately from `completed` after commit.
+  Cancel/link loss closes only the transfer handle and discards staged data where possible.
+  A cancel racing commit returns the actual outcome; if the outcome cannot be known, report
+  `OUTCOME_UNKNOWN` and re-stat before retry. Report cleanup failures locally. Download to
+  phone staging and only publish after success; cancellation must not replace an existing file.
 
 ## Wire protocol (v1 draft)
 
-One same-origin WSS socket (`/remote/v1/ws`) per active client; use a versioned, tagged JSON
-schema (`serde`) with explicit size/range limits, unknown-operation rejection and stable error codes.
-Authenticate before accepting operation frames. `rid` correlates a request and response; `sid`
-is the temporary socket-bound session token, never a desktop SSH session ID. Use dedicated tagged
-variants for auth and stream control. Representative frames (each line is a separate frame):
+One full-duplex byte stream per bridge connection. Each frame is
+`[length:u32 BE][kind:u8][payload]`; length includes kind and payload, not the prefix.
+`kind=1` is bounded UTF-8 JSON;
+`kind=2` is binary: `channel:u32 BE`, `sequence:u64 BE`, then raw bytes. Channel IDs are
+allocated by the desktop and never reused on a connection. Sequences start at 1 per channel
+and direction. Reject bad lengths before allocation, unexpected kinds, invalid sequences,
+or binary frames before auth/channel setup. Control JSON never carries terminal or file bytes.
 
-```jsonl
-{"v":1,"type":"challenge","nonce":"<base64url>","desktopProof":"<signature>"}
-{"v":1,"type":"authenticate","device":"d1","proof":"<signature>"}
-{"v":1,"type":"authenticated","sid":"<opaque-token>","expiresInSec":300}
-{"v":1,"type":"request","sid":"<opaque-token>","rid":"r1","op":"terminal.subscribe","params":{"session":"s1","terminal":"t2"}}
-{"v":1,"type":"response","rid":"r1","ok":true,"result":{"stream":"p7","generation":"g1","nextSeq":1}}
-{"v":1,"type":"event","stream":"p7","generation":"g1","seq":1,"event":"terminal.output","data":{"bytesB64":"aGkNCg=="}}
-{"v":1,"type":"ack","sid":"<opaque-token>","stream":"p7","generation":"g1","seq":1}
-{"v":1,"type":"response","rid":"r2","ok":false,"error":{"code":"CONFIRMATION_REQUIRED"}}
-```
+- The initial `hello`/`hello.ok` JSON exchanges supported versions and selects one before
+  pairing/auth; include the negotiation in the authenticated transcript. Reject incompatible
+  versions (`VERSION_UNSUPPORTED`), with no silent downgrade or transport fallback.
+- Post-auth JSON requests use a connection-unique `rid`; responses echo it with a result or
+  stable code. Example request: `{"type":"request","rid":"r1","op":"terminal.open","params":{"session":"s1","cols":80,"rows":24}}`.
+  The success response allocates a channel before output flows. JSON events and credit
+  updates carry that channel ID. Use typed `closed`, `error`, `progress` and terminal transfer
+  outcomes; end-of-stream identifies the final sequence on normal completion. Other codes
+  include `FORBIDDEN`, `SESSION_GONE`, `BACKPRESSURE`, `CANCELED` and `CONFLICT_CHANGED`.
+  Do not forward raw SSH errors or reveal unauthorized identifiers.
+- Start with ceilings of 64 KiB JSON, 32 KiB binary chunks, bounded outstanding requests and
+  256 KiB of queued data per stream, with aggregate per-device and global budgets. Both sides
+  grant byte credits per channel direction as data drains; no extra data beyond credit. Keep
+  a bounded control lane with priority and schedule data fairly so SFTP does not starve input
+  or cancel. Input acceptance means queued, not executed. On prolonged stall close the
+  affected stream with an explicit error; never silently skip a terminal byte or wait while
+  holding shared state. Bound PTY dimensions, input bursts, and parser/read deadlines.
+- Use heartbeats, idle expiry and jittered reconnect. v1 does **not** resume PTYs or partial
+  transfers: on channel loss, cancel owned work, clear queues, and close the old PTY. Reconnect
+  with a fresh challenge, re-list, then offer a new PTY or an explicit transfer retry. Do not
+  replay input, resize, confirmations or uploads. If the final transfer result was lost,
+  refresh destination state first. Policy changes take effect during an open connection.
 
-- Multiplex terminal, tunnel state, and metric events by stream ID. Order is per stream and
-  generation, not global. Invalidate a stream on resource or grant changes. `terminal.input`
-  carries Base64 bytes and the writer lease; a success means accepted into the PTY queue, not
-  executed by the shell. Bound input/paste size and dimensions. Distinguish closed/error from
-  output; send typed errors without internal paths or raw SSH errors.
-- Start with a 64 KiB JSON frame limit and a 256 KiB (decoded bytes) terminal ring per owned PTY,
-  plus a global memory cap and a bounded per-device send queue. ACK the highest contiguous sequence
-  after xterm has consumed it. Keep control messages responsive; coalesce metrics to the latest
-  value. Never stall a desktop PTY or sampler on a slow phone. On terminal lag, signal a gap or
-  disconnect instead of silently skipping bytes. Expire buffers on lock, revoke, close or timeout.
-- Use heartbeat and jittered reconnect while enabled. After a fresh challenge and scope check,
-  re-list sessions/tunnels, resubscribe, and resume a phone-owned PTY only within a short grace
-  period (e.g. 30s), if the same emulator is alive and all bytes after its ACK are available for the
-  same generation. Otherwise show a gap and offer a new PTY, not a raw byte suffix as a snapshot.
-  Desktop PTY viewers resubscribe live without history. Drop the writer lease on link loss; do not
-  replay keystrokes, resize requests or mutations. On ambiguous tunnel results fetch state; dedupe
-  mutation request IDs within the device/enablement epoch. Close abandoned phone PTYs after grace.
-- On lock, revocation or global disable, also cancel pending starts and stop tunnels started by a
-  remote device using the normal lifecycle service. Do not stop unrelated desktop-owned tunnels;
-  report cleanup failures locally. A brief phone disconnect alone does not toggle tunnel state.
+## Launcher UI
 
-## Phone and desktop UI
+Add NexTerm alongside existing Mac surfaces. Show pairing/approval, checked Mac identity,
+shared session labels and badges, then only the Terminal and Files tabs allowed by policy.
+Own the bridge and its flows outside Views so rotation doesn't leak channels or replay work;
+explicit exit closes owned work, and revoked/offline/disabled states offer no stale actions.
 
-- **Pairing:** QR deep link, comparison code, approval progress, clear trust failures, and a retry
-  that always asks for a new QR after expiry. Never suggest bypassing a certificate warning.
-- **Sessions / metrics:** shared session cards, aliases, environment badges, connected/locked/offline
-  state, metric freshness, and only tabs permitted for the selected session.
-- **Terminal:** xterm.js with FitAddon for a phone-owned PTY, touch scrolling, portrait/landscape
-  sizing, debounced resize, explicit input focus, and Ctrl/Alt/Esc/Tab/arrows in a soft-key bar.
-  Support IME and risky-paste review. For view-only desktop PTYs keep the desktop dimensions and
-  let the user scroll rather than resizing the PTY. Disable terminal-driven clipboard and URL
-  handlers. Show read-only, writer-lease, gap and reconnect states; make quit/close easy to find.
-- **Tunnels / optional Files:** show state and impact on start/stop, a fresh confirmation, and the
-  resulting state. If approved, Files shows only scoped breadcrumbs, names, and metadata.
-- **Desktop:** explicit enable/disable, interface and fingerprint, shared sessions and production
-  policy, pending approvals, active devices, revocation, and a visible remote-access indicator.
+- Implement `NexTermTerminalTransport` using `TerminalSession`/`TerminalView` and follow
+  `MacSshTransport` for byte copying and resize/close, not its `exec` passthrough. Consume
+  output on a worker through `processToEmulator`; replenish credit only after confirmed
+  admission to the emulator's bounded queue, not on packet receipt or after close. Add an
+  admission signal if needed rather than treating a dropped write as success. Keep IME
+  and soft keys, debounce
+  resize, gate clipboard/paste, and show close, lag, and disconnected states explicitly.
+- Build a simple SFTP browser with paginated breadcrumbs, stat, byte progress, cancel and
+  a replace confirmation showing the specific destination. Use Android's Storage Access
+  Framework or app staging for local I/O; do not request broad storage access or assume
+  document providers honor atomic replace. Offer a new name when safe replacement cannot
+  be guaranteed. Keep files off shared storage until the user chooses to save them.
 
-## Ordered implementation units and gates
+## Ordered implementation units
 
-Aim for about 400 changed lines per reviewable unit, including tests; split a unit if needed.
-Land transport and adapters dark. Do not expose capability slices without the TLS, pairing,
-authorization, and lock/revoke gates. No runner is needed for this document (test-first exception:
-passive design only, no runnable behavior changes). Implement future behavior units test-first.
+Aim for **about 400 changed lines per unit including tests**; split any larger unit. This
+pass is a passive design (test-first exception). Future behavior is test-first: demonstrate
+RED on the public boundary, implement to GREEN, and preserve affected desktop/Mac behavior.
+Land NexTerm behind the default-off setting; don't ship remote access until all security and
+interoperability gates pass. Finish NexTerm's socket contract before wiring the launcher UI.
 
-| Unit | Change | Acceptance tests |
-| --- | --- | --- |
-| 1 | Prototype per-desktop trusted DNS/TLS, WSS and PWA installation on physical iOS/Android; select trust path before product code. | Secure context, renewal, IP change, DNS misdirection, invalid TLS, and available WebAuthn/IndexedDB flows. No warning bypass. |
-| 2 | Extract transport-neutral session projection and metrics/event adapters, using the existing `AppState`. | Desktop parity; single metrics sampler; cancellation and no lock held across SSH waits. |
-| 3 | Add disabled-by-default listener and common disable/epoch gate; serve isolated static assets. | Exact address binding, host/origin checks, no wildcard or fallback, CSP, lock/reset/suspend and interface-change races. |
-| 4 | Add desktop identity, QR bootstrap, approvals, per-device keys, and revocation registry. | Expiry, concurrent token use, wrong pin/code, signed transcript replay, persistence, and default-deny approval. |
-| 5 | Add socket authentication, step-up and per-resource dispatcher; ship read-only sessions and metrics UI. | Scope/ID isolation, rate/size bounds, stale lease/grant rejection, revoke while streaming, and offline state on phone. |
-| 6 | Add terminal sink, bounded multiplexing, reconnect, then dedicated PTY and mobile terminal controls. | Byte fidelity, lag/gaps, no input replay, lease races, production denial, desktop IPC parity and mobile IME/orientation. |
-| 7 | Extract and expose guarded tunnel toggles and their UI. | Start/stop races, mutation dedupe, fixed configuration, confirmation/cancel and ownership-aware cleanup. |
-| 8 | If approved, add metadata-only SFTP and/or Phase 2 connectivity in separate slices. | Root and symlink confinement; for relay/overlay test peer identity, revocation, reconnect, and relay metadata/ciphertext boundaries. |
+### NexTerm units
 
-Candidate crates (select and review in the relevant unit): `axum` (`ws`), `rustls`/`tokio-rustls`
-(or `axum-server` with rustls), `tower`/`tower-http` for service middleware and response headers,
-`qrcode` for QR rendering, `p256` and `webauthn-rs` for proofs/user verification, and `keyring`
-for desktop key storage. `rcgen` only for a self-signed native path and `snow` only if a custom
-relay is approved. Reuse existing `tokio`, `tokio-util`, `serde`, `rand`, `sha2` and `base64`.
-Keep xterm.js/FitAddon in a PWA build distinct from the desktop bundle. Test against fake service
-adapters first and cover transport and lifecycle with deterministic integration tests; exercise
-TLS onboarding and mobile input on real devices before shipping. Keep the feature off by default.
+1. **N1 — Listener and bridge:** test local-only binding, modes and UID refusal, stale paths,
+   version-independent byte relay, missing helper, noninteractive startup and EOF.
+2. **N2 — Framing and flow control:** test short reads, malformed lengths, mixed streams,
+   credit limits, fair scheduling, responsive cancel and bounded shutdown with fake peers.
+3. **N3 — Local pairing and lifecycle:** test expired/replayed proofs, double redemption,
+   wrong comparison code, denial, relaunch, explicit enablement, and lock/suspend/revoke races.
+4. **N4 — Session policy and terminal:** test share filtering, no SSH I/O under the sessions
+   lock, late-open cleanup, production refusal, raw byte fidelity and desktop IPC parity.
+5. **N5 — SFTP browse and download:** test bounded pages, confinement under path races,
+   streaming progress/cancel, session disconnect and no desktop-local file access.
+6. **N6 — SFTP upload:** test no-clobber races, overwrite denial/approval and stale grants,
+   unsupported commit guarantees, cancellation and final outcomes; preserve desktop transfers.
 
-## Risks and decisions for approval
+### Launcher units (new branch, no push)
 
-1. **TLS and supported devices:** Is a LAN PWA with browser-trusted HTTPS and a QR application-key
-   pin acceptable? If self-signed QR TLS pinning is mandatory, approve native first. Who operates
-   DNS and renewal, and which iOS/Android and desktop OS versions must work?
-2. **Scope:** Approve dedicated phone PTYs (desktop terminals view-only), no production writes,
-   and loopback-only preconfigured tunnel control? Is metadata-only SFTP worth a later slice?
-3. **Lifecycle:** Approve requiring a configured/unlocked SSH vault, explicit re-enable after lock
-   or sleep, and stopping remote-started tunnels on disable/revoke? These favor safety over
-   unattended availability and may interrupt phone-created forwards.
-4. **Off-LAN:** Is LAN sufficient first? If not, prefer a user-managed overlay or fund and operate
-   a NexTerm E2EE relay? Agree on the relay's metadata retention and client distribution first.
+7. **L1 — Host trust:** test first-use fingerprint confirmation before authentication, strict
+   matches, changed keys, non-default ports, explicit reset, and direct/`tsnet` route identity.
+8. **L2 — Exec and protocol client:** test byte framing, stderr isolation, deadlines, fresh
+   reconnect and sibling channel survival; smoke-test the pinned JSch on physical Android.
+9. **L3 — Pairing and session screen:** test key storage, approval/expiry, wrong desktop proof,
+   revocation, rotation and scope-filtered UI without access to existing Mac credentials.
+10. **L4 — Terminal transport:** test emulator bytes, IME input, resize, close races and
+    disconnect without replay; preserve existing Mac terminal, shell and mosh behavior.
+11. **L5 — Files screen:** test listing/stat, byte progress, cancel, overwrite dialog, unknown
+    outcomes and local provider errors; run an end-to-end PTY and SFTP check over both routes.
 
-Main release risks: local DNS/firewall variability, browser credential and backgrounding differences,
-PTY output as sensitive data, and races during cancellation. Block release on failed trust bootstrap
-or inability to enforce resource policy at the desktop; never relax those checks for onboarding.
+## Open questions before implementation
+
+1. Which Mac installation layout and minimum macOS/Android versions should v1 support?
+   Can we guarantee a stable signed bridge path, a short enough socket path, and quiet SSH
+   startup for the same Mac user running NexTerm?
+2. Which target SFTP servers, confined roots and commit guarantees are actually available?
+   Confirm no overwrite on servers that cannot enforce it, and no browse on unsafe roots.
+3. What desktop signal owns production classification? Is explicitly granted production
+   download acceptable, or should protected sessions never expose file contents?
+4. Confirm re-enable after lock/suspend/restart, no stream resume in v1, and whether uploads
+   or new PTYs need an additional desktop approval or Android biometric step-up.
