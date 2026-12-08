@@ -8,6 +8,7 @@ pub(super) const VERSION: u32 = 1;
 pub(super) const MAX_CHUNK: usize = 32 * 1024;
 const MAX_JSON: usize = 64 * 1024;
 const DATA_HEADER: usize = 12;
+pub(super) const DATA_OFFSET: usize = 5 + DATA_HEADER;
 const CONTROL: u8 = 1;
 const DATA: u8 = 2;
 
@@ -26,6 +27,8 @@ pub(super) enum Code {
     ApprovalDenied,
     ApprovalTimeout,
     TerminalFailed,
+    SftpFailed,
+    NotAFile,
     Unsupported,
     Backpressure,
     Canceled,

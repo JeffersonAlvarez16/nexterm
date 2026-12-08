@@ -132,9 +132,12 @@ pub(super) async fn start(
     output: mpsc::Sender<(u32, Output)>,
 ) -> Result<Pty, Code> {
     dimensions(params.cols, params.rows)?;
-    let (share, ssh, session_label) = gate.policy.terminal(device, params.session).await?;
+    let (share, ssh, session_label) = gate
+        .policy
+        .resolve(device, params.session, |s| s.terminal)
+        .await?;
     let permit = link
-        .terminal_slots
+        .work_slots
         .clone()
         .try_acquire_owned()
         .map_err(|_| Code::Backpressure)?;
@@ -149,6 +152,7 @@ pub(super) async fn start(
         session: params.session,
         session_label: session_label.clone(),
         request_id: rid.clone(),
+        download_path: None,
     });
     let pty = Pty {
         pending: Some(rid),

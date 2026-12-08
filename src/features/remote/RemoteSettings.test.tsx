@@ -57,6 +57,12 @@ it("sets a share for the selected device and connected session only", async () =
   await waitFor(() => expect(mock).toHaveBeenCalledWith("remote_share_session", {
     device: "d1", session: "s1", terminal: true,
   }));
+  await waitFor(() => expect(share).toBeEnabled());
+  expect(screen.getByRole("option", { name: "remote.shareFiles" })).toBeInTheDocument();
+  fireEvent.change(share, { target: { value: "files" } });
+  await waitFor(() => expect(mock).toHaveBeenCalledWith("remote_share_session", {
+    device: "d1", session: "s1", terminal: false, sftp: true,
+  }));
 });
 
 it("approves with the entered comparison code, denies, and revokes via local IPC", async () => {
@@ -94,7 +100,7 @@ it("approves with the entered comparison code, denies, and revokes via local IPC
 it("prompts outside settings and decides each request independently", async () => {
   const pending = [
     { id: "one", device: "phone", sessionLabel: "Production box" },
-    { id: "two", device: "phone", sessionLabel: "Unclassified box" },
+    { id: "two", device: "phone", sessionLabel: "Unclassified box", downloadPath: "/target/example" },
   ];
   const status = {
     devices: [{ id: "phone", name: "My phone" }],
@@ -126,6 +132,8 @@ it("prompts outside settings and decides each request independently", async () =
   fireEvent.click(screen.getByRole("button", { name: "remote.approve" }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith("remote_terminal_decide", { id: "one", approve: true }));
   expect(await screen.findByText("Unclassified box")).toBeInTheDocument();
+  expect(screen.getByRole("dialog", { name: "remote.downloadApprovalTitle" })).toBeInTheDocument();
+  expect(screen.getByText("/target/example")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "remote.deny" }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith("remote_terminal_decide", { id: "two", approve: false }));
   await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());

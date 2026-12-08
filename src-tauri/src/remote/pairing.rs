@@ -52,7 +52,7 @@ pub(super) struct State {
 pub(super) struct Link {
     pub(super) stop: CancellationToken,
     pub(super) authenticated: std::sync::atomic::AtomicBool,
-    pub(super) terminal_slots: Arc<tokio::sync::Semaphore>,
+    pub(super) work_slots: Arc<tokio::sync::Semaphore>,
 }
 
 pub(super) struct Invite {

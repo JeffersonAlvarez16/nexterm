@@ -13,7 +13,7 @@ interface Status {
   invite: string | null;
   pending: Pending | null;
   devices: { id: string; name: string; connected: boolean }[];
-  shares?: { device: string; session: string; terminal: boolean }[];
+  shares?: { device: string; session: string; terminal: boolean; sftp?: boolean }[];
   terminals?: { id: string; device: string; sessionLabel: string; openedAt: number }[];
 }
 
@@ -115,17 +115,20 @@ export function RemoteSettings() {
                 return (
                   <label key={session.id} className="input-label">
                     <bdi>{session.profileName} ({session.host})</bdi>{" "}
-                    <select className="input" disabled={busy} value={share ? share.terminal ? "terminal" : "read" : "none"}
+                    <select className="input" disabled={busy} value={share ? share.sftp ? (share.terminal ? "terminal-files" : "files") : (share.terminal ? "terminal" : "read") : "none"}
                       onChange={event => {
                         const choice = event.target.value;
                         void act(() => invoke("remote_share_session", {
                           device: device.id, session: session.id,
-                          terminal: choice === "none" ? null : choice === "terminal",
+                          terminal: choice === "none" ? null : choice.startsWith("terminal"),
+                          ...(choice.endsWith("files") ? { sftp: true } : {}),
                         }));
                       }}>
                       <option value="none">{t("remote.shareNone")}</option>
                       <option value="read">{t("remote.shareRead")}</option>
                       <option value="terminal">{t("remote.shareTerminal")}</option>
+                      <option value="files">{t("remote.shareFiles")}</option>
+                      <option value="terminal-files">{t("remote.shareTerminalFiles")}</option>
                     </select>
                   </label>
                 );

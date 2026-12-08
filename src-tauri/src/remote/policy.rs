@@ -21,6 +21,8 @@ pub(super) struct SessionView {
     profile_label: String,
     host: String,
     production: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    sftp_read: bool,
 }
 
 #[derive(Serialize)]
@@ -28,6 +30,7 @@ pub(super) struct LocalShare {
     device: Uuid,
     session: Uuid,
     terminal: bool,
+    sftp: bool,
 }
 
 #[derive(Clone)]
@@ -36,9 +39,10 @@ pub(super) struct Share {
     pub(super) session_stop: CancellationToken,
     profile: Uuid,
     environment: Option<Environment>,
-    local: Uuid,
+    pub(super) local: Uuid,
     device: Uuid,
-    terminal: bool,
+    pub(super) terminal: bool,
+    pub(super) sftp: bool,
 }
 
 impl Share {
@@ -55,7 +59,7 @@ impl Share {
 }
 
 pub(super) struct Policy {
-    sessions: SharedSessions,
+    pub(super) sessions: SharedSessions,
     shares: Mutex<BTreeMap<Uuid, Share>>,
     #[cfg(test)]
     pub(super) fixture: Mutex<Option<(Uuid, super::n3_tests::TestSsh)>>,
@@ -93,7 +97,7 @@ impl Policy {
         profiles: &[ConnectionProfile],
         device: Uuid,
         local: Uuid,
-        grant: Option<bool>,
+        grant: Option<(bool, bool)>,
     ) -> Result<(), Code> {
         let sessions = self.sessions.lock().await;
         let mut shares = self.shares.lock().unwrap();
@@ -101,7 +105,7 @@ impl Policy {
         let old = shares
             .iter()
             .find_map(|(&alias, s)| (s.device == device && s.local == local).then_some(alias));
-        if let Some(terminal) = grant {
+        if let Some((terminal, sftp)) = grant {
             let session = sessions
                 .get(&local)
                 .filter(|s| self.target(s).is_some())
@@ -125,6 +129,7 @@ impl Policy {
                     local,
                     device,
                     terminal,
+                    sftp,
                 },
             );
         } else if let Some(old) = old {
@@ -167,6 +172,7 @@ impl Policy {
                 device: s.device,
                 session: s.local,
                 terminal: s.terminal,
+                sftp: s.sftp,
             })
             .collect()
     }
@@ -187,6 +193,7 @@ impl Policy {
                             profile_label: session_label(session),
                             host: session.profile.host.chars().take(128).collect(),
                             production: share.environment == Some(Environment::Production),
+                            sftp_read: share.sftp,
                         },
                         share.clone(),
                     )
@@ -195,10 +202,11 @@ impl Policy {
             .unzip()
     }
 
-    pub(super) async fn terminal(
+    pub(super) async fn resolve(
         &self,
         device: Uuid,
         alias: Uuid,
+        can_use: impl Fn(&Share) -> bool,
     ) -> Result<(Share, Target, String), Code> {
         let sessions = self.sessions.lock().await;
         let share = self
@@ -206,7 +214,7 @@ impl Policy {
             .lock()
             .unwrap()
             .get(&alias)
-            .filter(|s| s.device == device && s.terminal)
+            .filter(|s| s.device == device && can_use(s))
             .cloned()
             .ok_or(Code::Forbidden)?;
         let session = sessions

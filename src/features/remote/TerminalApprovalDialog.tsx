@@ -9,6 +9,7 @@ interface Approval {
   id: string;
   device: string;
   sessionLabel: string;
+  downloadPath?: string;
 }
 
 interface ApprovalStatus {
@@ -81,11 +82,13 @@ function ApprovalPrompt({ pending, deviceName, refresh }: {
     }
   }
 
+  const title = t(pending.downloadPath ? "remote.downloadApprovalTitle" : "remote.terminalApprovalTitle");
   return (
-    <Dialog open dismissable={false} title={t("remote.terminalApprovalTitle")}
-      aria-label={t("remote.terminalApprovalTitle")} onClose={() => { void decide(false); }}>
-      <p>{t("remote.terminalApprovalHint")}</p>
+    <Dialog open dismissable={false} title={title}
+      aria-label={title} onClose={() => { void decide(false); }}>
+      <p>{t(pending.downloadPath ? "remote.downloadApprovalHint" : "remote.terminalApprovalHint")}</p>
       <p><bdi>{deviceName}</bdi>{" — "}<bdi>{pending.sessionLabel}</bdi></p>
+      {pending.downloadPath && <p style={{ overflowWrap: "anywhere" }}><bdi>{pending.downloadPath}</bdi></p>}
       {error && <p role="alert">{t("remote.terminalApprovalError")}</p>}
       <div className="dialog-actions">
         <Button variant="secondary" data-autofocus="true" disabled={busy}

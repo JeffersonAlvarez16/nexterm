@@ -1,8 +1,8 @@
 # NexTerm remote control from Android
 
-**Status:** N1–N4 implement experimental transport, pairing, explicit session shares,
-phone terminals, desktop approval for protected terminal opens, and local PTY close.
-Android integration (including biometric prompts) and SFTP are not implemented here.
+**Status:** N1–N5 implement experimental transport, pairing, explicit session shares,
+phone terminals, and SFTP browse, stat and download. Protected terminals and downloads
+require desktop approval. Android integration and SFTP upload are not implemented here.
 Scope and policy decisions are tracked in `odd/tasks/audit-fixes.md`, S35–S37.
 
 ## Recommendation and scope
@@ -48,10 +48,9 @@ Android launcher → JSch / SSH to Mac → nexterm-remote-bridge → Unix socket
   progress and cancel. Reuse list/stat and the SFTP channel logic, not Tauri handlers that
   take a desktop local path. Add streaming adapters on the existing target SSH connection;
   do not open a second authenticated SSH session to the target or close desktop-owned SFTP.
-- Fix the S13-style lock boundary for reused paths before exposure: terminal open and lazy
-  SFTP subsystem open currently await under the sessions mutex. Resolve handles and capture
-  generation under the lock; perform bounded I/O outside it; recheck policy and generation
-  before publishing resources. Reclaim late opens and never hold that lock on queue waits.
+- Terminal open and lazy SFTP subsystem open resolve the live session under the sessions
+  mutex, then do I/O outside it. Recheck policy and generation before publishing resources;
+  reclaim late opens and never hold that lock on queue waits.
 - Launcher uses Kotlin Views/ViewBinding. `MacConnection.kt` builds `SshMac` with an optional
   `TailnetSocketFactory`; `SshMac.kt` already opens exec, PTY, and SFTP channels. Its list,
   download and upload operate against the Mac itself (upload currently overwrites), not
@@ -184,34 +183,33 @@ host credentials, SSH config, usernames, or vault/password store state.
 | --- | --- | --- |
 | `sessions.read` | `sessions.list` | Only connected, explicitly shared sessions approved for this device. |
 | `terminal.use` | `terminal.open`, input data, `terminal.resize`, `terminal.close` | A new PTY on the existing SSH connection; one authenticated writer, owning device only; no desktop PTY attach, shell startup command or remote exec. |
-| `sftp.read` | `sftp.list`, `sftp.stat`, `sftp.download` | Paginated browsing and regular-file reads beneath a desktop-approved target root. |
-| `sftp.write` (also needs `sftp.read`) | `sftp.upload`, `sftp.confirmOverwrite` | Regular files only under the approved root. Single-use, expiring overwrite confirmation. |
-| Transfer owner | `transfer.cancel` | Only the authenticated owner's transfer; the desktop can also cancel it. |
+| `sftp.read` | `sftp.list`, `sftp.stat`, `sftp.download` | Metadata and regular-file reads with the shared session's SSH identity. |
+| `sftp.write` (also needs `sftp.read`; future) | `sftp.upload`, `sftp.confirmOverwrite` | Regular files only. Single-use, expiring overwrite confirmation. |
+| Transfer owner | `cancel` channel control | Cancels only the authenticated connection's transfer. |
 
 The desktop paste guard is not backend authorization. Use the desktop-owned profile's
 `environment`. Treat production and unclassified sessions as protected. S37 requires explicit
 desktop approval for each protected phone PTY or upload and a separate Android biometric prompt
-for each new PTY or upload. Desktop approval for protected PTYs is implemented below;
-uploads and launcher-side biometrics are later work. Allow listing/stat/download only if
-explicitly granted, with a warning about sensitive data.
+for each new PTY or upload. L14 also requires single-use desktop approval for each protected
+download. Listing and stat require the explicit `sftp.read` grant but no per-request approval.
+Uploads and launcher-side biometrics are later work.
 Invalidate affected work when the classification or share changes. Keep risky-paste confirmation
 in the phone UI for eligible PTYs; never try to parse shell bytes as a production safety filter.
 
 Vault records, passwords, reusable SSH credentials, private keys and desktop access to
 secrets never get a wire representation. Terminal and SFTP data may nevertheless contain
-secrets accessible to the *target* SSH identity. Show that risk when sharing; a writable
-shell is not confined by the SFTP root. Use least-privilege identities, and treat target
-output and filenames as untrusted data (no terminal-triggered clipboard or URL actions).
+secrets accessible to the *target* SSH identity. SFTP shares have no NexTerm-defined root:
+the phone has the same target SFTP access as the SSH user on the desktop. The explicit
+per-device/session scope and per-download approval on protected sessions are NexTerm's
+controls. Use least-privilege SSH identities. Treat target output and filenames as untrusted
+(no terminal-triggered clipboard or URL actions).
 
 ### SFTP transfer and overwrite rules
 
-- Use opaque server-issued directory/file handles scoped to device, session generation and
-  root, and a single validated name for a new child. Reject traversal, absolute input paths,
-  symlinks and special files. Canonicalize authoritative target paths and enforce component
-  containment. Check again at use/commit. Canonicalize-then-open alone loses races: require
-  server-enforced beneath-root resolution with no symlink following, or enforce that no
-  concurrent actor can substitute any traversed component or leaf between check and use.
-  If the configured target cannot provide that guarantee, do not enable its SFTP share.
+- Phone paths must be absolute target paths (`/` prefix), at most 4,096 UTF-8 bytes, with
+  no NUL. Pass them unchanged to SFTP: the target resolves `.`/`..`, repeated separators and
+  symlinks, just as for desktop SFTP. Validation is only for well-formedness, not confinement.
+  Downloads require a regular file; listing may display symlinks and special-file metadata.
 - Stream bytes directly between the target's SFTP file handle and the phone; do not stage
   them in NexTerm's local filesystem. Stage uploads in an exclusively created temporary
   sibling on the target. Publish only after successful size/flush/close and a final policy
@@ -395,8 +393,7 @@ stale proof cannot be accepted just because the watchdog has not run yet. Unlock
 and relaunching leave access off until the user explicitly enables it again. Revocation
 persists the removed device ID and disconnects its challenged or authenticated connection.
 
-Transfer `progress`, final sequence on successful transfer end-of-stream, and
-`CONFLICT_CHANGED` are for later units. Never forward raw SSH errors.
+`CONFLICT_CHANGED` is for a later unit. Never forward raw SSH errors.
 v1 does **not** resume PTYs or partial transfers: on loss, clear queues and cancel owned
 work. Reconnect with a fresh challenge, re-list, and offer a new PTY or explicit transfer
 retry. Do not replay input, resize, confirmations or uploads. If the final transfer outcome
@@ -476,6 +473,49 @@ kind, then UTF-8 without a trailing newline; JSON member order is insignificant 
 00 00 00 30 01 | {"channel":1,"code":"CANCELED","type":"closed"}
 ```
 
+### SFTP browse and download (N5)
+
+Grant **List and files (SFTP)** or **List, terminal and files (SFTP)** to opt in per
+session and device. `sessions.list` includes `"sftpRead":true` only for those shares.
+An absent member means false. Existing list-only and terminal grants do not confer file access.
+
+| `op` | `params` | Successful `result` |
+| --- | --- | --- |
+| `sftp.list` | `{"session":"70533dda-8e87-40ab-a78c-356d9875f08a","path":"/tmp","limit":1}` | `{"entries":[{"name":"a","kind":"file","size":2,"modified":10}],"next":"a"}` |
+| `sftp.stat` | `{"session":"70533dda-8e87-40ab-a78c-356d9875f08a","path":"/tmp/a"}` | `{"kind":"file","size":2,"modified":10}` |
+| `sftp.download` | `{"session":"70533dda-8e87-40ab-a78c-356d9875f08a","path":"/tmp/a"}` | `{"channel":1,"size":2}` |
+
+- `list` sorts names by ascending unsigned UTF-8 bytes. `limit` is 1–32 (default 32).
+  Pass the previous `next` name as `after`; omitted or null starts at the beginning;
+  `next:null` ends pagination. The shared SFTP client reads the directory afresh per page:
+  response size is bounded, but upstream directory enumeration is not and is not a snapshot.
+  Names are 1–255 UTF-8 bytes and exclude `.`, `..`, `/` and NUL. Invalid names are omitted.
+  `kind` is `file`, `directory`, `symlink` or `other`. Stat follows target symlinks. `size`
+  and `modified` are unsigned bytes and Unix seconds respectively, or null when unknown.
+- Production and unclassified downloads wait for single-use N4b approval before requesting
+  file I/O; development and staging do not. The desktop shows device, session and requested
+  path. Phone parameters cannot approve. Ping while waiting. SFTP shares the link's eight
+  worker slots with terminals and uses the existing eight-channel cap.
+- Use N2 `credit` after the download response. Grant at least 32,768 bytes for a full chunk.
+  Downloads are one-way: the desktop grants no credit. `progress.bytes` is cumulative bytes
+  written to the bridge, not bytes persisted on the phone. The initial `size` is advisory.
+  Publish staged bytes only on `closed` with matching unsigned `finalSequence` and `bytes`
+  (both zero for empty files). `cancel` sends `closed` with `CANCELED`; plain `close` is not success.
+- Both stop unsent data without closing desktop SFTP. A partly written frame may finish
+  before `closed`. Errors use the N4 response shape before open and `closed` with `code`
+  after open: `SFTP_FAILED`, `NOT_A_FILE`, `SESSION_GONE`, or the applicable N2/N4 code.
+
+Exact example frames (hex prefix and kind, then UTF-8 without a newline, or inline hex data):
+
+```text
+00 00 00 84 01 | {"rid":"d1","type":"request","op":"sftp.download","params":{"session":"70533dda-8e87-40ab-a78c-356d9875f08a","path":"/tmp/report"}}
+00 00 00 3f 01 | {"result":{"channel":1,"size":2},"rid":"d1","type":"response"}
+00 00 00 0f 02 00 00 00 01 00 00 00 00 00 00 00 01 00 ff
+00 00 00 2a 01 | {"bytes":2,"channel":1,"type":"progress"}
+00 00 00 3a 01 | {"bytes":2,"channel":1,"finalSequence":1,"type":"closed"}
+00 00 00 34 01 | {"channel":1,"code":"SESSION_GONE","type":"closed"}
+```
+
 ## Launcher UI
 
 Add NexTerm alongside existing Mac surfaces. Show pairing/approval, checked Mac identity,
@@ -515,8 +555,8 @@ interoperability gates pass. Finish NexTerm's socket contract before wiring the 
 4. **N4 — Session policy and terminal:** test share filtering, no SSH I/O under the sessions
    lock, late-open cleanup, per-request protected-session approval, desktop close isolation,
    raw byte fidelity and desktop IPC parity.
-5. **N5 — SFTP browse and download:** test bounded pages, confinement under path races,
-   streaming progress/cancel, session disconnect and no desktop-local file access.
+5. **N5 — SFTP browse and download:** test bounded pages, path well-formedness and SSH
+   path semantics, streaming progress/cancel, disconnect, approval and no desktop-local I/O.
 6. **N6 — SFTP upload:** test no-clobber races, overwrite denial/approval and stale grants,
    unsupported commit guarantees, cancellation and final outcomes; preserve desktop transfers.
 
@@ -538,9 +578,7 @@ interoperability gates pass. Finish NexTerm's socket contract before wiring the 
 1. Which Mac installation layout and minimum macOS/Android versions should v1 support?
    Can we guarantee a stable signed bridge path, a short enough socket path, and quiet SSH
    startup for the same Mac user running NexTerm?
-2. Which target SFTP servers, confined roots and commit guarantees are actually available?
-   Confirm no overwrite on servers that cannot enforce it, and no browse on unsafe roots.
-3. What desktop signal owns production classification? Is explicitly granted production
-   download acceptable, or should protected sessions never expose file contents?
-4. Confirm re-enable after lock/suspend/restart, no stream resume in v1, and whether uploads
+2. Which target SFTP servers can guarantee atomic no-clobber and compare-and-replace
+   for N6? Refuse overwrite on servers that cannot enforce it.
+3. Confirm re-enable after lock/suspend/restart, no stream resume in v1, and whether uploads
    or new PTYs need an additional desktop approval or Android biometric step-up.

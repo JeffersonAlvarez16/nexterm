@@ -50,6 +50,8 @@ pub(super) struct ApprovalRequest {
     pub(super) session: Uuid,
     pub(super) session_label: String,
     pub(super) request_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) download_path: Option<String>,
 }
 
 #[derive(Clone, Serialize)]

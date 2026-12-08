@@ -26,8 +26,8 @@ use uuid::Uuid;
 use crate::error::AppError;
 use crate::ssh::sftp;
 use crate::state::{
-    AppState, FileContent, FileEntry, FileType, SearchResult, SessionId, TransferDirection,
-    TransferEvent, TransferId, TransferState,
+    AppState, FileContent, FileEntry, FileType, SearchResult, SessionId, SharedSessions,
+    TransferDirection, TransferEvent, TransferId, TransferState,
 };
 
 fn open_with_selected_app(path: &Path, app_path: &str) -> Result<(), AppError> {
@@ -184,14 +184,21 @@ fn powershell_single_quoted(value: &str) -> String {
 
 // ─── SFTP Session Lifecycle ─────────────────────────────
 
-/// The SSH write guard serializes subsystem initialization and close on this
-/// connection, without blocking the global sessions map during SFTP I/O.
 async fn ensure_sftp(
     state: &AppState,
     session_id: SessionId,
 ) -> Result<Arc<SftpSession>, AppError> {
+    session_sftp(&state.sessions, session_id).await
+}
+
+/// Reuse one lazily opened subsystem per live connection without holding the
+/// sessions map across SSH I/O. Shared by local IPC and the remote read adapter.
+pub(crate) async fn session_sftp(
+    sessions: &SharedSessions,
+    session_id: SessionId,
+) -> Result<Arc<SftpSession>, AppError> {
     let (ssh, cancel, opening) = {
-        let sessions = state.sessions.lock().await;
+        let sessions = sessions.lock().await;
         let session = sessions
             .get(&session_id)
             .ok_or(AppError::SessionNotFound(session_id))?;
@@ -214,7 +221,7 @@ async fn ensure_sftp(
     let sftp = opening
         .get_or_try_init(|| sftp::open_sftp(&ssh, &cancel))
         .await?;
-    let mut sessions = state.sessions.lock().await;
+    let mut sessions = sessions.lock().await;
     let session = sessions
         .get_mut(&session_id)
         .ok_or(AppError::SessionNotFound(session_id))?;

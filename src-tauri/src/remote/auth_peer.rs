@@ -52,7 +52,7 @@ impl Peer {
         let link = Arc::new(Link {
             stop: gate.stop.child_token(),
             authenticated: false.into(),
-            terminal_slots: Arc::new(tokio::sync::Semaphore::new(super::flow::MAX_CHANNELS)),
+            work_slots: Arc::new(tokio::sync::Semaphore::new(super::flow::MAX_CHANNELS)),
         });
         Self {
             gate,

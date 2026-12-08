@@ -3,8 +3,9 @@ use super::{
     auth_peer::Peer,
     flow::WINDOW,
     policy::Share,
+    sftp::{self, Download},
     terminal::{self, Input, Output, Pty},
-    wire::{self, Control, Frame, ReadError, VERSION},
+    wire::{self, Control, Frame, ReadError, DATA_OFFSET, VERSION},
 };
 use serde_json::{json, Value};
 use std::{
@@ -73,6 +74,15 @@ impl Packet {
         }
         Self(wire::control(value), Effect::Closed(id))
     }
+
+    fn downloaded(id: u32, download: &Download) -> Self {
+        Self(
+            wire::control(
+                json!({"type":"closed","channel":id,"finalSequence":download.sequence,"bytes":download.bytes}),
+            ),
+            Effect::Closed(id),
+        )
+    }
 }
 
 struct Writing {
@@ -126,6 +136,22 @@ impl Writer {
         }
         self.controls.push_back(packet);
         Ok(())
+    }
+
+    // If an open response is already partially written it must finish before
+    // the typed close; otherwise replace it with a failed request response.
+    fn discard_open(&mut self, id: u32) -> bool {
+        let is_open = |p: &Packet| matches!(p.1, Effect::Open(channel) if channel == id);
+        self.controls.retain(|p| !is_open(p));
+        if let Some(writing) = &self.writing {
+            if is_open(&writing.packet) {
+                if writing.sent > 0 {
+                    return false;
+                }
+                self.writing = None;
+            }
+        }
+        true
     }
 
     fn select(&mut self, ready: bool, channels: &mut Channels) -> Result<(), Code> {
@@ -266,6 +292,11 @@ async fn drive(
                         break 'connection code;
                     }
                 }
+                Some((id, event)) = app.file_events.recv() => {
+                    if let Err(code) = app.file_output(id, event, &mut channels, &mut writer) {
+                        break 'connection code;
+                    }
+                }
                 result = async {
                     match security.as_mut() {
                         Some(peer) => peer.notification().await,
@@ -278,6 +309,11 @@ async fn drive(
                 result = async {
                     match writer.writing.as_mut() {
                         Some(writing) => {
+                            if let Effect::Data(id) = writing.packet.1 {
+                                if writing.sent == 0 && app.downloads.get(&id).is_some_and(|d| !d.fence.live()) {
+                                    return Ok(false);
+                                }
+                            }
                             let fence = match writing.packet.1 {
                                 Effect::Open(id) | Effect::Data(id) | Effect::Grant(id, _) => app.ptys.get(&id).map(|p| p.share.clone()),
                                 _ => None,
@@ -301,6 +337,15 @@ async fn drive(
                             if let (Some(pty), Some((gate, _))) = (app.ptys.get_mut(&id), &guard) {
                                 pty.announce(&gate.terminal_ui, id);
                             }
+                            if let Some(download) = app.downloads.get_mut(&id) {
+                                download.pending.take();
+                                download.acknowledge();
+                            }
+                        }
+                        if let Effect::Data(id) = packet.1 {
+                            if let Err(code) = app.download_written(id, packet.0.len() - DATA_OFFSET, &mut writer) {
+                                break 'connection code;
+                            }
                         }
                         if let Effect::Grant(id, bytes) = packet.1 {
                             if channels.contains(id) || channels.desktop_closed(id) {
@@ -319,6 +364,12 @@ async fn drive(
                         None => pending().await,
                     }
                 } => {
+                    if app.downloads.contains_key(&id) {
+                        if let Err(code) = app.end_download(id, Some(Code::Backpressure), &mut channels, &mut writer) {
+                            break 'connection code;
+                        }
+                        continue;
+                    }
                     let closed = if app.ptys.get(&id).is_some_and(Pty::closing) {
                         app.desktop_close(id, &mut channels)
                     } else {
@@ -424,6 +475,40 @@ async fn dispatch(
                     Err(_) => Err(Code::InvalidParams),
                 },
                 "terminal.resize" => app.resize(params),
+                op @ ("sftp.list" | "sftp.stat" | "sftp.download") => {
+                    let (kind, channel) = match op {
+                        "sftp.list" => (sftp::Kind::List, None),
+                        "sftp.stat" => (sftp::Kind::Stat, None),
+                        _ => match channels.open() {
+                            Ok(id) => (sftp::Kind::Download, Some(id)),
+                            Err(code) => return Ok(Some(Packet::response(rid, Err(code)))),
+                        },
+                    };
+                    match sftp::start(
+                        peer,
+                        device,
+                        kind,
+                        params,
+                        rid.clone(),
+                        channel,
+                        app.file_sender.clone(),
+                    )
+                    .await
+                    {
+                        Ok(download) => {
+                            if let (Some(id), Some(download)) = (channel, download) {
+                                app.downloads.insert(id, download);
+                            }
+                            return Ok(None);
+                        }
+                        Err(code) => {
+                            if let Some(id) = channel {
+                                channels.close(id)?;
+                            }
+                            Err(code)
+                        }
+                    }
+                }
                 _ => Err(Code::Unsupported),
             };
             Packet::response(rid, result)
@@ -436,7 +521,8 @@ async fn dispatch(
             }
             if channels.provisioned() || security.as_ref().is_some_and(|p| p.device().is_some()) {
                 let id = channel.get();
-                if security.is_some() && !channels.desktop_closed(id) {
+                if security.is_some() && !channels.desktop_closed(id) && !app.download_announced(id)
+                {
                     app.announced(id)?;
                 }
                 channels.credit(id, bytes.get())?;
@@ -447,6 +533,12 @@ async fn dispatch(
         Frame::Control(control @ (Control::Cancel { channel } | Control::Close { channel })) => {
             if channels.provisioned() || security.as_ref().is_some_and(|p| p.device().is_some()) {
                 let id = channel.get();
+                let code = matches!(control, Control::Cancel { .. }).then_some(Code::Canceled);
+                if app.download_announced(id) {
+                    app.downloads.remove(&id);
+                    channels.desktop_close(id)?;
+                    return Ok(Some(Packet::closed(id, code)));
+                }
                 if security.is_some() {
                     if channels.desktop_closed(id) {
                         return Ok(None);
@@ -457,7 +549,6 @@ async fn dispatch(
                     app.ptys.remove(&id);
                 }
                 channels.close(id)?;
-                let code = matches!(control, Control::Cancel { .. }).then_some(Code::Canceled);
                 Packet::closed(id, code)
             } else {
                 Packet::error(Code::Unauthenticated)
@@ -494,6 +585,9 @@ async fn dispatch(
 
 struct Application {
     ptys: BTreeMap<u32, Pty>,
+    downloads: BTreeMap<u32, Download>,
+    file_sender: mpsc::Sender<(u32, sftp::Event)>,
+    file_events: mpsc::Receiver<(u32, sftp::Event)>,
     requests: HashSet<String>,
     sender: mpsc::Sender<(u32, Output)>,
     events: mpsc::Receiver<(u32, Output)>,
@@ -502,8 +596,12 @@ struct Application {
 impl Default for Application {
     fn default() -> Self {
         let (sender, events) = mpsc::channel(8);
+        let (file_sender, file_events) = mpsc::channel(8);
         Self {
             ptys: BTreeMap::new(),
+            downloads: BTreeMap::new(),
+            file_sender,
+            file_events,
             requests: HashSet::new(),
             sender,
             events,
@@ -517,6 +615,96 @@ impl Application {
             .get(&id)
             .filter(|p| p.announced && p.share.live())
             .ok_or(Code::ProtocolError)
+    }
+
+    fn download_announced(&self, id: u32) -> bool {
+        self.downloads.get(&id).is_some_and(|d| d.pending.is_none())
+    }
+
+    fn file_output(
+        &mut self,
+        id: u32,
+        event: sftp::Event,
+        channels: &mut Channels,
+        writer: &mut Writer,
+    ) -> Result<(), Code> {
+        use sftp::Event;
+        let event = match event {
+            Event::Metadata(rid, share, result) => {
+                let result = if share.live() {
+                    result
+                } else {
+                    Err(Code::SessionGone)
+                };
+                let success = result.is_ok();
+                let mut reply = Packet::response(rid, result);
+                if success {
+                    reply.1 = Effect::Projection(vec![share]);
+                }
+                return writer.respond(reply);
+            }
+            event => event,
+        };
+        let Some(download) = self.downloads.get_mut(&id) else {
+            return Ok(());
+        };
+        if !download.fence.live() {
+            return self.end_download(id, Some(Code::SessionGone), channels, writer);
+        }
+        match event {
+            Event::Opened(size, written) => {
+                download.written = Some(written);
+                let rid = download.pending.clone().expect("one download open");
+                let mut reply = Packet::response(rid, Ok(json!({"channel":id,"size":size})));
+                reply.1 = Effect::Open(id);
+                writer.respond(reply)
+            }
+            Event::Chunk(data, written) => match channels.queue(id, data) {
+                Ok(()) => {
+                    download.written = Some(written);
+                    Ok(())
+                }
+                Err(code) => self.end_download(id, Some(code), channels, writer),
+            },
+            Event::End(result) => self.end_download(id, result.err(), channels, writer),
+            Event::Metadata(..) => unreachable!(),
+        }
+    }
+
+    fn download_written(&mut self, id: u32, len: usize, writer: &mut Writer) -> Result<(), Code> {
+        let Some(download) = self.downloads.get_mut(&id).filter(|d| d.fence.live()) else {
+            return Ok(());
+        };
+        download.bytes = download
+            .bytes
+            .checked_add(len as u64)
+            .ok_or(Code::SftpFailed)?;
+        download.sequence += 1;
+        writer.respond(Packet::json(
+            json!({"type":"progress","channel":id,"bytes":download.bytes}),
+        ))?;
+        download.acknowledge();
+        Ok(())
+    }
+
+    fn end_download(
+        &mut self,
+        id: u32,
+        code: Option<Code>,
+        channels: &mut Channels,
+        writer: &mut Writer,
+    ) -> Result<(), Code> {
+        let mut download = self.downloads.remove(&id).expect("active download");
+        if download.pending.is_some() && writer.discard_open(id) {
+            channels.close(id)?;
+            let rid = download.pending.take().expect("pending open");
+            return writer.respond(Packet::response(rid, Err(code.unwrap_or(Code::SftpFailed))));
+        }
+        channels.desktop_close(id)?;
+        writer.respond(match code {
+            Some(code) => Packet::closed(id, Some(code)),
+            None => Packet::downloaded(id, &download),
+        })
     }
 
     fn resize(&self, params: Value) -> Result<Value, Code> {
@@ -592,6 +780,9 @@ impl Application {
     }
 
     fn finish_drained(&mut self, channels: &mut Channels, writer: &mut Writer) -> Result<(), Code> {
+        while let Some((&id, _)) = self.downloads.iter().find(|(_, d)| !d.fence.live()) {
+            self.end_download(id, Some(Code::SessionGone), channels, writer)?;
+        }
         while let Some((&id, _)) = self.ptys.iter().find(|(_, p)| p.announced && p.closing()) {
             writer.respond(self.desktop_close(id, channels)?)?;
         }

@@ -24,6 +24,7 @@ mod pair_crypto;
 mod pairing;
 mod policy;
 mod protocol;
+mod sftp;
 mod suspend;
 mod terminal;
 mod wire;
@@ -167,7 +168,7 @@ impl RemoteAccess {
         profiles: &[ConnectionProfile],
         device: Uuid,
         session: Uuid,
-        grant: Option<bool>,
+        grant: Option<(bool, bool)>,
     ) -> Result<(), AppError> {
         let vault = vault.lock().await;
         let gate = self.live_gate().await?;
