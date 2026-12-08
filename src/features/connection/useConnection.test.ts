@@ -538,10 +538,112 @@ describe("useConnection — attempt lifecycle", () => {
 		resetStore();
 		useProfileStore.setState({
 			profiles: [
-				{ ...makeProfile("profile-a"), startupCommands: ["whoami"] },
+				{ ...makeProfile("profile-a"), name: "Profile A", startupCommands: ["whoami"] },
 				makeProfile("profile-b"),
 			],
 		});
+	});
+
+	afterEach(() => {
+		act(() => {
+			const { toasts, dismissToast } = useToastStore.getState();
+			for (const toast of toasts) dismissToast(toast.id);
+		});
+		vi.useRealTimers();
+	});
+
+	it("times out a hung connect when another profile is queued and discards the late session", async () => {
+		vi.useFakeTimers();
+		const hung = deferConnect();
+		const next = deferConnect();
+		vi.mocked(tauriInvoke).mockReturnValueOnce(hung.promise).mockReturnValueOnce(next.promise);
+		const { result } = renderConnection();
+		const toaster = render(createElement(I18nProvider, null, createElement(Toaster)));
+		const onFinished = vi.fn();
+		let queued!: Promise<void>;
+		act(() => {
+			void result.current.connect("profile-a").then(onFinished);
+			queued = result.current.connect("profile-b");
+		});
+		const oldChannel = lastChannelInstance;
+
+		await act(async () => vi.advanceTimersByTimeAsync(179_999));
+		expect(tauriInvoke).toHaveBeenCalledTimes(1);
+		expect(result.current.connectingProfileId).toBe("profile-a");
+		expect(toaster.queryByRole("status")).toBeNull();
+
+		await act(async () => vi.advanceTimersByTimeAsync(1));
+		expect(result.current.connectingProfileId).toBe("profile-b");
+		expect(onFinished).toHaveBeenCalledTimes(1);
+		expect(tauriInvoke).toHaveBeenNthCalledWith(2, "connect", expect.objectContaining({ profileId: "profile-b" }));
+		expect(toaster.getByRole("status").querySelector(".toast-message")?.textContent).toBe("Profile A: Connection attempt timed out");
+
+		act(() => oldChannel.onmessage?.(hostKeyEvent("late")));
+		expect(result.current.hostKeyRequest).toBeNull();
+		expect(tauriInvoke).toHaveBeenCalledWith("respond_host_key_verification", { sessionId: "late", response: "reject" });
+		await act(async () => hung.resolve("late"));
+		expect(tauriInvoke).toHaveBeenCalledWith("disconnect", { sessionId: "late" });
+		expect(useSessionStore.getState().sessions.size).toBe(0);
+		expect(useSessionStore.getState().startupPreview).toBeNull();
+		expect(useWorkspaceStore.getState().openSessions).toEqual([]);
+		expect(result.current.connectingProfileId).toBe("profile-b");
+
+		await act(async () => {
+			next.resolve("next");
+			await queued;
+		});
+		expect([...useSessionStore.getState().sessions.keys()]).toEqual(["next"]);
+		expect(result.current.connecting).toBe(false);
+	});
+
+	it("still shows the first profile's failure when the queued profile starts and succeeds", async () => {
+		const first = deferConnect();
+		vi.mocked(tauriInvoke).mockReturnValueOnce(first.promise).mockResolvedValueOnce("second");
+		const { result } = renderConnection();
+		const toaster = render(createElement(I18nProvider, null, createElement(Toaster)));
+		let queued!: Promise<void>;
+		act(() => {
+			void result.current.connect("profile-a");
+			queued = result.current.connect("profile-b");
+		});
+
+		await act(async () => {
+			first.reject(new Error("Connection refused"));
+			await queued;
+		});
+
+		expect(tauriInvoke).toHaveBeenCalledTimes(2);
+		expect(toaster.getByRole("status").querySelector(".toast-message")?.textContent).toBe("Profile A: Error: Connection refused");
+		expect([...useSessionStore.getState().sessions.keys()]).toEqual(["second"]);
+		expect(useSessionStore.getState().startupPreview).toBeNull();
+		expect(useWorkspaceStore.getState().openSessions).toEqual(["profile-b:user-1"]);
+		expect(result.current.connecting).toBe(false);
+	});
+
+	it("releases the queue on manual cancel without a later timeout notification", async () => {
+		vi.useFakeTimers();
+		const first = deferConnect();
+		vi.mocked(tauriInvoke).mockReturnValueOnce(first.promise).mockResolvedValueOnce("second");
+		const { result } = renderConnection();
+		const toaster = render(createElement(I18nProvider, null, createElement(Toaster)));
+		let queued!: Promise<void>;
+		act(() => {
+			void result.current.connect("profile-a");
+			queued = result.current.connect("profile-b");
+		});
+
+		await act(async () => {
+			result.current.cancelConnect();
+			await queued;
+			first.reject(new Error("Connection refused"));
+		});
+		await act(async () => vi.advanceTimersByTimeAsync(180_000));
+
+		expect(tauriInvoke).toHaveBeenCalledTimes(2);
+		expect([...useSessionStore.getState().sessions.keys()]).toEqual(["second"]);
+		expect(result.current.connectError).toBeNull();
+		expect(result.current.connecting).toBe(false);
+		expect(toaster.queryByRole("status")).toBeNull();
 	});
 
 	it.each([

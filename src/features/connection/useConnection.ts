@@ -32,12 +32,15 @@ type SessionStateEvent =
 
 type AuthRequest = Exclude<SessionStateEvent, { event: "stateChanged" }>;
 
+const QUEUED_CONNECT_TIMEOUT_MS = 180_000;
+
 interface ConnectionAttempt {
 	profile: ConnectionProfile;
 	user: UserCredential;
 	phase: "connecting" | "password" | "retryingPassword" | "cancelled";
 	finished: Promise<void>;
 	release: () => void;
+	queueTimeout?: ReturnType<typeof setTimeout>;
 	sessionId?: SessionId;
 	authRequest?: AuthRequest;
 }
@@ -62,6 +65,10 @@ function rejectAuthRequest(request: AuthRequest, fallbackSessionId?: SessionId) 
 		: sendMfaResponse(sessionId, request.data.prompts.length ? [] : [""]);
 	// The backend may already have stopped waiting for the challenge.
 	void rejection.catch(() => {});
+}
+
+function notifyConnectFailure(profile: ConnectionProfile, message: string) {
+	useToastStore.getState().showToast("error", `${profile.name}: ${message}`);
 }
 
 interface UseConnectionOptions {
@@ -125,12 +132,19 @@ export function useConnection(
 
 	const finishAttempt = useCallback((attempt: ConnectionAttempt) => {
 		if (activeAttemptRef.current !== attempt) return;
+		clearTimeout(attempt.queueTimeout);
 		activeAttemptRef.current = null;
 		setConnectionTarget(null);
 		setAuthRequest(null);
 		setNeedsPassword(false);
 		attempt.release();
 	}, []);
+
+	const cancelAttempt = useCallback((attempt: ConnectionAttempt) => {
+		attempt.phase = "cancelled";
+		if (attempt.authRequest) rejectAuthRequest(attempt.authRequest, attempt.sessionId);
+		finishAttempt(attempt);
+	}, [finishAttempt]);
 
 	const waitForPendingPassword = useCallback(async () => {
 		const attempt = activeAttemptRef.current;
@@ -227,7 +241,8 @@ export function useConnection(
 					attempt.phase = "password";
 					setNeedsPassword(true);
 				} else {
-					setConnectError(msg);
+					// A queued connect may start before React renders the inline error.
+					notifyConnectFailure(profile, msg);
 				}
 			} finally {
 				running = false;
@@ -250,40 +265,49 @@ export function useConnection(
 
 	const connect = useCallback(
 		async (profileId: string, password?: string, userId?: string) => {
-			// The auth dialogs are shared: wait for the current flow, including
-			// password retries, before starting a different profile.
-			while (activeAttemptRef.current) {
+			for (;;) {
 				const active = activeAttemptRef.current;
-				if (active.profile.id === profileId) return;
-				await active.finished;
-			}
+				if (active?.profile.id === profileId) return;
 
-			// Read the latest profiles (e.g. immediately after Save & Connect).
-			const profile = useProfileStore.getState().profiles.find((p) => p.id === profileId);
-			if (!profile) {
-				setConnectError(t("connection.errorProfileNotFound"));
+				// Read the latest profiles (e.g. after Save & Connect or a queue wait).
+				const profile = useProfileStore.getState().profiles.find((p) => p.id === profileId);
+				if (!profile) {
+					setConnectError(t("connection.errorProfileNotFound"));
+					return;
+				}
+
+				const user = userId
+					? profile.users.find((u) => u.id === userId)
+					: profile.users.find((u) => u.isDefault) ?? profile.users[0];
+				if (!user) {
+					setConnectError(t("connection.errorUserNotFound"));
+					return;
+				}
+
+				if (active) {
+					// Keep one auth flow at a time, but don't let it hold the queue indefinitely.
+					active.queueTimeout ??= setTimeout(() => {
+						if (activeAttemptRef.current !== active) return;
+						cancelAttempt(active);
+						notifyConnectFailure(active.profile, "Connection attempt timed out");
+					}, QUEUED_CONNECT_TIMEOUT_MS);
+					await active.finished;
+					continue;
+				}
+
+				let release!: () => void;
+				const finished = new Promise<void>((resolve) => { release = resolve; });
+				const attempt: ConnectionAttempt = { profile, user, phase: "connecting", finished, release };
+				activeAttemptRef.current = attempt;
+				setConnectionTarget(attempt);
+				setConnectError(null);
+				// Cancellation releases callers immediately; runAttempt still drains
+				// the native result and closes any session that arrives afterwards.
+				await Promise.race([runAttempt(attempt, password), finished]);
 				return;
 			}
-
-			const user = userId
-				? profile.users.find((u) => u.id === userId)
-				: profile.users.find((u) => u.isDefault) ?? profile.users[0];
-			if (!user) {
-				setConnectError(t("connection.errorUserNotFound"));
-				return;
-			}
-
-			let release!: () => void;
-			const finished = new Promise<void>((resolve) => { release = resolve; });
-			const attempt: ConnectionAttempt = { profile, user, phase: "connecting", finished, release };
-			activeAttemptRef.current = attempt;
-			setConnectionTarget(attempt);
-			setConnectError(null);
-			// Cancellation releases callers immediately; runAttempt still drains
-			// the native result and closes any session that arrives afterwards.
-			await Promise.race([runAttempt(attempt, password), finished]);
 		},
-		[runAttempt, t],
+		[cancelAttempt, runAttempt, t],
 	);
 
 	const disconnect = useCallback(
@@ -347,11 +371,8 @@ export function useConnection(
 	const cancelConnect = useCallback(() => {
 		setConnectError(null);
 		const attempt = activeAttemptRef.current;
-		if (!attempt) return;
-		attempt.phase = "cancelled";
-		if (attempt.authRequest) rejectAuthRequest(attempt.authRequest, attempt.sessionId);
-		finishAttempt(attempt);
-	}, [finishAttempt]);
+		if (attempt) cancelAttempt(attempt);
+	}, [cancelAttempt]);
 
 	const clearError = useCallback(() => {
 		setConnectError(null);
