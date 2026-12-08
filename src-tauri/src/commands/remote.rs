@@ -47,18 +47,25 @@ fn approval_notifier(app: AppHandle) -> impl Fn() + Send + Sync + 'static {
 #[cfg(all(desktop, unix))]
 pub(crate) fn restore_at_startup(app: AppHandle) {
     use tauri::Manager;
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let Ok(data) = app.path().app_data_dir() else {
+        tracing::warn!("Cannot determine remote access app data directory");
+        return;
+    };
+    let state = app.state::<AppState>();
+    let remote = state.remote.clone();
+    // Bind the registry path before IPC can unlock or reset the vault. A release
+    // build must still be able to migrate or clear devices without serving peers.
+    #[cfg(all(target_os = "macos", not(test)))]
+    remote.configure_store(&data);
     if !crate::remote::EXPERIMENTAL_AVAILABLE {
         return;
     }
-    let state = app.state::<AppState>();
-    let remote = state.remote.clone();
     let vault = state.vault.clone();
     let sessions = state.sessions.clone();
     tauri::async_runtime::spawn(async move {
-        let Ok(data) = app.path().app_data_dir() else {
-            tracing::warn!("Cannot determine remote access app data directory");
-            return;
-        };
         if let Err(error) = remote
             .restore_with_notifications(&data, vault, sessions, approval_notifier(app))
             .await

@@ -127,7 +127,7 @@ struct Device {
 }
 
 impl Registry {
-    fn decode(data: &[u8]) -> Result<Self, AppError> {
+    pub(super) fn decode(data: &[u8]) -> Result<Self, AppError> {
         serde_json::from_slice(data)
             .map_err(|_| AppError::Other("Invalid remote device registry".into()))
     }
@@ -158,6 +158,8 @@ impl Registry {
                 ))
             }
         }
+        // Keep the vault source until the destination directory entry is durable.
+        store.confirm_durable()?;
         vault.delete(REGISTRY_KEY)
     }
 

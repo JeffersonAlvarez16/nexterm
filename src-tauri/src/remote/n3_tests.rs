@@ -514,7 +514,7 @@ async fn n7_first_unlock_migrates_legacy_devices_and_revocations_once() {
     assert_eq!(store.writes.load(Ordering::Relaxed), 0);
     lock_vault_at(&app).await;
 
-    // Fail the vault removal after the Keychain commit, then retry.
+    // Fail the vault removal after the device registry commit, then retry.
     store.fail_write.store(false, Ordering::Relaxed);
     let blocked = data.join("vault.json.tmp");
     fs::create_dir(&blocked).unwrap();
@@ -526,7 +526,7 @@ async fn n7_first_unlock_migrates_legacy_devices_and_revocations_once() {
     fs::remove_dir(blocked).unwrap();
     lock_vault_at(&app).await;
     // Once the deletion is visible, losing the parent fsync must not cause
-    // another Keychain write or restore the legacy entry in memory.
+    // another registry write or restore the legacy entry in memory.
     crate::fs_secure::fail_next_parent_sync_for_test();
     unlock_vault_at(&app, &data, "remote fixture")
         .await

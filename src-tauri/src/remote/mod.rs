@@ -3,7 +3,7 @@ use std::{
     io::{self, Read},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex as StdMutex},
+    sync::{Arc, LazyLock, Mutex as StdMutex, OnceLock},
     time::Duration,
 };
 use tokio::{
@@ -37,29 +37,42 @@ pub(crate) use pairing::{InvitationView, RemoteStatus};
 const MAX_PEERS: usize = 32;
 pub(crate) const EXPERIMENTAL_AVAILABLE: bool = cfg!(all(debug_assertions, target_os = "macos"));
 
+#[cfg_attr(not(test), derive(Default))]
 pub(crate) struct RemoteAccess {
     active: Mutex<Option<Listener>>,
-    store: Arc<dyn DeviceStore>,
+    store: OnceLock<Arc<dyn DeviceStore>>,
 }
 
+#[cfg(test)]
 impl Default for RemoteAccess {
     fn default() -> Self {
-        #[cfg(test)]
-        let store = device_store::MemoryStore::default();
-        #[cfg(all(target_os = "macos", not(test)))]
-        let store = device_store::KeychainStore;
-        #[cfg(not(any(target_os = "macos", test)))]
-        let store = device_store::UnsupportedStore;
-        Self::with_store(Arc::new(store))
+        Self::with_store(Arc::new(device_store::MemoryStore::default()))
     }
 }
 
 impl RemoteAccess {
+    #[cfg(test)]
     fn with_store(store: Arc<dyn DeviceStore>) -> Self {
         Self {
             active: Mutex::default(),
-            store,
+            store: OnceLock::from(store),
         }
+    }
+
+    #[cfg(all(target_os = "macos", not(test)))]
+    pub(crate) fn configure_store(&self, data: &Path) {
+        self.store.get_or_init(|| {
+            Arc::new(device_store::FileStore::new(
+                data,
+                Arc::new(device_store::LegacyKeychain),
+            ))
+        });
+    }
+
+    fn store(&self) -> &Arc<dyn DeviceStore> {
+        static UNAVAILABLE: LazyLock<Arc<dyn DeviceStore>> =
+            LazyLock::new(|| Arc::new(device_store::UnavailableStore));
+        self.store.get().unwrap_or(&UNAVAILABLE)
     }
 
     pub(crate) async fn restore_with_notifications(
@@ -70,6 +83,7 @@ impl RemoteAccess {
         changed: impl Fn() + Send + Sync + 'static,
     ) -> Result<(), AppError> {
         let mut active = self.active.lock().await;
+        self.store().prepare();
         if load_setting(&data.join("remote"))? {
             self.start(&mut active, data, vault, sessions, changed, false)
                 .await?;
@@ -118,7 +132,7 @@ impl RemoteAccess {
         stop_listener(active.take()).await;
         let gate = Arc::new(Gate::new(
             vault,
-            self.store.clone(),
+            self.store().clone(),
             sessions,
             desktop::Desktop::new(changed),
         ));
@@ -169,7 +183,7 @@ impl RemoteAccess {
         let active = self.active.lock().await;
         pairing::status(
             active.as_ref().map(|l| l.gate.clone()),
-            self.store.as_ref(),
+            self.store().as_ref(),
             unlocked(vault.as_ref()).is_ok(),
         )
     }
@@ -182,7 +196,7 @@ impl RemoteAccess {
         // and revocation, including when there is no listener.
         let active = self.active.lock().await;
         let _state = active.as_ref().and_then(|l| l.gate.state().ok());
-        Registry::migrate(self.store.as_ref(), vault)
+        Registry::migrate(self.store().as_ref(), vault)
     }
 
     pub(crate) async fn invite(&self, vault: &VaultHandle) -> Result<InvitationView, AppError> {
@@ -227,7 +241,7 @@ impl RemoteAccess {
 
     pub(crate) async fn revoke(&self, id: Uuid) -> Result<(), AppError> {
         let active = self.active.lock().await;
-        pairing::revoke(active.as_ref().map(|l| &l.gate), self.store.as_ref(), id)
+        pairing::revoke(active.as_ref().map(|l| &l.gate), self.store().as_ref(), id)
     }
 
     pub(crate) async fn share_session(
@@ -246,7 +260,7 @@ impl RemoteAccess {
             .map(|l| &l.gate)
             .filter(|g| g.live())
             .ok_or_else(inactive)?;
-        let registry = Registry::load(self.store.as_ref())?
+        let registry = Registry::load(self.store().as_ref())?
             .filter(|r| r.key(device).is_some())
             .ok_or_else(|| AppError::Other("Unknown remote device".into()))?;
         drop(registry);
@@ -284,7 +298,7 @@ impl RemoteAccess {
             Err(error) => Err(error),
         };
         // Try both even on a settings failure: neither should prevent revoking credentials.
-        let cleared = self.store.clear();
+        let cleared = self.store().clear();
         settings?;
         cleared
     }
@@ -448,6 +462,8 @@ async fn serve(listener: UnixListener, gate: Arc<Gate>, file: SocketLease) {
     file.lock().unwrap().take();
 }
 
+#[cfg(test)]
+mod device_store_tests;
 #[cfg(test)]
 mod n3_tests;
 #[cfg(test)]

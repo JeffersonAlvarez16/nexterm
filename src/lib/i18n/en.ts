@@ -533,7 +533,7 @@ export const en = {
   "remote.toggle": "Enable remote access",
   "remote.hint": "Once enabled, remote access stays enabled when the vault locks, the Mac sleeps, or NexTerm restarts.",
   "remote.unlockHint": "Unlock the SSH vault to enable remote access, pair devices, or change session shares.",
-  "remote.devicesUnavailable": "NexTerm cannot read paired devices from the macOS Keychain.",
+  "remote.devicesUnavailable": "NexTerm cannot read the paired-device registry (remote/devices.json). The file may be damaged or inaccessible.",
   "remote.pair": "Pair device",
   "remote.inviteQr": "One-use pairing QR code",
   "remote.approvalTitle": "Pairing request",

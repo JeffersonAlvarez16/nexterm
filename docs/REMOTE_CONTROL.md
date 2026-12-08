@@ -114,10 +114,12 @@ is sent over a previously open connection that bypassed verification.
 - Anyone with access to the Mac user session can use paired-device access while the
   SSH vault is locked. The vault lock no longer protects live shares from paired phones
   or someone acting with their access. Stop remote access explicitly or revoke the device
-  if it should no longer have access. A malicious process running as the same macOS user
-  is outside the threat model: it can already read that user's files and relay the local
-  socket. v1 does not authenticate individual frames after `auth.ok`. A compromised Mac or
-  Android OS and actions taken with legitimate shell privileges are also out of scope.
+  if it should no longer have access. The device registry is outside the vault and is not
+  encrypted by NexTerm. Owner-only permissions protect it from other local users; a malicious
+  process running as the same macOS user is outside the threat model (L12) and can read the
+  registry or relay the local socket. v1 does not authenticate individual frames after
+  `auth.ok`. A compromised Mac or Android OS and actions taken with legitimate shell privileges
+  are also out of scope.
 
 ### N1 implementation contract
 
@@ -135,6 +137,11 @@ is sent over a previously open connection that bypassed verification.
   `0600`, `{"enabled":true}` or `{"enabled":false}`). An enabled preference restores
   the listener on launch of a supported build. Disable closes only remote connections;
   paired devices remain enrolled.
+- `app_data_dir()/remote/devices.json` stores the device registry with mode `0600`, in
+  the same owner-only `0700` directory. Use the vault's atomic replacement and file/parent
+  `fsync` semantics. Each replacement is marked for Time Machine exclusion via
+  `com.apple.metadata:com_apple_backup_excludeItem` on a best-effort basis. The registry is
+  independent of macOS code signatures and of the SSH vault lock.
 - The listener holds up to 32 UID-checked peers. N2 replaces N1's EOF watcher with
   the client-initiated `hello` / `hello.ok` negotiation below; it does not authenticate
   peers or activate channels. Pairing, the vault lock/reset and suspend lifecycle,
@@ -156,10 +163,9 @@ is sent over a previously open connection that bypassed verification.
    code and can set the device name. N3 grants no operation scopes or session shares; those
    belong to N4 and later. Derive a distinct device key with HKDF-SHA-256 from the seed and
    transcript. Before sending authenticated acceptance, the desktop stores the desktop ID,
-   device keys, metadata and revocation IDs together in one macOS Keychain generic-password
-   item (service `com.jeffersonalvarez.nexterm`, account `remote.devices.v1`). L3 stores the
-   independently derived phone copy in Android Keystore-backed storage. Burn the seed on
-   valid proof, denial, timeout or cancel.
+   device keys, metadata and revocation IDs together in `remote/devices.json`. L3 stores
+   the independently derived phone copy in Android Keystore-backed storage. Burn the seed
+   on valid proof, denial, timeout or cancel.
 4. Each new bridge connection negotiates the version and exchanges fresh random nonces.
    Both sides prove possession of the device key using role-separated HMACs over a canonical
    transcript binding the version, desktop and device IDs, nonces and enablement epoch.
@@ -170,20 +176,27 @@ is sent over a previously open connection that bypassed verification.
 Show paired and connected devices, scopes, active work, and **Revoke** in desktop settings.
 Revoking a device invalidates its challenges and grants, disconnects it, closes its PTYs,
 and cancels its transfers. Re-pairing uses a new key. Global disable, vault reset, or quit
-invalidate the current epoch for all devices. Vault reset also clears the Keychain item and
-turns off the saved preference; quit leaves the preference unchanged. Manual/idle vault lock
+invalidate the current epoch for all devices. Vault reset removes the device keys and
+revocations from the registry, leaving an empty marker so an old Keychain item cannot be
+re-imported, and turns off the saved preference. Quit leaves it unchanged. Manual/idle vault lock
 and sleep do not invalidate remote links, and phone activity does not extend the vault idle
 window. Sleep can still interrupt an underlying transport or expire deadlines. Same-device
 reconnects need fresh authentication. Never stop unrelated desktop resources. Use bounded
 handshake attempts, connections, and streams; log action category, device ID and outcome,
 not proofs, paths, filenames, terminal content, or file bytes.
 
-**Upgrade:** On the first vault unlock after upgrading, NexTerm writes the legacy remote
-registry to Keychain before removing it from the vault. If either step fails, the vault
-still unlocks and NexTerm retries on the next unlock. If the destination was already written
-for the same desktop ID, it is authoritative: a retry cannot undo an intervening revocation.
-New enrollment waits until the migration is complete. New authentication requires macOS to
-allow NexTerm to read the Keychain item, independently of the SSH vault state.
+**Upgrade:** If `devices.json` is missing at startup, NexTerm tries the previous Keychain
+item (`com.jeffersonalvarez.nexterm` / `remote.devices.v1`) once without prompting. It deletes
+that item only after a durable file commit. If the item cannot be read, NexTerm logs a warning
+and continues with no Keychain devices. Pair again if neither legacy source restores them.
+An existing unreadable or corrupt file is reported in Remote access settings and is not
+replaced during reads or migration.
+
+On the first vault unlock after upgrading, NexTerm also migrates any older registry still
+inside the vault to `devices.json`. The vault entry is removed only after the file is durable.
+If migration fails, the vault still unlocks and NexTerm retries on the next unlock. An existing
+registry with the same desktop ID is authoritative, so retrying cannot undo a revocation.
+New enrollment waits until the vault migration is complete.
 
 ## Authorization and production safety
 
@@ -378,9 +391,9 @@ u32be(1) || D || I || X || clientNonce || serverNonce || u16be(nameUtf8ByteLengt
 - On local approval, desktop → `{"type":"pair.ok","proof":"TAG"}` then EOF. Verify the
   tag with the device key, role `pair/accept`, and `P`. The key is HKDF-SHA-256 with
   IKM `S`, salt 32 zero bytes, info `ASCII("nexterm-v1/pair/key") || 00 || P`, output
-  length 32. Do not persist the key on the phone until the acceptance verifies. A failed
-  Keychain write denies approval. A denied, expired or disconnected request cannot be used
-  again. Pair with a new `X` after revocation.
+  length 32. Do not persist the key on the phone until the acceptance verifies. Failure
+  before publishing the registry denies approval. A denied, expired or disconnected request
+  cannot be used again. Pair with a new `X` after revocation.
 
 **Authentication transcript** `A` is `u32be(1) || D || E || X || clientNonce || serverNonce`.
 After `hello.ok`, an enrolled phone sends
@@ -632,7 +645,7 @@ interoperability gates pass. Finish NexTerm's socket contract before wiring the 
 6. **N6 — SFTP upload:** test no-clobber races, overwrite denial/approval and stale grants,
    capability fallbacks, cancellation and final outcomes; preserve desktop transfers.
 7. **N7 — Persistent enablement:** verify launch with a locked vault, wake, revocation, reset,
-   and one-time migration to Keychain.
+   and migration from Keychain and the vault to the device registry file.
 
 ### Launcher units (new branch, no push)
 
