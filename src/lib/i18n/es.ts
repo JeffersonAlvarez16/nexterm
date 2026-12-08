@@ -546,8 +546,9 @@ export const es: Record<TranslationKey, string> = {
   // Experimental remote access
   "remote.title": "Acceso remoto (experimental)",
   "remote.toggle": "Habilitar acceso remoto",
-  "remote.hint": "El acceso remoto se desactiva al bloquear la bóveda, suspender el equipo o reiniciar NexTerm.",
-  "remote.unlockHint": "Desbloquea la bóveda SSH para administrar el acceso remoto.",
+  "remote.hint": "Una vez activado, el acceso remoto sigue habilitado al bloquear la bóveda, suspender la Mac o reiniciar NexTerm.",
+  "remote.unlockHint": "Desbloquea la bóveda SSH para activar el acceso remoto, emparejar dispositivos o cambiar las sesiones compartidas.",
+  "remote.devicesUnavailable": "NexTerm no puede leer los dispositivos emparejados del llavero de macOS.",
   "remote.pair": "Vincular dispositivo",
   "remote.inviteQr": "Código QR de vinculación de un solo uso",
   "remote.approvalTitle": "Solicitud de vinculación",

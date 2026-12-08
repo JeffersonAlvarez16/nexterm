@@ -2696,6 +2696,7 @@ dependencies = [
  "rand 0.8.5",
  "russh",
  "russh-sftp",
+ "security-framework",
  "serde",
  "serde_json",
  "sha1",

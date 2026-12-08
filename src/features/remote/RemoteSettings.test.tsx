@@ -37,6 +37,27 @@ it("only mounts the experimental remote controls when selected in development", 
   expect(invoke).not.toHaveBeenCalled();
 });
 
+it("can disable remote access while the vault is locked without permitting enrollment", async () => {
+  let enabled = true;
+  const mock = vi.mocked(invoke).mockImplementation(async cmd => {
+    if (cmd === "disable_remote_access") enabled = false;
+    return cmd === "remote_status" ? {
+      enabled, unlocked: false, invite: null, pending: null,
+      devices: [{ id: "d1", name: "Phone", connected: enabled }],
+    } : undefined;
+  });
+  render(<RemoteSettings />);
+  const toggle = await screen.findByRole("checkbox", { name: "remote.toggle" });
+  await waitFor(() => expect(toggle).toBeChecked());
+  expect(toggle).toBeEnabled();
+  expect(screen.getByRole("button", { name: "remote.pair" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "remote.revoke" })).toBeEnabled();
+  fireEvent.click(toggle);
+  await waitFor(() => expect(mock).toHaveBeenCalledWith("disable_remote_access"));
+  await waitFor(() => expect(toggle).not.toBeChecked());
+  expect(toggle).toBeDisabled();
+});
+
 it("sets a share for the selected device and connected session only", async () => {
   const session: SessionEntry = {
     id: "s1", profileId: "p1", profileName: "Box", host: "box.test", port: 22,

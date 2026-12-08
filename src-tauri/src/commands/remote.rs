@@ -8,10 +8,7 @@ use crate::{error::AppError, state::AppState};
 
 #[cfg(all(desktop, unix))]
 fn local_window(window: &Window) -> Result<(), AppError> {
-    if !cfg!(all(
-        debug_assertions,
-        any(target_os = "macos", target_os = "linux")
-    )) {
+    if !crate::remote::EXPERIMENTAL_AVAILABLE {
         return Err(unsupported());
     }
     if window.label() != "main" {
@@ -35,6 +32,42 @@ fn unsupported() -> AppError {
     AppError::Other("Experimental remote access is unavailable in this build".into())
 }
 
+#[cfg(all(desktop, unix))]
+fn approval_notifier(app: AppHandle) -> impl Fn() + Send + Sync + 'static {
+    use tauri::{Emitter, EventTarget};
+    move || {
+        let _ = app.emit_to(
+            EventTarget::webview_window("main"),
+            "remote-terminal-approvals-changed",
+            (),
+        );
+    }
+}
+
+#[cfg(all(desktop, unix))]
+pub(crate) fn restore_at_startup(app: AppHandle) {
+    use tauri::Manager;
+    if !crate::remote::EXPERIMENTAL_AVAILABLE {
+        return;
+    }
+    let state = app.state::<AppState>();
+    let remote = state.remote.clone();
+    let vault = state.vault.clone();
+    let sessions = state.sessions.clone();
+    tauri::async_runtime::spawn(async move {
+        let Ok(data) = app.path().app_data_dir() else {
+            tracing::warn!("Cannot determine remote access app data directory");
+            return;
+        };
+        if let Err(error) = remote
+            .restore_with_notifications(&data, vault, sessions, approval_notifier(app))
+            .await
+        {
+            tracing::warn!(%error, "Could not restore remote access");
+        }
+    });
+}
+
 #[tauri::command]
 pub async fn enable_remote_access(
     app: AppHandle,
@@ -43,7 +76,6 @@ pub async fn enable_remote_access(
 ) -> Result<(), AppError> {
     #[cfg(all(desktop, unix))]
     {
-        use tauri::{Emitter, EventTarget};
         let data = local_data_dir(&app, &window)?;
         state
             .remote
@@ -51,13 +83,7 @@ pub async fn enable_remote_access(
                 &data,
                 state.vault.clone(),
                 state.sessions.clone(),
-                move || {
-                    let _ = app.emit_to(
-                        EventTarget::webview_window("main"),
-                        "remote-terminal-approvals-changed",
-                        (),
-                    );
-                },
+                approval_notifier(app),
             )
             .await
     }
@@ -95,7 +121,7 @@ pub async fn remote_status(window: Window, state: State<'_, AppState>) -> Result
     {
         local_window(&window)?;
         Ok(serde_json::to_value(
-            state.remote.status(&state.vault).await?,
+            state.remote.status(&state.vault).await,
         )?)
     }
     #[cfg(not(all(desktop, unix)))]
@@ -230,7 +256,7 @@ pub async fn remote_revoke(
     #[cfg(all(desktop, unix))]
     {
         local_window(&window)?;
-        state.remote.revoke(&state.vault, id).await
+        state.remote.revoke(id).await
     }
     #[cfg(not(all(desktop, unix)))]
     {

@@ -141,13 +141,23 @@ pub async fn vault_unlock(
     unlock_vault_at(&state, &data_dir, &master_password).await
 }
 
-async fn unlock_vault_at(
+pub(crate) async fn unlock_vault_at(
     state: &AppState,
     data_dir: &Path,
     master_password: &str,
 ) -> Result<(), AppError> {
     let mut vault_guard = state.vault.lock().await;
     let vault = Vault::unlock(data_dir, master_password)?;
+    #[cfg(all(desktop, unix))]
+    let vault = {
+        let mut vault = vault;
+        if let Err(error) = state.remote.migrate(&mut vault).await {
+            // Do not make SSH credentials unavailable when the Keychain is
+            // inaccessible. Keep the source and retry on the next unlock.
+            tracing::warn!(%error, "Remote device migration did not finish");
+        }
+        vault
+    };
     *vault_guard = Some(vault);
     // Unlocking is activity — start the idle clock fresh so the vault doesn't
     // immediately auto-lock against a stale `last_activity`.
@@ -164,8 +174,6 @@ pub async fn vault_lock(state: State<'_, AppState>) -> Result<(), AppError> {
 
 pub(crate) async fn lock_vault_at(state: &AppState) {
     let mut vault_guard = state.vault.lock().await;
-    #[cfg(all(desktop, unix))]
-    state.remote.shutdown().await;
     if let Some(ref mut vault) = *vault_guard {
         vault.lock();
     }
@@ -186,7 +194,7 @@ pub async fn vault_reset(
 pub(crate) async fn reset_vault_at(state: &AppState, data_dir: &Path) -> Result<(), AppError> {
     let mut vault_guard = state.vault.lock().await;
     #[cfg(all(desktop, unix))]
-    state.remote.shutdown().await;
+    state.remote.reset(data_dir).await?;
 
     // 1. Delete the vault file from disk (if it exists)
     let vault_path = data_dir.join("vault.json");

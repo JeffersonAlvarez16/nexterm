@@ -1,7 +1,6 @@
 //! Desktop-owned invitation and device registry for a single enablement epoch.
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    io,
     sync::{Arc, Mutex, MutexGuard, Weak},
     time::Duration,
 };
@@ -15,9 +14,9 @@ use zeroize::Zeroizing;
 
 use super::{
     desktop::{ApprovalView, Desktop, TerminalView},
+    device_store::DeviceStore,
     pair_crypto::{encode, random, Key, Transcript},
     policy::{LocalShare, Policy},
-    suspend::SuspendFence,
     wire::{Code, VERSION},
 };
 use crate::{error::AppError, state::SharedSessions, vault::Vault};
@@ -30,10 +29,10 @@ const REGISTRY_KEY: &str = "nexterm.remote.devices.v1";
 pub(super) struct Gate {
     data: Mutex<State>,
     pub(super) vault: VaultHandle,
+    pub(super) store: Arc<dyn DeviceStore>,
     pub(super) epoch: Uuid,
     pub(super) desktop: Uuid,
     pub(super) stop: CancellationToken,
-    pub(super) suspend: SuspendFence,
     pub(super) policy: Policy,
     pub(super) terminal_ui: Arc<Desktop>,
     #[cfg(test)]
@@ -57,12 +56,14 @@ pub(super) struct Link {
 
 pub(super) struct Invite {
     pub(super) id: Uuid,
+    desktop: Uuid,
     pub(super) expires: Instant,
     pub(super) seed: Key,
 }
 
 pub(super) struct Pending {
     pub(super) view: PairingView,
+    desktop: Uuid,
     pub(super) expires: Instant,
     pub(super) transcript: Transcript,
     pub(super) key: Key,
@@ -93,6 +94,11 @@ pub(crate) struct RemoteStatus {
     invite: Option<Uuid>,
     pending: Option<PairingView>,
     devices: Vec<DeviceView>,
+    #[serde(
+        rename = "devicesUnavailable",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    devices_unavailable: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     shares: Vec<LocalShare>,
     #[serde(rename = "terminalApprovals")]
@@ -121,19 +127,45 @@ struct Device {
 }
 
 impl Registry {
-    pub(super) fn load(vault: &Vault) -> Result<Option<Self>, AppError> {
-        vault
-            .get(REGISTRY_KEY)?
-            .map(|text| {
-                serde_json::from_str(&text)
-                    .map_err(|_| AppError::VaultError("Invalid remote device registry".into()))
-            })
-            .transpose()
+    fn decode(data: &[u8]) -> Result<Self, AppError> {
+        serde_json::from_slice(data)
+            .map_err(|_| AppError::Other("Invalid remote device registry".into()))
     }
 
-    fn save(&self, vault: &mut Vault) -> Result<(), AppError> {
-        let text = Zeroizing::new(serde_json::to_string(self)?);
-        vault.store(REGISTRY_KEY, &text)
+    pub(super) fn load(store: &dyn DeviceStore) -> Result<Option<Self>, AppError> {
+        store.read()?.map(|data| Self::decode(&data)).transpose()
+    }
+
+    fn save(&self, store: &dyn DeviceStore) -> Result<(), AppError> {
+        let data = Zeroizing::new(serde_json::to_vec(self)?);
+        store.write(&data)
+    }
+
+    pub(super) fn migrate(store: &dyn DeviceStore, vault: &mut Vault) -> Result<(), AppError> {
+        let Some(data) = vault.get(REGISTRY_KEY)? else {
+            return Ok(());
+        };
+        let legacy = Self::decode(data.as_bytes())?;
+        match Self::load(store)? {
+            None => legacy.save(store)?,
+            Some(existing) if existing.desktop == legacy.desktop => {
+                // An earlier attempt committed the destination. It may now
+                // contain newer revocations, so never overwrite it with legacy data.
+            }
+            Some(_) => {
+                return Err(AppError::Other(
+                    "Conflicting remote device registries".into(),
+                ))
+            }
+        }
+        vault.delete(REGISTRY_KEY)
+    }
+
+    pub(super) fn require_migrated(vault: &Vault) -> Result<(), AppError> {
+        if vault.has(REGISTRY_KEY) {
+            return Err(AppError::Other("Remote device migration is pending".into()));
+        }
+        Ok(())
     }
 
     pub(super) fn auth_key(&self, id: Uuid) -> Result<&Key, Code> {
@@ -163,24 +195,24 @@ impl Registry {
 impl Gate {
     pub(super) fn new(
         vault: VaultHandle,
-        desktop: Uuid,
+        store: Arc<dyn DeviceStore>,
         sessions: SharedSessions,
         terminal_ui: Desktop,
-    ) -> io::Result<Self> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             data: Mutex::default(),
             vault,
+            store,
             epoch: Uuid::new_v4(),
-            desktop,
+            desktop: Uuid::new_v4(),
             stop: CancellationToken::new(),
-            suspend: SuspendFence::new()?,
             policy: Policy::new(sessions),
             terminal_ui: Arc::new(terminal_ui),
             #[cfg(test)]
             elapsed_for_test: 0.into(),
             #[cfg(test)]
             approval_ttl_ms: 60_000.into(),
-        })
+        }
     }
 
     pub(super) fn approval_ttl(&self) -> Duration {
@@ -205,9 +237,6 @@ impl Gate {
     }
 
     pub(super) fn live(&self) -> bool {
-        if !self.stop.is_cancelled() && !self.suspend.unchanged() {
-            self.stop.cancel();
-        }
         !self.stop.is_cancelled()
     }
 
@@ -231,14 +260,16 @@ impl Gate {
         if state.pending.is_some() {
             return Err(local_error(Code::PairingBusy));
         }
+        let desktop = Registry::load(self.store.as_ref())?.map_or(self.desktop, |r| r.desktop);
         let invite = Invite {
             id: Uuid::new_v4(),
+            desktop,
             expires: self.now() + INVITE_TTL,
             seed: Key(random()),
         };
         let payload = Zeroizing::new(format!(
             "nexterm-pair:{VERSION}:{}:{}:{}",
-            self.desktop,
+            desktop,
             invite.id,
             encode(invite.seed.0.as_slice())
         ));
@@ -259,7 +290,6 @@ impl Gate {
 
     pub(super) fn decide(
         &self,
-        vault: &mut Vault,
         id: Uuid,
         code: Option<&str>,
         name: Option<&str>,
@@ -286,16 +316,16 @@ impl Gate {
         let name = name
             .filter(|n| valid_name(n))
             .ok_or_else(|| AppError::Other("Invalid device name".into()))?;
-        let mut registry = Registry::load(vault)?.unwrap_or_else(|| Registry {
-            desktop: self.desktop,
+        let mut registry = Registry::load(self.store.as_ref())?.unwrap_or_else(|| Registry {
+            desktop: pending.desktop,
             devices: BTreeMap::new(),
             revoked: BTreeSet::new(),
         });
         let device = pending.transcript.device;
-        if !Registry::can_enroll(Some(&registry), device) {
+        if registry.desktop != pending.desktop || !Registry::can_enroll(Some(&registry), device) {
             return Err(local_error(Code::Unauthenticated));
         }
-        // Recheck after vault reads, just before the one-use approval is committed.
+        // Recheck after storage reads, just before committing one-use approval.
         if !self.live() || self.now() >= pending.expires || pending.reply.is_closed() {
             return Err(local_error(Code::PairingExpired));
         }
@@ -310,9 +340,7 @@ impl Gate {
                 key: pending.key,
             },
         );
-        // The vault only returns an error before publication. If the replacement
-        // is visible but not confirmed durable, it adopts it and logs a warning.
-        if let Err(error) = registry.save(vault) {
+        if let Err(error) = registry.save(self.store.as_ref()) {
             let _ = pending.reply.send(Err(Code::PairingDenied));
             return Err(error);
         }
@@ -365,6 +393,7 @@ impl State {
         };
         self.pending = Some(Pending {
             view,
+            desktop: invite.desktop,
             expires: invite.expires,
             key: transcript.device_key(&invite.seed),
             transcript,
@@ -377,12 +406,14 @@ impl State {
 
 pub(super) fn status(
     gate: Option<Arc<Gate>>,
-    vault: Option<&Vault>,
-) -> Result<RemoteStatus, AppError> {
+    store: &dyn DeviceStore,
+    unlocked: bool,
+) -> RemoteStatus {
     let state = gate.as_ref().and_then(|g| g.state().ok());
-    let devices = vault
-        .map(Registry::load)
-        .transpose()?
+    let registry = Registry::load(store);
+    let devices_unavailable = registry.is_err();
+    let devices = registry
+        .ok()
         .flatten()
         .map(|registry| {
             registry
@@ -406,35 +437,35 @@ pub(super) fn status(
         })
         .unwrap_or_default();
     let live = gate.as_ref().filter(|g| g.live());
-    Ok(RemoteStatus {
+    RemoteStatus {
+        devices_unavailable,
         shares: live.map_or_else(Vec::new, |g| g.policy.local()),
         terminal_approvals: live.map_or_else(Vec::new, |g| g.terminal_ui.approvals()),
         terminals: live.map_or_else(Vec::new, |g| g.terminal_ui.terminals()),
         enabled: state.is_some(),
-        unlocked: vault.is_some(),
+        unlocked,
         invite: state.as_ref().and_then(|s| s.invite.as_ref().map(|i| i.id)),
         pending: state.and_then(|s| s.pending.as_ref().map(|p| p.view.clone())),
         devices,
-    })
+    }
 }
 
-pub(super) fn revoke(gate: Option<Arc<Gate>>, vault: &mut Vault, id: Uuid) -> Result<(), AppError> {
+pub(super) fn revoke(
+    gate: Option<&Arc<Gate>>,
+    store: &dyn DeviceStore,
+    id: Uuid,
+) -> Result<(), AppError> {
+    // Serialize the registry update and cancellation with new challenges and proofs.
+    let mut state = gate.map(|g| g.data.lock().unwrap());
     let mut registry =
-        Registry::load(vault)?.ok_or_else(|| AppError::Other("Unknown remote device".into()))?;
+        Registry::load(store)?.ok_or_else(|| AppError::Other("Unknown remote device".into()))?;
     if registry.devices.remove(&id).is_none() {
         return Err(AppError::Other("Unknown remote device".into()));
     }
     registry.revoked.insert(id);
-    registry.save(vault)?;
-    if let Some(gate) = gate {
-        if let Some(link) = gate
-            .data
-            .lock()
-            .unwrap()
-            .peers
-            .remove(&id)
-            .and_then(|link| link.upgrade())
-        {
+    registry.save(store)?;
+    if let (Some(gate), Some(state)) = (gate, state.as_mut()) {
+        if let Some(link) = state.peers.remove(&id).and_then(|link| link.upgrade()) {
             link.stop.cancel();
         }
         gate.policy.revoke_device(id);

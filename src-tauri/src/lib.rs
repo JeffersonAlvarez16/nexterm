@@ -39,13 +39,8 @@ const SUSPEND_SLACK: Duration = Duration::from_secs(20);
 
 /// Lock the vault in `AppState` if it is currently unlocked, zeroizing the
 /// derived key. Idempotent: safe to call when already locked or absent.
-async fn lock_vault(
-    vault: &Mutex<Option<Vault>>,
-    #[cfg(all(desktop, unix))] remote: &remote::RemoteAccess,
-) {
+async fn lock_vault(vault: &Mutex<Option<Vault>>) {
     let mut guard = vault.lock().await;
-    #[cfg(all(desktop, unix))]
-    remote.shutdown().await;
     if let Some(v) = guard.as_mut() {
         if v.is_unlocked() {
             v.lock(); // drops the Zeroizing<[u8;32]>, wiping key material
@@ -75,6 +70,20 @@ async fn lock_passwords(
     *reveal_grant.lock().unwrap() = None;
 }
 
+/// Handle a watchdog tick gap without changing remote access or the SSH vault.
+async fn handle_suspend(
+    gap: Duration,
+    passwords: &Mutex<Option<PasswordStore>>,
+    grant: &StdMutex<Option<(String, Instant)>>,
+) -> bool {
+    if !suspend_gap_detected(gap, AUTO_LOCK_TICK, SUSPEND_SLACK) {
+        return false;
+    }
+    tracing::info!("Detected clock gap of {gap:?} (likely OS suspend) — locking password store");
+    lock_passwords(passwords, grant).await;
+    true
+}
+
 /// Spawn the background idle/suspend auto-lock task.
 ///
 /// The task wakes every [`AUTO_LOCK_TICK`] and:
@@ -98,14 +107,12 @@ async fn lock_passwords(
 /// password store is locked defensively: the SSH vault stays unlocked so live
 /// sessions and new connections survive a laptop sleep without re-prompting for
 /// the master password. Locking the password store also clears its reveal grant.
-#[allow(clippy::too_many_arguments)]
 fn spawn_auto_lock_task(
     vault: Arc<Mutex<Option<Vault>>>,
     auto_lock: Arc<AutoLockState>,
     passwords: Arc<Mutex<Option<PasswordStore>>>,
     passwords_auto_lock: Arc<AutoLockState>,
     pw_reveal_grant: Arc<StdMutex<Option<(String, Instant)>>>,
-    #[cfg(all(desktop, unix))] remote: Arc<remote::RemoteAccess>,
 ) {
     tauri::async_runtime::spawn(async move {
         let mut last_tick = Instant::now();
@@ -116,15 +123,7 @@ fn spawn_auto_lock_task(
             let gap = now.saturating_duration_since(last_tick);
             last_tick = now;
 
-            // A large tick gap closes remote access as well as the password store.
-            // Remote peers also check a sleep-aware clock at the point of use.
-            if suspend_gap_detected(gap, AUTO_LOCK_TICK, SUSPEND_SLACK) {
-                tracing::info!(
-                    "Detected clock gap of {gap:?} (likely OS suspend) — locking password store"
-                );
-                #[cfg(all(desktop, unix))]
-                remote.shutdown().await;
-                lock_passwords(&passwords, &pw_reveal_grant).await;
+            if handle_suspend(gap, &passwords, &pw_reveal_grant).await {
                 // Treat resume as fresh: don't also fire an idle lock on the
                 // same tick using a now-stale activity timestamp.
                 continue;
@@ -133,12 +132,7 @@ fn spawn_auto_lock_task(
             // Idle policy, evaluated INDEPENDENTLY per store on its own clock.
             // `should_lock_now` already honors timeout==0 (disabled).
             if auto_lock.should_lock_now(now) {
-                lock_vault(
-                    &vault,
-                    #[cfg(all(desktop, unix))]
-                    &remote,
-                )
-                .await;
+                lock_vault(&vault).await;
             }
             if passwords_auto_lock.should_lock_now(now) {
                 lock_passwords(&passwords, &pw_reveal_grant).await;
@@ -161,8 +155,6 @@ pub fn run() {
     // `manage` takes ownership of the state.
     let vault_handle = Arc::clone(&app_state.vault);
     let auto_lock_handle = Arc::clone(&app_state.auto_lock);
-    #[cfg(all(desktop, unix))]
-    let remote_handle = Arc::clone(&app_state.remote);
     // Independent password-store handles for the same watchdog (own clock).
     let passwords_handle = Arc::clone(&app_state.passwords);
     let passwords_auto_lock_handle = Arc::clone(&app_state.passwords_auto_lock);
@@ -210,9 +202,9 @@ pub fn run() {
                 Arc::clone(&passwords_handle),
                 Arc::clone(&passwords_auto_lock_handle),
                 Arc::clone(&pw_reveal_grant_handle),
-                #[cfg(all(desktop, unix))]
-                Arc::clone(&remote_handle),
             );
+            #[cfg(all(desktop, unix))]
+            commands::remote::restore_at_startup(app.handle().clone());
 
             // Lock-on-blur for the password reveal grant. When the main window
             // loses focus, invalidate the fresh reveal grant immediately so a

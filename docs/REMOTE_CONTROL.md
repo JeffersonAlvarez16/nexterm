@@ -1,8 +1,9 @@
 # NexTerm remote control from Android
 
-**Status:** N1–N6 implement experimental transport, pairing, explicit session shares,
-phone terminals, and SFTP browse, stat, download and upload. Protected terminals and
-transfers, and all overwrites, require desktop approval. Android integration is separate.
+**Status:** N1–N7 implement experimental macOS transport, persistent enablement, pairing,
+explicit session shares, phone terminals, and SFTP browse, stat, download and upload.
+Protected terminals and transfers, and all overwrites, require desktop approval.
+Android integration is separate.
 Scope and policy decisions are tracked in `odd/tasks/audit-fixes.md`, S35–S37.
 
 ## Recommendation and scope
@@ -96,8 +97,9 @@ is sent over a previously open connection that bypassed verification.
 
 ## Local listener, pairing, and lifecycle
 
-- macOS first. In NexTerm settings, **Remote access** is off by default and off at launch.
-  Enabling requires a local action and an initialized, unlocked SSH vault. Bind only
+- macOS only. **Remote access** is off by default. The first enable requires a local
+  action and an initialized, unlocked SSH vault; later launches honor that choice without
+  requiring vault unlock. Bind only
   `app_data_dir()/remote/control.sock`, with an owner-only `0700` parent and `0600` socket
   before accepting clients. Reject wrong owner, unsafe parents and symlinks; fail closed if
   the path exceeds the OS Unix-socket limit. Remove only a verified stale owned socket under
@@ -109,10 +111,13 @@ is sent over a previously open connection that bypassed verification.
 - SSH with strict host-key verification (launcher L1) protects the phone-to-Mac network
   path on both routes. The hop to the app is local, and NexTerm's existing SSH connection
   encrypts the Mac-to-target hop. A stolen Mac SSH login alone does not grant this API.
-- A malicious process running as the same macOS user is outside the threat model: it can
-  already read that user's files and relay the local socket. v1 does not authenticate
-  individual frames after `auth.ok`. A compromised Mac or Android OS and actions taken
-  with legitimate shell privileges are also outside the protection offered here.
+- Anyone with access to the Mac user session can use paired-device access while the
+  SSH vault is locked. The vault lock no longer protects live shares from paired phones
+  or someone acting with their access. Stop remote access explicitly or revoke the device
+  if it should no longer have access. A malicious process running as the same macOS user
+  is outside the threat model: it can already read that user's files and relay the local
+  socket. v1 does not authenticate individual frames after `auth.ok`. A compromised Mac or
+  Android OS and actions taken with legitimate shell privileges are also out of scope.
 
 ### N1 implementation contract
 
@@ -124,11 +129,12 @@ is sent over a previously open connection that bypassed verification.
 - Both processes use the same app identifier and platform data directory. On macOS the
   endpoint is `~/Library/Application Support/com.jeffersonalvarez.nexterm/remote/control.sock`.
   The bridge does not create or remove anything, and closes on EOF in either direction.
-  Non-Unix builds report remote access as unsupported.
+  NexTerm remote control is unsupported outside macOS; there is no plaintext fallback.
 - Local main-window commands `enable_remote_access` and `disable_remote_access` write the
   last explicit preference atomically to `app_data_dir()/remote/settings.json` (mode
-  `0600`, `{"enabled":true}` or `{"enabled":false}`). Launch never starts the listener,
-  even if the last preference was enabled. Disable closes only remote connections.
+  `0600`, `{"enabled":true}` or `{"enabled":false}`). An enabled preference restores
+  the listener on launch of a supported build. Disable closes only remote connections;
+  paired devices remain enrolled.
 - The listener holds up to 32 UID-checked peers. N2 replaces N1's EOF watcher with
   the client-initiated `hello` / `hello.ok` negotiation below; it does not authenticate
   peers or activate channels. Pairing, the vault lock/reset and suspend lifecycle,
@@ -149,11 +155,11 @@ is sent over a previously open connection that bypassed verification.
 3. Compare the code and approve locally in NexTerm. The desktop user enters the phone's
    code and can set the device name. N3 grants no operation scopes or session shares; those
    belong to N4 and later. Derive a distinct device key with HKDF-SHA-256 from the seed and
-   transcript. The desktop stores the key, device metadata and revocation IDs in one record
-   in the existing encrypted SSH vault before sending authenticated acceptance. This reuses
-   the vault's atomic writes and does not require a second secret store: remote access already
-   requires the vault to be unlocked. L3 stores the independently derived phone copy in
-   Android Keystore-backed storage. Burn the seed on valid proof, denial, timeout or cancel.
+   transcript. Before sending authenticated acceptance, the desktop stores the desktop ID,
+   device keys, metadata and revocation IDs together in one macOS Keychain generic-password
+   item (service `com.jeffersonalvarez.nexterm`, account `remote.devices.v1`). L3 stores the
+   independently derived phone copy in Android Keystore-backed storage. Burn the seed on
+   valid proof, denial, timeout or cancel.
 4. Each new bridge connection negotiates the version and exchanges fresh random nonces.
    Both sides prove possession of the device key using role-separated HMACs over a canonical
    transcript binding the version, desktop and device IDs, nonces and enablement epoch.
@@ -163,13 +169,21 @@ is sent over a previously open connection that bypassed verification.
 
 Show paired and connected devices, scopes, active work, and **Revoke** in desktop settings.
 Revoking a device invalidates its challenges and grants, disconnects it, closes its PTYs,
-and cancels its transfers. Re-pairing uses a new key. Global disable, vault lock/reset,
-suspend or quit invalidate an enablement epoch before cleanup for all devices. Wire manual
-and watchdog paths into the same gate; suspend disables remote access even if the SSH vault
-remains unlocked. Reject stale connections on wake before new side effects; unlocking alone
-does not re-enable. Never stop unrelated desktop resources. Use bounded handshake attempts,
-connections, and streams; log action category, device ID and outcome, not proofs, paths,
-filenames, terminal content, or file bytes.
+and cancels its transfers. Re-pairing uses a new key. Global disable, vault reset, or quit
+invalidate the current epoch for all devices. Vault reset also clears the Keychain item and
+turns off the saved preference; quit leaves the preference unchanged. Manual/idle vault lock
+and sleep do not invalidate remote links, and phone activity does not extend the vault idle
+window. Sleep can still interrupt an underlying transport or expire deadlines. Same-device
+reconnects need fresh authentication. Never stop unrelated desktop resources. Use bounded
+handshake attempts, connections, and streams; log action category, device ID and outcome,
+not proofs, paths, filenames, terminal content, or file bytes.
+
+**Upgrade:** On the first vault unlock after upgrading, NexTerm writes the legacy remote
+registry to Keychain before removing it from the vault. If either step fails, the vault
+still unlocks and NexTerm retries on the next unlock. If the destination was already written
+for the same desktop ID, it is authoritative: a retry cannot undo an intervening revocation.
+New enrollment waits until the migration is complete. New authentication requires macOS to
+allow NexTerm to read the Keychain item, independently of the SSH vault state.
 
 ## Authorization and production safety
 
@@ -364,10 +378,8 @@ u32be(1) || D || I || X || clientNonce || serverNonce || u16be(nameUtf8ByteLengt
 - On local approval, desktop → `{"type":"pair.ok","proof":"TAG"}` then EOF. Verify the
   tag with the device key, role `pair/accept`, and `P`. The key is HKDF-SHA-256 with
   IKM `S`, salt 32 zero bytes, info `ASCII("nexterm-v1/pair/key") || 00 || P`, output
-  length 32. Do not persist the key on the phone until the acceptance verifies. A vault
-  write failure before the replacement becomes visible denies approval. If the replacement
-  is visible but the directory sync fails, NexTerm accepts the pairing and logs that
-  durability is unconfirmed. A denied, expired or disconnected request cannot be used
+  length 32. Do not persist the key on the phone until the acceptance verifies. A failed
+  Keychain write denies approval. A denied, expired or disconnected request cannot be used
   again. Pair with a new `X` after revocation.
 
 **Authentication transcript** `A` is `u32be(1) || D || E || X || clientNonce || serverNonce`.
@@ -390,14 +402,13 @@ or revocation may close without a frame. A device occupies one authenticated or 
 connection slot; the listener retains the 32-peer cap and permits up to 32 enrolled devices.
 
 **Enablement.** Opt in on a debug desktop build with
-`VITE_EXPERIMENTAL_REMOTE=1 pnpm tauri dev`. Production builds cannot mount the panel or
-activate these IPC commands. Enabling
-locally requires the unlocked SSH vault. Each enablement gets a random epoch; disable,
-manual/idle vault lock, reset, suspend and exit cancel that epoch before cleanup. Awake and
-sleep-inclusive monotonic clocks are compared on incoming frames and before sending, so a
-stale proof cannot be accepted just because the watchdog has not run yet. Unlocking, waking,
-and relaunching leave access off until the user explicitly enables it again. Revocation
-persists the removed device ID and disconnects its challenged or authenticated connection.
+`VITE_EXPERIMENTAL_REMOTE=1 pnpm tauri dev` on macOS. Production builds cannot mount
+the panel, activate these IPC commands, or auto-start the listener. Explicit enablement
+and enrollment require an unlocked SSH vault; restoring enablement on launch, disabling
+access, and revoking devices do not. Each listener start gets a fresh random epoch.
+Restart restores the listener, not old links, terminals, transfers, or session shares.
+Revocation persists the removed device ID and disconnects its challenged or authenticated
+connection without affecting other devices.
 
 Never forward raw SSH errors.
 v1 does **not** resume PTYs or partial transfers: on loss, clear queues and cancel owned
@@ -448,8 +459,9 @@ There are at most 32 shares per device. No session identifier from local IPC is 
   applies. The connection remains usable; other requests can finish first and are matched
   by `rid`. The desktop decision is bound to that exact connection, device, share and
   request ID, and can only be used once. No SSH channel opens before approval. Disconnect,
-  revocation, disable, vault lock/reset or suspend cancels the request and closes the link
-  without an application response. A changed share or lost target while the link remains
+  revocation, disable or vault reset cancels the request and closes the link without an
+  application response. The desktop still requires vault unlock to decide approvals and
+  change session shares. A changed share or lost target while the link remains
   alive returns `SESSION_GONE`.
 - In Settings, **Close terminal** targets one listed phone PTY, discards its queued output
   and sends `closed` with `CANCELED` on that channel. Other phone and desktop PTYs are
@@ -619,6 +631,8 @@ interoperability gates pass. Finish NexTerm's socket contract before wiring the 
    path semantics, streaming progress/cancel, disconnect, approval and no desktop-local I/O.
 6. **N6 — SFTP upload:** test no-clobber races, overwrite denial/approval and stale grants,
    capability fallbacks, cancellation and final outcomes; preserve desktop transfers.
+7. **N7 — Persistent enablement:** verify launch with a locked vault, wake, revocation, reset,
+   and one-time migration to Keychain.
 
 ### Launcher units (new branch, no push)
 

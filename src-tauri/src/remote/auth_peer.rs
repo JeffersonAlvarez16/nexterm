@@ -108,13 +108,20 @@ impl Peer {
 
     pub(super) async fn control(&mut self, control: Control) -> Result<Value, Code> {
         let gate = &self.gate;
-        let vault = gate.vault.lock().await;
-        let vault = vault
-            .as_ref()
-            .filter(|v| v.is_unlocked())
-            .ok_or(Code::Unauthenticated)?;
-        let registry = Registry::load(vault).map_err(|_| Code::Unauthenticated)?;
+        // Only enrollment needs the SSH vault unlocked. Authentication and
+        // subsequent operations never access the vault or its activity clock.
+        let _pairing_vault = if matches!(
+            control,
+            Control::PairStart { .. } | Control::PairProof { .. }
+        ) {
+            let vault = gate.vault.lock().await;
+            super::unlocked(vault.as_ref()).map_err(|_| Code::Unauthenticated)?;
+            Some(vault)
+        } else {
+            None
+        };
         let mut state = gate.state()?;
+        let registry = Registry::load(gate.store.as_ref()).map_err(|_| Code::Unauthenticated)?;
         if self.link.stop.is_cancelled() {
             return Err(Code::Unauthenticated);
         }
@@ -133,8 +140,8 @@ impl Peer {
                 if !valid_name(&name) {
                     return Err(Code::ProtocolError);
                 }
-                if desktop_id != gate.desktop || !Registry::can_enroll(registry.as_ref(), device_id)
-                {
+                let desktop = registry.as_ref().map_or(gate.desktop, |r| r.desktop);
+                if desktop_id != desktop || !Registry::can_enroll(registry.as_ref(), device_id) {
                     return Err(Code::Unauthenticated);
                 }
                 if state.pending.is_some() {
@@ -191,7 +198,7 @@ impl Peer {
                 },
             ) => {
                 let client_nonce = decode(&client_nonce)?;
-                if desktop_id != gate.desktop {
+                if desktop_id != registry.as_ref().map_or(gate.desktop, |r| r.desktop) {
                     return Err(Code::Unauthenticated);
                 }
                 let registry = registry.as_ref().ok_or(Code::DeviceUnknown)?;

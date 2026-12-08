@@ -1,6 +1,6 @@
 use std::{
     fs::{self, Metadata},
-    io,
+    io::{self, Read},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex},
@@ -18,6 +18,7 @@ use crate::{error::AppError, profile::ConnectionProfile, state::SharedSessions, 
 
 mod auth_peer;
 mod desktop;
+mod device_store;
 mod endpoint;
 mod flow;
 mod pair_crypto;
@@ -25,20 +26,57 @@ mod pairing;
 mod policy;
 mod protocol;
 mod sftp;
-mod suspend;
 mod terminal;
 mod upload;
 mod wire;
+use device_store::DeviceStore;
 use endpoint::{check_parent, check_peer, owned_socket, socket_path, uid, CONNECT_TIMEOUT};
 use pairing::{Gate, Registry, VaultHandle};
 pub(crate) use pairing::{InvitationView, RemoteStatus};
 
 const MAX_PEERS: usize = 32;
+pub(crate) const EXPERIMENTAL_AVAILABLE: bool = cfg!(all(debug_assertions, target_os = "macos"));
 
-#[derive(Default)]
-pub(crate) struct RemoteAccess(Mutex<Option<Listener>>);
+pub(crate) struct RemoteAccess {
+    active: Mutex<Option<Listener>>,
+    store: Arc<dyn DeviceStore>,
+}
+
+impl Default for RemoteAccess {
+    fn default() -> Self {
+        #[cfg(test)]
+        let store = device_store::MemoryStore::default();
+        #[cfg(all(target_os = "macos", not(test)))]
+        let store = device_store::KeychainStore;
+        #[cfg(not(any(target_os = "macos", test)))]
+        let store = device_store::UnsupportedStore;
+        Self::with_store(Arc::new(store))
+    }
+}
 
 impl RemoteAccess {
+    fn with_store(store: Arc<dyn DeviceStore>) -> Self {
+        Self {
+            active: Mutex::default(),
+            store,
+        }
+    }
+
+    pub(crate) async fn restore_with_notifications(
+        &self,
+        data: &Path,
+        vault: VaultHandle,
+        sessions: SharedSessions,
+        changed: impl Fn() + Send + Sync + 'static,
+    ) -> Result<(), AppError> {
+        let mut active = self.active.lock().await;
+        if load_setting(&data.join("remote"))? {
+            self.start(&mut active, data, vault, sessions, changed, false)
+                .await?;
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     async fn enable(
         &self,
@@ -57,23 +95,35 @@ impl RemoteAccess {
         sessions: SharedSessions,
         changed: impl Fn() + Send + Sync + 'static,
     ) -> Result<(), AppError> {
-        // Lock order: shared vault, listener slot, then a short gate-state lock.
+        // Lock order: shared vault, listener slot, then gate state.
         let guard = vault.lock().await;
-        let unlocked = unlocked(guard.as_ref())?;
-        let mut active = self.0.lock().await;
+        unlocked(guard.as_ref())?;
+        let mut active = self.active.lock().await;
+        self.start(&mut active, data, vault.clone(), sessions, changed, true)
+            .await
+    }
+
+    async fn start(
+        &self,
+        active: &mut Option<Listener>,
+        data: &Path,
+        vault: VaultHandle,
+        sessions: SharedSessions,
+        changed: impl Fn() + Send + Sync + 'static,
+        persist: bool,
+    ) -> Result<(), AppError> {
         if active.as_ref().is_some_and(|listener| listener.gate.live()) {
             return Ok(());
         }
         stop_listener(active.take()).await;
-        let desktop = Registry::load(unlocked)?.map_or_else(Uuid::new_v4, |state| state.desktop);
         let gate = Arc::new(Gate::new(
-            vault.clone(),
-            desktop,
+            vault,
+            self.store.clone(),
             sessions,
             desktop::Desktop::new(changed),
-        )?);
+        ));
         let path = socket_path(data)?;
-        let parent = path.parent().expect("socket has a parent");
+        let parent = parent_for(&path);
         check_parent(parent, true)?;
 
         // The desktop single-instance lock plus this state lock serialize bind and cleanup.
@@ -100,7 +150,9 @@ impl RemoteAccess {
             path,
         };
         fs::set_permissions(&file.path, fs::Permissions::from_mode(0o600))?;
-        save_setting(parent_for(&file.path), true)?;
+        if persist {
+            save_setting(parent_for(&file.path), true)?;
+        }
 
         let file = Arc::new(StdMutex::new(Some(file)));
         let task = tokio::spawn(serve(listener, gate.clone(), file.clone()));
@@ -109,17 +161,33 @@ impl RemoteAccess {
     }
 
     async fn gate(&self) -> Option<Arc<Gate>> {
-        self.0.lock().await.as_ref().map(|l| l.gate.clone())
+        self.active.lock().await.as_ref().map(|l| l.gate.clone())
     }
 
-    pub(crate) async fn status(&self, vault: &VaultHandle) -> Result<RemoteStatus, AppError> {
+    pub(crate) async fn status(&self, vault: &VaultHandle) -> RemoteStatus {
         let vault = vault.lock().await;
-        pairing::status(self.gate().await, unlocked(vault.as_ref()).ok())
+        let active = self.active.lock().await;
+        pairing::status(
+            active.as_ref().map(|l| l.gate.clone()),
+            self.store.as_ref(),
+            unlocked(vault.as_ref()).is_ok(),
+        )
+    }
+
+    pub(crate) async fn migrate(&self, vault: &mut Vault) -> Result<(), AppError> {
+        if !cfg!(any(target_os = "macos", test)) {
+            return Ok(());
+        }
+        // Called with the shared vault held. Serialize migration with reset
+        // and revocation, including when there is no listener.
+        let active = self.active.lock().await;
+        let _state = active.as_ref().and_then(|l| l.gate.state().ok());
+        Registry::migrate(self.store.as_ref(), vault)
     }
 
     pub(crate) async fn invite(&self, vault: &VaultHandle) -> Result<InvitationView, AppError> {
         let vault = vault.lock().await;
-        unlocked(vault.as_ref())?;
+        Registry::require_migrated(unlocked(vault.as_ref())?)?;
         self.gate().await.ok_or_else(inactive)?.invite()
     }
 
@@ -130,12 +198,12 @@ impl RemoteAccess {
         code: Option<&str>,
         name: Option<&str>,
     ) -> Result<(), AppError> {
-        let mut vault = vault.lock().await;
-        unlocked(vault.as_ref())?;
+        let vault = vault.lock().await;
+        Registry::require_migrated(unlocked(vault.as_ref())?)?;
         self.gate()
             .await
             .ok_or_else(inactive)?
-            .decide(vault.as_mut().unwrap(), id, code, name)
+            .decide(id, code, name)
     }
 
     pub(crate) async fn decide_terminal(
@@ -157,10 +225,9 @@ impl RemoteAccess {
         self.gate().await.filter(|g| g.live()).ok_or_else(inactive)
     }
 
-    pub(crate) async fn revoke(&self, vault: &VaultHandle, id: Uuid) -> Result<(), AppError> {
-        let mut vault = vault.lock().await;
-        unlocked(vault.as_ref())?;
-        pairing::revoke(self.gate().await, vault.as_mut().unwrap(), id)
+    pub(crate) async fn revoke(&self, id: Uuid) -> Result<(), AppError> {
+        let active = self.active.lock().await;
+        pairing::revoke(active.as_ref().map(|l| &l.gate), self.store.as_ref(), id)
     }
 
     pub(crate) async fn share_session(
@@ -172,8 +239,14 @@ impl RemoteAccess {
         grant: Option<(bool, bool, bool)>,
     ) -> Result<(), AppError> {
         let vault = vault.lock().await;
-        let gate = self.live_gate().await?;
-        let registry = Registry::load(unlocked(vault.as_ref())?)?
+        unlocked(vault.as_ref())?;
+        let active = self.active.lock().await;
+        let gate = active
+            .as_ref()
+            .map(|l| &l.gate)
+            .filter(|g| g.live())
+            .ok_or_else(inactive)?;
+        let registry = Registry::load(self.store.as_ref())?
             .filter(|r| r.key(device).is_some())
             .ok_or_else(|| AppError::Other("Unknown remote device".into()))?;
         drop(registry);
@@ -190,17 +263,34 @@ impl RemoteAccess {
     }
 
     pub(crate) async fn disable(&self, data: &Path) -> io::Result<()> {
-        let mut active = self.0.lock().await;
+        let mut active = self.active.lock().await;
         // Disable even when the filesystem can no longer persist the preference.
         stop_listener(active.take()).await;
-        let path = socket_path(data)?;
-        let parent = parent_for(&path);
-        check_parent(parent, true)?;
-        save_setting(parent, false)
+        let parent = data.join("remote");
+        check_parent(&parent, true)?;
+        save_setting(&parent, false)
+    }
+
+    pub(crate) async fn reset(&self, data: &Path) -> Result<(), AppError> {
+        let mut active = self.active.lock().await;
+        stop_listener(active.take()).await;
+        if !cfg!(any(target_os = "macos", test)) {
+            return Ok(());
+        }
+        let parent = data.join("remote");
+        let settings = match fs::symlink_metadata(&parent) {
+            Ok(_) => check_parent(&parent, false).and_then(|_| save_setting(&parent, false)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        };
+        // Try both even on a settings failure: neither should prevent revoking credentials.
+        let cleared = self.store.clear();
+        settings?;
+        cleared
     }
 
     pub(crate) async fn shutdown(&self) {
-        let mut active = self.0.lock().await;
+        let mut active = self.active.lock().await;
         stop_listener(active.take()).await;
     }
 }
@@ -219,30 +309,62 @@ fn parent_for(path: &Path) -> &Path {
     path.parent().expect("socket has a parent")
 }
 
+fn checked_setting(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && meta.uid() == uid() && meta.nlink() == 1 => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Unsafe remote access settings file",
+        )),
+    }
+}
+
+fn load_setting(parent: &Path) -> io::Result<bool> {
+    match check_parent(parent, false) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        result => result?,
+    }
+    let path = parent.join("settings.json");
+    if !checked_setting(&path)? {
+        return Ok(false);
+    }
+    #[derive(serde::Deserialize)]
+    struct Settings {
+        enabled: bool,
+    }
+    let file = fs::File::open(&path)?;
+    let mut bytes = Vec::new();
+    file.take(1025).read_to_end(&mut bytes)?;
+    if bytes.len() > 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Oversized remote settings",
+        ));
+    }
+    Ok(serde_json::from_slice::<Settings>(&bytes)?.enabled)
+}
+
 fn save_setting(parent: &Path, enabled: bool) -> io::Result<()> {
     // secure_write stages to .tmp; don't let an existing symlink or hard link
     // redirect that write, even in the private directory.
     for name in ["settings.json", "settings.json.tmp"] {
-        match fs::symlink_metadata(parent.join(name)) {
-            Ok(meta) if meta.is_file() && meta.uid() == uid() && meta.nlink() == 1 => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "Unsafe remote access settings file",
-                ))
-            }
-        }
+        checked_setting(&parent.join(name))?;
     }
-    crate::fs_secure::secure_write(
+    use crate::fs_secure::{secure_write_durable, ReplaceOutcome};
+    let outcome = secure_write_durable(
         &parent.join("settings.json"),
         if enabled {
             br#"{"enabled":true}"#
         } else {
             br#"{"enabled":false}"#
         },
-    )
+    )?;
+    if let ReplaceOutcome::DurabilityUnconfirmed(error) = outcome {
+        tracing::warn!(%error, "Remote settings are visible, but durability is unconfirmed");
+    }
+    Ok(())
 }
 
 struct SocketFile {

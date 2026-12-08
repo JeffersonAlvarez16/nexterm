@@ -13,6 +13,7 @@ interface Status {
   invite: string | null;
   pending: Pending | null;
   devices: { id: string; name: string; connected: boolean }[];
+  devicesUnavailable?: boolean;
   shares?: { device: string; session: string; terminal: boolean; sftp?: boolean; sftpWrite?: boolean }[];
   terminals?: { id: string; device: string; sessionLabel: string; openedAt: number }[];
 }
@@ -80,12 +81,15 @@ export function RemoteSettings() {
   return (
     <section className="settings-section" aria-label={t("remote.title")}>
       <h3 className="settings-heading">{t("remote.title")}</h3>
-      <p className="settings-hint">{t(state?.unlocked ? "remote.hint" : "remote.unlockHint")}</p>
+      <p className="settings-hint">{t("remote.hint")}</p>
+      {state && !state.unlocked && <p className="settings-hint">{t("remote.unlockHint")}</p>}
       <label className="checkbox-label">
-        <input type="checkbox" checked={state?.enabled ?? false} disabled={busy || !state?.unlocked}
+        <input type="checkbox" checked={state?.enabled ?? false}
+          disabled={busy || (!state?.enabled && !state?.unlocked)}
           onChange={e => void act(() => invoke(e.target.checked ? "enable_remote_access" : "disable_remote_access"))} />
         {t("remote.toggle")}
       </label>
+      {state?.devicesUnavailable && <p role="alert">{t("remote.devicesUnavailable")}</p>}
       {error && !pending && <p role="alert">{t(error)}</p>}
       {state?.enabled && (
         <>
@@ -94,9 +98,9 @@ export function RemoteSettings() {
           )}
           {invite && invite.id === inviteId && <InviteQr source={invite.svg} label={t("remote.inviteQr")} />}
           {inviteId ? (
-            <Button size="sm" variant="secondary" disabled={busy} onClick={() => deny(inviteId)}>{t("general.cancel")}</Button>
+            <Button size="sm" variant="secondary" disabled={busy || !state.unlocked} onClick={() => deny(inviteId)}>{t("general.cancel")}</Button>
           ) : (
-            <Button size="sm" variant="secondary" disabled={busy || !!pending}
+            <Button size="sm" variant="secondary" disabled={busy || !state.unlocked || !!pending}
               onClick={() => void act(async () => { setInvite(await invoke<Invitation>("remote_pair_invite")); })}>
               {t("remote.pair")}
             </Button>
@@ -116,7 +120,7 @@ export function RemoteSettings() {
                   <div key={session.id}>
                   <label className="input-label">
                     <bdi>{session.profileName} ({session.host})</bdi>{" "}
-                    <select className="input" disabled={busy} value={share ? share.sftp ? (share.terminal ? "terminal-files" : "files") : (share.terminal ? "terminal" : "read") : "none"}
+                    <select className="input" disabled={busy || !state.unlocked} value={share ? share.sftp ? (share.terminal ? "terminal-files" : "files") : (share.terminal ? "terminal" : "read") : "none"}
                       onChange={event => {
                         const choice = event.target.value;
                         void act(() => invoke("remote_share_session", {
@@ -134,7 +138,7 @@ export function RemoteSettings() {
                     </select>
                   </label>
                   <label className="checkbox-label">
-                    <input type="checkbox" checked={share?.sftpWrite ?? false} disabled={busy || !share}
+                    <input type="checkbox" checked={share?.sftpWrite ?? false} disabled={busy || !state.unlocked || !share}
                       onChange={event => {
                         const sftpWrite = event.target.checked;
                         void act(() => invoke("remote_share_session", {
@@ -172,7 +176,7 @@ export function RemoteSettings() {
         </>
       )}
       {pending && (
-        <ApproveDialog key={pending.id} pending={pending} busy={busy} error={error}
+        <ApproveDialog key={pending.id} pending={pending} busy={busy || !state?.unlocked} error={error}
           deny={() => deny(pending.id)}
           approve={(code, name) => void act(() => invoke("remote_pair_decide", { id: pending.id, code, name }), "remote.approvalError")} />
       )}

@@ -80,7 +80,8 @@ Branch: `fix/audit-2026-12`. Evidence paths are `file:line` at commit 08ef52a.
 | T4d | S13 | worker | 4 | 5b79939 |
 | N1-N6 | S36,S37 | worker per unit (docs/REMOTE_CONTROL.md) | 2 | 1a106c7, 03aff19, 124f1be, 74ca2df, e708119, 449d2e5, 4a41cae, 3992ef3 |
 | L1-L5 | S36,S37 | worker per unit, launcher repo branch feat/nexterm-remote | 2 | 3faca1bc, 9bd1436e, e14d8687, e4ae8ac0, 5db6853b, 44157190, cfa61f5a |
-| N3b | S36 | worker | 2 | |
+| N3b | S36 | worker | 2 | 74ca2df |
+| N7 | S36,L16 | worker | 2 | |
 
 ## Log
 
@@ -98,4 +99,5 @@ Branch: `fix/audit-2026-12`. Evidence paths are `file:line` at commit 08ef52a.
 - L13 — N3b 74ca2df (cargo 606 ok). L3 launcher e14d8687 (JUnit 22/22, compile ok): pairing by pasted invitation, Keystore key, requireUserPresence() with androidx.biometric. User decision on QR: "Escanear con la cámara" (add a ZXing-based scanner, no Google services). Open: N3 returns UNAUTHENTICATED for revoked/unknown/busy alike -> distinguish in N4.
 - L14 — N4b 449d2e5 (cargo 616, vitest 1349, prod bundle has no remote_* invokes). N5 blocked: approved doc required root confinement resistant to symlink races; NexTerm SFTP cannot guarantee it. User decision (verbatim choice): "Mismo acceso que el usuario SSH (recomendado)" — the phone sees the same filesystem the SSH user sees via NexTerm on the desktop, no root confinement; production and unclassified sessions still require single-use desktop approval. Update docs/REMOTE_CONTROL.md accordingly.
 - L15 — Remote control v1 implemented on both sides. NexTerm 3992ef3: cargo 622, clippy/fmt ok, tsc ok, vitest 1352; prod bundle has no remote_* invokes. Launcher cfa61f5a: JUnit nexterm 47 + mac 687 pass, assembleDebug ok (parent fixed a raw-string JSON escaping bug in NexTermFiles.kt caught by FilesRemoteTest). Not verified: real Mac+Android end-to-end, bridge inclusion/signing in installed .app, suspend on hardware, SFTP servers without OpenSSH extensions. Known limits: 15s per-session write lock during remote tcpip_forward; sftp.list enumerates whole dir per page; no cancel-by-rid before channel; sftp.stat does not distinguish not-found; remote panel is dev-only until real-device validation.
+- L16 — User (verbatim): "debe ser permenente la conexion". Choices: "Todo, también el bloqueo del vault" (remote access enable survives NexTerm restart, sleep/suspend and vault lock; device keys must live outside the vault, e.g. macOS Keychain) and "No contar actividad del teléfono" (phone activity does not reset vault idle auto-lock). Disable toggle, revocation and vault reset still turn access off. Supersedes the lifecycle part of S36/N3 (lock/suspend/restart invalidation). -> N7.
 - L3 — User decisions: "Todo (38), por fases: altas primero"; "Control remoto del escritorio".

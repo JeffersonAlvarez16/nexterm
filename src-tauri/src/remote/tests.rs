@@ -34,6 +34,11 @@ async fn remote_explicit_enable_disable_relaunch_and_modes() {
     let path = parent.join("control.sock");
     let settings = parent.join("settings.json");
     let state = RemoteAccess::default();
+    let locked = Arc::new(Mutex::new(None));
+    state
+        .restore_with_notifications(&data, locked.clone(), Default::default(), || {})
+        .await
+        .unwrap();
     let vault = test_vault(&data);
     assert!(!parent.exists());
     state
@@ -80,12 +85,30 @@ async fn remote_explicit_enable_disable_relaunch_and_modes() {
     );
 
     state
-        .enable(&data, vault.clone(), Default::default())
+        .restore_with_notifications(&data, locked.clone(), Default::default(), || {})
         .await
         .unwrap();
-    drop(state);
-    let _relaunched = RemoteAccess::default();
     assert!(!path.exists());
+    state
+        .enable(&data, vault, Default::default())
+        .await
+        .unwrap();
+    state.shutdown().await;
+    drop(state);
+    let relaunched = RemoteAccess::default();
+    relaunched
+        .restore_with_notifications(&data, locked, Default::default(), || {})
+        .await
+        .unwrap();
+    let mut client = UnixStream::connect(&path).await.unwrap();
+    client
+        .write_all(&control(json!({"type":"hello","versions":[1]})))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_control(&mut client).await,
+        json!({"type":"hello.ok","version":1})
+    );
     assert_eq!(
         fs::read_to_string(&settings).unwrap(),
         r#"{"enabled":true}"#

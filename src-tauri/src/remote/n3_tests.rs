@@ -17,7 +17,7 @@ use std::sync::atomic::Ordering;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
-    commands::vault::{lock_vault_at, reset_vault_at},
+    commands::vault::{lock_vault_at, reset_vault_at, unlock_vault_at},
     state::AppState,
 };
 
@@ -26,12 +26,17 @@ struct Desktop {
     data: PathBuf,
     app: AppState,
     approval_changed: Arc<tokio::sync::Notify>,
+    store: Arc<device_store::MemoryStore>,
 }
 
 impl Desktop {
     async fn new() -> Self {
         let (_dir, data) = data();
-        let app = AppState::default();
+        let store = Arc::new(device_store::MemoryStore::default());
+        let app = AppState {
+            remote: Arc::new(RemoteAccess::with_store(store.clone())),
+            ..AppState::default()
+        };
         assert!(matches!(
             app.remote
                 .enable(&data, app.vault.clone(), app.sessions.clone())
@@ -50,6 +55,7 @@ impl Desktop {
             data,
             app,
             approval_changed: Arc::default(),
+            store,
         };
         this.enable().await;
         this
@@ -70,7 +76,7 @@ impl Desktop {
     }
 
     async fn status(&self) -> Value {
-        serde_json::to_value(self.app.remote.status(&self.app.vault).await.unwrap()).unwrap()
+        serde_json::to_value(self.app.remote.status(&self.app.vault).await).unwrap()
     }
 
     async fn peer(&self) -> UnixStream {
@@ -313,7 +319,7 @@ async fn rejected_approval_leaves_encrypted_vault_byte_identical() {
 }
 
 #[tokio::test]
-async fn approval_before_rename_failure_denies_without_enrolling() {
+async fn failed_device_store_commit_denies_approval_without_enrolling() {
     let desktop = Desktop::new().await;
     let path = desktop.data.join("vault.json");
     let before = std::fs::read(&path).unwrap();
@@ -326,101 +332,16 @@ async fn approval_before_rename_failure_denies_without_enrolling() {
         json!({"type":"pair.pending"})
     );
 
-    let blocked = path.with_extension("json.tmp");
-    std::fs::create_dir(&blocked).unwrap();
-    let write_error = std::fs::write(&blocked, b"").unwrap_err();
+    desktop.store.fail_write.store(true, Ordering::Relaxed);
     let error = desktop
         .approve(invite.id, Some(&compare(&invite, &transcript)))
         .await
         .unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        format!("Vault error: Failed to write vault: {write_error}")
-    );
+    assert_eq!(error.to_string(), "Injected device store write failure");
     fatal(&mut phone, "PAIRING_DENIED").await;
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert_eq!(desktop.status().await["devices"], json!([]));
     assert_eq!(desktop.status().await["pending"], Value::Null);
-}
-
-#[derive(Clone, Default)]
-struct WarningLog(Arc<StdMutex<Vec<u8>>>);
-
-impl io::Write for WarningLog {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-#[tokio::test]
-async fn approval_after_rename_failure_enrolls_and_reports_unconfirmed_durability() {
-    let desktop = Desktop::new().await;
-    let path = desktop.data.join("vault.json");
-    let before = std::fs::read(&path).unwrap();
-    let invite = desktop.invite().await;
-    let mut phone = desktop.peer().await;
-    let id = Uuid::new_v4();
-    let (proof, transcript) = invite.challenge(&mut phone, id).await;
-    send(&mut phone, proof).await;
-    assert_eq!(
-        read_control(&mut phone).await,
-        json!({"type":"pair.pending"})
-    );
-
-    // The current-thread runtime executes approval on the thread with the fault and logger.
-    let warnings = WarningLog::default();
-    let output = warnings.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_target(false)
-        .with_level(false)
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .with_writer(move || output.clone())
-        .finish();
-    let guard = tracing::subscriber::set_default(subscriber);
-    crate::fs_secure::fail_next_parent_sync_for_test();
-    let approval = desktop
-        .approve(invite.id, Some(&compare(&invite, &transcript)))
-        .await;
-    drop(guard);
-    let key = mac(
-        &mac(&[0; 32], &[&invite.seed]),
-        &[b"nexterm-v1/pair/key\0", &transcript, &[1]],
-    );
-    assert_ne!(std::fs::read(&path).unwrap(), before);
-    assert_eq!(
-        read_control(&mut phone).await,
-        json!({"type":"pair.ok","proof":tag(&key, "pair/accept", &transcript)})
-    );
-    eof(&mut phone).await;
-    approval.unwrap();
-    assert_eq!(
-        String::from_utf8(warnings.0.lock().unwrap().clone()).unwrap(),
-        "Vault replacement is visible, but durability is unconfirmed error=injected parent-directory sync failure\n"
-    );
-
-    let devices = json!([{"id":id,"name":"My phone","connected":false}]);
-    assert_eq!(desktop.status().await["devices"], devices);
-    assert_eq!(desktop.status().await["pending"], Value::Null);
-    let device = Device {
-        desktop: invite.desktop,
-        id,
-        key,
-    };
-    let mut later = desktop.peer().await;
-    let proof = device.challenge(&mut later).await;
-    send(&mut later, proof).await;
-    assert_eq!(read_control(&mut later).await, json!({"type":"auth.ok"}));
-
-    desktop.app.remote.shutdown().await;
-    *desktop.app.vault.lock().await = Some(Vault::unlock(&desktop.data, "remote fixture").unwrap());
-    assert_eq!(desktop.status().await["devices"], devices);
 }
 
 #[tokio::test]
@@ -454,26 +375,31 @@ async fn n3_expired_invitation_proof_and_pending_approval_store_nothing() {
 }
 
 #[tokio::test]
-async fn n3_paired_device_persists_without_auto_enable_and_authentication_is_single_use() {
+async fn n7_paired_device_authenticates_after_restart_without_vault_unlock() {
     let mut desktop = Desktop::new().await;
+    let before = fs::read(desktop.data.join("vault.json")).unwrap();
     let device = desktop.pair().await;
+    assert_eq!(fs::read(desktop.data.join("vault.json")).unwrap(), before);
     desktop.app.remote.shutdown().await;
     desktop.app = AppState {
-        vault: Arc::new(Mutex::new(Some(
-            Vault::unlock(&desktop.data, "remote fixture").unwrap(),
-        ))),
+        remote: Arc::new(RemoteAccess::with_store(desktop.store.clone())),
         ..AppState::default()
     };
+    desktop
+        .app
+        .remote
+        .restore_with_notifications(
+            &desktop.data,
+            desktop.app.vault.clone(),
+            desktop.app.sessions.clone(),
+            || {},
+        )
+        .await
+        .unwrap();
     assert_eq!(
         desktop.status().await,
-        json!({"enabled":false,"unlocked":true,"invite":null,"pending":null,"devices":[{"id":device.id,"name":"My phone","connected":false}],"terminalApprovals":[],"terminals":[]})
+        json!({"enabled":true,"unlocked":false,"invite":null,"pending":null,"devices":[{"id":device.id,"name":"My phone","connected":false}],"terminalApprovals":[],"terminals":[]})
     );
-    assert!(
-        UnixStream::connect(desktop.data.join("remote/control.sock"))
-            .await
-            .is_err()
-    );
-    desktop.enable().await;
     let mut phone = desktop.peer().await;
     let proof = device.challenge(&mut phone).await;
     send(&mut phone, proof.clone()).await;
@@ -502,69 +428,180 @@ async fn n3_paired_device_persists_without_auto_enable_and_authentication_is_sin
     );
 }
 
-async fn race_proof(
-    desktop: &Desktop,
-    stream: &mut UnixStream,
-    proof: Value,
-    transition: impl std::future::Future<Output = ()>,
-) {
-    let guard = desktop.app.vault.lock().await;
-    tokio::pin!(transition);
-    tokio::select! {
-        biased;
-        _ = &mut transition => panic!("transition did not serialize with the vault"),
-        _ = std::future::ready(()) => {}
-    }
-    // The transition is already queued on the vault when the phone sends a
-    // valid proof. Release both competitors without relying on a timer.
-    send(stream, proof).await;
-    drop(guard);
-    transition.await;
-    eof(stream).await;
+#[tokio::test]
+async fn n7_vault_lock_preserves_authenticated_link_and_allows_new_auth_without_activity() {
+    let desktop = Desktop::new().await;
+    let existing = desktop.pair().await;
+    let reconnecting = desktop.pair().await;
+    let fresh = desktop.pair().await;
+    let mut link = authenticate(&desktop, &existing).await;
+    let mut challenge = desktop.peer().await;
+    let proof = reconnecting.challenge(&mut challenge).await;
+
+    lock_vault_at(&desktop.app).await;
+    let idle = tokio::time::Instant::now().into_std();
+    let elapsed = desktop.app.auto_lock.idle_elapsed_since(idle);
+    assert_eq!(desktop.status().await["unlocked"], false);
+    assert_eq!(desktop.status().await["enabled"], true);
+    send(&mut link, json!({"type":"ping"})).await;
+    assert_eq!(read_control(&mut link).await, json!({"type":"pong"}));
+    send(&mut challenge, proof).await;
+    assert_eq!(
+        read_control(&mut challenge).await,
+        json!({"type":"auth.ok"})
+    );
+    let _new = authenticate(&desktop, &fresh).await;
+    assert_eq!(desktop.app.auto_lock.idle_elapsed_since(idle), elapsed);
+    assert!(matches!(
+        desktop.app.remote.invite(&desktop.app.vault).await,
+        Err(AppError::VaultLocked)
+    ));
 }
 
 #[tokio::test]
-async fn n3_vault_lock_reset_and_suspend_invalidate_outstanding_challenges() {
+async fn n7_suspend_preserves_authenticated_link_and_allows_new_auth() {
     let desktop = Desktop::new().await;
-    let device = desktop.pair().await;
-    for kind in ["lock", "suspend", "reset"] {
-        let mut phone = desktop.peer().await;
-        let proof = device.challenge(&mut phone).await;
-        match kind {
-            "suspend" => {
-                let gate = desktop.app.remote.gate().await.unwrap();
-                gate.suspend
-                    .simulated_suspend
-                    .store(true, Ordering::Relaxed);
-                // Do not tick the watchdog; the next proof itself must fail closed.
-                let _ = phone.write_all(&control(proof)).await;
-                eof(&mut phone).await;
-            }
-            _ => {
-                race_proof(&desktop, &mut phone, proof, async {
-                    if kind == "lock" {
-                        lock_vault_at(&desktop.app).await;
-                    } else {
-                        reset_vault_at(&desktop.app, &desktop.data).await.unwrap();
-                    }
-                })
-                .await;
-            }
-        }
-        assert_eq!(desktop.status().await["enabled"], false);
-        if kind == "reset" {
-            assert_eq!(desktop.status().await["devices"], json!([]));
-            break;
-        }
-        if kind == "lock" {
-            *desktop.app.vault.lock().await =
-                Some(Vault::unlock(&desktop.data, "remote fixture").unwrap());
-            assert_eq!(desktop.status().await["enabled"], false);
-        } else {
-            assert_eq!(desktop.status().await["unlocked"], true);
-        }
-        desktop.enable().await;
-    }
+    let existing = desktop.pair().await;
+    let reconnecting = desktop.pair().await;
+    let mut link = authenticate(&desktop, &existing).await;
+
+    assert!(
+        crate::handle_suspend(
+            Duration::from_secs(120),
+            &desktop.app.passwords,
+            &desktop.app.pw_reveal_grant,
+        )
+        .await
+    );
+
+    assert_eq!(desktop.status().await["enabled"], true);
+    send(&mut link, json!({"type":"ping"})).await;
+    assert_eq!(read_control(&mut link).await, json!({"type":"pong"}));
+    let _new = authenticate(&desktop, &reconnecting).await;
+}
+
+#[tokio::test]
+async fn n7_first_unlock_migrates_legacy_devices_and_revocations_once() {
+    let (_scratch, data) = data();
+    let mut vault = Vault::create(&data, "remote fixture").unwrap();
+    let enrolled = Uuid::new_v4();
+    let revoked = Uuid::new_v4();
+    let desktop = Uuid::new_v4();
+    let legacy = "nexterm.remote.devices.v1";
+    vault
+        .store(
+            legacy,
+            &json!({
+                "desktop":desktop,
+                "devices":{(enrolled.to_string()):{"name":"Legacy phone","key":vec![12; 32]}},
+                "revoked":[revoked]
+            })
+            .to_string(),
+        )
+        .unwrap();
+    drop(vault);
+    let store = Arc::new(device_store::MemoryStore::default());
+    let app = AppState {
+        remote: Arc::new(RemoteAccess::with_store(store.clone())),
+        ..AppState::default()
+    };
+    let before = fs::read(data.join("vault.json")).unwrap();
+    store.fail_write.store(true, Ordering::Relaxed);
+    unlock_vault_at(&app, &data, "remote fixture")
+        .await
+        .unwrap();
+    assert_eq!(fs::read(data.join("vault.json")).unwrap(), before);
+    assert_eq!(store.writes.load(Ordering::Relaxed), 0);
+    lock_vault_at(&app).await;
+
+    // Fail the vault removal after the Keychain commit, then retry.
+    store.fail_write.store(false, Ordering::Relaxed);
+    let blocked = data.join("vault.json.tmp");
+    fs::create_dir(&blocked).unwrap();
+    unlock_vault_at(&app, &data, "remote fixture")
+        .await
+        .unwrap();
+    assert_eq!(fs::read(data.join("vault.json")).unwrap(), before);
+    assert_eq!(store.writes.load(Ordering::Relaxed), 1);
+    fs::remove_dir(blocked).unwrap();
+    lock_vault_at(&app).await;
+    // Once the deletion is visible, losing the parent fsync must not cause
+    // another Keychain write or restore the legacy entry in memory.
+    crate::fs_secure::fail_next_parent_sync_for_test();
+    unlock_vault_at(&app, &data, "remote fixture")
+        .await
+        .unwrap();
+    assert!(!app.vault.lock().await.as_ref().unwrap().has(legacy));
+    assert!(!Vault::unlock(&data, "remote fixture").unwrap().has(legacy));
+    let migrated = fs::read(data.join("vault.json")).unwrap();
+    lock_vault_at(&app).await;
+    unlock_vault_at(&app, &data, "remote fixture")
+        .await
+        .unwrap();
+    assert_eq!(fs::read(data.join("vault.json")).unwrap(), migrated);
+    assert_eq!(store.writes.load(Ordering::Relaxed), 1);
+    let status = serde_json::to_value(app.remote.status(&app.vault).await).unwrap();
+    assert_eq!(
+        status["devices"],
+        json!([{"id":enrolled,"name":"Legacy phone","connected":false}])
+    );
+
+    let fixture = Desktop {
+        _dir: _scratch,
+        data,
+        app,
+        approval_changed: Arc::default(),
+        store,
+    };
+    fixture.enable().await;
+    let mut stranger = fixture.peer().await;
+    let mut device = Device {
+        desktop,
+        id: revoked,
+        key: [12; 32],
+    };
+    send(&mut stranger, device.start()).await;
+    fatal(&mut stranger, "DEVICE_REVOKED").await;
+    device.id = enrolled;
+    let _link = authenticate(&fixture, &device).await;
+}
+
+#[tokio::test]
+async fn n7_reset_closes_links_clears_devices_and_prevents_restart() {
+    let desktop = Desktop::new().await;
+    let enrolled = desktop.pair().await;
+    let challenged = desktop.pair().await;
+    let revoked = desktop.pair().await;
+    desktop.app.remote.revoke(revoked.id).await.unwrap();
+    let mut link = authenticate(&desktop, &enrolled).await;
+    let mut challenge = desktop.peer().await;
+    let _proof = challenged.challenge(&mut challenge).await;
+
+    lock_vault_at(&desktop.app).await;
+    reset_vault_at(&desktop.app, &desktop.data).await.unwrap();
+    eof(&mut link).await;
+    eof(&mut challenge).await;
+    assert_eq!(
+        desktop.status().await,
+        json!({"enabled":false,"unlocked":false,"invite":null,"pending":null,"devices":[],"terminalApprovals":[],"terminals":[]})
+    );
+    assert!(desktop.store.read().unwrap().is_none());
+    desktop
+        .app
+        .remote
+        .restore_with_notifications(
+            &desktop.data,
+            desktop.app.vault.clone(),
+            desktop.app.sessions.clone(),
+            || {},
+        )
+        .await
+        .unwrap();
+    assert!(
+        UnixStream::connect(desktop.data.join("remote/control.sock"))
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -589,24 +626,13 @@ async fn n3_auth_timeout_and_revocation_terminate_peers_and_persist() {
     assert_eq!(read_control(&mut live).await, json!({"type":"auth.ok"}));
     let other = desktop.pair().await;
     let mut racing = desktop.peer().await;
-    let proof = other.challenge(&mut racing).await;
-    race_proof(&desktop, &mut racing, proof, async {
-        desktop
-            .app
-            .remote
-            .revoke(&desktop.app.vault, other.id)
-            .await
-            .unwrap();
-    })
-    .await;
+    let _proof = other.challenge(&mut racing).await;
+    lock_vault_at(&desktop.app).await;
+    desktop.app.remote.revoke(other.id).await.unwrap();
+    eof(&mut racing).await;
     send(&mut live, json!({"type":"ping"})).await;
     assert_eq!(read_control(&mut live).await, json!({"type":"pong"}));
-    desktop
-        .app
-        .remote
-        .revoke(&desktop.app.vault, device.id)
-        .await
-        .unwrap();
+    desktop.app.remote.revoke(device.id).await.unwrap();
     eof(&mut live).await;
     assert_eq!(desktop.status().await["devices"], json!([]));
     desktop.app.remote.shutdown().await;
@@ -1141,7 +1167,7 @@ async fn n4_unclassified_approval_timeout_opens_nothing() {
 
 #[tokio::test]
 async fn n4_disconnect_and_lifecycle_cancel_pending_terminal_approval() {
-    for reason in ["disconnect", "lock", "disable", "revoke", "suspend"] {
+    for reason in ["disconnect", "disable", "revoke", "reset"] {
         let desktop = Desktop::new().await;
         let device = desktop.pair().await;
         let (session, mut ssh, _) = fixture(&desktop, None, false).await;
@@ -1150,21 +1176,9 @@ async fn n4_disconnect_and_lifecycle_cancel_pending_terminal_approval() {
         let alias = terminal_alias(&mut phone).await;
         let id = pending_terminal(&desktop, &mut phone, &device, "canceled", &alias).await;
         match reason {
-            "lock" => lock_vault_at(&desktop.app).await,
-            "revoke" => desktop
-                .app
-                .remote
-                .revoke(&desktop.app.vault, device.id)
-                .await
-                .unwrap(),
+            "revoke" => desktop.app.remote.revoke(device.id).await.unwrap(),
             "disable" => desktop.app.remote.disable(&desktop.data).await.unwrap(),
-            "suspend" => {
-                let gate = desktop.app.remote.gate().await.unwrap();
-                gate.suspend
-                    .simulated_suspend
-                    .store(true, Ordering::Relaxed);
-                let _ = phone.write_all(&control(json!({"type":"ping"}))).await;
-            }
+            "reset" => reset_vault_at(&desktop.app, &desktop.data).await.unwrap(),
             _ => phone.shutdown().await.unwrap(),
         }
         eof(&mut phone).await;
