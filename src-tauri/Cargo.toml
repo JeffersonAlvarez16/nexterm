@@ -72,6 +72,7 @@ sha2 = "0.10"
 base64 = "0.22"
 # HMAC-SHA1 for matching OpenSSH hashed known_hosts entries (|1|salt|hash)
 hmac = "0.12"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 sha1 = "0.10"
 
 # Shell path expansion (~/ to home dir)

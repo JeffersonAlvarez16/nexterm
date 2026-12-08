@@ -543,6 +543,26 @@ export const es: Record<TranslationKey, string> = {
   "settings.autoLockUnavailable":
     "Desbloquea el gestor de contraseñas para ver este ajuste.",
 
+  // Experimental remote access
+  "remote.title": "Acceso remoto (experimental)",
+  "remote.toggle": "Habilitar acceso remoto",
+  "remote.hint": "El acceso remoto se desactiva al bloquear la bóveda, suspender el equipo o reiniciar NexTerm.",
+  "remote.unlockHint": "Desbloquea la bóveda SSH para administrar el acceso remoto.",
+  "remote.pair": "Vincular dispositivo",
+  "remote.inviteQr": "Código QR de vinculación de un solo uso",
+  "remote.approvalTitle": "Solicitud de vinculación",
+  "remote.compareHint": "Verifica que ambos códigos coincidan. Escribe el código que aparece en tu teléfono para aprobar la vinculación.",
+  "remote.codeInput": "Código de tu teléfono",
+  "remote.deviceName": "Nombre del dispositivo",
+  "remote.approve": "Aprobar",
+  "remote.deny": "Rechazar",
+  "remote.devices": "Dispositivos vinculados",
+  "remote.connected": "Conectado",
+  "remote.disconnected": "Desconectado",
+  "remote.revoke": "Revocar",
+  "remote.error": "No se pudo administrar el acceso remoto.",
+  "remote.approvalError": "No se pudo aprobar la vinculación. Verifica el código, el nombre y la vigencia de la invitación.",
+
   // Vault
   "vault.createMessage":
     "Creá una contraseña maestra para proteger tus credenciales",

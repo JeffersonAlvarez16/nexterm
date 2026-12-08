@@ -528,6 +528,26 @@ export const en = {
   "settings.autoLockUnavailable":
     "Unlock the password manager to see this setting.",
 
+  // Experimental remote access
+  "remote.title": "Remote access (experimental)",
+  "remote.toggle": "Enable remote access",
+  "remote.hint": "Remote access turns off when the vault locks, the computer sleeps, or NexTerm restarts.",
+  "remote.unlockHint": "Unlock the SSH vault to manage remote access.",
+  "remote.pair": "Pair device",
+  "remote.inviteQr": "One-use pairing QR code",
+  "remote.approvalTitle": "Pairing request",
+  "remote.compareHint": "Check that both codes match. Enter the code displayed on your phone to approve pairing.",
+  "remote.codeInput": "Code from your phone",
+  "remote.deviceName": "Device name",
+  "remote.approve": "Approve",
+  "remote.deny": "Deny",
+  "remote.devices": "Paired devices",
+  "remote.connected": "Connected",
+  "remote.disconnected": "Disconnected",
+  "remote.revoke": "Revoke",
+  "remote.error": "Could not manage remote access.",
+  "remote.approvalError": "Could not approve pairing. Check the code, device name, and invitation expiry.",
+
   // Vault
   "vault.createMessage": "Create a master password to secure your credentials",
   "vault.enterPassword": "Enter your master password to unlock",

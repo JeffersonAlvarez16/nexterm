@@ -3,6 +3,7 @@ use std::{
     io,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
 use tokio::{
@@ -11,13 +12,21 @@ use tokio::{
     task::{JoinHandle, JoinSet},
     time::{sleep, timeout},
 };
-use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
+use crate::{error::AppError, vault::Vault};
+
+mod auth_peer;
 mod endpoint;
 mod flow;
+mod pair_crypto;
+mod pairing;
 mod protocol;
+mod suspend;
 mod wire;
 use endpoint::{check_parent, check_peer, owned_socket, socket_path, uid, CONNECT_TIMEOUT};
+use pairing::{Gate, Registry, VaultHandle};
+pub(crate) use pairing::{InvitationView, RemoteStatus};
 
 const MAX_PEERS: usize = 32;
 
@@ -25,11 +34,17 @@ const MAX_PEERS: usize = 32;
 pub(crate) struct RemoteAccess(Mutex<Option<Listener>>);
 
 impl RemoteAccess {
-    pub(crate) async fn enable(&self, data: &Path) -> io::Result<()> {
+    pub(crate) async fn enable(&self, data: &Path, vault: VaultHandle) -> Result<(), AppError> {
+        // Lock order: shared vault, listener slot, then a short gate-state lock.
+        let guard = vault.lock().await;
+        let unlocked = unlocked(guard.as_ref())?;
         let mut active = self.0.lock().await;
-        if active.is_some() {
+        if active.as_ref().is_some_and(|listener| listener.gate.live()) {
             return Ok(());
         }
+        stop_listener(active.take()).await;
+        let desktop = Registry::load(unlocked)?.map_or_else(Uuid::new_v4, |state| state.desktop);
+        let gate = Arc::new(Gate::new(vault.clone(), desktop)?);
         let path = socket_path(data)?;
         let parent = path.parent().expect("socket has a parent");
         check_parent(parent, true)?;
@@ -44,11 +59,12 @@ impl RemoteAccess {
                     return Err(io::Error::new(
                         io::ErrorKind::AddrInUse,
                         "Remote control socket may still be in use",
-                    ))
+                    )
+                    .into())
                 }
             },
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         }
 
         let listener = UnixListener::bind(&path)?;
@@ -59,14 +75,46 @@ impl RemoteAccess {
         fs::set_permissions(&file.path, fs::Permissions::from_mode(0o600))?;
         save_setting(parent_for(&file.path), true)?;
 
-        let stop = CancellationToken::new();
-        let task = tokio::spawn(serve(listener, stop.clone()));
-        *active = Some(Listener {
-            stop,
-            task,
-            _file: file,
-        });
+        let file = Arc::new(StdMutex::new(Some(file)));
+        let task = tokio::spawn(serve(listener, gate.clone(), file.clone()));
+        *active = Some(Listener { gate, task, file });
         Ok(())
+    }
+
+    async fn gate(&self) -> Option<Arc<Gate>> {
+        self.0.lock().await.as_ref().map(|l| l.gate.clone())
+    }
+
+    pub(crate) async fn status(&self, vault: &VaultHandle) -> Result<RemoteStatus, AppError> {
+        let vault = vault.lock().await;
+        pairing::status(self.gate().await, unlocked(vault.as_ref()).ok())
+    }
+
+    pub(crate) async fn invite(&self, vault: &VaultHandle) -> Result<InvitationView, AppError> {
+        let vault = vault.lock().await;
+        unlocked(vault.as_ref())?;
+        self.gate().await.ok_or_else(inactive)?.invite()
+    }
+
+    pub(crate) async fn decide(
+        &self,
+        vault: &VaultHandle,
+        id: Uuid,
+        code: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<(), AppError> {
+        let mut vault = vault.lock().await;
+        unlocked(vault.as_ref())?;
+        self.gate()
+            .await
+            .ok_or_else(inactive)?
+            .decide(vault.as_mut().unwrap(), id, code, name)
+    }
+
+    pub(crate) async fn revoke(&self, vault: &VaultHandle, id: Uuid) -> Result<(), AppError> {
+        let mut vault = vault.lock().await;
+        unlocked(vault.as_ref())?;
+        pairing::revoke(self.gate().await, vault.as_mut().unwrap(), id)
     }
 
     pub(crate) async fn disable(&self, data: &Path) -> io::Result<()> {
@@ -83,6 +131,16 @@ impl RemoteAccess {
         let mut active = self.0.lock().await;
         stop_listener(active.take()).await;
     }
+}
+
+fn unlocked(vault: Option<&Vault>) -> Result<&Vault, AppError> {
+    vault
+        .filter(|v| v.is_unlocked())
+        .ok_or(AppError::VaultLocked)
+}
+
+fn inactive() -> AppError {
+    AppError::Other("Remote access is not enabled".into())
 }
 
 fn parent_for(path: &Path) -> &Path {
@@ -142,56 +200,62 @@ fn unlink_socket(path: &Path, identity: &Metadata) -> io::Result<()> {
     fs::remove_file(path)
 }
 
+type SocketLease = Arc<StdMutex<Option<SocketFile>>>;
+
 struct Listener {
-    stop: CancellationToken,
+    gate: Arc<Gate>,
     task: JoinHandle<()>,
-    _file: SocketFile,
+    file: SocketLease,
 }
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        self.stop.cancel();
+        self.gate.invalidate();
+        self.file.lock().unwrap().take();
     }
 }
 
 async fn stop_listener(listener: Option<Listener>) {
     if let Some(mut listener) = listener {
-        listener.stop.cancel();
+        listener.gate.invalidate();
         let _ = (&mut listener.task).await;
     }
 }
 
-async fn serve(listener: UnixListener, stop: CancellationToken) {
+async fn serve(listener: UnixListener, gate: Arc<Gate>, file: SocketLease) {
     let mut peers = JoinSet::new();
     let own_uid = uid();
+    let mut sweep = tokio::time::interval(Duration::from_millis(250));
+    sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             biased;
-            _ = stop.cancelled() => break,
+            _ = gate.stop.cancelled() => break,
+            _ = sweep.tick() => { if gate.state().is_err() { break; } }
             _ = peers.join_next(), if !peers.is_empty() => {}
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) if check_peer(&stream, own_uid).is_ok() && peers.len() < MAX_PEERS => {
-                    // The UID gate does not authenticate a device. No wire message
-                    // can provision a channel or reach an application operation in N2.
-                    peers.spawn(protocol::run(stream, stop.clone(), protocol::Channels::default(), |_, _| {
-                        Err(protocol::Code::Unauthenticated)
-                    }));
+                Ok((stream, _)) if gate.live() && check_peer(&stream, own_uid).is_ok() && peers.len() < MAX_PEERS => {
+                    peers.spawn(protocol::run_remote(stream, auth_peer::Peer::new(gate.clone())));
                 }
                 Ok(_) => {}
                 Err(error) => {
                     tracing::warn!(kind = ?error.kind(), "Remote control accept failed");
                     tokio::select! {
-                        _ = stop.cancelled() => break,
+                        _ = gate.stop.cancelled() => break,
                         _ = sleep(Duration::from_millis(100)) => {}
                     }
                 }
             }
         }
     }
+    gate.invalidate();
     drop(listener);
     peers.shutdown().await;
+    file.lock().unwrap().take();
 }
 
+#[cfg(test)]
+mod n3_tests;
 #[cfg(test)]
 mod protocol_tests;
 #[cfg(test)]

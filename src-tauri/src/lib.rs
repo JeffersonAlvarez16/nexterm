@@ -38,10 +38,14 @@ const AUTO_LOCK_TICK: Duration = Duration::from_secs(15);
 const SUSPEND_SLACK: Duration = Duration::from_secs(20);
 
 /// Lock the vault in `AppState` if it is currently unlocked, zeroizing the
-/// derived key. Idempotent: safe to call when already locked or absent. This is
-/// the single lock path shared by manual lock, idle timeout, and suspend.
-async fn lock_vault(vault: &Mutex<Option<Vault>>) {
+/// derived key. Idempotent: safe to call when already locked or absent.
+async fn lock_vault(
+    vault: &Mutex<Option<Vault>>,
+    #[cfg(all(desktop, unix))] remote: &remote::RemoteAccess,
+) {
     let mut guard = vault.lock().await;
+    #[cfg(all(desktop, unix))]
+    remote.shutdown().await;
     if let Some(v) = guard.as_mut() {
         if v.is_unlocked() {
             v.lock(); // drops the Zeroizing<[u8;32]>, wiping key material
@@ -95,12 +99,13 @@ async fn lock_passwords(
 /// sessions and new connections survive a laptop sleep without re-prompting for
 /// the master password. Locking the password store also clears its reveal grant.
 #[allow(clippy::too_many_arguments)]
-pub fn spawn_auto_lock_task(
+fn spawn_auto_lock_task(
     vault: Arc<Mutex<Option<Vault>>>,
     auto_lock: Arc<AutoLockState>,
     passwords: Arc<Mutex<Option<PasswordStore>>>,
     passwords_auto_lock: Arc<AutoLockState>,
     pw_reveal_grant: Arc<StdMutex<Option<(String, Instant)>>>,
+    #[cfg(all(desktop, unix))] remote: Arc<remote::RemoteAccess>,
 ) {
     tauri::async_runtime::spawn(async move {
         let mut last_tick = Instant::now();
@@ -111,12 +116,14 @@ pub fn spawn_auto_lock_task(
             let gap = now.saturating_duration_since(last_tick);
             last_tick = now;
 
-            // Suspend heuristic: a tick gap far larger than expected means wall
-            // time was lost while we were frozen — lock BOTH stores defensively.
+            // A large tick gap closes remote access as well as the password store.
+            // Remote peers also check a sleep-aware clock at the point of use.
             if suspend_gap_detected(gap, AUTO_LOCK_TICK, SUSPEND_SLACK) {
                 tracing::info!(
                     "Detected clock gap of {gap:?} (likely OS suspend) — locking password store"
                 );
+                #[cfg(all(desktop, unix))]
+                remote.shutdown().await;
                 lock_passwords(&passwords, &pw_reveal_grant).await;
                 // Treat resume as fresh: don't also fire an idle lock on the
                 // same tick using a now-stale activity timestamp.
@@ -126,7 +133,12 @@ pub fn spawn_auto_lock_task(
             // Idle policy, evaluated INDEPENDENTLY per store on its own clock.
             // `should_lock_now` already honors timeout==0 (disabled).
             if auto_lock.should_lock_now(now) {
-                lock_vault(&vault).await;
+                lock_vault(
+                    &vault,
+                    #[cfg(all(desktop, unix))]
+                    &remote,
+                )
+                .await;
             }
             if passwords_auto_lock.should_lock_now(now) {
                 lock_passwords(&passwords, &pw_reveal_grant).await;
@@ -149,6 +161,8 @@ pub fn run() {
     // `manage` takes ownership of the state.
     let vault_handle = Arc::clone(&app_state.vault);
     let auto_lock_handle = Arc::clone(&app_state.auto_lock);
+    #[cfg(all(desktop, unix))]
+    let remote_handle = Arc::clone(&app_state.remote);
     // Independent password-store handles for the same watchdog (own clock).
     let passwords_handle = Arc::clone(&app_state.passwords);
     let passwords_auto_lock_handle = Arc::clone(&app_state.passwords_auto_lock);
@@ -196,6 +210,8 @@ pub fn run() {
                 Arc::clone(&passwords_handle),
                 Arc::clone(&passwords_auto_lock_handle),
                 Arc::clone(&pw_reveal_grant_handle),
+                #[cfg(all(desktop, unix))]
+                Arc::clone(&remote_handle),
             );
 
             // Lock-on-blur for the password reveal grant. When the main window
@@ -242,6 +258,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::remote::enable_remote_access,
             commands::remote::disable_remote_access,
+            commands::remote::remote_status,
+            commands::remote::remote_pair_invite,
+            commands::remote::remote_pair_decide,
+            commands::remote::remote_revoke,
             // Profile CRUD
             commands::profile::save_profile,
             commands::profile::load_profiles,

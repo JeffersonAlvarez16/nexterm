@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{io, num::NonZeroU32};
 use tokio::io::{AsyncRead, AsyncReadExt};
+use uuid::Uuid;
 
+pub(super) const VERSION: u32 = 1;
 pub(super) const MAX_CHUNK: usize = 32 * 1024;
 const MAX_JSON: usize = 64 * 1024;
 const DATA_HEADER: usize = 12;
@@ -19,6 +21,9 @@ pub(super) enum Code {
     Backpressure,
     Canceled,
     Timeout,
+    PairingBusy,
+    PairingDenied,
+    PairingExpired,
 }
 
 #[derive(Deserialize)]
@@ -44,6 +49,28 @@ pub(super) enum Control {
         channel: NonZeroU32,
     },
     Ping,
+    #[serde(rename = "pair.start", rename_all = "camelCase")]
+    PairStart {
+        desktop_id: Uuid,
+        invite_id: Uuid,
+        device_id: Uuid,
+        client_nonce: String,
+        name: String,
+    },
+    #[serde(rename = "pair.proof")]
+    PairProof {
+        proof: String,
+    },
+    #[serde(rename = "auth.start", rename_all = "camelCase")]
+    AuthStart {
+        desktop_id: Uuid,
+        device_id: Uuid,
+        client_nonce: String,
+    },
+    #[serde(rename = "auth.proof")]
+    AuthProof {
+        proof: String,
+    },
     #[serde(other)]
     Other,
 }

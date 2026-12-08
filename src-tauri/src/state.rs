@@ -70,7 +70,7 @@ pub struct AppState {
     pub sessions: SharedSessions,
     pub profiles: Mutex<Vec<ConnectionProfile>>,
     #[cfg(all(desktop, unix))]
-    pub(crate) remote: crate::remote::RemoteAccess,
+    pub(crate) remote: Arc<crate::remote::RemoteAccess>,
     /// `Arc` so the background auto-lock task can share the exact same vault
     /// mutex as the command handlers (one source of truth for the key).
     pub vault: Arc<Mutex<Option<Vault>>>,

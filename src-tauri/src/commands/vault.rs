@@ -158,12 +158,18 @@ async fn unlock_vault_at(
 
 #[tauri::command]
 pub async fn vault_lock(state: State<'_, AppState>) -> Result<(), AppError> {
+    lock_vault_at(&state).await;
+    Ok(())
+}
+
+pub(crate) async fn lock_vault_at(state: &AppState) {
     let mut vault_guard = state.vault.lock().await;
+    #[cfg(all(desktop, unix))]
+    state.remote.shutdown().await;
     if let Some(ref mut vault) = *vault_guard {
         vault.lock();
     }
     *vault_guard = None;
-    Ok(())
 }
 
 #[tauri::command]
@@ -177,8 +183,10 @@ pub async fn vault_reset(
     reset_vault_at(&state, &data_dir).await
 }
 
-async fn reset_vault_at(state: &AppState, data_dir: &Path) -> Result<(), AppError> {
+pub(crate) async fn reset_vault_at(state: &AppState, data_dir: &Path) -> Result<(), AppError> {
     let mut vault_guard = state.vault.lock().await;
+    #[cfg(all(desktop, unix))]
+    state.remote.shutdown().await;
 
     // 1. Delete the vault file from disk (if it exists)
     let vault_path = data_dir.join("vault.json");

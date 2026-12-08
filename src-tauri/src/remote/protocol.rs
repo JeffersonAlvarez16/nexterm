@@ -1,10 +1,17 @@
 //! Transport-independent v1 desktop peer. Negotiation is not authentication.
 use super::{
+    auth_peer::Peer,
     flow::WINDOW,
-    wire::{self, Control, Frame, ReadError},
+    wire::{self, Control, Frame, ReadError, VERSION},
 };
 use serde_json::{json, Value};
-use std::{collections::VecDeque, future::pending, io, time::Duration};
+use std::{
+    collections::VecDeque,
+    future::{pending, poll_fn, Future},
+    io,
+    task::Poll,
+    time::Duration,
+};
 use tokio::{
     io::{self as transport, AsyncRead, AsyncWrite, AsyncWriteExt},
     time::{sleep_until, timeout, timeout_at, Instant},
@@ -13,7 +20,6 @@ use tokio_util::sync::CancellationToken;
 
 pub(super) use super::{flow::Channels, wire::Code};
 
-const VERSION: u32 = 1;
 const MAX_CONTROLS: usize = 16;
 const IO_DEADLINE: Duration = Duration::from_secs(5);
 const FRAME_DEADLINE: Duration = Duration::from_secs(30);
@@ -28,6 +34,7 @@ enum Effect {
     Data(u32),
     Grant(u32, u32),
     Closed(u32),
+    Finish,
 }
 
 struct Packet(Vec<u8>, Effect);
@@ -137,24 +144,65 @@ impl Writer {
     }
 }
 
+#[cfg(test)]
 pub(super) async fn run(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     stop: CancellationToken,
     channels: Channels,
     mut receive: impl FnMut(u32, Vec<u8>) -> Result<bool, Code> + Send,
 ) {
+    run_inner(stream, stop, channels, &mut receive, None).await;
+}
+
+pub(super) async fn run_remote(stream: impl AsyncRead + AsyncWrite + Unpin, peer: Peer) {
+    run_inner(
+        stream,
+        peer.stop(),
+        Channels::default(),
+        &mut |_, _| Err(Code::Unauthenticated),
+        Some(peer),
+    )
+    .await;
+}
+
+async fn run_inner(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    stop: CancellationToken,
+    channels: Channels,
+    receive: &mut Sink<'_>,
+    security: Option<Peer>,
+) {
     tokio::select! {
         biased;
         _ = stop.cancelled() => {},
-        _ = drive(stream, channels, &mut receive) => {},
+        _ = drive(stream, channels, receive, security) => {},
     }
+}
+
+async fn while_live<T>(live: &impl Fn() -> bool, future: impl Future<Output = T>) -> Option<T> {
+    tokio::pin!(future);
+    poll_fn(|cx| {
+        if live() {
+            future.as_mut().poll(cx).map(Some)
+        } else {
+            Poll::Ready(None)
+        }
+    })
+    .await
 }
 
 async fn drive(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     mut channels: Channels,
     receive: &mut Sink<'_>,
+    mut security: Option<Peer>,
 ) {
+    let guard = security.as_ref().map(Peer::guard);
+    let live = || {
+        guard
+            .as_ref()
+            .is_none_or(|(gate, stop)| gate.live() && !stop.is_cancelled())
+    };
     let (mut rx, mut tx) = transport::split(stream);
     let mut writer = Writer::default();
     let mut ready = false;
@@ -175,7 +223,8 @@ async fn drive(
                         Ok(Err(ReadError::Malformed)) => break 'connection Code::ProtocolError,
                         Err(_) => break 'connection Code::Timeout,
                     };
-                    match dispatch(frame, &mut ready, &mut channels, receive)
+                    if !live() { return; }
+                    match dispatch(frame, &mut ready, &mut channels, receive, security.as_mut()).await
                         .and_then(|reply| reply.map_or(Ok(()), |packet| writer.respond(packet)))
                     {
                         Ok(()) => break,
@@ -183,13 +232,25 @@ async fn drive(
                     }
                 }
                 result = async {
+                    match security.as_mut() {
+                        Some(peer) => peer.notification().await,
+                        None => pending().await,
+                    }
+                } => {
+                    let reply = result.and_then(|value| writer.respond(Packet(wire::control(value), Effect::Finish)));
+                    if let Err(code) = reply { break 'connection code; }
+                }
+                result = async {
                     match writer.writing.as_mut() {
-                        Some(writing) => writing.advance(&mut tx).await,
+                        Some(writing) => while_live(&live, writing.advance(&mut tx))
+                            .await
+                            .unwrap_or_else(|| Err(io::ErrorKind::Interrupted.into())),
                         None => pending().await,
                     }
                 } => match result {
                     Ok(true) => {
                         let packet = writer.writing.take().expect("finished frame").packet;
+                        if matches!(packet.1, Effect::Finish) { return; }
                         if let Effect::Grant(id, bytes) = packet.1 {
                             if channels.contains(id) {
                                 if let Err(code) = channels.grant(id, bytes) {
@@ -216,14 +277,17 @@ async fn drive(
             }
         }
     };
-    writer.fatal(&mut tx, error).await;
+    // A write can be parked in the OS when the machine sleeps. Test the fence
+    // on every poll, including a fatal writer finishing a partial frame.
+    let _ = while_live(&live, writer.fatal(&mut tx, error)).await;
 }
 
-fn dispatch(
+async fn dispatch(
     frame: Frame,
     ready: &mut bool,
     channels: &mut Channels,
     receive: &mut Sink<'_>,
+    security: Option<&mut Peer>,
 ) -> Result<Option<Packet>, Code> {
     if !*ready {
         return match frame {
@@ -239,13 +303,29 @@ fn dispatch(
     }
     let reply = match frame {
         Frame::Control(Control::Hello { .. }) => return Err(Code::ProtocolError),
+        Frame::Control(
+            handshake @ (Control::PairStart { .. }
+            | Control::PairProof { .. }
+            | Control::AuthStart { .. }
+            | Control::AuthProof { .. }),
+        ) => {
+            let response = match security {
+                Some(peer) => peer.control(handshake).await?,
+                None => return Err(Code::Unauthenticated),
+            };
+            Packet::json(response)
+        }
         Frame::Control(Control::Request { rid, op, .. }) => {
             if rid.is_empty() || rid.len() > 64 || op.is_empty() {
                 return Err(Code::ProtocolError);
             }
-            Packet::json(
-                json!({"type":"response","rid":rid,"error":{"code":Code::Unauthenticated}}),
-            )
+            // N3 authenticates a peer but grants no operations or channels.
+            let code = if security.is_some_and(|peer| peer.authenticated()) {
+                Code::Unsupported
+            } else {
+                Code::Unauthenticated
+            };
+            Packet::json(json!({"type":"response","rid":rid,"error":{"code":code}}))
         }
         Frame::Control(Control::Ping) => Packet::json(json!({"type":"pong"})),
         Frame::Control(Control::Other) => Packet::error(Code::Unsupported),

@@ -1,0 +1,144 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { Button } from "../../components/ui/Button";
+import { Dialog } from "../../components/ui/Dialog";
+import { useI18n } from "../../lib/i18n";
+
+interface Pending { id: string; name: string; code: string }
+interface Invitation { id: string; svg: string }
+interface Status {
+  enabled: boolean;
+  unlocked: boolean;
+  invite: string | null;
+  pending: Pending | null;
+  devices: { id: string; name: string; connected: boolean }[];
+}
+
+function InviteQr({ source, label }: { source: string; label: string }) {
+  // Project only the SVG geometry; never inject markup or load an external image.
+  const svg = new DOMParser().parseFromString(source, "image/svg+xml").documentElement;
+  const path = svg.querySelector("path")?.getAttribute("d");
+  const size = svg.getAttribute("viewBox");
+  return path && size ? (
+    <svg role="img" aria-label={label} viewBox={size} width={240} height={240} shapeRendering="crispEdges">
+      <rect width="100%" height="100%" fill="white" />
+      <path d={path} fill="black" />
+    </svg>
+  ) : null;
+}
+
+export function RemoteSettings() {
+  const { t } = useI18n();
+  const [state, setState] = useState<Status>();
+  const [invite, setInvite] = useState<Invitation>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<"remote.error" | "remote.approvalError">();
+  const version = useRef(0);
+
+  const refresh = useCallback(async () => {
+    const request = ++version.current;
+    try {
+      const value = await invoke<Status>("remote_status");
+      if (request !== version.current) return;
+      setState(value);
+      setInvite(previous => previous?.id === value.invite ? previous : undefined);
+    } catch {
+      if (request !== version.current) return;
+      setState(undefined);
+      setInvite(undefined);
+      setError("remote.error");
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+    const timer = window.setInterval(() => { void refresh(); }, 1000);
+    return () => { window.clearInterval(timer); version.current++; };
+  }, [refresh]);
+
+  async function act(action: () => Promise<unknown>, failure: "remote.error" | "remote.approvalError" = "remote.error") {
+    version.current++;
+    setBusy(true);
+    setError(undefined);
+    try { await action(); }
+    catch { setError(failure); }
+    finally { await refresh(); setBusy(false); }
+  }
+
+  function deny(id: string) {
+    void act(() => invoke("remote_pair_decide", { id }));
+  }
+
+  const inviteId = state?.invite;
+  const pending = state?.pending;
+
+  return (
+    <section className="settings-section" aria-label={t("remote.title")}>
+      <h3 className="settings-heading">{t("remote.title")}</h3>
+      <p className="settings-hint">{t(state?.unlocked ? "remote.hint" : "remote.unlockHint")}</p>
+      <label className="checkbox-label">
+        <input type="checkbox" checked={state?.enabled ?? false} disabled={busy || !state?.unlocked}
+          onChange={e => void act(() => invoke(e.target.checked ? "enable_remote_access" : "disable_remote_access"))} />
+        {t("remote.toggle")}
+      </label>
+      {error && !pending && <p role="alert">{t(error)}</p>}
+      {state?.enabled && (
+        <>
+          {invite && invite.id === inviteId && <InviteQr source={invite.svg} label={t("remote.inviteQr")} />}
+          {inviteId ? (
+            <Button size="sm" variant="secondary" disabled={busy} onClick={() => deny(inviteId)}>{t("general.cancel")}</Button>
+          ) : (
+            <Button size="sm" variant="secondary" disabled={busy || !!pending}
+              onClick={() => void act(async () => { setInvite(await invoke<Invitation>("remote_pair_invite")); })}>
+              {t("remote.pair")}
+            </Button>
+          )}
+        </>
+      )}
+      {!!state?.devices.length && (
+        <ul aria-label={t("remote.devices")}>
+          {state.devices.map(device => (
+            <li key={device.id}>
+              <bdi>{device.name}</bdi>{" "}{t(device.connected ? "remote.connected" : "remote.disconnected")}{" "}
+              <Button size="sm" variant="secondary" disabled={busy}
+                onClick={() => void act(() => invoke("remote_revoke", { id: device.id }))}>{t("remote.revoke")}</Button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {pending && (
+        <ApproveDialog key={pending.id} pending={pending} busy={busy} error={error}
+          deny={() => deny(pending.id)}
+          approve={(code, name) => void act(() => invoke("remote_pair_decide", { id: pending.id, code, name }), "remote.approvalError")} />
+      )}
+    </section>
+  );
+}
+
+function ApproveDialog({ pending, busy, error, deny, approve }: {
+  pending: Pending; busy: boolean; error?: "remote.error" | "remote.approvalError";
+  deny: () => void; approve: (code: string, name: string) => void;
+}) {
+  const { t } = useI18n();
+  const [name, setName] = useState(pending.name);
+  const [code, setCode] = useState("");
+  return (
+    <Dialog open onClose={() => { if (!busy) deny(); }} title={t("remote.approvalTitle")} dismissable={false}>
+      <p>{t("remote.compareHint")}</p>
+      <strong>{pending.code}</strong>
+      <form onSubmit={e => { e.preventDefault(); if (!busy && /^\d{6}$/.test(code) && name.trim()) approve(code, name.trim()); }}>
+        <label className="input-label" htmlFor="remote-code">{t("remote.codeInput")}</label>
+        <input className="input" id="remote-code" inputMode="numeric" autoComplete="off" maxLength={6}
+          value={code} onChange={e => setCode(e.target.value)} disabled={busy} />
+        <label className="input-label" htmlFor="remote-name">{t("remote.deviceName")}</label>
+        <input className="input" id="remote-name" maxLength={64} value={name}
+          onChange={e => setName(e.target.value)} disabled={busy} />
+        {error && <p role="alert">{t(error)}</p>}
+        <div className="dialog-actions">
+          <Button type="button" variant="secondary" disabled={busy} onClick={deny}>{t("remote.deny")}</Button>
+          <Button type="submit" disabled={busy || !/^\d{6}$/.test(code) || !name.trim()}>{t("remote.approve")}</Button>
+        </div>
+      </form>
+    </Dialog>
+  );
+}

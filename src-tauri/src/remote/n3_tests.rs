@@ -1,0 +1,464 @@
+//! Fake phone implementing the published transcript independently of the desktop.
+use super::{
+    protocol_tests::{control, read_control},
+    tests::{data, test_vault},
+    *,
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+use hmac::{Hmac, Mac};
+use serde_json::{json, Value};
+use sha2::Sha256;
+use std::sync::atomic::Ordering;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::{
+    commands::vault::{lock_vault_at, reset_vault_at},
+    state::AppState,
+};
+
+struct Desktop {
+    _dir: tempfile::TempDir,
+    data: PathBuf,
+    app: AppState,
+}
+
+impl Desktop {
+    async fn new() -> Self {
+        let (_dir, data) = data();
+        let app = AppState::default();
+        assert!(matches!(
+            app.remote.enable(&data, app.vault.clone()).await,
+            Err(AppError::VaultLocked)
+        ));
+        assert!(UnixStream::connect(data.join("remote/control.sock"))
+            .await
+            .is_err());
+        let app = AppState {
+            vault: test_vault(&data),
+            ..app
+        };
+        let this = Self { _dir, data, app };
+        this.enable().await;
+        this
+    }
+
+    async fn enable(&self) {
+        self.app
+            .remote
+            .enable(&self.data, self.app.vault.clone())
+            .await
+            .unwrap();
+    }
+
+    async fn status(&self) -> Value {
+        serde_json::to_value(self.app.remote.status(&self.app.vault).await.unwrap()).unwrap()
+    }
+
+    async fn peer(&self) -> UnixStream {
+        let mut stream = UnixStream::connect(self.data.join("remote/control.sock"))
+            .await
+            .unwrap();
+        send(&mut stream, json!({"type":"hello","versions":[1]})).await;
+        assert_eq!(
+            read_control(&mut stream).await,
+            json!({"type":"hello.ok","version":1})
+        );
+        stream
+    }
+
+    async fn invite(&self) -> Invitation {
+        let view = self.app.remote.invite(&self.app.vault).await.unwrap();
+        assert!(
+            view.svg.contains("<svg")
+                && view.svg.contains("viewBox=")
+                && view.svg.contains("<path")
+        );
+        let parts: Vec<_> = view.payload.split(':').collect();
+        assert_eq!(&parts[..2], &["nexterm-pair", "1"]);
+        let desktop = Uuid::parse_str(parts[2]).unwrap();
+        let id = Uuid::parse_str(parts[3]).unwrap();
+        let seed: [u8; 32] = B64.decode(parts[4]).unwrap().try_into().unwrap();
+        assert_eq!(view.id, id);
+        assert_eq!(
+            &*view.payload,
+            &format!("nexterm-pair:1:{desktop}:{id}:{}", B64.encode(seed))
+        );
+        Invitation { desktop, id, seed }
+    }
+
+    async fn approve(&self, id: Uuid, code: Option<&str>) -> Result<(), AppError> {
+        self.app
+            .remote
+            .decide(&self.app.vault, id, code, Some("My phone"))
+            .await
+    }
+
+    async fn pair(&self) -> Device {
+        let invite = self.invite().await;
+        let mut stream = self.peer().await;
+        let device = Uuid::new_v4();
+        let (proof, transcript) = invite.challenge(&mut stream, device).await;
+        send(&mut stream, proof).await;
+        assert_eq!(
+            read_control(&mut stream).await,
+            json!({"type":"pair.pending"})
+        );
+        let code = compare(&invite, &transcript);
+        assert_eq!(
+            self.status().await["pending"],
+            json!({"id":invite.id,"name":"Phone","code":code})
+        );
+        self.approve(invite.id, Some(&code)).await.unwrap();
+        let key = mac(
+            &mac(&[0; 32], &[&invite.seed]),
+            &[b"nexterm-v1/pair/key\0", &transcript, &[1]],
+        );
+        assert_eq!(
+            read_control(&mut stream).await,
+            json!({"type":"pair.ok","proof":tag(&key, "pair/accept", &transcript)})
+        );
+        eof(&mut stream).await;
+        assert_eq!(self.status().await["pending"], Value::Null);
+        Device {
+            desktop: invite.desktop,
+            id: device,
+            key,
+        }
+    }
+}
+
+struct Invitation {
+    desktop: Uuid,
+    id: Uuid,
+    seed: [u8; 32],
+}
+struct Device {
+    desktop: Uuid,
+    id: Uuid,
+    key: [u8; 32],
+}
+
+impl Invitation {
+    async fn challenge(&self, stream: &mut UnixStream, device: Uuid) -> (Value, Vec<u8>) {
+        let nonce = [55; 32];
+        send(stream, json!({"type":"pair.start","desktopId":self.desktop,"inviteId":self.id,"deviceId":device,"name":"Phone","clientNonce":B64.encode(nonce)})).await;
+        let frame = read_control(stream).await;
+        let mut transcript = transcript(self.desktop, self.id, device, nonce, &frame);
+        transcript.extend([0, 5]);
+        transcript.extend(b"Phone");
+        assert_eq!(frame["type"], "pair.challenge");
+        assert_eq!(frame["proof"], tag(&self.seed, "pair/server", &transcript));
+        (
+            json!({"type":"pair.proof","proof":tag(&self.seed, "pair/client", &transcript)}),
+            transcript,
+        )
+    }
+}
+
+impl Device {
+    fn start(&self) -> Value {
+        json!({"type":"auth.start","desktopId":self.desktop,"deviceId":self.id,"clientNonce":B64.encode([81; 32])})
+    }
+
+    async fn challenge(&self, stream: &mut UnixStream) -> Value {
+        send(stream, self.start()).await;
+        let frame = read_control(stream).await;
+        assert_eq!(frame["type"], "auth.challenge");
+        let epoch = Uuid::parse_str(frame["epoch"].as_str().unwrap()).unwrap();
+        let transcript = transcript(self.desktop, epoch, self.id, [81; 32], &frame);
+        assert_eq!(frame["proof"], tag(&self.key, "auth/server", &transcript));
+        json!({"type":"auth.proof","proof":tag(&self.key, "auth/client", &transcript)})
+    }
+}
+
+fn transcript(
+    desktop: Uuid,
+    context: Uuid,
+    device: Uuid,
+    nonce: [u8; 32],
+    frame: &Value,
+) -> Vec<u8> {
+    let server = B64.decode(frame["serverNonce"].as_str().unwrap()).unwrap();
+    assert_eq!(server.len(), 32);
+    [
+        b"\0\0\0\x01".as_slice(),
+        desktop.as_bytes(),
+        context.as_bytes(),
+        device.as_bytes(),
+        &nonce,
+        &server,
+    ]
+    .concat()
+}
+
+fn mac(key: &[u8], chunks: &[&[u8]]) -> [u8; 32] {
+    let mut h = Hmac::<Sha256>::new_from_slice(key).unwrap();
+    for chunk in chunks {
+        h.update(chunk);
+    }
+    h.finalize().into_bytes().into()
+}
+
+fn tag(key: &[u8], role: &str, transcript: &[u8]) -> String {
+    B64.encode(mac(
+        key,
+        &[b"nexterm-v1/", role.as_bytes(), &[0], transcript],
+    ))
+}
+
+fn compare(invite: &Invitation, transcript: &[u8]) -> String {
+    let tag = mac(&invite.seed, &[b"nexterm-v1/pair/code\0", transcript]);
+    format!(
+        "{:06}",
+        u32::from_be_bytes(tag[..4].try_into().unwrap()) % 1_000_000
+    )
+}
+
+async fn send(stream: &mut UnixStream, frame: Value) {
+    stream.write_all(&control(frame)).await.unwrap();
+}
+
+async fn eof(stream: &mut UnixStream) {
+    assert_eq!(
+        timeout(Duration::from_secs(1), stream.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+}
+
+async fn fatal(stream: &mut UnixStream, code: &str) {
+    assert_eq!(
+        read_control(stream).await,
+        json!({"type":"error","code":code})
+    );
+    eof(stream).await;
+}
+
+#[tokio::test]
+async fn n3_invitation_qr_double_redemption_wrong_code_and_denial() {
+    let desktop = Desktop::new().await;
+    let invite = desktop.invite().await;
+    let mut a = desktop.peer().await;
+    let mut b = desktop.peer().await;
+    let (proof_a, t) = invite.challenge(&mut a, Uuid::new_v4()).await;
+    let (proof_b, _) = invite.challenge(&mut b, Uuid::new_v4()).await;
+    send(&mut a, proof_a).await;
+    assert_eq!(read_control(&mut a).await, json!({"type":"pair.pending"}));
+    send(&mut b, proof_b).await;
+    fatal(&mut b, "PAIRING_EXPIRED").await;
+    let before = desktop.status().await;
+    let code = compare(&invite, &t);
+    let wrong = if code == "000000" { "000001" } else { "000000" };
+    assert_eq!(
+        desktop
+            .approve(invite.id, Some(wrong))
+            .await
+            .unwrap_err()
+            .to_string(),
+        "Comparison code does not match"
+    );
+    assert_eq!(desktop.status().await, before);
+    desktop.approve(invite.id, None).await.unwrap();
+    fatal(&mut a, "PAIRING_DENIED").await;
+    let mut later = desktop.peer().await;
+    send(&mut later, json!({"type":"pair.start","desktopId":invite.desktop,"inviteId":invite.id,"deviceId":Uuid::new_v4(),"name":"Phone","clientNonce":B64.encode([0; 32])})).await;
+    fatal(&mut later, "PAIRING_EXPIRED").await;
+    assert_eq!(desktop.status().await["devices"], json!([]));
+    assert_eq!(desktop.status().await["pending"], Value::Null);
+}
+
+#[tokio::test]
+async fn n3_expired_invitation_proof_and_pending_approval_store_nothing() {
+    let desktop = Desktop::new().await;
+    let gate = desktop.app.remote.gate().await.unwrap();
+    for pending in [false, true] {
+        let invite = desktop.invite().await;
+        let mut phone = desktop.peer().await;
+        let (proof, transcript) = invite.challenge(&mut phone, Uuid::new_v4()).await;
+        if pending {
+            send(&mut phone, proof.clone()).await;
+            assert_eq!(
+                read_control(&mut phone).await,
+                json!({"type":"pair.pending"})
+            );
+        }
+        gate.elapsed_for_test.fetch_add(91, Ordering::Relaxed);
+        if pending {
+            assert!(desktop
+                .approve(invite.id, Some(&compare(&invite, &transcript)))
+                .await
+                .is_err());
+        } else {
+            send(&mut phone, proof).await;
+        }
+        fatal(&mut phone, "PAIRING_EXPIRED").await;
+        assert_eq!(desktop.status().await["devices"], json!([]));
+        assert_eq!(desktop.status().await["pending"], Value::Null);
+    }
+}
+
+#[tokio::test]
+async fn n3_paired_device_persists_without_auto_enable_and_authentication_is_single_use() {
+    let mut desktop = Desktop::new().await;
+    let device = desktop.pair().await;
+    desktop.app.remote.shutdown().await;
+    desktop.app = AppState {
+        vault: Arc::new(Mutex::new(Some(
+            Vault::unlock(&desktop.data, "remote fixture").unwrap(),
+        ))),
+        ..AppState::default()
+    };
+    assert_eq!(
+        desktop.status().await,
+        json!({"enabled":false,"unlocked":true,"invite":null,"pending":null,"devices":[{"id":device.id,"name":"My phone","connected":false}]})
+    );
+    assert!(
+        UnixStream::connect(desktop.data.join("remote/control.sock"))
+            .await
+            .is_err()
+    );
+    desktop.enable().await;
+    let mut phone = desktop.peer().await;
+    let proof = device.challenge(&mut phone).await;
+    send(&mut phone, proof.clone()).await;
+    assert_eq!(read_control(&mut phone).await, json!({"type":"auth.ok"}));
+    send(
+        &mut phone,
+        json!({"type":"request","rid":"r1","op":"terminal.open"}),
+    )
+    .await;
+    assert_eq!(
+        read_control(&mut phone).await,
+        json!({"type":"response","rid":"r1","error":{"code":"UNSUPPORTED"}})
+    );
+    let mut other = desktop.peer().await;
+    send(&mut other, device.start()).await;
+    fatal(&mut other, "UNAUTHENTICATED").await;
+    send(&mut phone, proof.clone()).await;
+    fatal(&mut phone, "UNAUTHENTICATED").await;
+    let mut next = desktop.peer().await;
+    assert_ne!(device.challenge(&mut next).await, proof);
+    send(&mut next, proof).await;
+    fatal(&mut next, "UNAUTHENTICATED").await;
+    assert_eq!(
+        desktop.status().await["devices"],
+        json!([{"id":device.id,"name":"My phone","connected":false}])
+    );
+}
+
+async fn race_proof(
+    desktop: &Desktop,
+    stream: &mut UnixStream,
+    proof: Value,
+    transition: impl std::future::Future<Output = ()>,
+) {
+    let guard = desktop.app.vault.lock().await;
+    tokio::pin!(transition);
+    tokio::select! {
+        biased;
+        _ = &mut transition => panic!("transition did not serialize with the vault"),
+        _ = std::future::ready(()) => {}
+    }
+    // The transition is already queued on the vault when the phone sends a
+    // valid proof. Release both competitors without relying on a timer.
+    send(stream, proof).await;
+    drop(guard);
+    transition.await;
+    eof(stream).await;
+}
+
+#[tokio::test]
+async fn n3_vault_lock_reset_and_suspend_invalidate_outstanding_challenges() {
+    let desktop = Desktop::new().await;
+    let device = desktop.pair().await;
+    for kind in ["lock", "suspend", "reset"] {
+        let mut phone = desktop.peer().await;
+        let proof = device.challenge(&mut phone).await;
+        match kind {
+            "suspend" => {
+                let gate = desktop.app.remote.gate().await.unwrap();
+                gate.suspend
+                    .simulated_suspend
+                    .store(true, Ordering::Relaxed);
+                // Do not tick the watchdog; the next proof itself must fail closed.
+                let _ = phone.write_all(&control(proof)).await;
+                eof(&mut phone).await;
+            }
+            _ => {
+                race_proof(&desktop, &mut phone, proof, async {
+                    if kind == "lock" {
+                        lock_vault_at(&desktop.app).await;
+                    } else {
+                        reset_vault_at(&desktop.app, &desktop.data).await.unwrap();
+                    }
+                })
+                .await;
+            }
+        }
+        assert_eq!(desktop.status().await["enabled"], false);
+        if kind == "reset" {
+            assert_eq!(desktop.status().await["devices"], json!([]));
+            break;
+        }
+        if kind == "lock" {
+            *desktop.app.vault.lock().await =
+                Some(Vault::unlock(&desktop.data, "remote fixture").unwrap());
+            assert_eq!(desktop.status().await["enabled"], false);
+        } else {
+            assert_eq!(desktop.status().await["unlocked"], true);
+        }
+        desktop.enable().await;
+    }
+}
+
+#[tokio::test]
+async fn n3_auth_timeout_and_revocation_terminate_peers_and_persist() {
+    let desktop = Desktop::new().await;
+    let device = desktop.pair().await;
+    let mut old = desktop.peer().await;
+    let proof = device.challenge(&mut old).await;
+    desktop
+        .app
+        .remote
+        .gate()
+        .await
+        .unwrap()
+        .elapsed_for_test
+        .fetch_add(6, Ordering::Relaxed);
+    send(&mut old, proof).await;
+    fatal(&mut old, "TIMEOUT").await;
+    let mut live = desktop.peer().await;
+    let proof = device.challenge(&mut live).await;
+    send(&mut live, proof).await;
+    assert_eq!(read_control(&mut live).await, json!({"type":"auth.ok"}));
+    let other = desktop.pair().await;
+    let mut racing = desktop.peer().await;
+    let proof = other.challenge(&mut racing).await;
+    race_proof(&desktop, &mut racing, proof, async {
+        desktop
+            .app
+            .remote
+            .revoke(&desktop.app.vault, other.id)
+            .await
+            .unwrap();
+    })
+    .await;
+    send(&mut live, json!({"type":"ping"})).await;
+    assert_eq!(read_control(&mut live).await, json!({"type":"pong"}));
+    desktop
+        .app
+        .remote
+        .revoke(&desktop.app.vault, device.id)
+        .await
+        .unwrap();
+    eof(&mut live).await;
+    assert_eq!(desktop.status().await["devices"], json!([]));
+    desktop.app.remote.shutdown().await;
+    *desktop.app.vault.lock().await = Some(Vault::unlock(&desktop.data, "remote fixture").unwrap());
+    desktop.enable().await;
+    let mut later = desktop.peer().await;
+    send(&mut later, device.start()).await;
+    fatal(&mut later, "UNAUTHENTICATED").await;
+}

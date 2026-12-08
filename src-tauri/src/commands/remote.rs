@@ -1,21 +1,38 @@
-//! Local settings commands. Neither is dispatched from the socket.
+//! Local experimental settings commands; none are dispatched from the socket.
 
+use serde_json::Value;
 use tauri::{AppHandle, State, Window};
+use uuid::Uuid;
 
 use crate::{error::AppError, state::AppState};
 
 #[cfg(all(desktop, unix))]
-fn local_data_dir(app: &AppHandle, window: &Window) -> Result<std::path::PathBuf, AppError> {
-    use tauri::Manager;
-
+fn local_window(window: &Window) -> Result<(), AppError> {
+    if !cfg!(all(
+        debug_assertions,
+        any(target_os = "macos", target_os = "linux")
+    )) {
+        return Err(unsupported());
+    }
     if window.label() != "main" {
         return Err(AppError::Other(
             "Remote access can only be changed from the main window".into(),
         ));
     }
+    Ok(())
+}
+
+#[cfg(all(desktop, unix))]
+fn local_data_dir(app: &AppHandle, window: &Window) -> Result<std::path::PathBuf, AppError> {
+    use tauri::Manager;
+    local_window(window)?;
     app.path()
         .app_data_dir()
         .map_err(|_| AppError::Other("Cannot determine app data directory".into()))
+}
+
+fn unsupported() -> AppError {
+    AppError::Other("Experimental remote access is unavailable in this build".into())
 }
 
 #[tauri::command]
@@ -26,20 +43,15 @@ pub async fn enable_remote_access(
 ) -> Result<(), AppError> {
     #[cfg(all(desktop, unix))]
     {
-        let data = local_data_dir(&app, &window)?;
-        let vault = state.vault.lock().await;
-        if !vault.as_ref().is_some_and(crate::vault::Vault::is_unlocked) {
-            return Err(AppError::VaultLocked);
-        }
-        state.remote.enable(&data).await?;
-        Ok(())
+        state
+            .remote
+            .enable(&local_data_dir(&app, &window)?, state.vault.clone())
+            .await
     }
     #[cfg(not(all(desktop, unix)))]
     {
         let _ = (app, window, state);
-        Err(AppError::Other(
-            "Remote access is unsupported on this platform".into(),
-        ))
+        Err(unsupported())
     }
 }
 
@@ -60,8 +72,82 @@ pub async fn disable_remote_access(
     #[cfg(not(all(desktop, unix)))]
     {
         let _ = (app, window, state);
-        Err(AppError::Other(
-            "Remote access is unsupported on this platform".into(),
-        ))
+        Err(unsupported())
+    }
+}
+
+#[tauri::command]
+pub async fn remote_status(window: Window, state: State<'_, AppState>) -> Result<Value, AppError> {
+    #[cfg(all(desktop, unix))]
+    {
+        local_window(&window)?;
+        Ok(serde_json::to_value(
+            state.remote.status(&state.vault).await?,
+        )?)
+    }
+    #[cfg(not(all(desktop, unix)))]
+    {
+        let _ = (window, state);
+        Err(unsupported())
+    }
+}
+
+#[tauri::command]
+pub async fn remote_pair_invite(
+    window: Window,
+    state: State<'_, AppState>,
+) -> Result<Value, AppError> {
+    #[cfg(all(desktop, unix))]
+    {
+        local_window(&window)?;
+        Ok(serde_json::to_value(
+            state.remote.invite(&state.vault).await?,
+        )?)
+    }
+    #[cfg(not(all(desktop, unix)))]
+    {
+        let _ = (window, state);
+        Err(unsupported())
+    }
+}
+
+#[tauri::command]
+pub async fn remote_pair_decide(
+    window: Window,
+    state: State<'_, AppState>,
+    id: Uuid,
+    code: Option<String>,
+    name: Option<String>,
+) -> Result<(), AppError> {
+    #[cfg(all(desktop, unix))]
+    {
+        local_window(&window)?;
+        state
+            .remote
+            .decide(&state.vault, id, code.as_deref(), name.as_deref())
+            .await
+    }
+    #[cfg(not(all(desktop, unix)))]
+    {
+        let _ = (window, state, id, code, name);
+        Err(unsupported())
+    }
+}
+
+#[tauri::command]
+pub async fn remote_revoke(
+    window: Window,
+    state: State<'_, AppState>,
+    id: Uuid,
+) -> Result<(), AppError> {
+    #[cfg(all(desktop, unix))]
+    {
+        local_window(&window)?;
+        state.remote.revoke(&state.vault, id).await
+    }
+    #[cfg(not(all(desktop, unix)))]
+    {
+        let _ = (window, state, id);
+        Err(unsupported())
     }
 }

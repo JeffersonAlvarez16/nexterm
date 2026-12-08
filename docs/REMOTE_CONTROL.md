@@ -1,7 +1,8 @@
 # NexTerm remote control from Android
 
-**Status:** Proposed for approval — `odd/tasks/audit-fixes.md`, T11 / S35–S36 (L6).
-This is a design, not approval to implement or change either app.
+**Status:** N1–N3 implement the experimental NexTerm transport, pairing and lifecycle.
+Session operations and the Android launcher integration below remain design only.
+Scope and policy decisions are tracked in `odd/tasks/audit-fixes.md`, S35–S37.
 
 ## Recommendation and scope
 
@@ -27,7 +28,7 @@ Android launcher → JSch / SSH to Mac → nexterm-remote-bridge → Unix socket
   and metrics remain future S35 work; each needs its own scopes and review.
 - No HTTP/TCP listener, PWA, new mobile app, cloud relay, or additional Tailscale service.
   The launcher repository is `/Users/desarrollo/Documents/TWS/launcher`. Future launcher
-  implementation belongs on a new branch, without pushing. This design changes only NexTerm docs.
+  implementation belongs on a new branch, without pushing.
 
 ## Fit with the repositories
 
@@ -142,11 +143,14 @@ is sent over a previously open connection that bypassed verification.
    transcript: version, desktop and invite IDs, proposed device ID, and both nonces. Use
    distinct role labels and an unambiguous byte encoding. Atomically reserve the invite
    on the first valid proof. Both UIs show a short code derived from that transcript.
-3. Compare the code and approve locally in NexTerm. Set the device name, operation scopes
-   and permitted shared sessions. Derive a distinct per-device HMAC key with HKDF-SHA-256
-   from the seed and transcript; send acceptance authenticated with that key only after
-   approval. Persist the key in Android Keystore-backed storage and macOS Keychain; keep
-   policy in a separate owner-only registry. Burn the seed on use, denial, timeout or cancel.
+3. Compare the code and approve locally in NexTerm. The desktop user enters the phone's
+   code and can set the device name. N3 grants no operation scopes or session shares; those
+   belong to N4 and later. Derive a distinct device key with HKDF-SHA-256 from the seed and
+   transcript. The desktop stores the key, device metadata and revocation IDs in one record
+   in the existing encrypted SSH vault before sending authenticated acceptance. This reuses
+   the vault's atomic writes and does not require a second secret store: remote access already
+   requires the vault to be unlocked. L3 stores the independently derived phone copy in
+   Android Keystore-backed storage. Burn the seed on valid proof, denial, timeout or cancel.
 4. Each new bridge connection negotiates the version and exchanges fresh random nonces.
    Both sides prove possession of the device key using role-separated HMACs over a canonical
    transcript binding the version, desktop and device IDs, nonces and enablement epoch.
@@ -297,7 +301,10 @@ once channel 7 is authorized and at least two bytes of send credit have been gra
   After sending cancel or close, send no further frames for that channel, but continue
   reading and handle or discard any in-flight data until `closed`.
 - A head chunk blocked by credit for 10 seconds closes only that channel with
-  `{"type":"closed","channel":7,"code":"BACKPRESSURE"}`. A frame that cannot be written
+  `{"type":"closed","channel":7,"code":"BACKPRESSURE"}` when the desktop is the blocked
+  writer. `closed` is desktop-to-phone only: when the phone is the blocked writer it sends
+  `cancel` for that channel and reports `BACKPRESSURE` locally once the desktop's `closed`
+  confirmation arrives. A frame that cannot be written
   in 5 seconds closes the connection, since skipping part of a frame would desynchronize
   all channels. The desktop allows 5 seconds for the complete hello and 30 seconds for
   each subsequent inbound frame (including idle time; partial reads do not reset it).
@@ -307,6 +314,78 @@ once channel 7 is authorized and at least two bytes of send credit have been gra
   best-effort within 5 seconds: finish any partially sent frame first or close without
   the error if transport progress is impossible. Clean EOF between frames, transport
   failure, or local shutdown closes the connection without draining queued data.
+
+### Pairing, authentication and lifecycle (N3)
+
+N3 exposes no SSH or SFTP operations or data channels. After `auth.ok`, a valid `request`
+returns `{"type":"response","rid":"r1","error":{"code":"UNSUPPORTED"}}`; unauthenticated
+requests, `ping`, unknown controls and channel controls retain their N2 behavior.
+
+**Encoding.** These are kind 1 frames; the JSON examples use the framing specified above.
+`D`, `I`, `X`, and `E` below stand for desktop, invitation, phone device, and enablement
+UUIDs. Send canonical lowercase hyphenated UUID strings; use their 16 RFC 9562 octets in MAC
+inputs (not the text). All nonces, seeds and HMAC tags are 32 bytes, encoded in JSON or QR
+as 43 unpadded Base64url characters (RFC 4648 §5). Decode before computing a MAC. Strings in
+MAC inputs are UTF-8. `name` is 1–64 UTF-8 bytes, cannot have leading/trailing whitespace or
+control characters, and is sent unchanged for the initial challenge.
+
+**Invitation.** The desktop **Pair device** button produces a QR whose payload is exactly
+`nexterm-pair:1:D:I:S`, where `S` is the 32-byte seed encoded as above. It has no trailing
+newline, URL, host or command. Use the QR only after checking the configured Mac SSH host
+key; do not send `S` in any frame. `D` becomes stable when the first pairing is saved;
+`I`, `S`, and the 90-second invitation are single-use and in memory only.
+
+**Pairing transcript** `P` is the concatenation:
+
+```text
+u32be(1) || D || I || X || clientNonce || serverNonce || u16be(nameUtf8ByteLength) || nameUtf8
+```
+
+- Phone → `{"type":"pair.start","desktopId":"D","inviteId":"I","deviceId":"X","clientNonce":"N","name":"Phone"}`.
+  Generate `X` as a fresh UUIDv4 and `N` as a fresh 32-byte nonce.
+- Desktop → `{"type":"pair.challenge","serverNonce":"N2","proof":"TAG"}`. Verify the
+  tag with the seed, role `pair/server`, and `P` before sending a proof.
+- Phone → `{"type":"pair.proof","proof":"TAG"}`. Use the seed, role `pair/client`, and `P`.
+  Send it once, within 5 seconds and before invitation expiry. The first valid proof
+  consumes the invitation; a second peer cannot redeem it even if already challenged.
+- Desktop → `{"type":"pair.pending"}`. At this point both sides display the same six ASCII
+  digits, the unsigned big-endian first four bytes of `tag(S, pair/code, P)` modulo 1,000,000,
+  left-padded with zeros. The desktop user enters the phone's code. A mismatch stores
+  nothing and leaves the request pending. The phone may send `ping` during the wait.
+- On local approval, desktop → `{"type":"pair.ok","proof":"TAG"}` then EOF. Verify the
+  tag with the device key, role `pair/accept`, and `P`. The key is HKDF-SHA-256 with
+  IKM `S`, salt 32 zero bytes, info `ASCII("nexterm-v1/pair/key") || 00 || P`, output
+  length 32. Do not persist the key on the phone until the acceptance verifies. A denied,
+  expired or disconnected request cannot be used again. Pair with a new `X` after revocation.
+
+**Authentication transcript** `A` is `u32be(1) || D || E || X || clientNonce || serverNonce`.
+After `hello.ok`, an enrolled phone sends
+`{"type":"auth.start","desktopId":"D","deviceId":"X","clientNonce":"N"}` with a new
+nonce. The desktop replies `{"type":"auth.challenge","epoch":"E","serverNonce":"N2","proof":"TAG"}`
+with a fresh nonce and tag using the device key, role `auth/server`, and `A`. Verify it
+before sending `{"type":"auth.proof","proof":"TAG"}` using role `auth/client` and `A`.
+The desktop replies `{"type":"auth.ok"}` only on valid proof, within 5 seconds, once per
+challenge. Authorization belongs to that connection only; there is no bearer token.
+
+For every role above, `tag(key, role, transcript) = HMAC-SHA-256(key, ASCII("nexterm-v1/" + role) || 00 || transcript)`.
+Each connection accepts at most one pairing/authentication attempt. Invalid or out-of-order
+proofs, unknown or revoked devices, or an occupied device slot give `UNAUTHENTICATED`.
+A malformed field gives `PROTOCOL_ERROR`; pairing denial/cancellation uses `PAIRING_DENIED`,
+a missing/expired/already redeemed invitation uses `PAIRING_EXPIRED`, a new pairing attempt
+while approval is pending uses `PAIRING_BUSY`, and an expired auth challenge uses `TIMEOUT`.
+All these handshake errors use the N2 fatal `error` frame and then EOF. Global invalidation
+or revocation may close without a frame. A device occupies one authenticated or challenged
+connection slot; the listener retains the 32-peer cap and permits up to 32 enrolled devices.
+
+**Enablement.** Opt in on a debug desktop build with
+`VITE_EXPERIMENTAL_REMOTE=1 pnpm tauri dev`. Production builds cannot mount the panel or
+activate these IPC commands. Enabling
+locally requires the unlocked SSH vault. Each enablement gets a random epoch; disable,
+manual/idle vault lock, reset, suspend and exit cancel that epoch before cleanup. Awake and
+sleep-inclusive monotonic clocks are compared on incoming frames and before sending, so a
+stale proof cannot be accepted just because the watchdog has not run yet. Unlocking, waking,
+and relaunching leave access off until the user explicitly enables it again. Revocation
+persists the removed device ID and disconnects its challenged or authenticated connection.
 
 Application response results, `progress`, final sequence on successful end-of-stream,
 `FORBIDDEN`, `SESSION_GONE` and `CONFLICT_CHANGED` are for later units. Never forward raw
