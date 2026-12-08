@@ -76,7 +76,8 @@ Branch: `fix/audit-2026-12`. Evidence paths are `file:line` at commit 08ef52a.
 | T10 | S35 | worker (design doc) | none | 0a50ab6 |
 | T11 | S36 | worker (design doc rev: local API over SSH) | none | 0bae1b4 |
 | T1b | S3,S5,S7 | worker | 1 | cd661df |
-| T4c | S13,S14 | worker | 4 | |
+| T4c | S13,S14 | worker | 4 | 99e858b |
+| T4d | S13 | worker | 4 | |
 | N1-N6 | S36,S37 | worker per unit (docs/REMOTE_CONTROL.md) | 2 | |
 | L1-L5 | S36,S37 | worker per unit, launcher repo branch | 2 | |
 
@@ -90,4 +91,5 @@ Branch: `fix/audit-2026-12`. Evidence paths are `file:line` at commit 08ef52a.
 - L7 — User approved docs/REMOTE_CONTROL.md (0bae1b4): "Aprobado, implementar"; production sessions: "Todo, con confirmación en la PC"; Android biometric step-up: "Sí, siempre" (every new terminal or upload).
 - L8 — T1 verifier: S2,S4,S6 PASS; S3 FAIL (no fsync of file+dir on create/replace, vault.rs:490-520, fs_secure/mod.rs:61-77); S5 FAIL (bastion secret stored under jumpHost.id not deleted, ConnectionDialog.tsx:468-485 vs commands/profile.rs:139-149); S7 FAIL (import_profiles and reorder_profiles mutate memory before save, commands/profile.rs:180-193,553-560). Probes in /tmp/nexterm-t1.IQ6Nhuif. -> T1b.
 - L9 — T4b 07916e6 verifier (inspection only): S13 FAIL: SFTP takes per-session write lock then re-locks global mutex and holds write during subsystem open/close (commands/sftp.rs:210-239,288-305); remote tunnel holds write across tcpip_forward/cancel (commands/tunnel.rs:145-191,300-322); queued writer blocks disconnect's read (tokio RwLock fairness) so SSH close may never be sent; PTY/SFTP/exec channel opens have no timeout. S14 FAIL: local listener task starts accepting and emits Active before reservation is published; stop_tunnel abort() does not await listener release, so immediate rebind of same port can fail (proposed test cancelled_local_start_releases_port_before_returning). -> T4c.
+- L10 — T4c 99e858b re-verify: all L9 items PASS except remote start still holds per-session write lock while awaiting tcpip_forward reply (bounded 15s; russh 0.50.4 tcpip_forward takes &mut self). Regression: on remote start/cancel timeout the code disconnects the whole SSH session (ssh/tunnel.rs:389-394,922-927), killing terminals. Parent decision (T4d): never disconnect the session on a forward timeout; on start timeout with a known port send cancel_tcpip_forward for that host:port; with port 0 surface a warning that the server-side listener may linger until disconnect; on cancel timeout report error only. Do not patch/upgrade russh (dependency change) in this feature; residual 15s write-lock window accepted and documented.
 - L3 — User decisions: "Todo (38), por fases: altas primero"; "Control remoto del escritorio".

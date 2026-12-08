@@ -308,6 +308,7 @@ pub fn run() {
             commands::sftp::choose_application,
             commands::sftp::sftp_open_external,
             commands::sftp::sftp_open_with_app,
+            commands::edit_hash::edit_temp_file_sha256,
             commands::sftp::sftp_save_and_reveal,
             commands::sftp::list_local_dir,
             commands::sftp::open_local_file,

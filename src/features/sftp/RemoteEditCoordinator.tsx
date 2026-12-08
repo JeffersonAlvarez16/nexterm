@@ -26,11 +26,12 @@ function normalizeMtime(value: unknown): number | null {
 
 async function readLocalVersion(path: string) {
   const { mtime, size, birthtime, dev, ino } = await stat(path);
+  const hash = await tauriInvoke<string>("edit_temp_file_sha256", { path });
   const modified = normalizeMtime(mtime);
-  // Detect size changes and atomic replacements even if the editor preserves mtime.
+  // Compare contents as well as metadata: editors can preserve either one.
   return {
     mtime: modified,
-    key: JSON.stringify([modified, size, normalizeMtime(birthtime), dev, ino]),
+    key: JSON.stringify([modified, size, normalizeMtime(birthtime), dev, ino, hash]),
   };
 }
 
@@ -70,6 +71,7 @@ export function RemoteEditCoordinator() {
 
   useEffect(() => {
     let active = true;
+    const pendingPaths = new Set<string>();
     const poll = () => {
       const currentSessions = Object.values(useRemoteEditStore.getState().sessions);
       const currentPaths = new Set(currentSessions.map((session) => session.localPath));
@@ -77,10 +79,11 @@ export function RemoteEditCoordinator() {
         if (!currentPaths.has(path)) knownVersions.current.delete(path);
       }
       for (const session of currentSessions) {
-        if (session.syncing || session.dirty) continue;
+        if (session.syncing || session.dirty || pendingPaths.has(session.localPath)) continue;
+        pendingPaths.add(session.localPath);
         void readLocalVersion(session.localPath)
           .then((version) => {
-            // Ignore a stat started before the session was removed, edited, or synced.
+            // Ignore a read started before the session was removed, edited, or synced.
             if (!active || useRemoteEditStore.getState().sessions[session.id] !== session) return;
             const known = knownVersions.current.get(session.localPath);
             const changed = known !== undefined
@@ -95,6 +98,9 @@ export function RemoteEditCoordinator() {
           })
           .catch(() => {
             // Temp file may have been removed by the editor or OS.
+          })
+          .finally(() => {
+            pendingPaths.delete(session.localPath);
           });
       }
     };

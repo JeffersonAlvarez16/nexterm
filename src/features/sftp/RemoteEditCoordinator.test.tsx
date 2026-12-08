@@ -14,11 +14,18 @@ vi.mock("@tauri-apps/api/window", () => ({
 vi.mock("@tauri-apps/plugin-fs", () => ({ readTextFile: vi.fn(), stat: vi.fn() }));
 
 const invoke = vi.mocked(tauriInvoke);
+const upload = vi.fn();
+const readRemote = vi.fn();
+const hash = {
+  abc: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+  xyz: "3608bca1e44ea6c4d268eb6db02260269892c0b42b86bbf1e77a6fa16c3c9282",
+};
+let localContent: keyof typeof hash;
 const file = {
   id: "edit",
   sessionId: "session",
   remotePath: "/server/report.txt",
-  localPath: "/tmp/report.txt",
+  localPath: "/tmp/nexterm/report.txt",
   fileName: "report.txt",
   dirty: false,
   syncing: false,
@@ -47,6 +54,18 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.resetAllMocks();
   metadata(1000);
+  localContent = "abc";
+  upload.mockResolvedValue(undefined);
+  readRemote.mockResolvedValue({ content: "original" });
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "edit_temp_file_sha256") {
+      expect(args).toEqual({ path: file.localPath });
+      return hash[localContent];
+    }
+    if (command === "sftp_upload") return upload(args);
+    if (command === "sftp_read_file") return readRemote(args);
+    throw new Error(`Unexpected IPC command: ${command}`);
+  });
   localStorage.setItem("locale", "en");
 });
 
@@ -69,25 +88,44 @@ it.each([
   expect(screen.getByRole("button", { name: "Upload changes" })).toBeEnabled();
 });
 
-it("keeps changes made during upload available for a second sync", async () => {
+it("detects a change from abc to xyz with unchanged metadata while polling", async () => {
+  metadata(1000, 3);
+  setup();
+  await act(async () => vi.advanceTimersByTimeAsync(1500));
+  expect(screen.queryByRole("button", { name: "Upload changes" })).toBeNull();
+
+  localContent = "xyz";
+  await act(async () => vi.advanceTimersByTimeAsync(1500));
+
+  expect(screen.getByRole("button", { name: "Upload changes" })).toBeEnabled();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(upload).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["metadata changes", () => metadata(1000, 4)],
+  ["abc becomes xyz with unchanged metadata", () => { localContent = "xyz"; }],
+] as const)("keeps changes made during upload available for a second sync when %s", async (_, edit) => {
+  metadata(1000, 3);
   setup(true);
   let completeUpload!: () => void;
-  invoke.mockImplementationOnce(() => new Promise<void>((resolve) => { completeUpload = resolve; }));
-  invoke.mockResolvedValueOnce(undefined);
+  upload.mockImplementationOnce(() => new Promise<void>((resolve) => { completeUpload = resolve; }));
 
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "Upload changes" })));
   expect(screen.getByRole("button", { name: "Uploading report.txt..." })).toBeDisabled();
-  expect(invoke).toHaveBeenCalledWith("sftp_upload", expect.objectContaining({
+  expect(upload).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
     localPath: file.localPath,
     remotePath: file.remotePath,
   }));
-  metadata(1000, 43);
+  edit();
   await act(async () => completeUpload());
 
   const retry = screen.getByRole("button", { name: "Upload changes" });
   expect(retry).toBeEnabled();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(upload).toHaveBeenCalledTimes(1);
   await act(async () => fireEvent.click(retry));
-  expect(invoke.mock.calls.map(([command]) => command)).toEqual(["sftp_upload", "sftp_upload"]);
+  expect(upload).toHaveBeenCalledTimes(2);
   expect(screen.queryByRole("button", { name: "Upload changes" })).toBeNull();
 });
 
@@ -96,7 +134,7 @@ it("discards the current edit but detects the next external save", async () => {
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "Discard" })));
   await act(async () => vi.advanceTimersByTimeAsync(1500));
   expect(screen.queryByRole("button", { name: "Upload changes" })).toBeNull();
-  expect(invoke).not.toHaveBeenCalled();
+  expect(upload).not.toHaveBeenCalled();
 
   metadata(1001);
   await act(async () => vi.advanceTimersByTimeAsync(1500));
@@ -105,7 +143,7 @@ it("discards the current edit but detects the next external save", async () => {
 
 it("shows an upload error without discarding pending changes", async () => {
   setup(true);
-  invoke.mockRejectedValueOnce(new Error("upload disconnected"));
+  upload.mockRejectedValueOnce(new Error("upload disconnected"));
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "Upload changes" })));
   expect(screen.getByText("upload disconnected")).toBeVisible();
   expect(screen.getByRole("button", { name: "Upload changes" })).toBeEnabled();
@@ -114,11 +152,10 @@ it("shows an upload error without discarding pending changes", async () => {
 it("reads the remote path over IPC and renders the real diff", async () => {
   setup(true);
   vi.mocked(readTextFile).mockResolvedValue("edited");
-  invoke.mockResolvedValue({ content: "original" });
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "Review Diff" })));
 
   expect(readTextFile).toHaveBeenCalledExactlyOnceWith(file.localPath);
-  expect(invoke).toHaveBeenCalledExactlyOnceWith("sftp_read_file", {
+  expect(readRemote).toHaveBeenCalledExactlyOnceWith({
     sessionId: file.sessionId,
     remotePath: file.remotePath,
     maxLines: null,
@@ -130,9 +167,8 @@ it("reads the remote path over IPC and renders the real diff", async () => {
 it.each(["local", "remote"])("shows %s read failures instead of a diff against empty text", async (side) => {
   setup(true);
   vi.mocked(readTextFile).mockResolvedValue("edited");
-  invoke.mockResolvedValue({ content: "original" });
   if (side === "local") vi.mocked(readTextFile).mockRejectedValueOnce(new Error("file unavailable"));
-  else invoke.mockRejectedValueOnce(new Error("file unavailable"));
+  else readRemote.mockRejectedValueOnce(new Error("file unavailable"));
 
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "Review Diff" })));
   expect(screen.getByText("file unavailable")).toBeVisible();

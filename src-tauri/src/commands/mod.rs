@@ -5,6 +5,7 @@
 
 pub mod connection;
 pub mod docker;
+pub mod edit_hash;
 pub mod exec;
 pub mod keygen;
 pub mod monitoring;
