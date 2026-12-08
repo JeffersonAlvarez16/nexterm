@@ -635,7 +635,8 @@ pub async fn sftp_download(
 ///
 /// Reports progress as ONE aggregate transfer (total bytes summed from a
 /// pre-walk of the remote tree) so the UI shows a single entry in the
-/// transfer overlay rather than one per file.
+/// transfer overlay rather than one per file. Symlinks below the chosen local
+/// root are rejected, and setup or transfer errors are reported on the channel.
 ///
 /// Lock strategy: same as sftp_download — clone Arc, drop lock,
 /// run I/O without holding the global sessions lock.
@@ -650,7 +651,25 @@ pub async fn sftp_download_folder(
     // Existing callers that omit this parameter get the historic overwrite behavior.
     conflict_policy: Option<String>,
 ) -> Result<TransferId, AppError> {
-    let local = PathBuf::from(&local_path);
+    sftp_download_folder_inner(
+        &state,
+        session_id,
+        remote_path,
+        PathBuf::from(local_path),
+        on_progress,
+        conflict_policy.into(),
+    )
+    .await
+}
+
+async fn sftp_download_folder_inner(
+    state: &AppState,
+    session_id: SessionId,
+    remote_path: String,
+    local: PathBuf,
+    on_progress: Channel<TransferEvent>,
+    policy: sftp::ConflictPolicy,
+) -> Result<TransferId, AppError> {
     let folder_name = remote_path
         .rsplit('/')
         .find(|s| !s.is_empty())
@@ -660,7 +679,7 @@ pub async fn sftp_download_folder(
     let cancel_token = CancellationToken::new();
     let transfer_id = Uuid::new_v4();
 
-    let sftp_session = {
+    let sftp_session = async {
         let mut sessions = state.sessions.lock().await;
         let handle = sessions
             .get_mut(&session_id)
@@ -693,10 +712,10 @@ pub async fn sftp_download_folder(
             },
         );
 
-        sftp_handle.session.clone()
-    };
-
-    let policy = sftp::ConflictPolicy::from(conflict_policy);
+        Ok(sftp_handle.session.clone())
+    }
+    .await
+    .inspect_err(|error| sftp::report_download_failure(error, transfer_id, &on_progress))?;
 
     let result = sftp::download_dir(
         &sftp_session,
@@ -1322,6 +1341,55 @@ mod tests {
             cancel_token: tokio_util::sync::CancellationToken::new(),
             remote_forward_registry: None,
         }
+    }
+
+    #[tokio::test]
+    async fn recursive_download_emits_one_failed_event_when_session_is_missing() {
+        let state = make_empty_state();
+        let session_id = Uuid::new_v4();
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("destination");
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let on_progress = tauri::ipc::Channel::new({
+            let events = Arc::clone(&events);
+            move |body| {
+                let tauri::ipc::InvokeResponseBody::Json(body) = body else {
+                    panic!("expected JSON event");
+                };
+                events
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_str::<serde_json::Value>(&body).unwrap());
+                Ok(())
+            }
+        });
+        let error = super::sftp_download_folder_inner(
+            &state,
+            session_id,
+            "/remote/folder".to_string(),
+            destination.clone(),
+            on_progress,
+            super::sftp::ConflictPolicy::Overwrite,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("Session not found: {session_id}")
+        );
+        assert!(!destination.exists());
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        let transfer_id: Uuid =
+            serde_json::from_value(events[0]["data"]["transferId"].clone()).unwrap();
+        assert_eq!(
+            events[0],
+            serde_json::json!({
+                "event": "failed",
+                "data": { "transferId": transfer_id, "error": error.to_string() }
+            })
+        );
     }
 
     // ── sftp_write_file_inner error paths ─────────────────────────────────────

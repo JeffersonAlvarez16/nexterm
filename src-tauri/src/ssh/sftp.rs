@@ -11,7 +11,8 @@
 // - Never buffers entire file in memory
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::io;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use tauri::ipc::Channel;
@@ -932,7 +933,7 @@ fn is_safe_component(name: &str) -> bool {
 /// Walk a remote directory tree and collect every dir/file pair to mirror locally.
 ///
 /// Returns `(dirs, files, total_bytes)` where:
-/// - `dirs` is parent-before-child ordered, so `create_dir_all` calls work in sequence
+/// - `dirs` is parent-before-child ordered
 /// - `files` lists `(remote_path, local_path, size)` for every regular file
 /// - `total_bytes` is the sum of file sizes — used as the aggregate progress denominator
 ///
@@ -995,22 +996,187 @@ async fn walk_remote_dir(
     Ok((dirs, files, total_bytes))
 }
 
+pub(crate) async fn prepare_download_root(path: &Path) -> io::Result<PathBuf> {
+    let path = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
+    tokio::fs::create_dir_all(path).await?;
+    // Only the user-selected root may follow a link. The downloaded paths
+    // are relative to this resolved root, not to the original alias.
+    tokio::fs::canonicalize(path).await
+}
+
+fn symlink_download_error(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("Refusing to follow local symlink '{}'", path.display()),
+    )
+}
+
+fn reject_download_link(path: &Path, metadata: &std::fs::Metadata) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        // Includes NTFS junctions and mount points, not just symbolic links.
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(symlink_download_error(path));
+        }
+    }
+    if metadata.is_symlink() {
+        return Err(symlink_download_error(path));
+    }
+    Ok(())
+}
+
+async fn download_entry_metadata(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) => {
+            reject_download_link(path, &metadata)?;
+            Ok(Some(metadata))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+async fn download_directory(root: &Path, relative: &Path, create: bool) -> io::Result<PathBuf> {
+    let mut path = root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid download path",
+            ));
+        };
+        path.push(name);
+        if create {
+            // Create one component at a time so no unchecked ancestor is followed.
+            match tokio::fs::create_dir(&path).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let metadata = tokio::fs::symlink_metadata(&path).await?;
+        reject_download_link(&path, &metadata)?;
+        if !metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                format!("Not a directory: '{}'", path.display()),
+            ));
+        }
+    }
+    Ok(path)
+}
+
+pub(crate) async fn create_download_dir(root: &Path, relative: &Path) -> io::Result<()> {
+    download_directory(root, relative, true).await.map(|_| ())
+}
+
+async fn download_file_path(root: &Path, relative: &Path) -> io::Result<PathBuf> {
+    let (Some(parent), Some(name)) = (relative.parent(), relative.file_name()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid download file path",
+        ));
+    };
+    let mut path = download_directory(root, parent, false).await?;
+    path.push(name);
+    Ok(path)
+}
+
+pub(crate) async fn download_file_exists(root: &Path, relative: &Path) -> io::Result<bool> {
+    let path = download_file_path(root, relative).await?;
+    Ok(download_entry_metadata(&path).await?.is_some())
+}
+
+pub(crate) async fn open_download_file(
+    root: &Path,
+    relative: &Path,
+) -> io::Result<tokio::fs::File> {
+    let path = download_file_path(root, relative).await?;
+    download_entry_metadata(&path).await?;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(not(windows))]
+    options.truncate(true);
+
+    let file = tokio::fs::OpenOptions::from(options).open(&path).await;
+    #[cfg(unix)]
+    let file = file.map_err(|error| {
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            symlink_download_error(&path)
+        } else {
+            error
+        }
+    });
+    let file = file?;
+    #[cfg(windows)]
+    {
+        // Win32 opens the reparse point itself; verify the handle before truncating.
+        reject_download_link(&path, &file.metadata().await?)?;
+        file.set_len(0).await?;
+    }
+    Ok(file)
+}
+
+async fn flush_download_file(
+    file: &mut (impl tokio::io::AsyncWrite + Unpin),
+) -> Result<(), AppError> {
+    file.flush().await.map_err(AppError::Io)
+}
+
+fn download_io_error(operation: &str, path: &Path, error: io::Error) -> AppError {
+    AppError::Io(io::Error::new(
+        error.kind(),
+        format!("Failed to {operation} '{}': {error}", path.display()),
+    ))
+}
+
+pub(crate) fn report_download_failure(
+    error: &AppError,
+    transfer_id: TransferId,
+    on_progress: &Channel<TransferEvent>,
+) {
+    let _ = on_progress.send(TransferEvent::Failed {
+        transfer_id,
+        error: error.to_string(),
+    });
+}
+
+fn complete_recursive_download(
+    result: Result<(), AppError>,
+    transfer_id: TransferId,
+    on_progress: &Channel<TransferEvent>,
+) -> Result<TransferId, AppError> {
+    result.inspect_err(|error| report_download_failure(error, transfer_id, on_progress))?;
+    let _ = on_progress.send(TransferEvent::Completed { transfer_id });
+    Ok(transfer_id)
+}
+
 /// Recursively download a remote directory tree to a local path.
 ///
-/// Reports a single aggregate transfer: pre-walks the tree to compute total bytes,
-/// emits a `Started` event with the folder name, then accumulates `bytes_transferred`
-/// across every file and emits `Progress` events as chunks land. Cancellation is
-/// honored both between files and inside chunk loops.
+/// Reports aggregate progress and exactly one terminal event. The chosen root
+/// may be a symlink; symlink directories and files below it are rejected.
+/// Partial files are left on disk on failure or cancellation.
 ///
-/// Local directories are created with `create_dir_all` (parents first). On failure
-/// or cancellation, partial files are left on disk for the user to inspect — they're
-/// not auto-cleaned because a partial multi-GB transfer may still be useful.
-///
-/// `conflict_policy` controls what happens when a local file already exists at the
-/// target path:
-/// - `Overwrite` (default, None) — truncate and overwrite (historic behavior).
-/// - `Skip` — leave the existing local file; advance the progress counter
-///   synthetically so the overall progress still reaches 100 %.
+/// `Overwrite` (the default) truncates an existing file. `Skip` leaves an
+/// existing file untouched and counts its size toward aggregate progress.
 pub async fn download_dir(
     sftp: &SftpSession,
     remote_path: &str,
@@ -1020,33 +1186,38 @@ pub async fn download_dir(
     cancel_token: CancellationToken,
     conflict_policy: ConflictPolicy,
 ) -> Result<TransferId, AppError> {
+    let result = download_dir_inner(
+        sftp,
+        remote_path,
+        local_path,
+        transfer_id,
+        &on_progress,
+        cancel_token,
+        conflict_policy,
+    )
+    .await;
+    complete_recursive_download(result, transfer_id, &on_progress)
+}
+
+async fn download_dir_inner(
+    sftp: &SftpSession,
+    remote_path: &str,
+    local_path: &Path,
+    transfer_id: TransferId,
+    on_progress: &Channel<TransferEvent>,
+    cancel_token: CancellationToken,
+    conflict_policy: ConflictPolicy,
+) -> Result<(), AppError> {
     let folder_name = remote_path
         .rsplit('/')
         .find(|s| !s.is_empty())
         .unwrap_or("folder")
         .to_string();
 
-    // Pre-walk (cancellable). Computes total bytes for accurate progress.
+    // Keep the plan relative so local writes only use the resolved root.
     let (dirs, files, total_bytes) = tokio::select! {
-        _ = cancel_token.cancelled() => {
-            let _ = on_progress.send(TransferEvent::Failed {
-                transfer_id,
-                error: "Transfer cancelled".to_string(),
-            });
-            return Err(AppError::TransferCancelled);
-        }
-        result = walk_remote_dir(sftp, remote_path, local_path) => {
-            match result {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = on_progress.send(TransferEvent::Failed {
-                        transfer_id,
-                        error: format!("Failed to walk remote directory: {e}"),
-                    });
-                    return Err(e);
-                }
-            }
-        }
+        _ = cancel_token.cancelled() => return Err(AppError::TransferCancelled),
+        result = walk_remote_dir(sftp, remote_path, Path::new("")) => result?,
     };
 
     let _ = on_progress.send(TransferEvent::Started {
@@ -1056,15 +1227,13 @@ pub async fn download_dir(
         direction: TransferDirection::Download,
     });
 
+    let root = prepare_download_root(local_path)
+        .await
+        .map_err(|e| download_io_error("prepare local directory", local_path, e))?;
     for ldir in &dirs {
-        if let Err(e) = tokio::fs::create_dir_all(ldir).await {
-            let error_msg = format!("Failed to create local directory '{}': {e}", ldir.display());
-            let _ = on_progress.send(TransferEvent::Failed {
-                transfer_id,
-                error: error_msg.clone(),
-            });
-            return Err(AppError::Io(e));
-        }
+        create_download_dir(&root, ldir)
+            .await
+            .map_err(|e| download_io_error("create local directory", &root.join(ldir), e))?;
     }
 
     let mut bytes_transferred: u64 = 0;
@@ -1072,110 +1241,60 @@ pub async fn download_dir(
 
     for (rfile, lfile, file_size) in &files {
         if cancel_token.is_cancelled() {
-            let _ = on_progress.send(TransferEvent::Failed {
-                transfer_id,
-                error: "Transfer cancelled".to_string(),
-            });
             return Err(AppError::TransferCancelled);
         }
 
-        // ── Conflict policy: Skip ────────────────────────────────────────────
-        // When policy=Skip and the local file already exists, skip the transfer
-        // but still advance bytes_transferred by the file's size so the overall
-        // progress still reaches 100 % (progress accuracy per CRITICAL note #3).
-        if conflict_policy == ConflictPolicy::Skip {
-            match tokio::fs::metadata(lfile).await {
-                Ok(_) => {
-                    // File exists — skip it and advance progress synthetically.
-                    bytes_transferred += file_size;
-                    let _ = on_progress.send(TransferEvent::Progress {
-                        transfer_id,
-                        bytes_transferred,
-                        total_bytes,
-                    });
-                    continue;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    // File does not exist — proceed with download.
-                }
-                Err(e) => {
-                    // Real I/O error (permission, etc.) — fail the transfer.
-                    let error_msg =
-                        format!("Failed to check local file '{}': {e}", lfile.display());
-                    let _ = on_progress.send(TransferEvent::Failed {
-                        transfer_id,
-                        error: error_msg.clone(),
-                    });
-                    return Err(AppError::Io(e));
-                }
-            }
+        if conflict_policy == ConflictPolicy::Skip
+            && download_file_exists(&root, lfile)
+                .await
+                .map_err(|e| download_io_error("check local file", &root.join(lfile), e))?
+        {
+            bytes_transferred += file_size;
+            let _ = on_progress.send(TransferEvent::Progress {
+                transfer_id,
+                bytes_transferred,
+                total_bytes,
+            });
+            continue;
         }
 
-        let mut remote_file = sftp.open(rfile).await.map_err(|e| {
-            let error_msg = format!("Failed to open remote file '{rfile}': {e}");
-            let _ = on_progress.send(TransferEvent::Failed {
-                transfer_id,
-                error: error_msg.clone(),
-            });
-            AppError::Sftp(error_msg)
-        })?;
-
-        let mut local_file = tokio::fs::File::create(lfile).await.map_err(|e| {
-            let _ = on_progress.send(TransferEvent::Failed {
-                transfer_id,
-                error: format!("Failed to create local file '{}': {e}", lfile.display()),
-            });
-            AppError::Io(e)
-        })?;
+        let mut remote_file = sftp
+            .open(rfile)
+            .await
+            .map_err(|e| AppError::Sftp(format!("Failed to open remote file '{rfile}': {e}")))?;
+        let mut local_file = open_download_file(&root, lfile)
+            .await
+            .map_err(|e| download_io_error("create local file", &root.join(lfile), e))?;
 
         loop {
-            tokio::select! {
+            let bytes_read = tokio::select! {
                 _ = cancel_token.cancelled() => {
                     let _ = local_file.flush().await;
-                    drop(local_file);
-                    let _ = on_progress.send(TransferEvent::Failed {
-                        transfer_id,
-                        error: "Transfer cancelled".to_string(),
-                    });
                     return Err(AppError::TransferCancelled);
                 }
-                result = remote_file.read(&mut buf) => {
-                    match result {
-                        Ok(0) => {
-                            local_file.flush().await.map_err(AppError::Io)?;
-                            break;
-                        }
-                        Ok(n) => {
-                            local_file.write_all(&buf[..n]).await.map_err(|e| {
-                                let _ = on_progress.send(TransferEvent::Failed {
-                                    transfer_id,
-                                    error: format!("Failed to write local file: {e}"),
-                                });
-                                AppError::Io(e)
-                            })?;
-                            bytes_transferred += n as u64;
-                            let _ = on_progress.send(TransferEvent::Progress {
-                                transfer_id,
-                                bytes_transferred,
-                                total_bytes,
-                            });
-                        }
-                        Err(e) => {
-                            let error_msg = format!("Failed to read remote file '{rfile}': {e}");
-                            let _ = on_progress.send(TransferEvent::Failed {
-                                transfer_id,
-                                error: error_msg.clone(),
-                            });
-                            return Err(AppError::Sftp(error_msg));
-                        }
-                    }
-                }
+                result = remote_file.read(&mut buf) => result.map_err(|e| {
+                    AppError::Sftp(format!("Failed to read remote file '{rfile}': {e}"))
+                })?,
+            };
+
+            if bytes_read == 0 {
+                flush_download_file(&mut local_file).await?;
+                break;
             }
+            local_file
+                .write_all(&buf[..bytes_read])
+                .await
+                .map_err(|e| download_io_error("write local file", &root.join(lfile), e))?;
+            bytes_transferred += bytes_read as u64;
+            let _ = on_progress.send(TransferEvent::Progress {
+                transfer_id,
+                bytes_transferred,
+                total_bytes,
+            });
         }
     }
 
-    let _ = on_progress.send(TransferEvent::Completed { transfer_id });
-    Ok(transfer_id)
+    Ok(())
 }
 
 // ─── Recursive Folder Upload ────────────────────────────
@@ -1735,6 +1854,197 @@ mod tests {
     fn is_safe_component_rejects_separators() {
         assert!(!is_safe_component("a/b"));
         assert!(!is_safe_component("a\\b"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recursive_download_rejects_link_directory_components() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        tokio::fs::create_dir(root.path().join("nested"))
+            .await
+            .unwrap();
+        let link = root.path().join("nested/link");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+
+        for relative in ["nested/link", "nested/link/child"] {
+            let result = create_download_dir(root.path(), Path::new(relative)).await;
+            assert_rejected_download_link(result, &link);
+            assert!(tokio::fs::symlink_metadata(&link)
+                .await
+                .unwrap()
+                .is_symlink());
+            assert!(!outside.path().join("child").exists());
+        }
+        let result = open_download_file(root.path(), Path::new("nested/link/file")).await;
+        assert_rejected_download_link(result, &link);
+        assert!(!outside.path().join("file").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recursive_download_rejects_overwrite_through_file_links() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let existing = outside.path().join("existing");
+        tokio::fs::write(&existing, b"unchanged").await.unwrap();
+        let missing = outside.path().join("missing");
+
+        for (name, target) in [("existing", &existing), ("dangling", &missing)] {
+            let link = root.path().join(name);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let result = open_download_file(root.path(), Path::new(name)).await;
+            assert_rejected_download_link(result, &link);
+            assert_eq!(tokio::fs::read(&existing).await.unwrap(), b"unchanged");
+            assert!(!missing.exists());
+            assert!(tokio::fs::symlink_metadata(&link)
+                .await
+                .unwrap()
+                .is_symlink());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recursive_download_rejects_file_links_under_skip_policy() {
+        let root = tempfile::tempdir().unwrap();
+        let existing = root.path().join("existing");
+        tokio::fs::write(&existing, b"unchanged").await.unwrap();
+        let missing = root.path().join("missing");
+
+        for (name, target) in [("existing-link", &existing), ("dangling-link", &missing)] {
+            let link = root.path().join(name);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let result = download_file_exists(root.path(), Path::new(name)).await;
+            assert_rejected_download_link(result, &link);
+            assert_eq!(tokio::fs::read(&existing).await.unwrap(), b"unchanged");
+            assert!(!missing.exists());
+            assert!(tokio::fs::symlink_metadata(&link)
+                .await
+                .unwrap()
+                .is_symlink());
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_rejected_download_link<T: std::fmt::Debug>(result: std::io::Result<T>, link: &Path) {
+        let error = result.expect_err("recursive download must reject a local symlink");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            error.to_string(),
+            format!("Refusing to follow local symlink '{}'", link.display()),
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recursive_download_accepts_selected_root_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("destination");
+        tokio::fs::create_dir(&destination).await.unwrap();
+        let alias = temp.path().join("selected");
+        std::os::unix::fs::symlink(&destination, &alias).unwrap();
+
+        let root = prepare_download_root(&alias).await.unwrap();
+        assert_eq!(root, tokio::fs::canonicalize(&destination).await.unwrap());
+        create_download_dir(&root, Path::new("subdir"))
+            .await
+            .unwrap();
+        let mut file = open_download_file(&root, Path::new("subdir/file"))
+            .await
+            .unwrap();
+        file.write_all(b"downloaded").await.unwrap();
+        file.flush().await.unwrap();
+        assert_eq!(
+            tokio::fs::read(destination.join("subdir/file"))
+                .await
+                .unwrap(),
+            b"downloaded",
+        );
+    }
+
+    #[tokio::test]
+    async fn recursive_download_preserves_regular_file_overwrite_and_skip() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = prepare_download_root(&temp.path().join("new/nested"))
+            .await
+            .unwrap();
+        create_download_dir(&root, Path::new("subdir"))
+            .await
+            .unwrap();
+        let relative = Path::new("subdir/file");
+        assert!(!download_file_exists(&root, relative).await.unwrap());
+        tokio::fs::write(root.join(relative), b"original")
+            .await
+            .unwrap();
+
+        assert!(download_file_exists(&root, relative).await.unwrap());
+        assert_eq!(
+            tokio::fs::read(root.join(relative)).await.unwrap(),
+            b"original"
+        );
+
+        let mut file = open_download_file(&root, relative).await.unwrap();
+        file.write_all(b"new").await.unwrap();
+        file.flush().await.unwrap();
+        assert_eq!(tokio::fs::read(root.join(relative)).await.unwrap(), b"new");
+    }
+
+    #[tokio::test]
+    async fn recursive_download_emits_one_failed_event_on_flush_error() {
+        struct FailFlush;
+
+        impl tokio::io::AsyncWrite for FailFlush {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                unreachable!()
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::Error::other("test flush failed")))
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                unreachable!()
+            }
+        }
+
+        let transfer_id = uuid::Uuid::new_v4();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let on_progress = Channel::new({
+            let events = Arc::clone(&events);
+            move |body| {
+                let tauri::ipc::InvokeResponseBody::Json(body) = body else {
+                    panic!("expected JSON event");
+                };
+                events
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_str::<serde_json::Value>(&body).unwrap());
+                Ok(())
+            }
+        });
+
+        let result = flush_download_file(&mut FailFlush).await;
+        let error = complete_recursive_download(result, transfer_id, &on_progress).unwrap_err();
+        assert!(matches!(&error, AppError::Io(_)));
+        assert_eq!(error.to_string(), "I/O error: test flush failed");
+        assert_eq!(
+            *events.lock().unwrap(),
+            [serde_json::json!({
+                "event": "failed",
+                "data": { "transferId": transfer_id, "error": "I/O error: test flush failed" }
+            })],
+        );
     }
 
     // ── conflict_policy tests ────────────────────────────────────────────────
