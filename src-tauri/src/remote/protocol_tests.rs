@@ -20,7 +20,7 @@ fn wire(kind: u8, payload: &[u8]) -> Vec<u8> {
     frame
 }
 
-fn binary(channel: u32, seq: u64, bytes: &[u8]) -> Vec<u8> {
+pub(super) fn binary(channel: u32, seq: u64, bytes: &[u8]) -> Vec<u8> {
     let mut payload = channel.to_be_bytes().to_vec();
     payload.extend(seq.to_be_bytes());
     payload.extend(bytes);
@@ -33,7 +33,7 @@ pub(super) async fn read_control(stream: &mut (impl AsyncReadExt + Unpin)) -> Va
     serde_json::from_slice(&bytes).unwrap()
 }
 
-async fn read_wire(stream: &mut (impl AsyncReadExt + Unpin)) -> (u8, Vec<u8>) {
+pub(super) async fn read_wire(stream: &mut (impl AsyncReadExt + Unpin)) -> (u8, Vec<u8>) {
     timeout(Duration::from_secs(1), async {
         let length = stream.read_u32().await.unwrap();
         assert!((2..=65_537).contains(&length));

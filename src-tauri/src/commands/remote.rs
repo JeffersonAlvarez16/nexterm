@@ -45,7 +45,11 @@ pub async fn enable_remote_access(
     {
         state
             .remote
-            .enable(&local_data_dir(&app, &window)?, state.vault.clone())
+            .enable(
+                &local_data_dir(&app, &window)?,
+                state.vault.clone(),
+                state.sessions.clone(),
+            )
             .await
     }
     #[cfg(not(all(desktop, unix)))]
@@ -130,6 +134,31 @@ pub async fn remote_pair_decide(
     #[cfg(not(all(desktop, unix)))]
     {
         let _ = (window, state, id, code, name);
+        Err(unsupported())
+    }
+}
+
+/// A local grant to list a live session, optionally with terminal.use.
+#[tauri::command]
+pub async fn remote_share_session(
+    window: Window,
+    state: State<'_, AppState>,
+    device: Uuid,
+    session: Uuid,
+    terminal: Option<bool>,
+) -> Result<(), AppError> {
+    #[cfg(all(desktop, unix))]
+    {
+        local_window(&window)?;
+        let profiles = state.profiles.lock().await;
+        state
+            .remote
+            .share_session(&state.vault, &profiles, device, session, terminal)
+            .await
+    }
+    #[cfg(not(all(desktop, unix)))]
+    {
+        let _ = (window, state, device, session, terminal);
         Err(unsupported())
     }
 }

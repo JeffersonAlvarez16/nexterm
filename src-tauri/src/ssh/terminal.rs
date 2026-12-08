@@ -111,6 +111,27 @@ pub async fn open_pty(
     Ok(handle)
 }
 
+/// Negotiate an actual PTY and shell before announcing a phone channel.
+#[cfg(all(desktop, unix))]
+pub(crate) async fn request_phone_pty(
+    channel: &mut russh::Channel<russh::client::Msg>,
+    cols: u32,
+    rows: u32,
+) -> Result<(), AppError> {
+    use russh::ChannelMsg;
+    channel
+        .request_pty(true, TERM_TYPE, cols, rows, 0, 0, PTY_MODES)
+        .await?;
+    if !matches!(channel.wait().await, Some(ChannelMsg::Success)) {
+        return Err(AppError::Other("SSH PTY request failed".into()));
+    }
+    channel.request_shell(true).await?;
+    if !matches!(channel.wait().await, Some(ChannelMsg::Success)) {
+        return Err(AppError::Other("SSH shell request failed".into()));
+    }
+    Ok(())
+}
+
 // ─── Terminal Task (reader + command processor) ─────────
 
 /// Spawn the terminal task that owns the SSH channel exclusively.

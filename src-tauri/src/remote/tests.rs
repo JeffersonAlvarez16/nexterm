@@ -36,7 +36,10 @@ async fn remote_explicit_enable_disable_relaunch_and_modes() {
     let state = RemoteAccess::default();
     let vault = test_vault(&data);
     assert!(!parent.exists());
-    state.enable(&data, vault.clone()).await.unwrap();
+    state
+        .enable(&data, vault.clone(), Default::default())
+        .await
+        .unwrap();
     assert_eq!(
         fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
         0o700
@@ -76,7 +79,10 @@ async fn remote_explicit_enable_disable_relaunch_and_modes() {
         0
     );
 
-    state.enable(&data, vault.clone()).await.unwrap();
+    state
+        .enable(&data, vault.clone(), Default::default())
+        .await
+        .unwrap();
     drop(state);
     let _relaunched = RemoteAccess::default();
     assert!(!path.exists());
@@ -91,7 +97,10 @@ async fn remote_n3_rejects_unsolicited_or_replayed_proofs() {
     let (_scratch, data) = data();
     let state = RemoteAccess::default();
     let vault = test_vault(&data);
-    state.enable(&data, vault.clone()).await.unwrap();
+    state
+        .enable(&data, vault.clone(), Default::default())
+        .await
+        .unwrap();
     for kind in ["pair.proof", "auth.proof"] {
         let mut peer = UnixStream::connect(data.join("remote/control.sock"))
             .await
@@ -149,20 +158,32 @@ async fn remote_only_replaces_a_stale_owned_socket() {
     let state = RemoteAccess::default();
     let vault = test_vault(&data);
     fs::write(&path, b"keep").unwrap();
-    assert!(state.enable(&data, vault.clone()).await.is_err());
+    assert!(state
+        .enable(&data, vault.clone(), Default::default())
+        .await
+        .is_err());
     assert_eq!(fs::read(&path).unwrap(), b"keep");
     fs::remove_file(&path).unwrap();
     symlink("missing", &path).unwrap();
-    assert!(state.enable(&data, vault.clone()).await.is_err());
+    assert!(state
+        .enable(&data, vault.clone(), Default::default())
+        .await
+        .is_err());
     assert_eq!(fs::read_link(&path).unwrap(), Path::new("missing"));
     fs::remove_file(&path).unwrap();
 
     let live = StdListener::bind(&path).unwrap();
-    assert!(state.enable(&data, vault.clone()).await.is_err());
+    assert!(state
+        .enable(&data, vault.clone(), Default::default())
+        .await
+        .is_err());
     assert!(!parent.join("settings.json").exists());
     assert!(UnixStream::connect(&path).await.is_ok());
     drop(live);
-    state.enable(&data, vault.clone()).await.unwrap();
+    state
+        .enable(&data, vault.clone(), Default::default())
+        .await
+        .unwrap();
     assert!(UnixStream::connect(&path).await.is_ok());
 }
 
@@ -173,16 +194,22 @@ async fn remote_fails_closed_on_symlink_unsafe_parent_and_overlong_path() {
     let vault = test_vault(&data);
     let parent = data.join("remote");
     symlink(&data, &parent).unwrap();
-    assert!(state.enable(&data, vault.clone()).await.is_err());
+    assert!(state
+        .enable(&data, vault.clone(), Default::default())
+        .await
+        .is_err());
     assert!(fs::symlink_metadata(&parent).unwrap().is_symlink());
     fs::remove_file(&parent).unwrap();
     fs::create_dir(&parent).unwrap();
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o775)).unwrap();
-    assert!(state.enable(&data, vault.clone()).await.is_err());
+    assert!(state
+        .enable(&data, vault.clone(), Default::default())
+        .await
+        .is_err());
     assert!(!parent.join("settings.json").exists());
     let long = data.join("x".repeat(128));
     assert!(
-        matches!(state.enable(&long, vault.clone()).await, Err(AppError::Io(error)) if error.kind() == io::ErrorKind::InvalidInput)
+        matches!(state.enable(&long, vault.clone(), Default::default()).await, Err(AppError::Io(error)) if error.kind() == io::ErrorKind::InvalidInput)
     );
     assert!(!long.exists());
 }

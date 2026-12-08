@@ -65,6 +65,8 @@ async fn save_profile_at(
     }
 
     profile::save_profiles_to_disk(&updated, app_data_dir)?;
+    #[cfg(all(desktop, unix))]
+    state.remote.sync_profiles(&updated).await;
     *profiles = updated;
 
     Ok(profile_data.id)
@@ -76,10 +78,11 @@ pub async fn load_profiles(
     state: State<'_, AppState>,
 ) -> Result<Vec<ConnectionProfile>, AppError> {
     let app_data_dir = get_app_data_dir(&app);
-    let loaded = profile::load_profiles_from_disk(app_data_dir.as_ref())?;
-
-    // Sync in-memory state
+    // Keep disk load and publication ordered with save_profile_at.
     let mut profiles = state.profiles.lock().await;
+    let loaded = profile::load_profiles_from_disk(app_data_dir.as_ref())?;
+    #[cfg(all(desktop, unix))]
+    state.remote.sync_profiles(&loaded).await;
     *profiles = loaded.clone();
 
     Ok(loaded)
@@ -560,6 +563,7 @@ async fn import_profiles_at(
             startup_directory: None,
             startup_commands: Vec::new(),
             folder: None,
+            environment: None,
             tunnels: Vec::new(),
             display_order: max_order + 1,
             created_at: now,

@@ -2,11 +2,13 @@
 use super::{
     auth_peer::Peer,
     flow::WINDOW,
+    policy::Share,
+    terminal::{self, Input, Output, Pty},
     wire::{self, Control, Frame, ReadError, VERSION},
 };
 use serde_json::{json, Value};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, HashSet, VecDeque},
     future::{pending, poll_fn, Future},
     io,
     task::Poll,
@@ -14,6 +16,7 @@ use std::{
 };
 use tokio::{
     io::{self as transport, AsyncRead, AsyncWrite, AsyncWriteExt},
+    sync::mpsc,
     time::{sleep_until, timeout, timeout_at, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -28,11 +31,12 @@ const FRAME_DEADLINE: Duration = Duration::from_secs(30);
 // downstream sink has accepted the chunk but still occupies that capacity.
 type Sink<'a> = dyn FnMut(u32, Vec<u8>) -> Result<bool, Code> + Send + 'a;
 
-#[derive(Clone, Copy)]
 enum Effect {
     None,
     Data(u32),
     Grant(u32, u32),
+    Open(u32),
+    Projection(Vec<Share>),
     Closed(u32),
     Finish,
 }
@@ -46,6 +50,20 @@ impl Packet {
 
     fn error(code: Code) -> Self {
         Self::json(json!({"type":"error","code":code}))
+    }
+
+    fn response(rid: String, result: Result<Value, Code>) -> Self {
+        Self::json(match result {
+            Ok(value) => json!({"type":"response","rid":rid,"result":value}),
+            Err(code) => json!({"type":"response","rid":rid,"error":{"code":code}}),
+        })
+    }
+
+    fn credit(id: u32, bytes: u32) -> Self {
+        Self(
+            wire::control(json!({"type":"credit","channel":id,"bytes":bytes})),
+            Effect::Grant(id, bytes),
+        )
     }
 
     fn closed(id: u32, code: Option<Code>) -> Self {
@@ -135,6 +153,14 @@ impl Writer {
         // following error. Never send old queued frames after a fatal error.
         let _ = timeout(IO_DEADLINE, async {
             if let Some(w) = self.writing.filter(|w| w.sent > 0) {
+                // Do not finish a partially written projection or PTY data
+                // frame after the application authorization has been torn down.
+                if matches!(
+                    w.packet.1,
+                    Effect::Projection(_) | Effect::Data(_) | Effect::Grant(_, _)
+                ) {
+                    return Ok(());
+                }
                 timeout_at(w.deadline, tx.write_all(&w.packet.0[w.sent..])).await??;
             }
             tx.write_all(&Packet::error(code).0).await?;
@@ -198,6 +224,7 @@ async fn drive(
     mut security: Option<Peer>,
 ) {
     let guard = security.as_ref().map(Peer::guard);
+    let mut app = Application::default();
     let live = || {
         guard
             .as_ref()
@@ -211,7 +238,10 @@ async fn drive(
         let next = timeout(deadline, wire::read(&mut rx));
         tokio::pin!(next);
         loop {
-            if let Err(code) = writer.select(ready, &mut channels) {
+            if let Err(code) = app
+                .finish_drained(&mut channels, &mut writer)
+                .and_then(|()| writer.select(ready, &mut channels))
+            {
                 break 'connection code;
             }
             let stall = if ready { channels.next_stall() } else { None };
@@ -224,11 +254,16 @@ async fn drive(
                         Err(_) => break 'connection Code::Timeout,
                     };
                     if !live() { return; }
-                    match dispatch(frame, &mut ready, &mut channels, receive, security.as_mut()).await
+                    match dispatch(frame, &mut ready, &mut channels, receive, security.as_mut(), &mut app).await
                         .and_then(|reply| reply.map_or(Ok(()), |packet| writer.respond(packet)))
                     {
                         Ok(()) => break,
                         Err(code) => break 'connection code,
+                    }
+                }
+                Some((id, event)) = app.events.recv() => {
+                    if let Err(code) = app.output(id, event, &mut channels, &mut writer) {
+                        break 'connection code;
                     }
                 }
                 result = async {
@@ -242,15 +277,29 @@ async fn drive(
                 }
                 result = async {
                     match writer.writing.as_mut() {
-                        Some(writing) => while_live(&live, writing.advance(&mut tx))
+                        Some(writing) => {
+                            let fence = match writing.packet.1 {
+                                Effect::Data(id) | Effect::Grant(id, _) => app.ptys.get(&id).map(|p| p.share.clone()),
+                                _ => None,
+                            };
+                            let projection = match &writing.packet.1 {
+                                Effect::Projection(shares) => Some(shares.clone()),
+                                _ => None,
+                            };
+                            while_live(&|| live() && fence.as_ref().is_none_or(Share::live)
+                                && projection.as_ref().is_none_or(|shares| shares.iter().all(Share::live)), writing.advance(&mut tx))
                             .await
-                            .unwrap_or_else(|| Err(io::ErrorKind::Interrupted.into())),
+                            .unwrap_or_else(|| Err(io::ErrorKind::Interrupted.into()))
+                        }
                         None => pending().await,
                     }
                 } => match result {
                     Ok(true) => {
                         let packet = writer.writing.take().expect("finished frame").packet;
                         if matches!(packet.1, Effect::Finish) { return; }
+                        if let Effect::Open(id) = packet.1 {
+                            if let Some(pty) = app.ptys.get_mut(&id) { pty.announced = true; }
+                        }
                         if let Effect::Grant(id, bytes) = packet.1 {
                             if channels.contains(id) {
                                 if let Err(code) = channels.grant(id, bytes) {
@@ -268,6 +317,7 @@ async fn drive(
                         None => pending().await,
                     }
                 } => {
+                    app.ptys.remove(&id);
                     if let Err(code) = channels.close(id)
                         .and_then(|()| writer.respond(Packet::closed(id, Some(Code::Backpressure))))
                     {
@@ -279,6 +329,7 @@ async fn drive(
     };
     // A write can be parked in the OS when the machine sleeps. Test the fence
     // on every poll, including a fatal writer finishing a partial frame.
+    app.ptys.clear();
     let _ = while_live(&live, writer.fatal(&mut tx, error)).await;
 }
 
@@ -288,6 +339,7 @@ async fn dispatch(
     channels: &mut Channels,
     receive: &mut Sink<'_>,
     security: Option<&mut Peer>,
+    app: &mut Application,
 ) -> Result<Option<Packet>, Code> {
     if !*ready {
         return match frame {
@@ -315,17 +367,61 @@ async fn dispatch(
             };
             Packet::json(response)
         }
-        Frame::Control(Control::Request { rid, op, .. }) => {
+        Frame::Control(Control::Request { rid, op, params }) => {
             if rid.is_empty() || rid.len() > 64 || op.is_empty() {
                 return Err(Code::ProtocolError);
             }
-            // N3 authenticates a peer but grants no operations or channels.
-            let code = if security.is_some_and(|peer| peer.authenticated()) {
-                Code::Unsupported
-            } else {
-                Code::Unauthenticated
+            let Some((peer, device)) = security.as_ref().and_then(|p| p.device().map(|id| (p, id)))
+            else {
+                return Ok(Some(Packet::response(rid, Err(Code::Unauthenticated))));
             };
-            Packet::json(json!({"type":"response","rid":rid,"error":{"code":code}}))
+            if app.requests.len() == 4096 {
+                return Err(Code::Backpressure);
+            }
+            if !app.requests.insert(rid.clone()) {
+                return Err(Code::ProtocolError);
+            }
+            let (gate, _) = peer.guard();
+            let params = Value::Object(params);
+            let result = match op.as_str() {
+                "sessions.list" => {
+                    let (sessions, shares) = gate.policy.list(device).await;
+                    let mut reply = Packet::response(rid, Ok(json!({"sessions":sessions})));
+                    reply.1 = Effect::Projection(shares);
+                    return Ok(Some(reply));
+                }
+                "terminal.open" => match serde_json::from_value(params) {
+                    Ok(params) => match channels.open() {
+                        Ok(id) => {
+                            match terminal::start(
+                                gate,
+                                device,
+                                peer.lease(),
+                                params,
+                                id,
+                                rid.clone(),
+                                app.sender.clone(),
+                            )
+                            .await
+                            {
+                                Ok(pty) => {
+                                    app.ptys.insert(id, pty);
+                                    return Ok(None);
+                                }
+                                Err(code) => {
+                                    channels.close(id)?;
+                                    Err(code)
+                                }
+                            }
+                        }
+                        Err(code) => Err(code),
+                    },
+                    Err(_) => Err(Code::InvalidParams),
+                },
+                "terminal.resize" => app.resize(params),
+                _ => Err(Code::Unsupported),
+            };
+            Packet::response(rid, result)
         }
         Frame::Control(Control::Ping) => Packet::json(json!({"type":"pong"})),
         Frame::Control(Control::Other) => Packet::error(Code::Unsupported),
@@ -333,15 +429,22 @@ async fn dispatch(
             if bytes.get() > WINDOW {
                 return Err(Code::ProtocolError);
             }
-            if channels.provisioned() {
+            if channels.provisioned() || security.as_ref().is_some_and(|p| p.device().is_some()) {
+                if security.is_some() {
+                    app.announced(channel.get())?;
+                }
                 channels.credit(channel.get(), bytes.get())?;
                 return Ok(None);
             }
             Packet::error(Code::Unauthenticated)
         }
         Frame::Control(control @ (Control::Cancel { channel } | Control::Close { channel })) => {
-            if channels.provisioned() {
+            if channels.provisioned() || security.as_ref().is_some_and(|p| p.device().is_some()) {
                 let id = channel.get();
+                if security.is_some() {
+                    app.announced(id)?;
+                    app.ptys.remove(&id);
+                }
                 channels.close(id)?;
                 let code = matches!(control, Control::Cancel { .. }).then_some(Code::Canceled);
                 Packet::closed(id, code)
@@ -351,15 +454,136 @@ async fn dispatch(
         }
         Frame::Data(id, sequence, data) => {
             let len = data.len() as u32;
+            if security.is_some() {
+                let pty = app.announced(id)?;
+                channels.accept(id, sequence, len)?;
+                if pty.ended {
+                    return Ok(None);
+                }
+                if pty.input.try_send(Input::Data(data)).is_err() {
+                    app.ptys.remove(&id);
+                    channels.close(id)?;
+                    return Ok(Some(Packet::closed(id, Some(Code::Backpressure))));
+                }
+                return Ok(None);
+            }
             channels.accept(id, sequence, len)?;
             if !receive(id, data)? {
                 return Ok(None);
             }
-            Packet(
-                wire::control(json!({"type":"credit","channel":id,"bytes":len})),
-                Effect::Grant(id, len),
-            )
+            Packet::credit(id, len)
         }
     };
     Ok(Some(reply))
+}
+
+struct Application {
+    ptys: BTreeMap<u32, Pty>,
+    requests: HashSet<String>,
+    sender: mpsc::Sender<(u32, Output)>,
+    events: mpsc::Receiver<(u32, Output)>,
+}
+
+impl Default for Application {
+    fn default() -> Self {
+        let (sender, events) = mpsc::channel(8);
+        Self {
+            ptys: BTreeMap::new(),
+            requests: HashSet::new(),
+            sender,
+            events,
+        }
+    }
+}
+
+impl Application {
+    fn announced(&self, id: u32) -> Result<&Pty, Code> {
+        self.ptys
+            .get(&id)
+            .filter(|p| p.announced && p.share.live())
+            .ok_or(Code::ProtocolError)
+    }
+
+    fn resize(&self, params: Value) -> Result<Value, Code> {
+        let resize: terminal::Resize =
+            serde_json::from_value(params).map_err(|_| Code::InvalidParams)?;
+        terminal::dimensions(resize.cols, resize.rows)?;
+        let pty = self
+            .announced(resize.channel)
+            .ok()
+            .filter(|p| !p.ended)
+            .ok_or(Code::SessionGone)?;
+        pty.input
+            .try_send(Input::Resize(resize.cols, resize.rows))
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => Code::Backpressure,
+                mpsc::error::TrySendError::Closed(_) => Code::SessionGone,
+            })?;
+        Ok(json!({}))
+    }
+
+    fn output(
+        &mut self,
+        id: u32,
+        event: Output,
+        channels: &mut Channels,
+        writer: &mut Writer,
+    ) -> Result<(), Code> {
+        let Some(pty) = self.ptys.get_mut(&id) else {
+            return Ok(());
+        };
+        let code = match event {
+            Output::Opened => {
+                let rid = pty.pending.take().expect("one open result");
+                let mut response = Packet::response(rid, Ok(json!({"channel":id})));
+                response.1 = Effect::Open(id);
+                writer.respond(response)?;
+                return writer.respond(Packet::credit(id, terminal::INPUT_CREDIT));
+            }
+            Output::Data(data) => match channels.queue(id, data) {
+                Ok(()) => return Ok(()),
+                Err(code) => code,
+            },
+            Output::Consumed(bytes) => return writer.respond(Packet::credit(id, bytes)),
+            Output::End(code) => {
+                if let Some(rid) = pty.pending.take() {
+                    self.ptys.remove(&id);
+                    channels.close(id)?;
+                    return writer.respond(Packet::response(
+                        rid,
+                        Err(code.unwrap_or(Code::TerminalFailed)),
+                    ));
+                }
+                if let Some(code) = code {
+                    code
+                } else {
+                    pty.ended = true;
+                    return Ok(());
+                }
+            }
+        };
+        self.ptys.remove(&id);
+        channels.close(id)?;
+        writer.respond(Packet::closed(id, Some(code)))
+    }
+
+    fn finish_drained(&mut self, channels: &mut Channels, writer: &mut Writer) -> Result<(), Code> {
+        while let Some((&id, _)) = self.ptys.iter().find(|(_, pty)| !pty.share.live()) {
+            self.output(id, Output::End(Some(Code::SessionGone)), channels, writer)?;
+        }
+        while let Some((&id, _)) = self.ptys.iter().find(|(id, pty)| {
+            pty.ended
+                && pty.announced
+                && channels.drained(**id)
+                && !writer
+                    .writing
+                    .as_ref()
+                    .is_some_and(|w| matches!(w.packet.1, Effect::Data(writing) if writing == **id))
+        }) {
+            self.ptys.remove(&id);
+            channels.close(id)?;
+            writer.respond(Packet::closed(id, None))?;
+        }
+        Ok(())
+    }
 }

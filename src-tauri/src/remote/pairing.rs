@@ -15,10 +15,11 @@ use zeroize::Zeroizing;
 
 use super::{
     pair_crypto::{encode, random, Key, Transcript},
+    policy::{LocalShare, Policy},
     suspend::SuspendFence,
     wire::{Code, VERSION},
 };
-use crate::{error::AppError, vault::Vault};
+use crate::{error::AppError, state::SharedSessions, vault::Vault};
 
 pub(super) type VaultHandle = Arc<tokio::sync::Mutex<Option<Vault>>>;
 const INVITE_TTL: Duration = Duration::from_secs(90);
@@ -32,6 +33,7 @@ pub(super) struct Gate {
     pub(super) desktop: Uuid,
     pub(super) stop: CancellationToken,
     pub(super) suspend: SuspendFence,
+    pub(super) policy: Policy,
     #[cfg(test)]
     pub(super) elapsed_for_test: std::sync::atomic::AtomicU64,
 }
@@ -46,6 +48,7 @@ pub(super) struct State {
 pub(super) struct Link {
     pub(super) stop: CancellationToken,
     pub(super) authenticated: std::sync::atomic::AtomicBool,
+    pub(super) terminal_slots: Arc<tokio::sync::Semaphore>,
 }
 
 pub(super) struct Invite {
@@ -86,6 +89,8 @@ pub(crate) struct RemoteStatus {
     invite: Option<Uuid>,
     pending: Option<PairingView>,
     devices: Vec<DeviceView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    shares: Vec<LocalShare>,
 }
 
 #[derive(Serialize)]
@@ -124,6 +129,13 @@ impl Registry {
         vault.store(REGISTRY_KEY, &text)
     }
 
+    pub(super) fn auth_key(&self, id: Uuid) -> Result<&Key, Code> {
+        if self.revoked.contains(&id) {
+            return Err(Code::DeviceRevoked);
+        }
+        self.key(id).ok_or(Code::DeviceUnknown)
+    }
+
     pub(super) fn key(&self, id: Uuid) -> Option<&Key> {
         if self.revoked.contains(&id) {
             return None;
@@ -142,7 +154,11 @@ impl Registry {
 }
 
 impl Gate {
-    pub(super) fn new(vault: VaultHandle, desktop: Uuid) -> io::Result<Self> {
+    pub(super) fn new(
+        vault: VaultHandle,
+        desktop: Uuid,
+        sessions: SharedSessions,
+    ) -> io::Result<Self> {
         Ok(Self {
             data: Mutex::default(),
             vault,
@@ -150,6 +166,7 @@ impl Gate {
             desktop,
             stop: CancellationToken::new(),
             suspend: SuspendFence::new()?,
+            policy: Policy::new(sessions),
             #[cfg(test)]
             elapsed_for_test: 0.into(),
         })
@@ -368,6 +385,10 @@ pub(super) fn status(
         })
         .unwrap_or_default();
     Ok(RemoteStatus {
+        shares: gate
+            .as_ref()
+            .filter(|g| g.live())
+            .map_or_else(Vec::new, |g| g.policy.local()),
         enabled: state.is_some(),
         unlocked: vault.is_some(),
         invite: state.as_ref().and_then(|s| s.invite.as_ref().map(|i| i.id)),
@@ -385,6 +406,7 @@ pub(super) fn revoke(gate: Option<Arc<Gate>>, vault: &mut Vault, id: Uuid) -> Re
     registry.revoked.insert(id);
     registry.save(vault)?;
     if let Some(gate) = gate {
+        gate.policy.revoke_device(id);
         if let Some(link) = gate
             .data
             .lock()

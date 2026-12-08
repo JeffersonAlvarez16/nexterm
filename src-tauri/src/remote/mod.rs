@@ -14,15 +14,17 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{error::AppError, vault::Vault};
+use crate::{error::AppError, profile::ConnectionProfile, state::SharedSessions, vault::Vault};
 
 mod auth_peer;
 mod endpoint;
 mod flow;
 mod pair_crypto;
 mod pairing;
+mod policy;
 mod protocol;
 mod suspend;
+mod terminal;
 mod wire;
 use endpoint::{check_parent, check_peer, owned_socket, socket_path, uid, CONNECT_TIMEOUT};
 use pairing::{Gate, Registry, VaultHandle};
@@ -34,7 +36,12 @@ const MAX_PEERS: usize = 32;
 pub(crate) struct RemoteAccess(Mutex<Option<Listener>>);
 
 impl RemoteAccess {
-    pub(crate) async fn enable(&self, data: &Path, vault: VaultHandle) -> Result<(), AppError> {
+    pub(crate) async fn enable(
+        &self,
+        data: &Path,
+        vault: VaultHandle,
+        sessions: SharedSessions,
+    ) -> Result<(), AppError> {
         // Lock order: shared vault, listener slot, then a short gate-state lock.
         let guard = vault.lock().await;
         let unlocked = unlocked(guard.as_ref())?;
@@ -44,7 +51,7 @@ impl RemoteAccess {
         }
         stop_listener(active.take()).await;
         let desktop = Registry::load(unlocked)?.map_or_else(Uuid::new_v4, |state| state.desktop);
-        let gate = Arc::new(Gate::new(vault.clone(), desktop)?);
+        let gate = Arc::new(Gate::new(vault.clone(), desktop, sessions)?);
         let path = socket_path(data)?;
         let parent = path.parent().expect("socket has a parent");
         check_parent(parent, true)?;
@@ -115,6 +122,36 @@ impl RemoteAccess {
         let mut vault = vault.lock().await;
         unlocked(vault.as_ref())?;
         pairing::revoke(self.gate().await, vault.as_mut().unwrap(), id)
+    }
+
+    pub(crate) async fn share_session(
+        &self,
+        vault: &VaultHandle,
+        profiles: &[ConnectionProfile],
+        device: Uuid,
+        session: Uuid,
+        grant: Option<bool>,
+    ) -> Result<(), AppError> {
+        let vault = vault.lock().await;
+        let gate = self
+            .gate()
+            .await
+            .filter(|g| g.live())
+            .ok_or_else(inactive)?;
+        let registry = Registry::load(unlocked(vault.as_ref())?)?
+            .filter(|r| r.key(device).is_some())
+            .ok_or_else(|| AppError::Other("Unknown remote device".into()))?;
+        drop(registry);
+        gate.policy
+            .set(profiles, device, session, grant)
+            .await
+            .map_err(|_| AppError::Other("Cannot change remote session share".into()))
+    }
+
+    pub(crate) async fn sync_profiles(&self, profiles: &[ConnectionProfile]) {
+        if let Some(gate) = self.gate().await {
+            gate.policy.sync_profiles(profiles);
+        }
     }
 
     pub(crate) async fn disable(&self, data: &Path) -> io::Result<()> {

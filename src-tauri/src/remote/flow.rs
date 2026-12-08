@@ -6,7 +6,7 @@ use std::{
 };
 use tokio::time::Instant;
 
-const MAX_CHANNELS: usize = 8;
+pub(super) const MAX_CHANNELS: usize = 8;
 const MAX_QUEUED_FRAMES: usize = 64;
 const MAX_QUEUED_BYTES: usize = 512 * 1024;
 pub(super) const WINDOW: u32 = 256 * 1024;
@@ -51,7 +51,6 @@ pub(super) struct Channels {
 }
 
 impl Channels {
-    #[allow(dead_code)] // Used by fake producers now; reserved for N4+ dispatch.
     pub(super) fn open(&mut self) -> Result<u32, Code> {
         if self.open.len() == MAX_CHANNELS {
             return Err(Code::Backpressure);
@@ -70,7 +69,6 @@ impl Channels {
         self.open.contains_key(&id)
     }
 
-    #[allow(dead_code)] // Used by fake producers now; reserved for N4+ dispatch.
     pub(super) fn queue(&mut self, id: u32, bytes: Vec<u8>) -> Result<(), Code> {
         let channel = self.open.get_mut(&id).ok_or(Code::ProtocolError)?;
         let len = bytes.len();
@@ -144,6 +142,10 @@ impl Channels {
         let channel = self.open.remove(&id).ok_or(Code::ProtocolError)?;
         self.bytes -= channel.bytes;
         Ok(())
+    }
+
+    pub(super) fn drained(&self, id: u32) -> bool {
+        self.open.get(&id).is_some_and(|c| c.queued.is_empty())
     }
 
     pub(super) fn next_stall(&self) -> Option<(Instant, u32)> {

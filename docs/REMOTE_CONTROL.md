@@ -1,7 +1,8 @@
 # NexTerm remote control from Android
 
-**Status:** N1–N3 implement the experimental NexTerm transport, pairing and lifecycle.
-Session operations and the Android launcher integration below remain design only.
+**Status:** N1–N3 and the first part of N4 implement experimental transport, pairing,
+explicit session shares and non-production phone terminals. Desktop production approval,
+the active-terminal Close action, and SFTP are not implemented here.
 Scope and policy decisions are tracked in `odd/tasks/audit-fixes.md`, S35–S37.
 
 ## Recommendation and scope
@@ -187,13 +188,13 @@ host credentials, SSH config, usernames, or vault/password store state.
 | `sftp.write` (also needs `sftp.read`) | `sftp.upload`, `sftp.confirmOverwrite` | Regular files only under the approved root. Single-use, expiring overwrite confirmation. |
 | Transfer owner | `transfer.cancel` | Only the authenticated owner's transfer; the desktop can also cancel it. |
 
-The desktop paste guard is not backend authorization. Store a desktop-owned classification
-for the share; the current Rust profile has no frontend `environment` field. Treat production
-and unclassified sessions as protected: **deny phone PTY creation and uploads**, including
-input and resize on a previously open PTY when policy changes. Allow listing/stat/download
-only if explicitly granted, with a warning about sensitive data. Invalidate affected work
-when the classification or share changes. Keep risky-paste confirmation in the phone UI
-for eligible PTYs; never try to parse shell bytes as a production safety filter.
+The desktop paste guard is not backend authorization. Use the desktop-owned profile's
+`environment`. Treat production and unclassified sessions as protected. S37 requires explicit
+desktop approval for each protected phone PTY or upload and a separate Android biometric prompt
+for each new PTY or upload. Until desktop approval is implemented, protected PTY opens are denied.
+Allow listing/stat/download only if explicitly granted, with a warning about sensitive data.
+Invalidate affected work when the classification or share changes. Keep risky-paste confirmation
+in the phone UI for eligible PTYs; never try to parse shell bytes as a production safety filter.
 
 Vault records, passwords, reusable SSH credentials, private keys and desktop access to
 secrets never get a wire representation. Terminal and SFTP data may nevertheless contain
@@ -375,7 +376,7 @@ challenge. Authorization belongs to that connection only; there is no bearer tok
 
 For every role above, `tag(key, role, transcript) = HMAC-SHA-256(key, ASCII("nexterm-v1/" + role) || 00 || transcript)`.
 Each connection accepts at most one pairing/authentication attempt. Invalid or out-of-order
-proofs, unknown or revoked devices, or an occupied device slot give `UNAUTHENTICATED`.
+proofs give `UNAUTHENTICATED`. N4 adds the specific device failures below.
 A malformed field gives `PROTOCOL_ERROR`; pairing denial/cancellation uses `PAIRING_DENIED`,
 a missing/expired/already redeemed invitation uses `PAIRING_EXPIRED`, a new pairing attempt
 while approval is pending uses `PAIRING_BUSY`, and an expired auth challenge uses `TIMEOUT`.
@@ -393,13 +394,63 @@ stale proof cannot be accepted just because the watchdog has not run yet. Unlock
 and relaunching leave access off until the user explicitly enables it again. Revocation
 persists the removed device ID and disconnects its challenged or authenticated connection.
 
-Application response results, `progress`, final sequence on successful end-of-stream,
-`FORBIDDEN`, `SESSION_GONE` and `CONFLICT_CHANGED` are for later units. Never forward raw
-SSH errors or reveal unauthorized identifiers; bound PTY dimensions and input bursts.
+Transfer `progress`, final sequence on successful transfer end-of-stream, and
+`CONFLICT_CHANGED` are for later units. Never forward raw SSH errors.
 v1 does **not** resume PTYs or partial transfers: on loss, clear queues and cancel owned
 work. Reconnect with a fresh challenge, re-list, and offer a new PTY or explicit transfer
 retry. Do not replay input, resize, confirmations or uploads. If the final transfer outcome
 was lost, refresh destination state first. Policy changes apply during an open connection.
+
+### Session shares and terminals (N4, first part)
+
+After a valid `auth.start` for the current desktop, the desktop sends one of these fatal
+kind 1 controls then EOF if the device cannot start authentication. `DEVICE_BUSY` means the
+registered device is already challenged, linked or finishing old terminal cleanup. Other
+authentication failures (including wrong desktop or incorrect proof) retain `UNAUTHENTICATED`.
+
+```text
+00 00 00 29 01 | {"code":"DEVICE_REVOKED","type":"error"}
+00 00 00 29 01 | {"code":"DEVICE_UNKNOWN","type":"error"}
+00 00 00 26 01 | {"code":"DEVICE_BUSY","type":"error"}
+```
+
+The desktop user grants **List only** (`sessions.read`) or **List and terminal**
+(`sessions.read` + `terminal.use`) for each live session and paired device in **Remote access**.
+No share is implicit in pairing. Grants live in the current enablement only; disconnecting,
+changing a session's classification, or removing/changing its share invalidates the alias.
+There are at most 32 shares per device. No session identifier from local IPC is on the wire.
+
+| Phone control after `auth.ok` | Desktop success |
+| --- | --- |
+| `{"type":"request","rid":"s1","op":"sessions.list"}` | `{"type":"response","rid":"s1","result":{"sessions":[{"id":"70533dda-8e87-40ab-a78c-356d9875f08a","profileLabel":"Build box","host":"build.example","production":false}]}}` |
+| `{"type":"request","rid":"t1","op":"terminal.open","params":{"session":"70533dda-8e87-40ab-a78c-356d9875f08a","cols":80,"rows":24}}` | `{"type":"response","rid":"t1","result":{"channel":1}}` then `{"type":"credit","channel":1,"bytes":32768}`. |
+| `{"type":"request","rid":"t2","op":"terminal.resize","params":{"channel":1,"cols":92,"rows":28}}` | `{"type":"response","rid":"t2","result":{}}` when queued. |
+| `{"type":"close","channel":1}` | `{"type":"closed","channel":1}`. `cancel` uses `CANCELED` as in N2. |
+
+- `sessions.list` has no defined parameters. It returns an empty `sessions` array if nothing
+  is currently shared and connected. `id` is an opaque UUID. `profileLabel` and `host` are
+  at most 128 Unicode scalar values each. `production` is true for the `production` tag only;
+  an unclassified session is also protected even though this flag is false. No username,
+  credentials, startup commands, or SSH configuration are returned.
+- `terminal.open` needs a terminal share and allocates a new PTY on the existing SSH connection.
+  Integer `cols` is 1–512 and `rows` is 1–256 for open and resize. Do not send channel controls or
+  data before the successful response. Phone → desktop raw input uses the desktop's credits;
+  desktop → phone raw SSH data (including extended data) requires separate credits from the phone.
+  After clean SSH EOF, the desktop drains queued output before `closed`, subject to N2 deadlines.
+  On phone EOF, discard queued data and close its PTYs only, including SSH channels that open late.
+- Application errors have exactly the shape `{"type":"response","rid":"t1","error":{"code":"FORBIDDEN"}}`.
+  Codes: `UNAUTHENTICATED` before `auth.ok`; `UNSUPPORTED` for an unknown operation;
+  `INVALID_PARAMS` for missing/invalid values; `FORBIDDEN` without the matching terminal share;
+  `SESSION_GONE` if the shared session or requested resize channel is no longer live;
+  `APPROVAL_REQUIRED` for production/unclassified opens in this build (no phone parameter can
+  override this); `TERMINAL_FAILED` for SSH open/PTY/shell failures; `BACKPRESSURE` at capacity.
+  As in N2, JSON member order is insignificant. No approval fields are defined on the socket.
+  After open, terminal failure or policy loss may instead send `closed` with `TERMINAL_FAILED`
+  or `SESSION_GONE`. Reconnect and re-list if a policy change interrupts a frame.
+- Eight PTYs per authenticated device/link, including pending opens and cleanup. Up to 4,096
+  authenticated request IDs per connection; reuse is a fatal `PROTOCOL_ERROR` and exhaustion
+  is fatal `BACKPRESSURE`. Credit grants bound input bytes; a 16-entry PTY input queue bounds
+  tiny frames/resizes, and exhaustion closes that PTY with `BACKPRESSURE` for a data frame.
 
 ## Launcher UI
 

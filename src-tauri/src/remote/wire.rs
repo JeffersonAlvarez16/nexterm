@@ -17,6 +17,14 @@ pub(super) enum Code {
     ProtocolError,
     VersionUnsupported,
     Unauthenticated,
+    DeviceUnknown,
+    DeviceRevoked,
+    DeviceBusy,
+    Forbidden,
+    SessionGone,
+    InvalidParams,
+    ApprovalRequired,
+    TerminalFailed,
     Unsupported,
     Backpressure,
     Canceled,
@@ -35,8 +43,8 @@ pub(super) enum Control {
     Request {
         rid: String,
         op: String,
-        #[serde(default, rename = "params")]
-        _params: Map<String, Value>,
+        #[serde(default)]
+        params: Map<String, Value>,
     },
     Credit {
         channel: NonZeroU32,

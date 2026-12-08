@@ -43,7 +43,7 @@ enum Phase {
         transcript: Transcript,
         expires: Instant,
     },
-    Authenticated,
+    Authenticated(Uuid),
     Done,
 }
 
@@ -52,6 +52,7 @@ impl Peer {
         let link = Arc::new(Link {
             stop: gate.stop.child_token(),
             authenticated: false.into(),
+            terminal_slots: Arc::new(tokio::sync::Semaphore::new(super::flow::MAX_CHANNELS)),
         });
         Self {
             gate,
@@ -68,12 +69,19 @@ impl Peer {
         (self.gate.clone(), self.stop())
     }
 
+    pub(super) fn lease(&self) -> Arc<Link> {
+        self.link.clone()
+    }
+
     fn live(&self) -> bool {
         self.gate.live() && !self.link.stop.is_cancelled()
     }
 
-    pub(super) fn authenticated(&self) -> bool {
-        matches!(self.phase, Phase::Authenticated) && self.live()
+    pub(super) fn device(&self) -> Option<Uuid> {
+        match self.phase {
+            Phase::Authenticated(id) if self.live() => Some(id),
+            _ => None,
+        }
     }
 
     pub(super) async fn notification(&mut self) -> Result<Value, Code> {
@@ -182,26 +190,25 @@ impl Peer {
                     client_nonce,
                 },
             ) => {
-                let registry = registry
-                    .as_ref()
-                    .filter(|r| r.desktop == desktop_id && r.desktop == gate.desktop)
-                    .ok_or(Code::Unauthenticated)?;
-                let key = registry.key(device_id).ok_or(Code::Unauthenticated)?;
+                let client_nonce = decode(&client_nonce)?;
+                if desktop_id != gate.desktop {
+                    return Err(Code::Unauthenticated);
+                }
+                let registry = registry.as_ref().ok_or(Code::DeviceUnknown)?;
+                if registry.desktop != desktop_id {
+                    return Err(Code::Unauthenticated);
+                }
+                let key = registry.auth_key(device_id)?;
                 if state
                     .peers
                     .get(&device_id)
                     .and_then(Weak::upgrade)
-                    .is_some_and(|link| !link.stop.is_cancelled())
+                    .is_some()
                 {
-                    return Err(Code::Unauthenticated);
+                    return Err(Code::DeviceBusy);
                 }
-                let transcript = Transcript::new(
-                    desktop_id,
-                    gate.epoch,
-                    device_id,
-                    decode(&client_nonce)?,
-                    None,
-                );
+                let transcript =
+                    Transcript::new(desktop_id, gate.epoch, device_id, client_nonce, None);
                 let reply = json!({"type":"auth.challenge", "epoch":gate.epoch, "serverNonce":encode(transcript.server_nonce),
                     "proof":transcript.tag(key, b"nexterm-v1/auth/server\0")});
                 state.peers.insert(device_id, Arc::downgrade(&self.link));
@@ -229,7 +236,7 @@ impl Peer {
                 if !self.live() {
                     return Err(Code::Unauthenticated);
                 }
-                self.phase = Phase::Authenticated;
+                self.phase = Phase::Authenticated(transcript.device);
                 self.link.authenticated.store(true, Ordering::Relaxed);
                 tracing::info!(device_id = %transcript.device, "Remote device authenticated");
                 Ok(json!({"type":"auth.ok"}))

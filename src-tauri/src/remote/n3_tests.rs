@@ -27,7 +27,9 @@ impl Desktop {
         let (_dir, data) = data();
         let app = AppState::default();
         assert!(matches!(
-            app.remote.enable(&data, app.vault.clone()).await,
+            app.remote
+                .enable(&data, app.vault.clone(), app.sessions.clone())
+                .await,
             Err(AppError::VaultLocked)
         ));
         assert!(UnixStream::connect(data.join("remote/control.sock"))
@@ -45,7 +47,11 @@ impl Desktop {
     async fn enable(&self) {
         self.app
             .remote
-            .enable(&self.data, self.app.vault.clone())
+            .enable(
+                &self.data,
+                self.app.vault.clone(),
+                self.app.sessions.clone(),
+            )
             .await
             .unwrap();
     }
@@ -461,7 +467,7 @@ async fn n3_paired_device_persists_without_auto_enable_and_authentication_is_sin
     assert_eq!(read_control(&mut phone).await, json!({"type":"auth.ok"}));
     send(
         &mut phone,
-        json!({"type":"request","rid":"r1","op":"terminal.open"}),
+        json!({"type":"request","rid":"r1","op":"not.implemented"}),
     )
     .await;
     assert_eq!(
@@ -470,7 +476,7 @@ async fn n3_paired_device_persists_without_auto_enable_and_authentication_is_sin
     );
     let mut other = desktop.peer().await;
     send(&mut other, device.start()).await;
-    fatal(&mut other, "UNAUTHENTICATED").await;
+    fatal(&mut other, "DEVICE_BUSY").await;
     send(&mut phone, proof.clone()).await;
     fatal(&mut phone, "UNAUTHENTICATED").await;
     let mut next = desktop.peer().await;
@@ -595,5 +601,385 @@ async fn n3_auth_timeout_and_revocation_terminate_peers_and_persist() {
     desktop.enable().await;
     let mut later = desktop.peer().await;
     send(&mut later, device.start()).await;
-    fatal(&mut later, "UNAUTHENTICATED").await;
+    fatal(&mut later, "DEVICE_REVOKED").await;
+}
+
+#[tokio::test]
+async fn n4_unknown_device_does_not_affect_known_device() {
+    let desktop = Desktop::new().await;
+    let device = desktop.pair().await;
+    let before = desktop.status().await;
+    let mut stranger = desktop.peer().await;
+    let mut start = device.start();
+    start["deviceId"] = json!(Uuid::new_v4());
+    send(&mut stranger, start).await;
+    fatal(&mut stranger, "DEVICE_UNKNOWN").await;
+    assert_eq!(desktop.status().await, before);
+}
+
+#[tokio::test]
+async fn n4_unshared_sessions_are_not_exposed_or_opened() {
+    let desktop = Desktop::new().await;
+    let device = desktop.pair().await;
+    let mut phone = desktop.peer().await;
+    let proof = device.challenge(&mut phone).await;
+    send(&mut phone, proof).await;
+    assert_eq!(read_control(&mut phone).await, json!({"type":"auth.ok"}));
+    let id = Uuid::new_v4();
+    desktop
+        .app
+        .sessions
+        .lock()
+        .await
+        .insert(id, crate::state::test_connected_session(id));
+
+    send(
+        &mut phone,
+        json!({"type":"request","rid":"list","op":"sessions.list"}),
+    )
+    .await;
+    let list = read_control(&mut phone).await;
+    send(&mut phone, json!({"type":"request","rid":"open","op":"terminal.open","params":{"session":id,"cols":80,"rows":24}})).await;
+    assert_eq!(
+        read_control(&mut phone).await,
+        json!({"type":"response","rid":"open","error":{"code":"FORBIDDEN"}})
+    );
+    assert_eq!(
+        list,
+        json!({"type":"response","rid":"list","result":{"sessions":[]}})
+    );
+}
+
+#[derive(Clone)]
+pub(super) struct TestSsh(Arc<Mutex<russh::client::Handle<TestClient>>>);
+
+impl TestSsh {
+    pub(super) async fn open(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<russh::Channel<russh::client::Msg>, AppError> {
+        crate::ssh::session::ssh_request(cancel, Duration::from_secs(3), async {
+            Ok(self.0.lock().await.channel_open_session().await?)
+        })
+        .await
+    }
+}
+
+struct TestClient(russh::keys::PublicKey);
+
+impl russh::client::Handler for TestClient {
+    type Error = russh::Error;
+    async fn check_server_key(
+        &mut self,
+        key: &russh::keys::PublicKey,
+    ) -> Result<bool, Self::Error> {
+        Ok(key == &self.0)
+    }
+}
+
+use russh::{server, ChannelId, CryptoVec, Pty};
+use tokio::sync::{mpsc, oneshot};
+
+struct TestServer {
+    events: mpsc::UnboundedSender<&'static str>,
+    stall: Option<oneshot::Receiver<()>>,
+}
+
+impl server::Handler for TestServer {
+    type Error = russh::Error;
+
+    async fn auth_none(&mut self, _: &str) -> Result<server::Auth, Self::Error> {
+        Ok(server::Auth::Accept)
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _: russh::Channel<server::Msg>,
+        _: &mut server::Session,
+    ) -> Result<bool, Self::Error> {
+        self.events.send("open").unwrap();
+        if let Some(stall) = self.stall.take() {
+            stall.await.unwrap();
+        }
+        Ok(true)
+    }
+
+    async fn pty_request(
+        &mut self,
+        id: ChannelId,
+        _: &str,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: &[(Pty, u32)],
+        s: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        s.channel_success(id)
+    }
+
+    async fn shell_request(
+        &mut self,
+        id: ChannelId,
+        s: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        self.events.send("shell").unwrap();
+        s.channel_success(id)
+    }
+
+    async fn window_change_request(
+        &mut self,
+        _: ChannelId,
+        cols: u32,
+        rows: u32,
+        _: u32,
+        _: u32,
+        _: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        assert_eq!((cols, rows), (92, 28));
+        self.events.send("resize").unwrap();
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        id: ChannelId,
+        bytes: &[u8],
+        s: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        s.data(id, CryptoVec::from_slice(bytes))?;
+        s.eof(id)
+    }
+
+    async fn channel_close(
+        &mut self,
+        _: ChannelId,
+        _: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        let _ = self.events.send("close");
+        Ok(())
+    }
+}
+
+async fn fixture(
+    desktop: &Desktop,
+    environment: Option<crate::profile::Environment>,
+    stall: bool,
+) -> (
+    Uuid,
+    mpsc::UnboundedReceiver<&'static str>,
+    oneshot::Sender<()>,
+) {
+    let key =
+        russh::keys::PrivateKey::random(&mut rand::rngs::OsRng, russh::keys::Algorithm::Ed25519)
+            .unwrap();
+    let client = TestClient(key.public_key().clone());
+    let cfg = server::Config {
+        keys: vec![key],
+        ..Default::default()
+    };
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    let (send, wait) = oneshot::channel();
+    let (events, rx) = mpsc::unbounded_channel();
+    let peer = TestServer {
+        events,
+        stall: stall.then_some(wait),
+    };
+    let (_, client) = timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            server::run_stream(Arc::new(cfg), a, peer),
+            russh::client::connect_stream(Arc::default(), b, client)
+        )
+    })
+    .await
+    .unwrap();
+    let mut client = client.unwrap();
+    assert!(client.authenticate_none("fixture").await.unwrap().success());
+    let id = Uuid::new_v4();
+    let mut session = crate::state::test_connected_session(id);
+    session.profile.name = "Fixture".into();
+    session.profile.host = "target.invalid".into();
+    session.profile.environment = environment;
+    desktop
+        .app
+        .profiles
+        .lock()
+        .await
+        .push(session.profile.clone());
+    desktop.app.sessions.lock().await.insert(id, session);
+    let gate = desktop.app.remote.gate().await.unwrap();
+    *gate.policy.fixture.lock().unwrap() = Some((id, TestSsh(Arc::new(Mutex::new(client)))));
+    (id, rx, send)
+}
+
+async fn authenticate(desktop: &Desktop, device: &Device) -> UnixStream {
+    let mut phone = desktop.peer().await;
+    let proof = device.challenge(&mut phone).await;
+    send(&mut phone, proof).await;
+    assert_eq!(read_control(&mut phone).await, json!({"type":"auth.ok"}));
+    phone
+}
+
+async fn grant(desktop: &Desktop, device: &Device, id: Uuid, terminal: Option<bool>) {
+    let profiles = desktop.app.profiles.lock().await;
+    desktop
+        .app
+        .remote
+        .share_session(&desktop.app.vault, &profiles, device.id, id, terminal)
+        .await
+        .unwrap();
+}
+
+async fn event(rx: &mut mpsc::UnboundedReceiver<&'static str>, expected: &str) {
+    assert_eq!(
+        timeout(Duration::from_secs(2), rx.recv()).await.unwrap(),
+        Some(expected)
+    );
+}
+
+#[tokio::test]
+async fn n4_share_scope_pty_bytes_resize_and_eof() {
+    use super::protocol_tests::{binary, read_wire};
+    let desktop = Desktop::new().await;
+    let device = desktop.pair().await;
+    let stranger = desktop.pair().await;
+    let (id, mut ssh, _) = fixture(
+        &desktop,
+        Some(crate::profile::Environment::Development),
+        false,
+    )
+    .await;
+    let mut other = authenticate(&desktop, &stranger).await;
+    let mut phone = authenticate(&desktop, &device).await;
+    grant(&desktop, &device, id, Some(false)).await;
+    let list = |rid| json!({"type":"request","rid":rid,"op":"sessions.list"});
+    send(&mut other, list("other")).await;
+    assert_eq!(
+        read_control(&mut other).await,
+        json!({"type":"response","rid":"other","result":{"sessions":[]}})
+    );
+    let open = |rid, alias: Value| json!({"type":"request","rid":rid,"op":"terminal.open","params":{"session":alias,"cols":80,"rows":24}});
+    send(&mut phone, list("read")).await;
+    let visible = read_control(&mut phone).await;
+    let alias = visible["result"]["sessions"][0]["id"].clone();
+    assert_ne!(alias, json!(id));
+    assert_eq!(
+        visible,
+        json!({"type":"response","rid":"read","result":{"sessions":[{"id":alias,"profileLabel":"Fixture","host":"target.invalid","production":false}]}})
+    );
+    send(&mut phone, open("read-only", alias)).await;
+    assert_eq!(
+        read_control(&mut phone).await,
+        json!({"type":"response","rid":"read-only","error":{"code":"FORBIDDEN"}})
+    );
+    assert!(ssh.try_recv().is_err());
+
+    grant(&desktop, &device, id, Some(true)).await;
+    send(&mut phone, list("write")).await;
+    let alias = read_control(&mut phone).await["result"]["sessions"][0]["id"].clone();
+    send(&mut phone, open("open", alias)).await;
+    event(&mut ssh, "open").await;
+    event(&mut ssh, "shell").await;
+    let reply = read_control(&mut phone).await;
+    let ch = reply["result"]["channel"].as_u64().unwrap() as u32;
+    assert_eq!(
+        reply,
+        json!({"type":"response","rid":"open","result":{"channel":ch}})
+    );
+    assert_eq!(
+        read_control(&mut phone).await,
+        json!({"type":"credit","channel":ch,"bytes":32768})
+    );
+    send(&mut phone, json!({"type":"request","rid":"resize","op":"terminal.resize","params":{"channel":ch,"cols":92,"rows":28}})).await;
+    assert_eq!(
+        read_control(&mut phone).await,
+        json!({"type":"response","rid":"resize","result":{}})
+    );
+    event(&mut ssh, "resize").await;
+
+    let bytes = [0, 255, 27, 128];
+    send(
+        &mut phone,
+        json!({"type":"credit","channel":ch,"bytes":bytes.len()}),
+    )
+    .await;
+    phone.write_all(&binary(ch, 1, &bytes)).await.unwrap();
+    assert_eq!(
+        read_control(&mut phone).await,
+        json!({"type":"credit","channel":ch,"bytes":4})
+    );
+    assert_eq!(
+        read_wire(&mut phone).await,
+        (2, binary(ch, 1, &bytes)[5..].to_vec())
+    );
+    assert_eq!(
+        read_control(&mut phone).await,
+        json!({"type":"closed","channel":ch})
+    );
+    event(&mut ssh, "close").await;
+    assert!(desktop.app.sessions.lock().await[&id].terminals.is_empty());
+}
+
+#[tokio::test]
+async fn n4_protected_refusal_and_late_open_cleanup_outside_sessions_lock() {
+    let desktop = Desktop::new().await;
+    let device = desktop.pair().await;
+    let (id, mut ssh, release) = fixture(&desktop, None, true).await;
+    let mut phone = authenticate(&desktop, &device).await;
+    grant(&desktop, &device, id, Some(true)).await;
+    let list = |rid| json!({"type":"request","rid":rid,"op":"sessions.list"});
+    let open = |rid, alias: Value| json!({"type":"request","rid":rid,"op":"terminal.open","params":{"session":alias,"cols":80,"rows":24,"approved":true}});
+    send(&mut phone, list("protected")).await;
+    let alias = read_control(&mut phone).await["result"]["sessions"][0]["id"].clone();
+    send(&mut phone, open("denied", alias)).await;
+    assert_eq!(
+        read_control(&mut phone).await,
+        json!({"type":"response","rid":"denied","error":{"code":"APPROVAL_REQUIRED"}})
+    );
+    assert!(ssh.try_recv().is_err());
+
+    let mut profiles = desktop.app.profiles.lock().await;
+    profiles[0].environment = Some(crate::profile::Environment::Production);
+    desktop.app.remote.sync_profiles(&profiles).await;
+    drop(profiles);
+    send(&mut phone, list("invalidated")).await;
+    assert_eq!(
+        read_control(&mut phone).await["result"]["sessions"],
+        json!([])
+    );
+    grant(&desktop, &device, id, Some(true)).await;
+    send(&mut phone, list("production")).await;
+    let production = read_control(&mut phone).await;
+    assert_eq!(production["result"]["sessions"][0]["production"], true);
+    send(
+        &mut phone,
+        open(
+            "denied-prod",
+            production["result"]["sessions"][0]["id"].clone(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        read_control(&mut phone).await,
+        json!({"type":"response","rid":"denied-prod","error":{"code":"APPROVAL_REQUIRED"}})
+    );
+    assert!(ssh.try_recv().is_err());
+
+    // Reopen only after a deliberate local reclassification and a new grant.
+    let mut profiles = desktop.app.profiles.lock().await;
+    profiles[0].environment = Some(crate::profile::Environment::Staging);
+    desktop.app.remote.sync_profiles(&profiles).await;
+    drop(profiles);
+    grant(&desktop, &device, id, Some(true)).await;
+    send(&mut phone, list("staging")).await;
+    let alias = read_control(&mut phone).await["result"]["sessions"][0]["id"].clone();
+    send(&mut phone, open("late", alias)).await;
+    event(&mut ssh, "open").await;
+    // A second list must acquire the global sessions lock during the stalled SSH open.
+    send(&mut phone, list("concurrent")).await;
+    assert_eq!(read_control(&mut phone).await["rid"], "concurrent");
+    phone.shutdown().await.unwrap();
+    eof(&mut phone).await;
+    release.send(()).unwrap();
+    event(&mut ssh, "close").await; // Receiving 'shell' here would be a leaked late open.
 }

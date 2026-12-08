@@ -560,6 +560,10 @@ export const es: Record<TranslationKey, string> = {
   "remote.connected": "Conectado",
   "remote.disconnected": "Desconectado",
   "remote.revoke": "Revocar",
+  "remote.shareHint": "Comparte cada sesión conectada con dispositivos específicos. Una terminal puede exponer datos sensibles del destino. Por ahora, las sesiones de producción o sin clasificar no pueden abrir terminales desde el teléfono.",
+  "remote.shareNone": "Sin compartir",
+  "remote.shareRead": "Solo listar",
+  "remote.shareTerminal": "Listar y usar terminal",
   "remote.error": "No se pudo administrar el acceso remoto.",
   "remote.approvalError": "No se pudo aprobar la vinculación. Verifica el código, el nombre y la vigencia de la invitación.",
 

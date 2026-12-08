@@ -545,6 +545,10 @@ export const en = {
   "remote.connected": "Connected",
   "remote.disconnected": "Disconnected",
   "remote.revoke": "Revoke",
+  "remote.shareHint": "Share each connected session with specific devices. A terminal may expose sensitive target data. Production and unclassified sessions currently cannot open phone terminals.",
+  "remote.shareNone": "Not shared",
+  "remote.shareRead": "List only",
+  "remote.shareTerminal": "List and terminal",
   "remote.error": "Could not manage remote access.",
   "remote.approvalError": "Could not approve pairing. Check the code, device name, and invitation expiry.",
 

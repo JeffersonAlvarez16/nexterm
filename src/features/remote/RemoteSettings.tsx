@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { Button } from "../../components/ui/Button";
 import { Dialog } from "../../components/ui/Dialog";
 import { useI18n } from "../../lib/i18n";
+import { useSessionStore } from "../../stores/sessionStore";
 
 interface Pending { id: string; name: string; code: string }
 interface Invitation { id: string; svg: string }
@@ -12,6 +13,7 @@ interface Status {
   invite: string | null;
   pending: Pending | null;
   devices: { id: string; name: string; connected: boolean }[];
+  shares?: { device: string; session: string; terminal: boolean }[];
 }
 
 function InviteQr({ source, label }: { source: string; label: string }) {
@@ -29,6 +31,8 @@ function InviteQr({ source, label }: { source: string; label: string }) {
 
 export function RemoteSettings() {
   const { t } = useI18n();
+  const sessions = useSessionStore(s => s.sessions);
+  const liveSessions = [...sessions.values()].filter(s => s.state === "connected");
   const [state, setState] = useState<Status>();
   const [invite, setInvite] = useState<Invitation>();
   const [busy, setBusy] = useState(false);
@@ -84,6 +88,9 @@ export function RemoteSettings() {
       {error && !pending && <p role="alert">{t(error)}</p>}
       {state?.enabled && (
         <>
+          {liveSessions.length > 0 && state.devices.length > 0 && (
+            <p className="settings-hint">{t("remote.shareHint")}</p>
+          )}
           {invite && invite.id === inviteId && <InviteQr source={invite.svg} label={t("remote.inviteQr")} />}
           {inviteId ? (
             <Button size="sm" variant="secondary" disabled={busy} onClick={() => deny(inviteId)}>{t("general.cancel")}</Button>
@@ -102,6 +109,26 @@ export function RemoteSettings() {
               <bdi>{device.name}</bdi>{" "}{t(device.connected ? "remote.connected" : "remote.disconnected")}{" "}
               <Button size="sm" variant="secondary" disabled={busy}
                 onClick={() => void act(() => invoke("remote_revoke", { id: device.id }))}>{t("remote.revoke")}</Button>
+              {state.enabled && liveSessions.map(session => {
+                const share = state.shares?.find(s => s.device === device.id && s.session === session.id);
+                return (
+                  <label key={session.id} className="input-label">
+                    <bdi>{session.profileName} ({session.host})</bdi>{" "}
+                    <select className="input" disabled={busy} value={share ? share.terminal ? "terminal" : "read" : "none"}
+                      onChange={event => {
+                        const choice = event.target.value;
+                        void act(() => invoke("remote_share_session", {
+                          device: device.id, session: session.id,
+                          terminal: choice === "none" ? null : choice === "terminal",
+                        }));
+                      }}>
+                      <option value="none">{t("remote.shareNone")}</option>
+                      <option value="read">{t("remote.shareRead")}</option>
+                      <option value="terminal">{t("remote.shareTerminal")}</option>
+                    </select>
+                  </label>
+                );
+              })}
             </li>
           ))}
         </ul>
