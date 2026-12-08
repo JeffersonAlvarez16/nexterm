@@ -50,7 +50,6 @@ const COMBINED_COMMAND: &str = concat!(
 /// Exec timeout for each monitoring sample.
 /// Shorter than the default 30 s to avoid stalling the next tick.
 const SAMPLE_TIMEOUT_SECS: u64 = 8;
-const CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 
 // ─── PrevSample — state between ticks ───────────────────────────────────────
 
@@ -178,14 +177,7 @@ async fn run_monitoring_loop(
             };
             ssh_handle
         };
-        let channel_result = match tokio::time::timeout(CHANNEL_OPEN_TIMEOUT, async {
-            ssh_handle.read().await.channel_open_session().await
-        })
-        .await
-        {
-            Ok(result) => result.map_err(AppError::Ssh),
-            Err(_) => Err(AppError::ConnectionTimeout),
-        };
+        let channel_result = super::session::open_ssh_channel(&ssh_handle, &cancel_token).await;
 
         let channel = match channel_result {
             Ok(ch) => ch,

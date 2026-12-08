@@ -22,7 +22,7 @@ pub async fn open_terminal(
     rows: u32,
     on_output: Channel<TerminalEvent>,
 ) -> Result<TerminalId, AppError> {
-    let ssh_handle = {
+    let (ssh_handle, cancel) = {
         let sessions = state.sessions.lock().await;
         let session = sessions
             .get(&session_id)
@@ -30,17 +30,17 @@ pub async fn open_terminal(
         if session.state != SessionState::Connected {
             return Err(AppError::NotConnected);
         }
-        session.ssh_handle.clone().ok_or(AppError::NotConnected)?
+        (
+            session.ssh_handle.clone().ok_or(AppError::NotConnected)?,
+            session.cancel_token.clone(),
+        )
     };
-    let terminal_handle = {
-        let ssh = ssh_handle.read().await;
-        term::open_pty(&ssh, cols, rows, on_output).await?
-    };
+    let terminal_handle = term::open_pty(&ssh_handle, &cancel, cols, rows, on_output).await?;
     let terminal_id = terminal_handle.id;
 
     let mut sessions = state.sessions.lock().await;
     let error = match sessions.get_mut(&session_id) {
-        Some(session) if session.state == SessionState::Connected => {
+        Some(session) if session.state == SessionState::Connected && !cancel.is_cancelled() => {
             session.terminals.insert(terminal_id, terminal_handle);
             tracing::info!("Opened terminal {terminal_id} on session {session_id} ({cols}x{rows})");
             return Ok(terminal_id);

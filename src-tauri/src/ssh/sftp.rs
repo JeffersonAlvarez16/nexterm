@@ -10,7 +10,6 @@
 // - Transfers support cancellation via CancellationToken + tokio::select!
 // - Never buffers entire file in memory
 
-use std::collections::HashMap;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -20,9 +19,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::AppError;
-use crate::ssh::handler::SshClientHandler;
+use crate::ssh::session::{ssh_request, with_ssh_read, SSH_REQUEST_TIMEOUT};
 use crate::state::{
-    FileContent, FileEntry, FileType, SearchResult, SftpSessionHandle, TransferDirection,
+    FileContent, FileEntry, FileType, SearchResult, SharedSshHandle, TransferDirection,
     TransferEvent, TransferId,
 };
 
@@ -34,42 +33,78 @@ const TRANSFER_CHUNK_SIZE: usize = 64 * 1024;
 
 // ─── Open SFTP ──────────────────────────────────────────
 
+async fn with_sftp_open<T, R>(
+    ssh: &tokio::sync::RwLock<T>,
+    cancel: &CancellationToken,
+    limit: std::time::Duration,
+    open: impl AsyncFnOnce(&T) -> Result<R, AppError>,
+) -> Result<R, AppError> {
+    with_ssh_read(ssh, cancel, limit, open).await
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn t4c_slow_sftp_channel_open_does_not_block_a_new_terminal() {
+    use std::time::Duration;
+
+    let ssh = tokio::sync::RwLock::new(());
+    let cancel = CancellationToken::new();
+    let mut opening = std::pin::pin!(with_sftp_open(
+        &ssh,
+        &cancel,
+        Duration::from_secs(5),
+        async |_| { std::future::pending::<Result<(), AppError>>().await }
+    ));
+    tokio::select! {
+        biased;
+        _ = &mut opening => panic!("slow SFTP channel unexpectedly opened"),
+        _ = std::future::ready(()) => {}
+    }
+    let terminal = with_ssh_read(&ssh, &cancel, Duration::from_millis(60), async |_| Ok(42));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_millis(300), terminal)
+            .await
+            .expect("SFTP blocked a concurrent terminal channel")
+            .unwrap(),
+        42
+    );
+}
+
 /// Open an SFTP subsystem on an existing SSH session.
 ///
 /// Opens a new session channel, requests the "sftp" subsystem,
 /// and initializes the russh_sftp SftpSession.
 ///
-/// Returns an SftpSessionHandle ready for file operations.
+/// Returns a shared SFTP session ready for file operations.
 pub async fn open_sftp(
-    ssh_handle: &russh::client::Handle<SshClientHandler>,
-) -> Result<SftpSessionHandle, AppError> {
-    // Open a new session channel for SFTP
-    let channel = ssh_handle
-        .channel_open_session()
-        .await
-        .map_err(AppError::Ssh)?;
-
-    // Request the SFTP subsystem
-    channel
-        .request_subsystem(true, "sftp")
-        .await
-        .map_err(|e| AppError::Sftp(format!("Failed to request SFTP subsystem: {e}")))?;
-
-    // Convert the channel into a bidirectional stream for russh-sftp
-    let stream = channel.into_stream();
-
-    // Initialize the SFTP session with a generous timeout
-    let sftp = SftpSession::new(stream)
-        .await
-        .map_err(|e| AppError::Sftp(format!("Failed to initialize SFTP session: {e}")))?;
+    ssh_handle: &SharedSshHandle,
+    cancel: &CancellationToken,
+) -> Result<Arc<SftpSession>, AppError> {
+    let sftp = ssh_request(cancel, SSH_REQUEST_TIMEOUT, async {
+        let channel = with_sftp_open(
+            ssh_handle,
+            cancel,
+            SSH_REQUEST_TIMEOUT,
+            async |ssh: &crate::state::SshHandle| {
+                ssh.channel_open_session().await.map_err(AppError::Ssh)
+            },
+        )
+        .await?;
+        // The channel is independent of the session lock from here on.
+        channel
+            .request_subsystem(true, "sftp")
+            .await
+            .map_err(|e| AppError::Sftp(format!("Failed to request SFTP subsystem: {e}")))?;
+        SftpSession::new(channel.into_stream())
+            .await
+            .map_err(|e| AppError::Sftp(format!("Failed to initialize SFTP session: {e}")))
+    })
+    .await?;
 
     // Set a longer timeout for operations (30 seconds)
     sftp.set_timeout(30).await;
 
-    Ok(SftpSessionHandle {
-        session: Arc::new(sftp),
-        active_transfers: HashMap::new(),
-    })
+    Ok(Arc::new(sftp))
 }
 
 /// Get the home directory (canonical path of ".")

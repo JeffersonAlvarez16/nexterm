@@ -190,7 +190,7 @@ async fn ensure_sftp(
     state: &AppState,
     session_id: SessionId,
 ) -> Result<Arc<SftpSession>, AppError> {
-    let (ssh, cancel) = {
+    let (ssh, cancel, opening) = {
         let sessions = state.sessions.lock().await;
         let session = sessions
             .get(&session_id)
@@ -201,43 +201,44 @@ async fn ensure_sftp(
         if let Some(sftp) = &session.sftp {
             return Ok(sftp.session.clone());
         }
-        (
-            session.ssh_handle.clone().ok_or(AppError::NotConnected)?,
-            session.cancel_token.clone(),
-        )
+        let ssh = session.ssh_handle.clone().ok_or(AppError::NotConnected)?;
+        let opening = ssh
+            .sftp_open
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Arc::default)
+            .clone();
+        (ssh, session.cancel_token.clone(), opening)
     };
 
-    let ssh = ssh.write().await;
-    if cancel.is_cancelled() {
+    let sftp = opening
+        .get_or_try_init(|| sftp::open_sftp(&ssh, &cancel))
+        .await?;
+    let mut sessions = state.sessions.lock().await;
+    let session = sessions
+        .get_mut(&session_id)
+        .ok_or(AppError::SessionNotFound(session_id))?;
+    if session.state != crate::state::SessionState::Connected || cancel.is_cancelled() {
         return Err(AppError::NotConnected);
     }
-    // Another caller may have initialized SFTP while we waited for the SSH lock.
-    if let Some(cached) = state
-        .sessions
-        .lock()
-        .await
-        .get(&session_id)
-        .and_then(|session| session.sftp.as_ref())
+    let slot = ssh.sftp_open.lock().unwrap();
+    if !slot
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, &opening))
     {
-        return Ok(cached.session.clone());
+        // Close (and possibly a new open) superseded this initialization.
+        return Err(AppError::NotConnected);
     }
-
-    let sftp = sftp::open_sftp(&ssh).await?;
-    let error = {
-        let mut sessions = state.sessions.lock().await;
-        match sessions.get_mut(&session_id) {
-            Some(session) if session.state == crate::state::SessionState::Connected => {
-                let sftp_session = sftp.session.clone();
-                session.sftp = Some(sftp);
-                tracing::info!("SFTP subsystem opened for session {session_id}");
-                return Ok(sftp_session);
-            }
-            Some(_) => AppError::NotConnected,
-            None => AppError::SessionNotFound(session_id),
-        }
-    };
-    let _ = sftp.session.close().await;
-    Err(error)
+    if session.sftp.is_none() {
+        session.sftp = Some(crate::state::SftpSessionHandle {
+            session: sftp.clone(),
+            active_transfers: Default::default(),
+        });
+        tracing::info!("SFTP subsystem opened for session {session_id}");
+    }
+    // Keep the reservation identity until close so other callers already
+    // waiting on this same initialization can use the published session.
+    Ok(sftp.clone())
 }
 
 /// Register only against the SFTP instance that will run this transfer.
@@ -277,26 +278,20 @@ pub async fn sftp_open(
 /// Close the SFTP subsystem.
 #[tauri::command]
 pub async fn sftp_close(state: State<'_, AppState>, session_id: SessionId) -> Result<(), AppError> {
-    let ssh = state
-        .sessions
-        .lock()
-        .await
-        .get(&session_id)
-        .ok_or(AppError::SessionNotFound(session_id))?
-        .ssh_handle
-        .clone();
-    let _ssh = match &ssh {
-        Some(ssh) => Some(ssh.write().await),
-        None => None,
+    let (sftp, opening) = {
+        let mut sessions = state.sessions.lock().await;
+        let session = sessions
+            .get_mut(&session_id)
+            .ok_or(AppError::SessionNotFound(session_id))?;
+        let opening = session
+            .ssh_handle
+            .as_ref()
+            .and_then(|ssh| ssh.sftp_open.lock().unwrap().take());
+        (session.sftp.take(), opening)
     };
-    let sftp = state
-        .sessions
-        .lock()
-        .await
-        .get_mut(&session_id)
-        .ok_or(AppError::SessionNotFound(session_id))?
-        .sftp
-        .take();
+    // Dropping an unpublished subsystem can close its stream, so do so
+    // outside the sessions mutex as well.
+    drop(opening);
 
     if let Some(sftp) = sftp {
         for transfer in sftp.active_transfers.values() {
@@ -310,9 +305,8 @@ pub async fn sftp_close(state: State<'_, AppState>, session_id: SessionId) -> Re
 
 // ─── File Operations ────────────────────────────────────
 //
-// All operations below use ensure_sftp() which acquires the global lock
-// once, clones the Arc<SftpSession>, and drops the lock. The SFTP I/O
-// then runs on the cloned Arc — no global lock held during I/O.
+// All operations below use ensure_sftp() to clone the shared session.
+// The sessions map is used only for lookup and publication, never for I/O.
 
 /// List remote directory contents.
 #[tauri::command]

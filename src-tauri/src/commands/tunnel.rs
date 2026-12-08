@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::error::AppError;
+use crate::ssh::session::{ssh_request, SSH_REQUEST_TIMEOUT};
 use crate::ssh::tunnel::{self, TunnelInfo};
 use crate::state::{
     AppState, SessionHandle, SessionState, TunnelConfig, TunnelEvent, TunnelHandle, TunnelId,
@@ -81,12 +82,13 @@ async fn reserve_and_start<F: Future<Output = ()>>(
     on_event: Channel<TunnelEvent>,
     before_publish: impl FnOnce(CancellationToken) -> F,
 ) -> Result<(), AppError> {
-    let (config, previous, token, reservation, remote) = {
+    let cancelled = || AppError::TunnelError(format!("Tunnel {id} start cancelled"));
+    let (config, previous, token, owner, listener, remote, session_cancel) = {
         let mut sessions = state.sessions.lock().await;
         let session = sessions
             .get_mut(&session_id)
             .ok_or(AppError::SessionNotFound(session_id))?;
-        if session.state != SessionState::Connected {
+        if session.state != SessionState::Connected || session.cancel_token.is_cancelled() {
             return Err(AppError::NotConnected);
         }
         let config = match new_config {
@@ -111,77 +113,97 @@ async fn reserve_and_start<F: Future<Output = ()>>(
                 existing.config.clone()
             }
         };
-        let remote = if config.tunnel_type == TunnelType::Remote {
-            Some((
-                session.ssh_handle.clone().ok_or(AppError::NotConnected)?,
-                session.remote_forward_registry.clone().ok_or_else(|| {
-                    AppError::TunnelError("Remote forward registry not available".to_string())
-                })?,
-            ))
-        } else {
-            None
+        let session_cancel = session.cancel_token.clone();
+        let (handle, listener, remote) = match config.tunnel_type {
+            TunnelType::Remote => (
+                TunnelHandle {
+                    id,
+                    config: config.clone(),
+                    state: TunnelState::Starting,
+                    cancel_token: session_cancel.child_token(),
+                    task: None,
+                    bytes_in: Arc::default(),
+                    bytes_out: Arc::default(),
+                    active_connections: None,
+                },
+                None,
+                Some((
+                    session.ssh_handle.clone().ok_or(AppError::NotConnected)?,
+                    session.remote_forward_registry.clone().ok_or_else(|| {
+                        AppError::TunnelError("Remote forward registry not available".to_string())
+                    })?,
+                )),
+            ),
+            TunnelType::Local | TunnelType::Dynamic => {
+                let start = if config.tunnel_type == TunnelType::Local {
+                    tunnel::start_local_forward
+                } else {
+                    tunnel::start_dynamic_forward
+                };
+                let (handle, startup) = start(
+                    state.sessions.clone(),
+                    session_id,
+                    &config,
+                    session_cancel.clone(),
+                    on_event.clone(),
+                );
+                (handle, Some(startup), None)
+            }
         };
-        let token = session.cancel_token.child_token();
-        let reservation = Arc::default();
-        let previous = session.tunnels.insert(
-            id,
-            TunnelHandle {
-                id,
-                config: config.clone(),
-                state: TunnelState::Starting,
-                cancel_token: token.clone(),
-                task: None,
-                bytes_in: Arc::clone(&reservation),
-                bytes_out: Arc::default(),
-                active_connections: None,
-            },
-        );
-        (config, previous, token, reservation, remote)
+        let token = handle.cancel_token.clone();
+        let owner = handle.bytes_in.clone();
+        let previous = session.tunnels.insert(id, handle);
+        (
+            config,
+            previous,
+            token,
+            owner,
+            listener,
+            remote,
+            session_cancel,
+        )
     };
 
-    // Hold this write guard until publication or rollback. A new remote
-    // forward cannot race the cancellation of an abandoned confirmation.
-    let mut remote = match remote {
-        Some((ssh, registry)) => tokio::select! {
-            guard = ssh.write_owned() => Some((guard, registry)),
-            _ = token.cancelled() => None,
-        },
-        None => None,
-    };
-    let cancelled = || AppError::TunnelError(format!("Tunnel {id} start cancelled"));
-    let result = if token.is_cancelled() {
-        Err(cancelled())
-    } else if let Some((ssh, _)) = &mut remote {
-        // Do not drop an in-flight request on cancellation: its reply can
-        // identify a live listener and provide the server-assigned port.
-        tunnel::start_remote_forward(ssh, &config, token.clone()).await
-    } else if config.tunnel_type == TunnelType::Dynamic {
-        tunnel::start_dynamic_forward(
-            state.sessions.clone(),
-            session_id,
-            &config,
-            token.clone(),
-            on_event.clone(),
-        )
+    // Hold only the remote-forward transaction lock through publication and
+    // rollback. The SSH write lock is needed exclusively for tcpip_forward.
+    let mut remote_guard = None;
+    let mut publish = None;
+    let result = if let Some((ssh, _)) = &remote {
+        match ssh_request(&token, SSH_REQUEST_TIMEOUT, async {
+            Ok(ssh.remote_forward.lock().await)
+        })
         .await
+        {
+            Ok(guard) => {
+                remote_guard = Some(guard);
+                // A stop during the request needs the confirmed (possibly
+                // assigned) port for rollback. Only session close interrupts it.
+                tunnel::start_remote_forward(ssh, &config, &session_cancel, &token)
+                    .await
+                    .map(Some)
+            }
+            Err(_) if token.is_cancelled() => Err(cancelled()),
+            Err(error) => Err(error),
+        }
+    } else if let Some(listener) = listener {
+        publish = Some(listener.publish);
+        listener
+            .ready
+            .await
+            .unwrap_or_else(|_| Err(cancelled()))
+            .map(|()| None)
     } else {
-        tunnel::start_local_forward(
-            state.sessions.clone(),
-            session_id,
-            &config,
-            token.clone(),
-            on_event.clone(),
-        )
-        .await
+        unreachable!("every tunnel has a remote request or a listener");
     };
 
     if let Ok(handle) = &result {
-        before_publish(handle.cancel_token.clone()).await;
+        let token = handle
+            .as_ref()
+            .map_or(&token, |handle| &handle.cancel_token);
+        before_publish(token.clone()).await;
     }
 
     {
-        // Acquire the registry before the session map so publishing is atomic
-        // without awaiting any lock or registering a cancelled remote route.
         let mut registry = match &remote {
             Some((_, registry)) if result.is_ok() && !token.is_cancelled() => {
                 Some(registry.lock().await)
@@ -191,21 +213,34 @@ async fn reserve_and_start<F: Future<Output = ()>>(
         let mut sessions = state.sessions.lock().await;
         if let Some(session) = sessions.get_mut(&session_id) {
             let owns_start = session.tunnels.get(&id).is_some_and(|handle| {
-                handle.state == TunnelState::Starting && Arc::ptr_eq(&reservation, &handle.bytes_in)
+                handle.state == TunnelState::Starting && Arc::ptr_eq(&owner, &handle.bytes_in)
             });
             if owns_start && !token.is_cancelled() {
                 match result {
                     Ok(handle) => {
-                        if let Some(ref mut registry) = registry {
-                            tunnel::register_remote_forward(registry, &handle, on_event.clone());
+                        if let Some(handle) = handle {
+                            if let Some(ref mut registry) = registry {
+                                tunnel::register_remote_forward(
+                                    registry,
+                                    &handle,
+                                    on_event.clone(),
+                                );
+                            }
+                            session.tunnels.insert(id, handle);
+                        } else {
+                            session.tunnels.get_mut(&id).unwrap().state =
+                                TunnelState::Active { connections: 0 };
                         }
-                        let state = handle.state.clone();
-                        session.tunnels.insert(id, handle);
                         drop(registry);
                         let _ = on_event.send(TunnelEvent::StateChanged {
                             tunnel_id: id,
-                            state,
+                            state: TunnelState::Active { connections: 0 },
                         });
+                        // The listener cannot accept until the map and initial
+                        // Active event have been published.
+                        if let Some(publish) = publish {
+                            let _ = publish.send(());
+                        }
                         tracing::info!("Tunnel {id} started for session {session_id}");
                         return Ok(());
                     }
@@ -219,21 +254,31 @@ async fn reserve_and_start<F: Future<Output = ()>>(
                     }
                 }
             }
-            if owns_start {
-                // A server-side disconnect cancels the session token but
-                // leaves the session record visible to the frontend.
+            if owns_start && session_cancel.is_cancelled() {
+                // Server-side disconnect leaves a session record behind.
                 session.tunnels.remove(&id);
             }
         }
     }
 
-    if let Ok(mut handle) = result {
-        if let Some((ssh, registry)) = remote {
-            tunnel::cancel_remote_forward(&ssh, &handle.config, &handle.bytes_in, &registry).await;
+    let error = match (result, &remote) {
+        (Ok(Some(handle)), Some((ssh, registry))) => {
+            handle.cancel_token.cancel();
+            tunnel::cancel_remote_forward(
+                ssh,
+                &handle.config,
+                &handle.bytes_in,
+                registry,
+                &session_cancel,
+            )
+            .await;
+            cancelled()
         }
-        tunnel::stop_tunnel(&mut handle);
-    }
-    Err(cancelled())
+        (Err(AppError::ConnectionTimeout), _) => AppError::ConnectionTimeout,
+        _ => cancelled(),
+    };
+    drop(remote_guard);
+    Err(error)
 }
 
 /// Stop a running tunnel.
@@ -256,13 +301,12 @@ pub async fn remove_tunnel(
     stop_or_remove(&state, session_id, tunnel_id, true).await
 }
 
-fn stop_entry(session: &mut SessionHandle, id: TunnelId, remove: bool) {
+fn finish_stop(session: &mut SessionHandle, id: TunnelId, remove: bool) {
     if remove {
-        if let Some(mut handle) = session.tunnels.remove(&id) {
-            tunnel::stop_tunnel(&mut handle);
-        }
+        session.tunnels.remove(&id);
     } else if let Some(handle) = session.tunnels.get_mut(&id) {
-        tunnel::stop_tunnel(handle);
+        handle.state = TunnelState::Stopped;
+        handle.task = None;
     }
 }
 
@@ -272,54 +316,80 @@ async fn stop_or_remove(
     id: TunnelId,
     remove: bool,
 ) -> Result<(), AppError> {
-    let (ssh, registry, owner) = {
+    let (config, owner, task, remote, session_cancel) = {
         let mut sessions = state.sessions.lock().await;
         let session = sessions
             .get_mut(&session_id)
             .ok_or(AppError::SessionNotFound(session_id))?;
-        let handle = session.tunnels.get(&id).ok_or_else(|| missing_tunnel(id))?;
+        let handle = session
+            .tunnels
+            .get_mut(&id)
+            .ok_or_else(|| missing_tunnel(id))?;
 
-        // Starting entries have no confirmed remote port. Cancel the
-        // reservation immediately; its owner is responsible for late replies.
-        match (
+        let remote = match (
             handle.config.tunnel_type == TunnelType::Remote,
             &handle.state,
             session.ssh_handle.clone(),
             session.remote_forward_registry.clone(),
         ) {
-            (true, TunnelState::Active { .. }, Some(ssh), Some(registry)) => {
-                (ssh, registry, handle.bytes_in.clone())
-            }
-            _ => {
-                stop_entry(session, id, remove);
+            (true, TunnelState::Active { .. }, Some(ssh), Some(registry)) => Some((ssh, registry)),
+            _ => None,
+        };
+        if remote.is_none() {
+            handle.cancel_token.cancel();
+            if handle.task.is_none() {
+                // Unconfirmed remote starts handle their own late replies.
+                finish_stop(session, id, remove);
                 return Ok(());
             }
         }
+        (
+            handle.config.clone(),
+            handle.bytes_in.clone(),
+            handle.task.clone(),
+            remote,
+            session.cancel_token.clone(),
+        )
     };
 
-    let ssh = ssh.write().await;
-    let config = {
-        let mut sessions = state.sessions.lock().await;
-        let Some(session) = sessions.get_mut(&session_id) else {
-            return Ok(());
+    if let Some(task) = task {
+        task.wait().await?;
+    }
+    let _remote_guard = if let Some((ssh, registry)) = &remote {
+        let guard = ssh_request(&session_cancel, SSH_REQUEST_TIMEOUT, async {
+            Ok(ssh.remote_forward.lock().await)
+        })
+        .await?;
+        // Another stop might have completed while we were waiting for the
+        // transaction lock. Cancel only the route owned by this generation.
+        let key = tunnel::RemoteForwardKey {
+            address: config.bind_host.clone(),
+            port: u32::from(config.bind_port),
         };
-        let Some(handle) = session
+        let registered_token = registry
+            .lock()
+            .await
+            .get(&key)
+            .filter(|entry| Arc::ptr_eq(&entry.bytes_in, &owner))
+            .map(|entry| entry.cancel_token.clone());
+        if let Some(token) = registered_token {
+            token.cancel();
+            tunnel::cancel_remote_forward(ssh, &config, &owner, registry, &session_cancel).await;
+        }
+        Some(guard)
+    } else {
+        None
+    };
+
+    let mut sessions = state.sessions.lock().await;
+    if let Some(session) = sessions.get_mut(&session_id) {
+        if session
             .tunnels
             .get(&id)
-            .filter(|handle| Arc::ptr_eq(&handle.bytes_in, &owner))
-        else {
-            return Ok(());
-        };
-        if !matches!(handle.state, TunnelState::Active { .. }) {
-            stop_entry(session, id, remove);
-            return Ok(());
+            .is_some_and(|handle| Arc::ptr_eq(&handle.bytes_in, &owner))
+        {
+            finish_stop(session, id, remove);
         }
-        handle.config.clone()
-    };
-
-    tunnel::cancel_remote_forward(&ssh, &config, &owner, &registry).await;
-    if let Some(session) = state.sessions.lock().await.get_mut(&session_id) {
-        stop_entry(session, id, remove);
     }
     Ok(())
 }
@@ -450,6 +520,81 @@ mod tests {
         assert_eq!(active[0].state, TunnelState::Active { connections: 0 });
         stop_or_remove(&state, session_id, id, true).await.unwrap();
         assert!(token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn cancelled_local_start_releases_port_before_returning() {
+        for (kind, remove) in [(TunnelType::Local, true), (TunnelType::Dynamic, false)] {
+            let state = AppState::default();
+            let (session_id, mut config) = stopped_tunnel(&state).await;
+            let addr = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            config.bind_port = addr.port();
+            config.tunnel_type = kind;
+            let id = config.id;
+            state
+                .sessions
+                .lock()
+                .await
+                .get_mut(&session_id)
+                .unwrap()
+                .tunnels
+                .get_mut(&id)
+                .unwrap()
+                .config = config;
+
+            let (started_tx, started_rx) = oneshot::channel();
+            let (resume_tx, resume_rx) = oneshot::channel();
+            let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let events = Channel::new({
+                let count = count.clone();
+                move |_| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
+            });
+            let start = start_tunnel_inner(&state, session_id, id, events, |_| async {
+                started_tx.send(()).unwrap();
+                resume_rx.await.unwrap();
+            });
+            let stop = async {
+                started_rx.await.unwrap();
+                let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(60), async {
+                        while count.load(Ordering::Relaxed) == 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .is_err(),
+                    "listener emitted Active before publication"
+                );
+                stop_or_remove(&state, session_id, id, remove)
+                    .await
+                    .unwrap();
+                let _rebound = tokio::net::TcpListener::bind(addr)
+                    .await
+                    .expect("stop/remove returned before releasing the listener");
+                let tunnels = list_tunnels_inner(&state, session_id).await.unwrap();
+                if remove {
+                    assert!(tunnels.is_empty());
+                } else {
+                    assert_eq!(tunnels.len(), 1);
+                    assert_eq!(tunnels[0].state, TunnelState::Stopped);
+                    assert_eq!(tunnels[0].active_connections, 0);
+                }
+                resume_tx.send(()).unwrap();
+            };
+            let (start, ()) = tokio::join!(start, stop);
+            assert!(
+                matches!(start, Err(AppError::TunnelError(message)) if message == format!("Tunnel {id} start cancelled"))
+            );
+            assert_eq!(count.load(Ordering::Relaxed), 0);
+        }
     }
 
     #[tokio::test]

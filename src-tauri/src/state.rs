@@ -30,8 +30,36 @@ pub type TerminalId = Uuid;
 pub type TunnelId = Uuid;
 pub type TransferId = Uuid;
 pub type SshHandle = russh::client::Handle<crate::ssh::handler::SshClientHandler>;
-// Channel opens and ordinary operations share read access; forwarding requests need &mut.
-pub type SharedSshHandle = Arc<RwLock<SshHandle>>;
+pub type SharedSshHandle = Arc<SessionSsh>;
+
+type SftpOpening = Arc<tokio::sync::OnceCell<Arc<russh_sftp::client::SftpSession>>>;
+
+pub struct SessionSsh {
+    handle: RwLock<SshHandle>,
+    /// Serializes only remote forward transactions; SSH readers do not wait
+    /// for registry publication or for a remote-forward cancellation.
+    pub(crate) remote_forward: Mutex<()>,
+    /// Only accessed during session-map bookkeeping, never during SFTP I/O.
+    pub(crate) sftp_open: StdMutex<Option<SftpOpening>>,
+}
+
+impl SessionSsh {
+    pub(crate) fn new(handle: SshHandle) -> Self {
+        Self {
+            handle: RwLock::new(handle),
+            remote_forward: Mutex::new(()),
+            sftp_open: StdMutex::new(None),
+        }
+    }
+}
+
+impl std::ops::Deref for SessionSsh {
+    type Target = RwLock<SshHandle>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.handle
+    }
+}
 pub type SharedSessions = Arc<Mutex<HashMap<SessionId, SessionHandle>>>;
 
 // ─── AppState ───────────────────────────────────────────
@@ -369,7 +397,7 @@ pub struct TunnelHandle {
     pub config: TunnelConfig,
     pub state: TunnelState,
     pub cancel_token: tokio_util::sync::CancellationToken,
-    pub task: Option<tokio::task::JoinHandle<()>>,
+    pub task: Option<Arc<crate::ssh::tunnel::ListenerTask>>,
     /// Bytes received from the remote side (SSH channel → TCP socket)
     pub bytes_in: Arc<AtomicU64>,
     /// Bytes sent to the remote side (TCP socket → SSH channel)

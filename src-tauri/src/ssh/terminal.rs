@@ -13,8 +13,11 @@ use tauri::ipc::Channel;
 use tokio::sync::mpsc;
 
 use crate::error::AppError;
-use crate::ssh::handler::SshClientHandler;
-use crate::state::{TerminalChannelHandle, TerminalCommand, TerminalEvent, TerminalId};
+use crate::ssh::session::{open_ssh_channel, ssh_request, SSH_REQUEST_TIMEOUT};
+use crate::state::{
+    SharedSshHandle, TerminalChannelHandle, TerminalCommand, TerminalEvent, TerminalId,
+};
+use tokio_util::sync::CancellationToken;
 
 /// Default terminal type for PTY requests
 const TERM_TYPE: &str = "xterm-256color";
@@ -63,7 +66,8 @@ const COMMAND_CHANNEL_SIZE: usize = 256;
 /// 4. Spawns a background task that owns the channel and processes both
 ///    SSH output and incoming commands (write/resize/close)
 pub async fn open_pty(
-    ssh_handle: &russh::client::Handle<SshClientHandler>,
+    ssh_handle: &SharedSshHandle,
+    cancel: &CancellationToken,
     cols: u32,
     rows: u32,
     on_output: Channel<TerminalEvent>,
@@ -71,25 +75,23 @@ pub async fn open_pty(
     let terminal_id = uuid::Uuid::new_v4();
 
     // Open a session channel
-    let channel = ssh_handle
-        .channel_open_session()
-        .await
-        .map_err(AppError::Ssh)?;
+    let channel = open_ssh_channel(ssh_handle, cancel).await?;
     let channel_id = channel.id();
 
     // Request PTY
-    channel
-        .request_pty(
-            true, // interactive editors need PTY negotiation to succeed explicitly
-            TERM_TYPE, cols, rows, 0, // pixel width (0 = let server decide)
-            0, // pixel height
-            PTY_MODES,
-        )
-        .await
-        .map_err(AppError::Ssh)?;
-
-    // Start shell
-    channel.request_shell(true).await.map_err(AppError::Ssh)?;
+    ssh_request(cancel, SSH_REQUEST_TIMEOUT, async {
+        channel
+            .request_pty(
+                true, // interactive editors need PTY negotiation to succeed explicitly
+                TERM_TYPE, cols, rows, 0, // pixel width (0 = let server decide)
+                0, // pixel height
+                PTY_MODES,
+            )
+            .await
+            .map_err(AppError::Ssh)?;
+        channel.request_shell(true).await.map_err(AppError::Ssh)
+    })
+    .await?;
 
     // Create the command channel
     let (command_tx, command_rx) = mpsc::channel::<TerminalCommand>(COMMAND_CHANNEL_SIZE);

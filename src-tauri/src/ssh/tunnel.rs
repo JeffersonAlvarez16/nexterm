@@ -27,10 +27,11 @@ use russh::ChannelMsg;
 use tauri::ipc::Channel as TauriChannel;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::AppError;
+use crate::ssh::session::{disconnect_ssh, ssh_request, with_ssh_read, SSH_REQUEST_TIMEOUT};
 use crate::state::{
     SessionId, SharedSessions, TunnelConfig, TunnelEvent, TunnelHandle, TunnelId, TunnelState,
 };
@@ -72,6 +73,80 @@ fn is_loopback_bind(addr: &str) -> bool {
     }
 }
 
+/// Owned by the reservation from before bind until the listener has exited.
+pub struct ListenerTask {
+    join: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    abort: tokio::task::AbortHandle,
+}
+
+impl ListenerTask {
+    fn new(task: tokio::task::JoinHandle<()>) -> Arc<Self> {
+        Arc::new(Self {
+            abort: task.abort_handle(),
+            join: Mutex::new(Some(task)),
+        })
+    }
+
+    pub fn abort(&self) {
+        self.abort.abort();
+    }
+
+    pub async fn wait(&self) -> Result<(), AppError> {
+        let mut join = self.join.lock().await;
+        if let Some(task) = join.as_mut() {
+            if tokio::time::timeout(SSH_REQUEST_TIMEOUT, &mut *task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                tokio::time::timeout(SSH_REQUEST_TIMEOUT, task)
+                    .await
+                    .map_err(|_| AppError::ConnectionTimeout)?
+                    .ok();
+            }
+            join.take();
+        }
+        Ok(())
+    }
+}
+
+pub struct ListenerStartup {
+    pub ready: oneshot::Receiver<Result<(), AppError>>,
+    pub publish: oneshot::Sender<()>,
+}
+
+async fn prepare_listener(
+    bind_host: &str,
+    bind_port: u16,
+    cancel: &CancellationToken,
+    ready: oneshot::Sender<Result<(), AppError>>,
+    published: oneshot::Receiver<()>,
+) -> Option<TcpListener> {
+    let bound = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return None,
+        result = TcpListener::bind((tcp_host(bind_host), bind_port)) => result,
+    };
+    let listener = match bound {
+        Ok(listener) => listener,
+        Err(error) => {
+            let message = if error.kind() == std::io::ErrorKind::AddrInUse {
+                format!("Port {bind_port} already in use")
+            } else {
+                format!("Failed to bind {bind_host}:{bind_port}: {error}")
+            };
+            let _ = ready.send(Err(AppError::TunnelError(message)));
+            return None;
+        }
+    };
+    ready.send(Ok(())).ok()?;
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        result = published => result.ok().map(|()| listener),
+    }
+}
+
 /// Start a local port forward (-L style).
 ///
 /// Binds a TCP listener on `config.bind_host:config.bind_port`.
@@ -80,13 +155,13 @@ fn is_loopback_bind(addr: &str) -> bool {
 ///
 /// The `sessions` parameter provides shared access to the session map
 /// for opening new SSH channels from the accept loop.
-pub async fn start_local_forward(
+pub fn start_local_forward(
     sessions: SharedSessions,
     session_id: SessionId,
     config: &TunnelConfig,
     session_cancel: CancellationToken,
     on_event: TauriChannel<TunnelEvent>,
-) -> Result<TunnelHandle, AppError> {
+) -> (TunnelHandle, ListenerStartup) {
     let tunnel_id = config.id;
     let tunnel_cancel = session_cancel.child_token();
     let active_connections = Arc::new(AtomicU32::new(0));
@@ -109,23 +184,9 @@ pub async fn start_local_forward(
         );
     }
 
-    // Bind the local listener
     let bind_port = config.bind_port;
-    let listener = TcpListener::bind((tcp_host(&bind_host), bind_port))
-        .await
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AddrInUse {
-                AppError::TunnelError(format!("Port {bind_port} already in use"))
-            } else {
-                AppError::TunnelError(format!("Failed to bind {bind_host}:{bind_port}: {e}"))
-            }
-        })?;
-
-    tracing::info!(
-        "Local tunnel {tunnel_id}: listening on {bind_host}:{bind_port} → {}:{}",
-        config.target_host,
-        config.target_port
-    );
+    let (ready, wait_ready) = oneshot::channel();
+    let (publish, published) = oneshot::channel();
 
     // Clone what we need for the spawned task
     let target_host = config.target_host.clone();
@@ -137,8 +198,15 @@ pub async fn start_local_forward(
     let event_channel = on_event.clone();
 
     let task = tokio::spawn(async move {
+        let Some(listener) =
+            prepare_listener(&bind_host, bind_port, &cancel, ready, published).await
+        else {
+            return;
+        };
+        tracing::info!("Local tunnel {tunnel_id}: listening on {bind_host}:{bind_port} → {target_host}:{target_port}");
         loop {
             tokio::select! {
+                biased;
                 _ = cancel.cancelled() => {
                     tracing::info!("Local tunnel {tunnel_id}: cancelled, stopping listener");
                     break;
@@ -201,16 +269,14 @@ pub async fn start_local_forward(
 
                                     ssh_handle
                                 };
-                                let channel_result = {
-                                    ssh_handle.read().await
-                                        .channel_open_direct_tcpip(
-                                            target_h.as_str(),
-                                            target_port as u32,
-                                            peer_addr.ip().to_string(),
-                                            peer_addr.port() as u32,
-                                        )
-                                        .await
-                                };
+                                let channel_result = with_ssh_read(&ssh_handle, &cancel_inner, SSH_REQUEST_TIMEOUT, async |ssh: &crate::state::SshHandle| {
+                                    ssh.channel_open_direct_tcpip(
+                                        target_h.as_str(),
+                                        u32::from(target_port),
+                                        peer_addr.ip().to_string(),
+                                        u32::from(peer_addr.port()),
+                                    ).await.map_err(AppError::Ssh)
+                                }).await;
 
                                 match channel_result {
                                     Ok(channel) => {
@@ -256,16 +322,22 @@ pub async fn start_local_forward(
         }
     });
 
-    Ok(TunnelHandle {
-        id: tunnel_id,
-        config: config.clone(),
-        state: TunnelState::Active { connections: 0 },
-        cancel_token: tunnel_cancel,
-        task: Some(task),
-        bytes_in,
-        bytes_out,
-        active_connections: Some(active_connections),
-    })
+    (
+        TunnelHandle {
+            id: tunnel_id,
+            config: config.clone(),
+            state: TunnelState::Starting,
+            cancel_token: tunnel_cancel,
+            task: Some(ListenerTask::new(task)),
+            bytes_in,
+            bytes_out,
+            active_connections: Some(active_connections),
+        },
+        ListenerStartup {
+            ready: wait_ready,
+            publish,
+        },
+    )
 }
 
 /// Start a remote port forward (-R style).
@@ -275,12 +347,13 @@ pub async fn start_local_forward(
 /// `server_channel_open_forwarded_tcpip` callback handles them via the
 /// RemoteForwardRegistry.
 pub async fn start_remote_forward(
-    ssh_handle: &mut crate::state::SshHandle,
+    ssh_handle: &crate::state::SharedSshHandle,
     config: &TunnelConfig,
-    session_cancel: CancellationToken,
+    session_cancel: &CancellationToken,
+    start_cancel: &CancellationToken,
 ) -> Result<TunnelHandle, AppError> {
     let tunnel_id = config.id;
-    let tunnel_cancel = session_cancel.child_token();
+    let tunnel_cancel = start_cancel.child_token();
     let active_connections = Arc::new(AtomicU32::new(0));
     let bytes_in = Arc::new(AtomicU64::new(0));
     let bytes_out = Arc::new(AtomicU64::new(0));
@@ -293,19 +366,33 @@ pub async fn start_remote_forward(
         "Remote tunnel {tunnel_id}: requesting server to listen on {bind_addr}:{bind_port}"
     );
 
-    let actual_port = ssh_handle
-        .tcpip_forward(&bind_addr, bind_port as u32)
-        .await
-        .map_err(|e| match e {
-            russh::Error::RequestDenied => AppError::TunnelError(format!(
-                "Server denied remote port forward on {}:{}. Check server GatewayPorts setting.",
-                bind_addr, bind_port
-            )),
-            other => AppError::TunnelError(format!(
-                "Failed to request remote forward on {}:{}: {}",
-                bind_addr, bind_port, other
-            )),
-        })?;
+    let result = {
+        let mut ssh = ssh_request(start_cancel, SSH_REQUEST_TIMEOUT, async {
+            Ok(ssh_handle.write().await)
+        })
+        .await?;
+        ssh_request(session_cancel, SSH_REQUEST_TIMEOUT, async {
+            ssh.tcpip_forward(&bind_addr, u32::from(bind_port))
+                .await
+                .map_err(|e| match e {
+                    russh::Error::RequestDenied => AppError::TunnelError(format!(
+                        "Server denied remote port forward on {}:{}. Check server GatewayPorts setting.",
+                        bind_addr, bind_port
+                    )),
+                    other => AppError::TunnelError(format!(
+                        "Failed to request remote forward on {}:{}: {}",
+                        bind_addr, bind_port, other
+                    )),
+                })
+        }).await
+    };
+    if matches!(result, Err(AppError::ConnectionTimeout)) {
+        // A late success may create a server listener whose assigned port we
+        // cannot know. Close the transport rather than leave that listener up.
+        session_cancel.cancel();
+        disconnect_ssh(ssh_handle).await;
+    }
+    let actual_port = result?;
 
     let effective_port = if actual_port > 0 {
         actual_port as u16
@@ -575,13 +662,13 @@ impl Drop for DynamicConnection {
 ///
 /// `config.target_host` and `config.target_port` are NOT used — the target is
 /// determined per-connection from the SOCKS5 CONNECT request.
-pub async fn start_dynamic_forward(
+pub fn start_dynamic_forward(
     sessions: SharedSessions,
     session_id: SessionId,
     config: &TunnelConfig,
     session_cancel: CancellationToken,
     on_event: TauriChannel<TunnelEvent>,
-) -> Result<TunnelHandle, AppError> {
+) -> (TunnelHandle, ListenerStartup) {
     use crate::ssh::socks5;
 
     let tunnel_id = config.id;
@@ -600,17 +687,8 @@ pub async fn start_dynamic_forward(
     }
 
     let bind_port = config.bind_port;
-    let listener = TcpListener::bind((tcp_host(&bind_host), bind_port))
-        .await
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AddrInUse {
-                AppError::TunnelError(format!("Port {bind_port} already in use"))
-            } else {
-                AppError::TunnelError(format!("Failed to bind {bind_host}:{bind_port}: {e}"))
-            }
-        })?;
-
-    tracing::info!("Dynamic (SOCKS5) tunnel {tunnel_id}: listening on {bind_host}:{bind_port}");
+    let (ready, wait_ready) = oneshot::channel();
+    let (publish, published) = oneshot::channel();
 
     let cancel = tunnel_cancel.clone();
     let conns = active_connections.clone();
@@ -619,6 +697,12 @@ pub async fn start_dynamic_forward(
     let event_channel = on_event.clone();
 
     let task = tokio::spawn(async move {
+        let Some(listener) =
+            prepare_listener(&bind_host, bind_port, &cancel, ready, published).await
+        else {
+            return;
+        };
+        tracing::info!("Dynamic (SOCKS5) tunnel {tunnel_id}: listening on {bind_host}:{bind_port}");
         let slots = Arc::new(Semaphore::new(MAX_DYNAMIC_CONNECTIONS));
         loop {
             tokio::select! {
@@ -727,16 +811,14 @@ pub async fn start_dynamic_forward(
                                         return;
                                     }
                                 };
-                                let channel_result = {
-                                    ssh_handle.read().await
-                                        .channel_open_direct_tcpip(
-                                            connect_req.host.as_str(),
-                                            connect_req.port as u32,
-                                            peer_addr.ip().to_string(),
-                                            peer_addr.port() as u32,
-                                        )
-                                        .await
-                                };
+                                let channel_result = with_ssh_read(&ssh_handle, &cancel_inner, SSH_REQUEST_TIMEOUT, async |ssh: &crate::state::SshHandle| {
+                                    ssh.channel_open_direct_tcpip(
+                                        connect_req.host.as_str(),
+                                        u32::from(connect_req.port),
+                                        peer_addr.ip().to_string(),
+                                        u32::from(peer_addr.port()),
+                                    ).await.map_err(AppError::Ssh)
+                                }).await;
 
                                 match channel_result {
                                     Ok(channel) => {
@@ -794,35 +876,55 @@ pub async fn start_dynamic_forward(
         }
     });
 
-    Ok(TunnelHandle {
-        id: tunnel_id,
-        config: config.clone(),
-        state: TunnelState::Active { connections: 0 },
-        cancel_token: tunnel_cancel,
-        task: Some(task),
-        bytes_in,
-        bytes_out,
-        active_connections: Some(active_connections),
-    })
+    (
+        TunnelHandle {
+            id: tunnel_id,
+            config: config.clone(),
+            state: TunnelState::Starting,
+            cancel_token: tunnel_cancel,
+            task: Some(ListenerTask::new(task)),
+            bytes_in,
+            bytes_out,
+            active_connections: Some(active_connections),
+        },
+        ListenerStartup {
+            ready: wait_ready,
+            publish,
+        },
+    )
 }
 
 /// Cancel a confirmed remote forward using its effective (possibly assigned)
-/// port. The caller serializes this with starts using the session's SSH lock.
+/// port. The caller serializes this with starts using the forwarding transaction lock.
 pub async fn cancel_remote_forward(
-    ssh: &crate::state::SshHandle,
+    ssh: &crate::state::SharedSshHandle,
     config: &TunnelConfig,
     owner: &Arc<AtomicU64>,
     registry: &RemoteForwardRegistry,
+    session_cancel: &CancellationToken,
 ) {
     let key = RemoteForwardKey {
         address: config.bind_host.clone(),
         port: u32::from(config.bind_port),
     };
-    if let Err(e) = ssh.cancel_tcpip_forward(&key.address, key.port).await {
-        tracing::warn!(
-            "Tunnel {}: cancel_tcpip_forward failed (non-fatal): {e}",
-            config.id
-        );
+    let result = with_ssh_read(
+        ssh,
+        session_cancel,
+        SSH_REQUEST_TIMEOUT,
+        async |ssh: &crate::state::SshHandle| {
+            ssh.cancel_tcpip_forward(&key.address, key.port)
+                .await
+                .map_err(AppError::Ssh)
+        },
+    )
+    .await;
+    if let Err(error) = result {
+        tracing::warn!("Tunnel {}: cancel_tcpip_forward failed: {error}", config.id);
+        if matches!(error, AppError::ConnectionTimeout) {
+            // The server may still be listening; close the transport.
+            session_cancel.cancel();
+            disconnect_ssh(ssh).await;
+        }
     }
     let mut registry = registry.lock().await;
     if registry
@@ -833,13 +935,13 @@ pub async fn cancel_remote_forward(
     }
 }
 
-/// Stop a tunnel — cancels the token, which triggers cleanup.
-pub fn stop_tunnel(handle: &mut TunnelHandle) {
+#[cfg(test)]
+async fn stop_tunnel(handle: &mut TunnelHandle) {
     handle.cancel_token.cancel();
-    handle.state = TunnelState::Stopped;
     if let Some(task) = handle.task.take() {
-        task.abort();
+        task.wait().await.unwrap();
     }
+    handle.state = TunnelState::Stopped;
 }
 
 // ─── Remote Forward Registry ────────────────────────────
@@ -920,16 +1022,24 @@ mod tests {
         }
     }
 
+    async fn publish_test_listener(
+        (mut handle, startup): (TunnelHandle, ListenerStartup),
+    ) -> TunnelHandle {
+        startup.ready.await.unwrap().unwrap();
+        handle.state = TunnelState::Active { connections: 0 };
+        startup.publish.send(()).unwrap();
+        handle
+    }
+
     async fn dynamic_test_listener(addr: std::net::SocketAddr) -> TunnelHandle {
-        start_dynamic_forward(
+        publish_test_listener(start_dynamic_forward(
             Arc::default(),
             uuid::Uuid::nil(),
             &forwarding_config(TunnelType::Dynamic, addr),
             CancellationToken::new(),
             TauriChannel::new(|_| Ok(())),
-        )
+        ))
         .await
-        .unwrap()
     }
 
     async fn dynamic_loopback() -> (TunnelHandle, std::net::SocketAddr) {
@@ -974,7 +1084,7 @@ mod tests {
                 .load(Ordering::Relaxed),
             0
         );
-        stop_tunnel(&mut tunnel);
+        stop_tunnel(&mut tunnel).await;
     }
 
     #[tokio::test]
@@ -995,7 +1105,7 @@ mod tests {
             2
         );
 
-        stop_tunnel(&mut tunnel);
+        stop_tunnel(&mut tunnel).await;
         let deadline = Duration::from_secs(1);
         tokio::join!(
             expect_eof(&mut greeting, deadline),
@@ -1057,7 +1167,7 @@ mod tests {
                 .load(Ordering::Relaxed),
             64
         );
-        stop_tunnel(&mut tunnel);
+        stop_tunnel(&mut tunnel).await;
     }
 
     #[tokio::test]
@@ -1089,7 +1199,7 @@ mod tests {
                 .load(Ordering::Relaxed),
             0
         );
-        stop_tunnel(&mut tunnel);
+        stop_tunnel(&mut tunnel).await;
     }
 
     async fn ipv6_loopback_addr() -> Option<std::net::SocketAddr> {
@@ -1114,26 +1224,20 @@ mod tests {
             return;
         };
 
-        let mut local = start_local_forward(
+        let mut local = publish_test_listener(start_local_forward(
             Arc::default(),
             uuid::Uuid::nil(),
             &forwarding_config(TunnelType::Local, addr),
             CancellationToken::new(),
             TauriChannel::new(|_| Ok(())),
-        )
-        .await
-        .unwrap();
+        ))
+        .await;
         TcpStream::connect(addr).await.unwrap();
-        stop_tunnel(&mut local);
-        // Use another port: aborting the first task does not synchronously close its listener.
-        let addr = TcpListener::bind(("::1", 0))
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        stop_tunnel(&mut local).await;
+        // Reuse the same port: stopping awaits listener termination.
         let mut dynamic = dynamic_test_listener(addr).await;
         TcpStream::connect(addr).await.unwrap();
-        stop_tunnel(&mut dynamic);
+        stop_tunnel(&mut dynamic).await;
     }
 
     #[tokio::test]
@@ -1143,32 +1247,30 @@ mod tests {
         };
         let mut config = forwarding_config(TunnelType::Local, addr);
         config.bind_host = "[::1]".into();
-        let mut local = start_local_forward(
+        let mut local = publish_test_listener(start_local_forward(
             Arc::default(),
             uuid::Uuid::nil(),
             &config,
             CancellationToken::new(),
             TauriChannel::new(|_| Ok(())),
-        )
-        .await
-        .unwrap();
+        ))
+        .await;
         TcpStream::connect(addr).await.unwrap();
-        stop_tunnel(&mut local);
+        stop_tunnel(&mut local).await;
 
         let addr = ipv6_loopback_addr().await.unwrap();
         config.tunnel_type = TunnelType::Dynamic;
         config.bind_port = addr.port();
-        let mut dynamic = start_dynamic_forward(
+        let mut dynamic = publish_test_listener(start_dynamic_forward(
             Arc::default(),
             uuid::Uuid::nil(),
             &config,
             CancellationToken::new(),
             TauriChannel::new(|_| Ok(())),
-        )
-        .await
-        .unwrap();
+        ))
+        .await;
         TcpStream::connect(addr).await.unwrap();
-        stop_tunnel(&mut dynamic);
+        stop_tunnel(&mut dynamic).await;
     }
 
     #[test]

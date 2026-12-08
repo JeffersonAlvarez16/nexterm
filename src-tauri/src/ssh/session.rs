@@ -684,7 +684,7 @@ pub async fn do_handshake(
         user_id: Uuid::nil(),
         username: String::new(),
         state: SessionState::Connecting,
-        ssh_handle: Some(Arc::new(tokio::sync::RwLock::new(ssh_handle))),
+        ssh_handle: Some(Arc::new(crate::state::SessionSsh::new(ssh_handle))),
         bastion_handle,
         terminals: HashMap::new(),
         sftp: None,
@@ -1145,6 +1145,78 @@ pub fn resolve_auth_method(
     }
 }
 
+pub(crate) const SSH_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub(crate) async fn with_ssh_read<T, R>(
+    ssh: &tokio::sync::RwLock<T>,
+    cancel: &tokio_util::sync::CancellationToken,
+    limit: Duration,
+    request: impl AsyncFnOnce(&T) -> Result<R, AppError>,
+) -> Result<R, AppError> {
+    ssh_request(cancel, limit, async {
+        let ssh = ssh.read().await;
+        request(&ssh).await
+    })
+    .await
+}
+
+pub(crate) async fn ssh_request<T>(
+    cancel: &tokio_util::sync::CancellationToken,
+    limit: Duration,
+    request: impl std::future::Future<Output = Result<T, AppError>>,
+) -> Result<T, AppError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(AppError::NotConnected),
+        result = tokio::time::timeout(limit, request) => {
+            result.map_err(|_| AppError::ConnectionTimeout)?
+        }
+    }
+}
+
+pub(crate) async fn open_ssh_channel(
+    ssh: &crate::state::SharedSshHandle,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<russh::Channel<russh::client::Msg>, AppError> {
+    with_ssh_read(
+        ssh,
+        cancel,
+        SSH_REQUEST_TIMEOUT,
+        async |ssh: &crate::state::SshHandle| {
+            ssh.channel_open_session().await.map_err(AppError::Ssh)
+        },
+    )
+    .await
+}
+
+async fn close_ssh<T>(ssh: &tokio::sync::RwLock<T>, limit: Duration, close: impl AsyncFnOnce(&T)) {
+    if tokio::time::timeout(limit, async {
+        let ssh = ssh.read().await;
+        close(&ssh).await;
+    })
+    .await
+    .is_err()
+    {
+        tracing::warn!("Timed out sending SSH disconnect");
+    }
+}
+
+pub(crate) async fn disconnect_ssh(ssh: &crate::state::SharedSshHandle) {
+    close_ssh(
+        ssh,
+        SSH_REQUEST_TIMEOUT,
+        async |ssh: &crate::state::SshHandle| {
+            if let Err(error) = ssh
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await
+            {
+                tracing::debug!("Could not send SSH disconnect: {error}");
+            }
+        },
+    )
+    .await;
+}
+
 // ─── Disconnect ─────────────────────────────────────────
 
 /// Cleanly disconnect a session, closing all channels and releasing resources.
@@ -1196,21 +1268,18 @@ pub async fn disconnect(handle: &mut SessionHandle) -> Result<(), AppError> {
 
     // Disconnect SSH session
     if let Some(ssh) = handle.ssh_handle.take() {
-        let _ = ssh
-            .read()
-            .await
-            .disconnect(russh::Disconnect::ByApplication, "", "en")
-            .await;
+        disconnect_ssh(&ssh).await;
     }
 
     // Tear down the bastion hop AFTER the target session: the target stream runs
     // over the bastion's direct-tcpip channel, so we close the target first,
     // then the bastion. Dropping the handle releases the bastion session task.
     if let Some(bastion) = handle.bastion_handle.take() {
-        let _ = bastion
-            .disconnect(russh::Disconnect::ByApplication, "", "en")
-            .await;
-        drop(bastion);
+        let _ = tokio::time::timeout(
+            SSH_REQUEST_TIMEOUT,
+            bastion.disconnect(russh::Disconnect::ByApplication, "", "en"),
+        )
+        .await;
     }
 
     handle.state = SessionState::Disconnected;
@@ -1228,6 +1297,89 @@ pub async fn disconnect(handle: &mut SessionHandle) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::pending;
+    use tokio::sync::{oneshot, RwLock};
+    use tokio::time::timeout;
+    use tokio_util::sync::CancellationToken;
+
+    const TEST_TIMEOUT: Duration = Duration::from_millis(60);
+    const WATCHDOG: Duration = Duration::from_millis(300);
+
+    #[tokio::test]
+    async fn t4c_channel_open_times_out_waiting_on_a_slow_server() {
+        let ssh = RwLock::new(());
+        let cancel = CancellationToken::new();
+        let result = timeout(
+            WATCHDOG,
+            with_ssh_read(&ssh, &cancel, TEST_TIMEOUT, async |_| {
+                pending::<Result<(), AppError>>().await
+            }),
+        )
+        .await
+        .expect("channel-open deadline did not fire");
+        assert!(matches!(result, Err(AppError::ConnectionTimeout)));
+        assert!(
+            ssh.try_write().is_ok(),
+            "timed-out channel open kept its lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn t4c_terminal_open_times_out_behind_a_held_writer() {
+        let ssh = RwLock::new(());
+        let _writer = ssh.write().await;
+        let cancel = CancellationToken::new();
+        let result = timeout(
+            WATCHDOG,
+            with_ssh_read(&ssh, &cancel, TEST_TIMEOUT, async |_| {
+                panic!("channel open should not reach the server");
+            }),
+        )
+        .await
+        .expect("deadline did not include waiting for the SSH lock");
+        assert!(matches!(result, Err::<(), _>(AppError::ConnectionTimeout)));
+    }
+
+    #[tokio::test]
+    async fn t4c_disconnect_attempts_close_despite_a_queued_writer() {
+        let ssh = RwLock::new(());
+        let cancel = CancellationToken::new();
+        let mut reader = std::pin::pin!(with_ssh_read(
+            &ssh,
+            &cancel,
+            Duration::from_secs(5),
+            async |_| { pending::<Result<(), AppError>>().await }
+        ));
+        let mut writer = std::pin::pin!(async {
+            let _guard = ssh.write().await;
+            cancel.cancelled().await;
+        });
+        tokio::select! {
+            biased;
+            _ = &mut reader => panic!("slow channel unexpectedly opened"),
+            _ = std::future::ready(()) => {}
+        }
+        tokio::select! {
+            biased;
+            _ = &mut writer => panic!("writer should be queued"),
+            _ = std::future::ready(()) => {}
+        }
+
+        cancel.cancel();
+        let (closed, observed) = oneshot::channel();
+        let disconnect = close_ssh(&ssh, TEST_TIMEOUT, async |_| {
+            closed.send(()).unwrap();
+        });
+        let (result, ()) = timeout(WATCHDOG, async {
+            tokio::join!(&mut reader, async {
+                tokio::join!(&mut writer, disconnect);
+            })
+        })
+        .await
+        .expect("disconnect could not proceed while a writer was queued");
+        assert!(matches!(result, Err(AppError::NotConnected)));
+        observed.await.expect("SSH disconnect was not attempted");
+    }
 
     #[test]
     fn build_client_config_sets_keepalive_interval() {
