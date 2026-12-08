@@ -447,15 +447,25 @@ describe("TerminalView — pending terminalId initialization", () => {
 
   it("disposes a failed open, shows the error and allows retrying the same tab (S22)", async () => {
     const invoke = vi.mocked(tauriInvoke);
+    let rejectOpen!: (error: Error) => void;
+    const pendingOpen = new Promise<string>((_resolve, reject) => {
+      rejectOpen = reject;
+    });
     invoke.mockClear()
-      .mockRejectedValueOnce(new Error("PTY unavailable"))
+      .mockReturnValueOnce(pendingOpen)
       .mockResolvedValueOnce("term-retried");
     const onOpened = vi.fn();
     render(
       <TerminalView sessionId="sess-retry" terminalId={null} onTerminalOpened={onOpened} active />,
     );
     await waitFor(() => expect(invoke).toHaveBeenCalledTimes(1));
-    expect(screen.getByRole("application")).toBeEmptyDOMElement();
+    const container = screen.getByRole("application");
+    expect(container.childElementCount).toBe(1);
+
+    // Flush the rejection's React update before checking the alert.
+    await act(async () => rejectOpen(new Error("PTY unavailable")));
+
+    expect(container).toBeEmptyDOMElement();
     expect(screen.getByRole("alert")).toHaveTextContent("terminal.status.error: PTY unavailable");
     expect(onOpened).not.toHaveBeenCalled();
 
@@ -467,7 +477,7 @@ describe("TerminalView — pending terminalId initialization", () => {
       ["open_terminal", expect.objectContaining({ sessionId: "sess-retry" })],
     ]);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    expect(screen.getByRole("application").childElementCount).toBe(1);
+    expect(container.childElementCount).toBe(1);
   });
 });
 
