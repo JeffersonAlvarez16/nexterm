@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::passwords::PasswordStore;
@@ -29,11 +29,17 @@ pub type SessionId = Uuid;
 pub type TerminalId = Uuid;
 pub type TunnelId = Uuid;
 pub type TransferId = Uuid;
+pub type SshHandle = russh::client::Handle<crate::ssh::handler::SshClientHandler>;
+// Channel opens and ordinary operations share read access; forwarding requests need &mut.
+pub type SharedSshHandle = Arc<RwLock<SshHandle>>;
+pub type SharedSessions = Arc<Mutex<HashMap<SessionId, SessionHandle>>>;
 
 // ─── AppState ───────────────────────────────────────────
 
 pub struct AppState {
-    pub sessions: Arc<Mutex<HashMap<SessionId, SessionHandle>>>,
+    /// Only for session lookup and bookkeeping. Release before acquiring a
+    /// session's SSH lock or awaiting I/O.
+    pub sessions: SharedSessions,
     pub profiles: Mutex<Vec<ConnectionProfile>>,
     /// `Arc` so the background auto-lock task can share the exact same vault
     /// mutex as the command handlers (one source of truth for the key).
@@ -204,7 +210,7 @@ pub struct SessionHandle {
     /// The username of the UserCredential that initiated this session.
     pub username: String,
     pub state: SessionState,
-    pub ssh_handle: Option<russh::client::Handle<crate::ssh::handler::SshClientHandler>>,
+    pub ssh_handle: Option<SharedSshHandle>,
     /// When the session was established THROUGH a bastion (`ssh -J`), this holds
     /// the live bastion SSH handle. It MUST be kept alive for the lifetime of
     /// the session: the target connection runs over a direct-tcpip channel that
@@ -220,6 +226,26 @@ pub struct SessionHandle {
     pub cancel_token: tokio_util::sync::CancellationToken,
     /// Remote forward registry — shared with the SshClientHandler for remote tunnel callbacks.
     pub remote_forward_registry: Option<RemoteForwardRegistry>,
+}
+
+#[cfg(test)]
+pub(crate) fn test_connected_session(id: SessionId) -> SessionHandle {
+    SessionHandle {
+        id,
+        profile: ConnectionProfile::default(),
+        user_id: Uuid::nil(),
+        username: "testuser".into(),
+        state: SessionState::Connected,
+        ssh_handle: None,
+        bastion_handle: None,
+        terminals: HashMap::new(),
+        sftp: None,
+        tunnels: HashMap::new(),
+        keepalive_task: None,
+        monitoring_task: None,
+        cancel_token: tokio_util::sync::CancellationToken::new(),
+        remote_forward_registry: None,
+    }
 }
 
 // ─── Session State ──────────────────────────────────────

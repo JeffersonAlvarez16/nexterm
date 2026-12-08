@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::error::AppError;
 use crate::ssh::exec::{self, ExecOptions, ExecOutput};
-use crate::state::{AppState, SessionId, SessionState};
+use crate::state::{AppState, SessionId};
 
 // ─── Inner logic (extracted for testability) ────────────
 
@@ -26,36 +26,7 @@ pub(crate) async fn ssh_exec_inner(
     command: String,
     timeout_secs: Option<u64>,
 ) -> Result<ExecOutput, AppError> {
-    // ── Brief lock: validate state, open channel, release ──
-    //
-    // The lock scope is a block so it drops BEFORE the channel event loop.
-    // Holding a tokio::sync::Mutex across an await point in the channel loop
-    // would deadlock: other commands (e.g. open_terminal) also need the lock.
-    let (channel, cancel_token) = {
-        let sessions_guard = state.sessions.lock().await;
-        let session = sessions_guard
-            .get(&session_id)
-            .ok_or(AppError::SessionNotFound(session_id))?;
-
-        if session.state != SessionState::Connected {
-            return Err(AppError::NotConnected);
-        }
-
-        let ssh_handle = session.ssh_handle.as_ref().ok_or(AppError::NotConnected)?;
-        let cancel_token = session.cancel_token.clone();
-
-        // Open the session channel while the lock is held. channel_open_session
-        // sends a packet over the SSH connection; it completes quickly (one
-        // round-trip) and does not require processing further ChannelMsg events,
-        // so holding the lock here is safe and does not risk deadlock.
-        let channel = ssh_handle
-            .channel_open_session()
-            .await
-            .map_err(AppError::Ssh)?;
-
-        // Guard drops here — the event loop runs without any lock.
-        (channel, cancel_token)
-    };
+    let (channel, cancel_token) = exec::open_session_channel(&state.sessions, session_id).await?;
 
     let opts = ExecOptions {
         timeout_secs: timeout_secs.unwrap_or(ExecOptions::default().timeout_secs),

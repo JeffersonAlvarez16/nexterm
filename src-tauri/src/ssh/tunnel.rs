@@ -13,8 +13,8 @@
 //
 // Key constraint: russh::client::Handle is NOT Clone. For local forwarding,
 // the accept loop needs to open new SSH channels for each incoming connection.
-// We share the sessions Mutex (from AppState) with the spawned task, which
-// briefly locks it to access the Handle for each channel_open_direct_tcpip call.
+// Each accept task clones the SSH handle under the session map lock before
+// opening its channel.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -31,13 +31,9 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::AppError;
-use crate::ssh::handler::SshClientHandler;
 use crate::state::{
-    SessionHandle, SessionId, TunnelConfig, TunnelEvent, TunnelHandle, TunnelId, TunnelState,
+    SessionId, SharedSessions, TunnelConfig, TunnelEvent, TunnelHandle, TunnelId, TunnelState,
 };
-
-/// Type alias for the shared sessions map (same as AppState.sessions, but Arc-wrapped)
-pub type SharedSessions = Arc<Mutex<HashMap<SessionId, SessionHandle>>>;
 
 /// Resolve the bind host for a local forward, defaulting to loopback.
 ///
@@ -131,12 +127,6 @@ pub async fn start_local_forward(
         config.target_port
     );
 
-    // Send initial state change
-    let _ = on_event.send(TunnelEvent::StateChanged {
-        tunnel_id,
-        state: TunnelState::Active { connections: 0 },
-    });
-
     // Clone what we need for the spawned task
     let target_host = config.target_host.clone();
     let target_port = config.target_port;
@@ -178,7 +168,7 @@ pub async fn start_local_forward(
 
                             tokio::spawn(async move {
                                 // Open the SSH channel — lock sessions briefly
-                                let channel_result = {
+                                let ssh_handle = {
                                     let sessions_guard = sessions_clone.lock().await;
                                     let session = match sessions_guard.get(&session_id) {
                                         Some(s) => s,
@@ -195,7 +185,7 @@ pub async fn start_local_forward(
                                         }
                                     };
                                     let ssh_handle = match &session.ssh_handle {
-                                        Some(h) => h,
+                                        Some(h) => h.clone(),
                                         None => {
                                             tracing::error!("Local tunnel {tunnel_id}: no SSH handle");
                                             let conn_count = atomic_saturating_sub(&conns_inner, 1);
@@ -210,6 +200,9 @@ pub async fn start_local_forward(
                                     };
 
                                     ssh_handle
+                                };
+                                let channel_result = {
+                                    ssh_handle.read().await
                                         .channel_open_direct_tcpip(
                                             target_h.as_str(),
                                             target_port as u32,
@@ -282,11 +275,9 @@ pub async fn start_local_forward(
 /// `server_channel_open_forwarded_tcpip` callback handles them via the
 /// RemoteForwardRegistry.
 pub async fn start_remote_forward(
-    ssh_handle: &mut russh::client::Handle<SshClientHandler>,
+    ssh_handle: &mut crate::state::SshHandle,
     config: &TunnelConfig,
     session_cancel: CancellationToken,
-    registry: RemoteForwardRegistry,
-    on_event: TauriChannel<TunnelEvent>,
 ) -> Result<TunnelHandle, AppError> {
     let tunnel_id = config.id;
     let tunnel_cancel = session_cancel.child_token();
@@ -328,64 +319,6 @@ pub async fn start_remote_forward(
         config.target_port
     );
 
-    // Register this remote forward in the handler's registry so
-    // server_channel_open_forwarded_tcpip knows how to route incoming connections
-    let registry_entry = RemoteForwardEntry {
-        tunnel_id,
-        target_host: config.target_host.clone(),
-        target_port: config.target_port,
-        active_connections: active_connections.clone(),
-        bytes_in: bytes_in.clone(),
-        bytes_out: bytes_out.clone(),
-        cancel_token: tunnel_cancel.clone(),
-        on_event: on_event.clone(),
-    };
-
-    // Store in the shared registry (accessible by both tunnel code and handler)
-    {
-        let mut reg = registry.lock().await;
-        reg.insert(
-            RemoteForwardKey {
-                address: bind_addr.clone(),
-                port: effective_port as u32,
-            },
-            registry_entry,
-        );
-    }
-
-    // Notify frontend
-    let _ = on_event.send(TunnelEvent::StateChanged {
-        tunnel_id,
-        state: TunnelState::Active { connections: 0 },
-    });
-
-    // The "task" for remote forward is the cancellation cleanup —
-    // actual connection handling happens in the Handler callback.
-    // We spawn a task that waits for cancellation and then cleans up.
-    let cancel = tunnel_cancel.clone();
-    let registry_clone = registry.clone();
-    let addr_clone = bind_addr.clone();
-
-    let task = tokio::spawn(async move {
-        // Wait for cancellation
-        cancel.cancelled().await;
-
-        tracing::info!("Remote tunnel {tunnel_id}: cancelled, cleaning up");
-
-        // Remove from registry
-        {
-            let mut reg = registry_clone.lock().await;
-            reg.remove(&RemoteForwardKey {
-                address: addr_clone.clone(),
-                port: effective_port as u32,
-            });
-        }
-
-        // Note: cancel_tcpip_forward is called by the command layer (commands/tunnel.rs)
-        // before cancelling the token, since it has access to the SSH Handle.
-        // This task only handles registry cleanup.
-    });
-
     // Build the TunnelHandle — update config with effective port if server chose one
     let mut effective_config = config.clone();
     if actual_port > 0 && actual_port as u16 != bind_port {
@@ -397,11 +330,38 @@ pub async fn start_remote_forward(
         config: effective_config,
         state: TunnelState::Active { connections: 0 },
         cancel_token: tunnel_cancel,
-        task: Some(task),
+        task: None,
         bytes_in,
         bytes_out,
         active_connections: Some(active_connections),
     })
+}
+
+/// Route incoming channels only after the command publishes its reservation.
+pub fn register_remote_forward(
+    registry: &mut HashMap<RemoteForwardKey, RemoteForwardEntry>,
+    handle: &TunnelHandle,
+    on_event: TauriChannel<TunnelEvent>,
+) {
+    registry.insert(
+        RemoteForwardKey {
+            address: handle.config.bind_host.clone(),
+            port: u32::from(handle.config.bind_port),
+        },
+        RemoteForwardEntry {
+            tunnel_id: handle.id,
+            target_host: handle.config.target_host.clone(),
+            target_port: handle.config.target_port,
+            active_connections: handle
+                .active_connections
+                .clone()
+                .expect("remote forward tracks connections"),
+            bytes_in: handle.bytes_in.clone(),
+            bytes_out: handle.bytes_out.clone(),
+            cancel_token: handle.cancel_token.clone(),
+            on_event,
+        },
+    );
 }
 
 /// Handle an incoming remote-forwarded connection.
@@ -652,11 +612,6 @@ pub async fn start_dynamic_forward(
 
     tracing::info!("Dynamic (SOCKS5) tunnel {tunnel_id}: listening on {bind_host}:{bind_port}");
 
-    let _ = on_event.send(TunnelEvent::StateChanged {
-        tunnel_id,
-        state: TunnelState::Active { connections: 0 },
-    });
-
     let cancel = tunnel_cancel.clone();
     let conns = active_connections.clone();
     let bytes_in_clone = bytes_in.clone();
@@ -756,27 +711,24 @@ pub async fn start_dynamic_forward(
                                     }
                                 };
 
-                                // Phase 3: open SSH direct-tcpip channel to SOCKS target
+                                // Phase 3: clone the handle under the map lock, then open the SSH channel.
+                                let ssh_handle = {
+                                    let sessions = sessions_clone.lock().await;
+                                    match sessions.get(&session_id) {
+                                        None => Err("session not found"),
+                                        Some(session) => session.ssh_handle.clone().ok_or("no SSH handle"),
+                                    }
+                                };
+                                let ssh_handle = match ssh_handle {
+                                    Ok(ssh) => ssh,
+                                    Err(e) => {
+                                        tracing::error!("Dynamic tunnel {tunnel_id}: {e}");
+                                        let _ = socks5::send_error_reply(&mut write_half, socks5::rep::GENERAL_FAILURE).await;
+                                        return;
+                                    }
+                                };
                                 let channel_result = {
-                                    let sessions_guard = sessions_clone.lock().await;
-                                    let session = match sessions_guard.get(&session_id) {
-                                        Some(s) => s,
-                                        None => {
-                                            tracing::error!("Dynamic tunnel {tunnel_id}: session {session_id} not found");
-                                            let _ = socks5::send_error_reply(&mut write_half, socks5::rep::GENERAL_FAILURE).await;
-                                            return;
-                                        }
-                                    };
-                                    let ssh_handle = match &session.ssh_handle {
-                                        Some(h) => h,
-                                        None => {
-                                            tracing::error!("Dynamic tunnel {tunnel_id}: no SSH handle");
-                                            let _ = socks5::send_error_reply(&mut write_half, socks5::rep::GENERAL_FAILURE).await;
-                                            return;
-                                        }
-                                    };
-
-                                    ssh_handle
+                                    ssh_handle.read().await
                                         .channel_open_direct_tcpip(
                                             connect_req.host.as_str(),
                                             connect_req.port as u32,
@@ -852,6 +804,33 @@ pub async fn start_dynamic_forward(
         bytes_out,
         active_connections: Some(active_connections),
     })
+}
+
+/// Cancel a confirmed remote forward using its effective (possibly assigned)
+/// port. The caller serializes this with starts using the session's SSH lock.
+pub async fn cancel_remote_forward(
+    ssh: &crate::state::SshHandle,
+    config: &TunnelConfig,
+    owner: &Arc<AtomicU64>,
+    registry: &RemoteForwardRegistry,
+) {
+    let key = RemoteForwardKey {
+        address: config.bind_host.clone(),
+        port: u32::from(config.bind_port),
+    };
+    if let Err(e) = ssh.cancel_tcpip_forward(&key.address, key.port).await {
+        tracing::warn!(
+            "Tunnel {}: cancel_tcpip_forward failed (non-fatal): {e}",
+            config.id
+        );
+    }
+    let mut registry = registry.lock().await;
+    if registry
+        .get(&key)
+        .is_some_and(|entry| Arc::ptr_eq(&entry.bytes_in, owner))
+    {
+        registry.remove(&key);
+    }
 }
 
 /// Stop a tunnel — cancels the token, which triggers cleanup.

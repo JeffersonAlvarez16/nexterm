@@ -30,6 +30,32 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::AppError;
+use crate::state::{SessionId, SessionState, SharedSessions};
+
+/// Clone the SSH handle under the session map lock; release it before opening the channel.
+pub(crate) async fn open_session_channel(
+    sessions: &SharedSessions,
+    session_id: SessionId,
+) -> Result<(russh::Channel<russh::client::Msg>, CancellationToken), AppError> {
+    let (ssh, cancel) = {
+        let sessions = sessions.lock().await;
+        let session = sessions
+            .get(&session_id)
+            .ok_or(AppError::SessionNotFound(session_id))?;
+        if session.state != SessionState::Connected {
+            return Err(AppError::NotConnected);
+        }
+        let ssh = session.ssh_handle.clone().ok_or(AppError::NotConnected)?;
+        (ssh, session.cancel_token.clone())
+    };
+    let channel = ssh
+        .read()
+        .await
+        .channel_open_session()
+        .await
+        .map_err(AppError::Ssh)?;
+    Ok((channel, cancel))
+}
 
 // ─── Constants ──────────────────────────────────────────
 

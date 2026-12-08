@@ -12,7 +12,7 @@ use tauri::State;
 use uuid::Uuid;
 
 use crate::error::AppError;
-use crate::state::{AppState, MetricEvent, SessionId, SessionState};
+use crate::state::{AppState, MetricEvent, SessionId};
 
 // ─── KillSignal ─────────────────────────────────────────────────────────────
 
@@ -63,24 +63,8 @@ pub(crate) async fn kill_remote_process_inner(
         return Err(AppError::Other("Invalid PID: must be > 0".to_string()));
     }
 
-    let (channel, cancel_token) = {
-        let sessions_guard = state.sessions.lock().await;
-        let session = sessions_guard
-            .get(&session_id)
-            .ok_or(AppError::SessionNotFound(session_id))?;
-
-        if session.state != SessionState::Connected {
-            return Err(AppError::NotConnected);
-        }
-
-        let ssh_handle = session.ssh_handle.as_ref().ok_or(AppError::NotConnected)?;
-        let cancel_token = session.cancel_token.clone();
-        let channel = ssh_handle
-            .channel_open_session()
-            .await
-            .map_err(AppError::Ssh)?;
-        (channel, cancel_token)
-    }; // lock released here
+    let (channel, cancel_token) =
+        crate::ssh::exec::open_session_channel(&state.sessions, session_id).await?;
 
     let cmd = build_kill_command(pid, &signal);
     let opts = crate::ssh::exec::ExecOptions {

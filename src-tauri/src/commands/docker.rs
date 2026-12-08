@@ -21,8 +21,8 @@ use crate::ssh::docker::{
     build_lifecycle_command, build_logs_command, is_docker_unavailable, parse_docker_ps_output,
     validate_container_id, ContainerRow, DockerAction,
 };
-use crate::ssh::exec::{run_on_channel, ExecOptions};
-use crate::state::{AppState, SessionId, SessionState};
+use crate::ssh::exec::{open_session_channel, run_on_channel, ExecOptions};
+use crate::state::{AppState, SessionId};
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
@@ -54,25 +54,7 @@ pub(crate) async fn docker_list_containers_inner(
     state: &AppState,
     session_id: SessionId,
 ) -> Result<ListContainersResult, AppError> {
-    // Brief lock: validate session, open channel, release.
-    let (channel, cancel_token) = {
-        let sessions_guard = state.sessions.lock().await;
-        let session = sessions_guard
-            .get(&session_id)
-            .ok_or(AppError::SessionNotFound(session_id))?;
-
-        if session.state != SessionState::Connected {
-            return Err(AppError::NotConnected);
-        }
-
-        let ssh_handle = session.ssh_handle.as_ref().ok_or(AppError::NotConnected)?;
-        let cancel_token = session.cancel_token.clone();
-        let channel = ssh_handle
-            .channel_open_session()
-            .await
-            .map_err(AppError::Ssh)?;
-        (channel, cancel_token)
-    }; // lock released
+    let (channel, cancel_token) = open_session_channel(&state.sessions, session_id).await?;
 
     let opts = ExecOptions {
         timeout_secs: DOCKER_CMD_TIMEOUT_SECS,
@@ -128,24 +110,7 @@ pub(crate) async fn docker_lifecycle_action_inner(
     let validated_id = validate_container_id(&container_id)?.to_owned();
 
     // Brief lock: validate, open channel, release.
-    let (channel, cancel_token) = {
-        let sessions_guard = state.sessions.lock().await;
-        let session = sessions_guard
-            .get(&session_id)
-            .ok_or(AppError::SessionNotFound(session_id))?;
-
-        if session.state != SessionState::Connected {
-            return Err(AppError::NotConnected);
-        }
-
-        let ssh_handle = session.ssh_handle.as_ref().ok_or(AppError::NotConnected)?;
-        let cancel_token = session.cancel_token.clone();
-        let channel = ssh_handle
-            .channel_open_session()
-            .await
-            .map_err(AppError::Ssh)?;
-        (channel, cancel_token)
-    };
+    let (channel, cancel_token) = open_session_channel(&state.sessions, session_id).await?;
 
     let command = build_lifecycle_command(&action, &validated_id);
     tracing::debug!("docker_lifecycle_action: session={session_id} command={command:?}");
@@ -204,24 +169,7 @@ pub(crate) async fn docker_get_logs_inner(
     // Re-validate at the Rust boundary.
     let validated_id = validate_container_id(&container_id)?.to_owned();
 
-    let (channel, cancel_token) = {
-        let sessions_guard = state.sessions.lock().await;
-        let session = sessions_guard
-            .get(&session_id)
-            .ok_or(AppError::SessionNotFound(session_id))?;
-
-        if session.state != SessionState::Connected {
-            return Err(AppError::NotConnected);
-        }
-
-        let ssh_handle = session.ssh_handle.as_ref().ok_or(AppError::NotConnected)?;
-        let cancel_token = session.cancel_token.clone();
-        let channel = ssh_handle
-            .channel_open_session()
-            .await
-            .map_err(AppError::Ssh)?;
-        (channel, cancel_token)
-    };
+    let (channel, cancel_token) = open_session_channel(&state.sessions, session_id).await?;
 
     let command = build_logs_command(&validated_id);
     tracing::debug!("docker_get_logs: session={session_id} command={command:?}");

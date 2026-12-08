@@ -182,47 +182,86 @@ fn powershell_single_quoted(value: &str) -> String {
     value.replace("'", "''")
 }
 
-// ─── Helper: ensure SFTP is open + return Arc clone ─────
+// ─── SFTP Session Lifecycle ─────────────────────────────
 
-/// Get or lazily initialize the SFTP session for a given SSH session.
-/// Returns an Arc clone of the SftpSession, dropping the global sessions
-/// lock before returning. This eliminates the double-lock pattern (M1)
-/// and allows callers to perform SFTP I/O without holding the global lock.
+/// The SSH write guard serializes subsystem initialization and close on this
+/// connection, without blocking the global sessions map during SFTP I/O.
 async fn ensure_sftp(
-    state: &State<'_, AppState>,
+    state: &AppState,
     session_id: SessionId,
 ) -> Result<Arc<SftpSession>, AppError> {
-    let mut sessions = state.sessions.lock().await;
-    let handle = sessions
-        .get_mut(&session_id)
-        .ok_or(AppError::SessionNotFound(session_id))?;
+    let (ssh, cancel) = {
+        let sessions = state.sessions.lock().await;
+        let session = sessions
+            .get(&session_id)
+            .ok_or(AppError::SessionNotFound(session_id))?;
+        if session.state != crate::state::SessionState::Connected {
+            return Err(AppError::NotConnected);
+        }
+        if let Some(sftp) = &session.sftp {
+            return Ok(sftp.session.clone());
+        }
+        (
+            session.ssh_handle.clone().ok_or(AppError::NotConnected)?,
+            session.cancel_token.clone(),
+        )
+    };
 
-    // Check session is connected
-    if handle.state != crate::state::SessionState::Connected {
+    let ssh = ssh.write().await;
+    if cancel.is_cancelled() {
         return Err(AppError::NotConnected);
     }
-
-    // If SFTP not yet open, initialize it
-    if handle.sftp.is_none() {
-        let ssh = handle.ssh_handle.as_ref().ok_or(AppError::NotConnected)?;
-        let sftp_handle = sftp::open_sftp(ssh).await?;
-        handle.sftp = Some(sftp_handle);
-        tracing::info!("SFTP subsystem opened for session {session_id}");
+    // Another caller may have initialized SFTP while we waited for the SSH lock.
+    if let Some(cached) = state
+        .sessions
+        .lock()
+        .await
+        .get(&session_id)
+        .and_then(|session| session.sftp.as_ref())
+    {
+        return Ok(cached.session.clone());
     }
 
-    // Clone the Arc<SftpSession> — O(1) ref-count bump.
-    // The lock is dropped when `sessions` goes out of scope at the caller.
-    let sftp_session = handle
-        .sftp
-        .as_ref()
-        .expect("SFTP just ensured above")
-        .session
-        .clone();
-
-    Ok(sftp_session)
+    let sftp = sftp::open_sftp(&ssh).await?;
+    let error = {
+        let mut sessions = state.sessions.lock().await;
+        match sessions.get_mut(&session_id) {
+            Some(session) if session.state == crate::state::SessionState::Connected => {
+                let sftp_session = sftp.session.clone();
+                session.sftp = Some(sftp);
+                tracing::info!("SFTP subsystem opened for session {session_id}");
+                return Ok(sftp_session);
+            }
+            Some(_) => AppError::NotConnected,
+            None => AppError::SessionNotFound(session_id),
+        }
+    };
+    let _ = sftp.session.close().await;
+    Err(error)
 }
 
-// ─── SFTP Session Lifecycle ─────────────────────────────
+/// Register only against the SFTP instance that will run this transfer.
+async fn register_transfer(
+    state: &AppState,
+    session_id: SessionId,
+    sftp_session: &Arc<SftpSession>,
+    transfer: TransferState,
+) -> Result<(), AppError> {
+    let mut sessions = state.sessions.lock().await;
+    let session = sessions
+        .get_mut(&session_id)
+        .ok_or(AppError::SessionNotFound(session_id))?;
+    if session.state != crate::state::SessionState::Connected {
+        return Err(AppError::NotConnected);
+    }
+    let sftp = session
+        .sftp
+        .as_mut()
+        .filter(|sftp| Arc::ptr_eq(&sftp.session, sftp_session))
+        .ok_or(AppError::NotConnected)?;
+    sftp.active_transfers.insert(transfer.id, transfer);
+    Ok(())
+}
 
 /// Open the SFTP subsystem on an existing SSH session.
 /// Returns the remote home directory path.
@@ -231,30 +270,41 @@ pub async fn sftp_open(
     state: State<'_, AppState>,
     session_id: SessionId,
 ) -> Result<String, AppError> {
-    // Single lock scope: ensure + clone Arc, then lock is dropped
     let sftp_session = ensure_sftp(&state, session_id).await?;
-    let home = sftp::get_home_dir(&sftp_session).await?;
-    Ok(home)
+    sftp::get_home_dir(&sftp_session).await
 }
 
 /// Close the SFTP subsystem.
 #[tauri::command]
 pub async fn sftp_close(state: State<'_, AppState>, session_id: SessionId) -> Result<(), AppError> {
-    let mut sessions = state.sessions.lock().await;
-    let handle = sessions
+    let ssh = state
+        .sessions
+        .lock()
+        .await
+        .get(&session_id)
+        .ok_or(AppError::SessionNotFound(session_id))?
+        .ssh_handle
+        .clone();
+    let _ssh = match &ssh {
+        Some(ssh) => Some(ssh.write().await),
+        None => None,
+    };
+    let sftp = state
+        .sessions
+        .lock()
+        .await
         .get_mut(&session_id)
-        .ok_or(AppError::SessionNotFound(session_id))?;
+        .ok_or(AppError::SessionNotFound(session_id))?
+        .sftp
+        .take();
 
-    if let Some(sftp_handle) = handle.sftp.take() {
-        // Cancel all active transfers
-        for transfer in sftp_handle.active_transfers.values() {
+    if let Some(sftp) = sftp {
+        for transfer in sftp.active_transfers.values() {
             transfer.cancel_token.cancel();
         }
-        // Close the SFTP session
-        let _ = sftp_handle.session.close().await;
+        let _ = sftp.session.close().await;
         tracing::info!("SFTP subsystem closed for session {session_id}");
     }
-
     Ok(())
 }
 
@@ -352,31 +402,7 @@ pub(crate) async fn sftp_write_file_inner(
     remote_path: String,
     content: String,
 ) -> Result<(), AppError> {
-    let mut sessions = state.sessions.lock().await;
-    let handle = sessions
-        .get_mut(&session_id)
-        .ok_or(AppError::SessionNotFound(session_id))?;
-
-    if handle.state != crate::state::SessionState::Connected {
-        return Err(AppError::NotConnected);
-    }
-
-    if handle.sftp.is_none() {
-        let ssh = handle.ssh_handle.as_ref().ok_or(AppError::NotConnected)?;
-        let sftp_handle = sftp::open_sftp(ssh).await?;
-        handle.sftp = Some(sftp_handle);
-    }
-
-    let sftp_session = handle
-        .sftp
-        .as_ref()
-        .expect("SFTP just ensured above")
-        .session
-        .clone();
-
-    // Drop the sessions lock before SFTP I/O.
-    drop(sessions);
-
+    let sftp_session = ensure_sftp(state, session_id).await?;
     sftp::write_file(&sftp_session, &remote_path, &content).await
 }
 
@@ -465,45 +491,21 @@ pub async fn sftp_upload(
     let cancel_token = CancellationToken::new();
     let transfer_id = Uuid::new_v4();
 
-    // Single lock scope: ensure SFTP, clone Arc, register transfer, drop lock
-    let sftp_session = {
-        let mut sessions = state.sessions.lock().await;
-        let handle = sessions
-            .get_mut(&session_id)
-            .ok_or(AppError::SessionNotFound(session_id))?;
-
-        // Check session is connected
-        if handle.state != crate::state::SessionState::Connected {
-            return Err(AppError::NotConnected);
-        }
-
-        // Ensure SFTP is open
-        if handle.sftp.is_none() {
-            let ssh = handle.ssh_handle.as_ref().ok_or(AppError::NotConnected)?;
-            let sftp_handle = sftp::open_sftp(ssh).await?;
-            handle.sftp = Some(sftp_handle);
-            tracing::info!("SFTP subsystem opened for session {session_id}");
-        }
-
-        let sftp_handle = handle.sftp.as_mut().expect("SFTP just ensured above");
-
-        // Register transfer for cancellation support
-        sftp_handle.active_transfers.insert(
-            transfer_id,
-            TransferState {
-                id: transfer_id,
-                direction: TransferDirection::Upload,
-                file_name,
-                total_bytes,
-                bytes_transferred: 0,
-                cancel_token: cancel_token.clone(),
-            },
-        );
-
-        // Clone Arc<SftpSession> — O(1) ref-count bump
-        sftp_handle.session.clone()
-        // `sessions` lock is dropped here
-    };
+    let sftp_session = ensure_sftp(&state, session_id).await?;
+    register_transfer(
+        &state,
+        session_id,
+        &sftp_session,
+        TransferState {
+            id: transfer_id,
+            direction: TransferDirection::Upload,
+            file_name,
+            total_bytes,
+            bytes_transferred: 0,
+            cancel_token: cancel_token.clone(),
+        },
+    )
+    .await?;
 
     // Execute the transfer WITHOUT holding the global lock (C1 fix)
     // Pass the same transfer_id down so events and cancellation use ONE id
@@ -557,54 +559,27 @@ pub async fn sftp_download(
     let cancel_token = CancellationToken::new();
     let transfer_id = Uuid::new_v4();
 
-    // Single lock scope: ensure SFTP, stat remote file, register transfer,
-    // clone Arc, drop lock
-    let sftp_session = {
-        let mut sessions = state.sessions.lock().await;
-        let handle = sessions
-            .get_mut(&session_id)
-            .ok_or(AppError::SessionNotFound(session_id))?;
-
-        // Check session is connected
-        if handle.state != crate::state::SessionState::Connected {
-            return Err(AppError::NotConnected);
-        }
-
-        // Ensure SFTP is open
-        if handle.sftp.is_none() {
-            let ssh = handle.ssh_handle.as_ref().ok_or(AppError::NotConnected)?;
-            let sftp_handle = sftp::open_sftp(ssh).await?;
-            handle.sftp = Some(sftp_handle);
-            tracing::info!("SFTP subsystem opened for session {session_id}");
-        }
-
-        let sftp_handle = handle.sftp.as_mut().expect("SFTP just ensured above");
-
-        // Get remote file size while we still have the lock
-        let metadata = sftp_handle
-            .session
-            .metadata(&remote_path)
-            .await
-            .map_err(|e| AppError::Sftp(format!("Failed to stat remote file: {e}")))?;
-        let total_bytes = metadata.size.unwrap_or(0);
-
-        // Register transfer for cancellation support
-        sftp_handle.active_transfers.insert(
-            transfer_id,
-            TransferState {
-                id: transfer_id,
-                direction: TransferDirection::Download,
-                file_name,
-                total_bytes,
-                bytes_transferred: 0,
-                cancel_token: cancel_token.clone(),
-            },
-        );
-
-        // Clone Arc<SftpSession> — O(1) ref-count bump
-        sftp_handle.session.clone()
-        // `sessions` lock is dropped here
-    };
+    let sftp_session = ensure_sftp(&state, session_id).await?;
+    let total_bytes = sftp_session
+        .metadata(&remote_path)
+        .await
+        .map_err(|e| AppError::Sftp(format!("Failed to stat remote file: {e}")))?
+        .size
+        .unwrap_or(0);
+    register_transfer(
+        &state,
+        session_id,
+        &sftp_session,
+        TransferState {
+            id: transfer_id,
+            direction: TransferDirection::Download,
+            file_name,
+            total_bytes,
+            bytes_transferred: 0,
+            cancel_token: cancel_token.clone(),
+        },
+    )
+    .await?;
 
     // Execute the transfer WITHOUT holding the global lock (C1 fix)
     // Pass the same transfer_id down so events and cancellation use ONE id
@@ -680,28 +655,11 @@ async fn sftp_download_folder_inner(
     let transfer_id = Uuid::new_v4();
 
     let sftp_session = async {
-        let mut sessions = state.sessions.lock().await;
-        let handle = sessions
-            .get_mut(&session_id)
-            .ok_or(AppError::SessionNotFound(session_id))?;
-
-        if handle.state != crate::state::SessionState::Connected {
-            return Err(AppError::NotConnected);
-        }
-
-        if handle.sftp.is_none() {
-            let ssh = handle.ssh_handle.as_ref().ok_or(AppError::NotConnected)?;
-            let sftp_handle = sftp::open_sftp(ssh).await?;
-            handle.sftp = Some(sftp_handle);
-            tracing::info!("SFTP subsystem opened for session {session_id}");
-        }
-
-        let sftp_handle = handle.sftp.as_mut().expect("SFTP just ensured above");
-
-        // total_bytes is computed during the recursive walk inside download_dir,
-        // so we register the transfer with 0 and let the Started event update the UI.
-        sftp_handle.active_transfers.insert(
-            transfer_id,
+        let sftp_session = ensure_sftp(state, session_id).await?;
+        register_transfer(
+            state,
+            session_id,
+            &sftp_session,
             TransferState {
                 id: transfer_id,
                 direction: TransferDirection::Download,
@@ -710,9 +668,9 @@ async fn sftp_download_folder_inner(
                 bytes_transferred: 0,
                 cancel_token: cancel_token.clone(),
             },
-        );
-
-        Ok(sftp_handle.session.clone())
+        )
+        .await?;
+        Ok(sftp_session)
     }
     .await
     .inspect_err(|error| sftp::report_download_failure(error, transfer_id, &on_progress))?;
@@ -768,41 +726,21 @@ pub async fn sftp_upload_folder(
     let cancel_token = CancellationToken::new();
     let transfer_id = Uuid::new_v4();
 
-    let sftp_session = {
-        let mut sessions = state.sessions.lock().await;
-        let handle = sessions
-            .get_mut(&session_id)
-            .ok_or(AppError::SessionNotFound(session_id))?;
-
-        if handle.state != crate::state::SessionState::Connected {
-            return Err(AppError::NotConnected);
-        }
-
-        if handle.sftp.is_none() {
-            let ssh = handle.ssh_handle.as_ref().ok_or(AppError::NotConnected)?;
-            let sftp_handle = sftp::open_sftp(ssh).await?;
-            handle.sftp = Some(sftp_handle);
-            tracing::info!("SFTP subsystem opened for session {session_id}");
-        }
-
-        let sftp_handle = handle.sftp.as_mut().expect("SFTP just ensured above");
-
-        // total_bytes is computed during the recursive walk inside upload_dir,
-        // so we register the transfer with 0 and let the Started event update the UI.
-        sftp_handle.active_transfers.insert(
-            transfer_id,
-            TransferState {
-                id: transfer_id,
-                direction: TransferDirection::Upload,
-                file_name: folder_name,
-                total_bytes: 0,
-                bytes_transferred: 0,
-                cancel_token: cancel_token.clone(),
-            },
-        );
-
-        sftp_handle.session.clone()
-    };
+    let sftp_session = ensure_sftp(&state, session_id).await?;
+    register_transfer(
+        &state,
+        session_id,
+        &sftp_session,
+        TransferState {
+            id: transfer_id,
+            direction: TransferDirection::Upload,
+            file_name: folder_name,
+            total_bytes: 0,
+            bytes_transferred: 0,
+            cancel_token: cancel_token.clone(),
+        },
+    )
+    .await?;
 
     let policy = sftp::ConflictPolicy::from(conflict_policy);
 

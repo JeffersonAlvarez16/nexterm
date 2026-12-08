@@ -684,7 +684,7 @@ pub async fn do_handshake(
         user_id: Uuid::nil(),
         username: String::new(),
         state: SessionState::Connecting,
-        ssh_handle: Some(ssh_handle),
+        ssh_handle: Some(Arc::new(tokio::sync::RwLock::new(ssh_handle))),
         bastion_handle,
         terminals: HashMap::new(),
         sftp: None,
@@ -746,7 +746,8 @@ pub async fn authenticate(
     username: &str,
     ki_bridge: Option<KeyboardInteractiveBridge>,
 ) -> Result<(), AppError> {
-    let ssh = handle.ssh_handle.as_mut().ok_or(AppError::NotConnected)?;
+    let ssh = handle.ssh_handle.as_ref().ok_or(AppError::NotConnected)?;
+    let mut ssh = ssh.write().await;
 
     handle.state = SessionState::Authenticating;
 
@@ -762,7 +763,7 @@ pub async fn authenticate(
             // Negotiate the best RSA hash the server accepts (see
             // `resolve_rsa_hash_alg`). For Ed25519/ECDSA keys the hash is
             // ignored by PrivateKeyWithHashAlg.
-            let hash_alg = resolve_rsa_hash_alg(ssh).await?;
+            let hash_alg = resolve_rsa_hash_alg(&ssh).await?;
             let key_with_alg = russh::keys::PrivateKeyWithHashAlg::new(arc_key, hash_alg);
             ssh.authenticate_publickey(username, key_with_alg)
                 .await
@@ -775,10 +776,10 @@ pub async fn authenticate(
                     "no challenge bridge supplied for keyboard-interactive auth".to_string(),
                 )
             })?;
-            authenticate_keyboard_interactive(ssh, &ki_username, bridge).await?
+            authenticate_keyboard_interactive(&mut ssh, &ki_username, bridge).await?
         }
         AuthMethod::Agent { key_id } => {
-            authenticate_agent(ssh, username, key_id.as_deref()).await?
+            authenticate_agent(&mut ssh, username, key_id.as_deref()).await?
         }
     };
 
@@ -1196,6 +1197,8 @@ pub async fn disconnect(handle: &mut SessionHandle) -> Result<(), AppError> {
     // Disconnect SSH session
     if let Some(ssh) = handle.ssh_handle.take() {
         let _ = ssh
+            .read()
+            .await
             .disconnect(russh::Disconnect::ByApplication, "", "en")
             .await;
     }

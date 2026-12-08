@@ -22,16 +22,15 @@
 
 use std::time::Instant;
 
-use tauri::ipc::Channel;
-use tokio::time::{sleep, Duration};
-use uuid::Uuid;
-
 use crate::error::AppError;
 use crate::ssh::exec::{run_on_channel, ExecOptions};
 use crate::ssh::metrics_parser::{self, CpuRaw, NetIfaceRaw};
 use crate::state::{
     AppState, DiskEntry, MetricEvent, MetricSample, MonitorProcessRow, SessionId, SessionState,
+    SharedSessions,
 };
+use tauri::ipc::Channel;
+use tokio::time::{sleep, Duration};
 
 // ─── Combined command ────────────────────────────────────────────────────────
 
@@ -51,6 +50,7 @@ const COMBINED_COMMAND: &str = concat!(
 /// Exec timeout for each monitoring sample.
 /// Shorter than the default 30 s to avoid stalling the next tick.
 const SAMPLE_TIMEOUT_SECS: u64 = 8;
+const CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 
 // ─── PrevSample — state between ticks ───────────────────────────────────────
 
@@ -143,9 +143,7 @@ pub async fn stop_monitoring_task(state: &AppState, session_id: SessionId) -> Re
 /// - The task is aborted (stop_monitoring, session cleanup)
 /// - MetricEvent::Unsupported is emitted (/proc absent)
 async fn run_monitoring_loop(
-    sessions: std::sync::Arc<
-        tokio::sync::Mutex<std::collections::HashMap<Uuid, crate::state::SessionHandle>>,
-    >,
+    sessions: SharedSessions,
     session_id: SessionId,
     interval_secs: u64,
     on_event: Channel<MetricEvent>,
@@ -165,8 +163,7 @@ async fn run_monitoring_loop(
             _ = sleep(interval) => {}
         }
 
-        // Open SSH channel — brief lock pattern.
-        let channel_result = {
+        let ssh_handle = {
             let sessions_guard = sessions.lock().await;
             let Some(session) = sessions_guard.get(&session_id) else {
                 tracing::debug!("monitoring: session={session_id} not found, exiting loop");
@@ -176,14 +173,19 @@ async fn run_monitoring_loop(
                 tracing::debug!("monitoring: session={session_id} not connected, exiting loop");
                 break;
             }
-            let Some(ssh_handle) = session.ssh_handle.as_ref() else {
+            let Some(ssh_handle) = session.ssh_handle.clone() else {
                 break;
             };
             ssh_handle
-                .channel_open_session()
-                .await
-                .map_err(AppError::Ssh)
-        }; // lock released here
+        };
+        let channel_result = match tokio::time::timeout(CHANNEL_OPEN_TIMEOUT, async {
+            ssh_handle.read().await.channel_open_session().await
+        })
+        .await
+        {
+            Ok(result) => result.map_err(AppError::Ssh),
+            Err(_) => Err(AppError::ConnectionTimeout),
+        };
 
         let channel = match channel_result {
             Ok(ch) => ch,
