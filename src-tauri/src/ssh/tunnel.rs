@@ -17,15 +17,17 @@
 // briefly locks it to access the Handle for each channel_open_direct_tcpip call.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use russh::client::Msg;
 use russh::ChannelMsg;
 use tauri::ipc::Channel as TauriChannel;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::AppError;
@@ -51,6 +53,14 @@ fn resolve_bind_host(bind_host: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+/// Socket tuples take a bare IPv6 host. Keep accepting bracketed IPv6 as well.
+fn tcp_host(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .filter(|host| host.contains(':'))
+        .unwrap_or(host)
 }
 
 /// Returns true when `addr` is a loopback bind address (`127.0.0.0/8`, `::1`,
@@ -104,17 +114,19 @@ pub async fn start_local_forward(
     }
 
     // Bind the local listener
-    let bind_addr = format!("{}:{}", bind_host, config.bind_port);
-    let listener = TcpListener::bind(&bind_addr).await.map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AddrInUse {
-            AppError::TunnelError(format!("Port {} already in use", config.bind_port))
-        } else {
-            AppError::TunnelError(format!("Failed to bind {}: {}", bind_addr, e))
-        }
-    })?;
+    let bind_port = config.bind_port;
+    let listener = TcpListener::bind((tcp_host(&bind_host), bind_port))
+        .await
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AddrInUse {
+                AppError::TunnelError(format!("Port {bind_port} already in use"))
+            } else {
+                AppError::TunnelError(format!("Failed to bind {bind_host}:{bind_port}: {e}"))
+            }
+        })?;
 
     tracing::info!(
-        "Local tunnel {tunnel_id}: listening on {bind_addr} → {}:{}",
+        "Local tunnel {tunnel_id}: listening on {bind_host}:{bind_port} → {}:{}",
         config.target_host,
         config.target_port
     );
@@ -416,9 +428,9 @@ pub async fn handle_remote_forward_connection(
     });
 
     // Connect to local target and proxy
-    let target_addr = format!("{}:{}", entry.target_host, entry.target_port);
-
-    match TcpStream::connect(&target_addr).await {
+    let target_host = &entry.target_host;
+    let target_port = entry.target_port;
+    match TcpStream::connect((tcp_host(target_host), target_port)).await {
         Ok(tcp_stream) => {
             let result = proxy_bidirectional(
                 tcp_stream,
@@ -438,7 +450,7 @@ pub async fn handle_remote_forward_connection(
         }
         Err(e) => {
             tracing::debug!(
-                "Remote tunnel {tunnel_id}: failed to connect to local target {target_addr}: {e}"
+                "Remote tunnel {tunnel_id}: failed to connect to local target {target_host}:{target_port}: {e}"
             );
             // Close the SSH channel — target not reachable
             let _ = channel.eof().await;
@@ -563,6 +575,38 @@ async fn proxy_bidirectional(
     Ok(())
 }
 
+const MAX_DYNAMIC_CONNECTIONS: usize = 64;
+const SOCKS5_PHASE_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn run_socks5_phase<T>(
+    cancel: &CancellationToken,
+    phase: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        result = tokio::time::timeout(SOCKS5_PHASE_TIMEOUT, phase) => result.ok(),
+    }
+}
+
+/// Keep the count and semaphore slot tied to the connection's lifetime.
+struct DynamicConnection {
+    tunnel_id: TunnelId,
+    counter: Arc<AtomicU32>,
+    on_event: TauriChannel<TunnelEvent>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for DynamicConnection {
+    fn drop(&mut self) {
+        let connections = atomic_saturating_sub(&self.counter, 1);
+        let _ = self.on_event.send(TunnelEvent::StateChanged {
+            tunnel_id: self.tunnel_id,
+            state: TunnelState::Active { connections },
+        });
+    }
+}
+
 /// Start a dynamic port forward (-D style / SOCKS5 proxy).
 ///
 /// Binds a local SOCKS5 listener on `config.bind_host:config.bind_port`.
@@ -595,16 +639,18 @@ pub async fn start_dynamic_forward(
         );
     }
 
-    let bind_addr = format!("{}:{}", bind_host, config.bind_port);
-    let listener = TcpListener::bind(&bind_addr).await.map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AddrInUse {
-            AppError::TunnelError(format!("Port {} already in use", config.bind_port))
-        } else {
-            AppError::TunnelError(format!("Failed to bind {}: {}", bind_addr, e))
-        }
-    })?;
+    let bind_port = config.bind_port;
+    let listener = TcpListener::bind((tcp_host(&bind_host), bind_port))
+        .await
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AddrInUse {
+                AppError::TunnelError(format!("Port {bind_port} already in use"))
+            } else {
+                AppError::TunnelError(format!("Failed to bind {bind_host}:{bind_port}: {e}"))
+            }
+        })?;
 
-    tracing::info!("Dynamic (SOCKS5) tunnel {tunnel_id}: listening on {bind_addr}");
+    tracing::info!("Dynamic (SOCKS5) tunnel {tunnel_id}: listening on {bind_host}:{bind_port}");
 
     let _ = on_event.send(TunnelEvent::StateChanged {
         tunnel_id,
@@ -618,15 +664,21 @@ pub async fn start_dynamic_forward(
     let event_channel = on_event.clone();
 
     let task = tokio::spawn(async move {
+        let slots = Arc::new(Semaphore::new(MAX_DYNAMIC_CONNECTIONS));
         loop {
             tokio::select! {
+                biased;
                 _ = cancel.cancelled() => {
                     tracing::info!("Dynamic tunnel {tunnel_id}: cancelled, stopping listener");
                     break;
                 }
-                accept_result = listener.accept() => {
+                accept_result = async {
+                    // Wait for capacity before accepting, leaving extra clients in the TCP backlog.
+                    let permit = slots.clone().acquire_owned().await.expect("connection semaphore is never closed");
+                    listener.accept().await.map(|(stream, peer_addr)| (stream, peer_addr, permit))
+                } => {
                     match accept_result {
-                        Ok((stream, peer_addr)) => {
+                        Ok((stream, peer_addr, permit)) => {
                             let conn_count = conns.fetch_add(1, Ordering::Relaxed) + 1;
                             tracing::debug!(
                                 "Dynamic tunnel {tunnel_id}: accepted connection from {peer_addr} (active: {conn_count})"
@@ -637,14 +689,19 @@ pub async fn start_dynamic_forward(
                                 state: TunnelState::Active { connections: conn_count },
                             });
 
+                            let connection = DynamicConnection {
+                                tunnel_id,
+                                counter: conns.clone(),
+                                on_event: event_channel.clone(),
+                                _permit: permit,
+                            };
                             let sessions_clone = sessions.clone();
-                            let conns_inner = conns.clone();
                             let bytes_in_inner = bytes_in_clone.clone();
                             let bytes_out_inner = bytes_out_clone.clone();
                             let cancel_inner = cancel.clone();
-                            let event_inner = event_channel.clone();
 
                             tokio::spawn(async move {
+                                let _connection = connection;
                                 // ── SOCKS5 handshake ───────────────────────
                                 // Split the TcpStream so we can borrow reader and writer
                                 // separately for the SOCKS5 handshake phases. After the
@@ -652,31 +709,35 @@ pub async fn start_dynamic_forward(
                                 let (mut read_half, mut write_half) = stream.into_split();
 
                                 // Phase 1: method negotiation
-                                if let Err(e) = socks5::negotiate_method(&mut read_half, &mut write_half).await {
+                                let Some(method_result) = run_socks5_phase(
+                                    &cancel_inner,
+                                    socks5::negotiate_method(&mut read_half, &mut write_half),
+                                ).await else {
+                                    tracing::debug!("Dynamic tunnel {tunnel_id}: SOCKS5 negotiation cancelled or timed out for {peer_addr}");
+                                    return;
+                                };
+                                if let Err(e) = method_result {
                                     tracing::debug!(
                                         "Dynamic tunnel {tunnel_id}: SOCKS5 negotiation failed from {peer_addr}: {e}"
                                     );
-                                    let conn_count = atomic_saturating_sub(&conns_inner, 1);
-                                    let _ = event_inner.send(TunnelEvent::StateChanged {
-                                        tunnel_id,
-                                        state: TunnelState::Active { connections: conn_count },
-                                    });
                                     return;
                                 }
 
                                 // Phase 2: read CONNECT request (read-half only)
-                                let connect_req = match socks5::read_connect_request(&mut read_half).await {
+                                let Some(request_result) = run_socks5_phase(
+                                    &cancel_inner,
+                                    socks5::read_connect_request(&mut read_half),
+                                ).await else {
+                                    tracing::debug!("Dynamic tunnel {tunnel_id}: SOCKS5 CONNECT read cancelled or timed out for {peer_addr}");
+                                    return;
+                                };
+                                let connect_req = match request_result {
                                     Ok(req) => req,
                                     Err(socks5::Socks5Error::UnsupportedCommand(cmd)) => {
                                         tracing::debug!(
                                             "Dynamic tunnel {tunnel_id}: unsupported SOCKS5 CMD {cmd:#04x} from {peer_addr}"
                                         );
                                         let _ = socks5::send_error_reply(&mut write_half, socks5::rep::COMMAND_NOT_SUPPORTED).await;
-                                        let conn_count = atomic_saturating_sub(&conns_inner, 1);
-                                        let _ = event_inner.send(TunnelEvent::StateChanged {
-                                            tunnel_id,
-                                            state: TunnelState::Active { connections: conn_count },
-                                        });
                                         return;
                                     }
                                     Err(socks5::Socks5Error::UnsupportedAddressType(atyp)) => {
@@ -684,11 +745,6 @@ pub async fn start_dynamic_forward(
                                             "Dynamic tunnel {tunnel_id}: unsupported SOCKS5 ATYP {atyp:#04x} from {peer_addr}"
                                         );
                                         let _ = socks5::send_error_reply(&mut write_half, socks5::rep::ADDRESS_TYPE_NOT_SUPPORTED).await;
-                                        let conn_count = atomic_saturating_sub(&conns_inner, 1);
-                                        let _ = event_inner.send(TunnelEvent::StateChanged {
-                                            tunnel_id,
-                                            state: TunnelState::Active { connections: conn_count },
-                                        });
                                         return;
                                     }
                                     Err(e) => {
@@ -696,11 +752,6 @@ pub async fn start_dynamic_forward(
                                             "Dynamic tunnel {tunnel_id}: SOCKS5 request parse error from {peer_addr}: {e}"
                                         );
                                         let _ = socks5::send_error_reply(&mut write_half, socks5::rep::GENERAL_FAILURE).await;
-                                        let conn_count = atomic_saturating_sub(&conns_inner, 1);
-                                        let _ = event_inner.send(TunnelEvent::StateChanged {
-                                            tunnel_id,
-                                            state: TunnelState::Active { connections: conn_count },
-                                        });
                                         return;
                                     }
                                 };
@@ -713,11 +764,6 @@ pub async fn start_dynamic_forward(
                                         None => {
                                             tracing::error!("Dynamic tunnel {tunnel_id}: session {session_id} not found");
                                             let _ = socks5::send_error_reply(&mut write_half, socks5::rep::GENERAL_FAILURE).await;
-                                            let conn_count = atomic_saturating_sub(&conns_inner, 1);
-                                            let _ = event_inner.send(TunnelEvent::StateChanged {
-                                                tunnel_id,
-                                                state: TunnelState::Active { connections: conn_count },
-                                            });
                                             return;
                                         }
                                     };
@@ -726,11 +772,6 @@ pub async fn start_dynamic_forward(
                                         None => {
                                             tracing::error!("Dynamic tunnel {tunnel_id}: no SSH handle");
                                             let _ = socks5::send_error_reply(&mut write_half, socks5::rep::GENERAL_FAILURE).await;
-                                            let conn_count = atomic_saturating_sub(&conns_inner, 1);
-                                            let _ = event_inner.send(TunnelEvent::StateChanged {
-                                                tunnel_id,
-                                                state: TunnelState::Active { connections: conn_count },
-                                            });
                                             return;
                                         }
                                     };
@@ -789,12 +830,6 @@ pub async fn start_dynamic_forward(
                                         let _ = socks5::send_error_reply(&mut write_half, socks5::rep::GENERAL_FAILURE).await;
                                     }
                                 }
-
-                                let conn_count = atomic_saturating_sub(&conns_inner, 1);
-                                let _ = event_inner.send(TunnelEvent::StateChanged {
-                                    tunnel_id,
-                                    state: TunnelState::Active { connections: conn_count },
-                                });
                             });
                         }
                         Err(e) => {
@@ -893,6 +928,269 @@ pub struct TunnelInfo {
 mod tests {
     use super::*;
     use crate::state::TunnelType;
+
+    fn forwarding_config(tunnel_type: TunnelType, addr: std::net::SocketAddr) -> TunnelConfig {
+        TunnelConfig {
+            id: uuid::Uuid::new_v4(),
+            tunnel_type,
+            bind_host: addr.ip().to_string(),
+            bind_port: addr.port(),
+            target_host: "localhost".into(),
+            target_port: 80,
+            label: None,
+        }
+    }
+
+    async fn dynamic_test_listener(addr: std::net::SocketAddr) -> TunnelHandle {
+        start_dynamic_forward(
+            Arc::default(),
+            uuid::Uuid::nil(),
+            &forwarding_config(TunnelType::Dynamic, addr),
+            CancellationToken::new(),
+            TauriChannel::new(|_| Ok(())),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn dynamic_loopback() -> (TunnelHandle, std::net::SocketAddr) {
+        let probe = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        (dynamic_test_listener(addr).await, addr)
+    }
+
+    async fn expect_eof(stream: &mut TcpStream, within: Duration) {
+        assert_eq!(
+            tokio::time::timeout(within, stream.read(&mut [0]))
+                .await
+                .expect("pending SOCKS5 handshake was not closed")
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn t4_socks_timeout_in_both_read_phases() {
+        let (mut tunnel, addr) = dynamic_loopback().await;
+        let mut greeting = TcpStream::connect(addr).await.unwrap();
+        greeting.write_all(&[5]).await.unwrap();
+        let mut request = TcpStream::connect(addr).await.unwrap();
+        request.write_all(&[5, 1, 0]).await.unwrap();
+        let mut method = [0; 2];
+        request.read_exact(&mut method).await.unwrap();
+        assert_eq!(method, [5, 0]);
+        request.write_all(&[5, 1]).await.unwrap();
+
+        let deadline = Duration::from_secs(12);
+        tokio::join!(
+            expect_eof(&mut greeting, deadline),
+            expect_eof(&mut request, deadline)
+        );
+        assert_eq!(
+            tunnel
+                .active_connections
+                .as_ref()
+                .unwrap()
+                .load(Ordering::Relaxed),
+            0
+        );
+        stop_tunnel(&mut tunnel);
+    }
+
+    #[tokio::test]
+    async fn t4_socks_stop_closes_pending_handshakes() {
+        let (mut tunnel, addr) = dynamic_loopback().await;
+        let mut greeting = TcpStream::connect(addr).await.unwrap();
+        let mut request = TcpStream::connect(addr).await.unwrap();
+        request.write_all(&[5, 1, 0]).await.unwrap();
+        let mut method = [0; 2];
+        request.read_exact(&mut method).await.unwrap();
+        assert_eq!(method, [5, 0]);
+        assert_eq!(
+            tunnel
+                .active_connections
+                .as_ref()
+                .unwrap()
+                .load(Ordering::Relaxed),
+            2
+        );
+
+        stop_tunnel(&mut tunnel);
+        let deadline = Duration::from_secs(1);
+        tokio::join!(
+            expect_eof(&mut greeting, deadline),
+            expect_eof(&mut request, deadline)
+        );
+        assert_eq!(
+            tunnel
+                .active_connections
+                .as_ref()
+                .unwrap()
+                .load(Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn t4_socks_connection_limit_releases_a_slot() {
+        let (mut tunnel, addr) = dynamic_loopback().await;
+        let mut clients = Vec::new();
+        let mut method = [0; 2];
+        let deadline = Duration::from_secs(2);
+        for _ in 0..64 {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.write_all(&[5, 1, 0]).await.unwrap();
+            tokio::time::timeout(deadline, client.read_exact(&mut method))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(method, [5, 0]);
+            clients.push(client);
+        }
+        let mut waiting = TcpStream::connect(addr).await.unwrap();
+        waiting.write_all(&[5, 1, 0]).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), waiting.readable())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            tunnel
+                .active_connections
+                .as_ref()
+                .unwrap()
+                .load(Ordering::Relaxed),
+            64
+        );
+
+        drop(clients.pop());
+        tokio::time::timeout(deadline, waiting.read_exact(&mut method))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(method, [5, 0]);
+        assert_eq!(
+            tunnel
+                .active_connections
+                .as_ref()
+                .unwrap()
+                .load(Ordering::Relaxed),
+            64
+        );
+        stop_tunnel(&mut tunnel);
+    }
+
+    #[tokio::test]
+    async fn t4_preserves_socks_unsupported_command_reply() {
+        let (mut tunnel, addr) = dynamic_loopback().await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(&[5, 1, 0]).await.unwrap();
+        let deadline = Duration::from_secs(2);
+        let mut method = [0; 2];
+        tokio::time::timeout(deadline, client.read_exact(&mut method))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(method, [5, 0]);
+
+        client.write_all(&[5, 2, 0, 1]).await.unwrap();
+        let mut reply = [0; 10];
+        tokio::time::timeout(deadline, client.read_exact(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, [5, 7, 0, 1, 0, 0, 0, 0, 0, 0]);
+        expect_eof(&mut client, deadline).await;
+        assert_eq!(
+            tunnel
+                .active_connections
+                .as_ref()
+                .unwrap()
+                .load(Ordering::Relaxed),
+            0
+        );
+        stop_tunnel(&mut tunnel);
+    }
+
+    async fn ipv6_loopback_addr() -> Option<std::net::SocketAddr> {
+        match TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).await {
+            Ok(listener) => Some(listener.local_addr().unwrap()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported
+                ) =>
+            {
+                eprintln!("Skipping IPv6 loopback: {error}");
+                None
+            }
+            Err(error) => panic!("IPv6 loopback probe failed: {error}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn t4_tunnels_bind_ipv6_loopback() {
+        let Some(addr) = ipv6_loopback_addr().await else {
+            return;
+        };
+
+        let mut local = start_local_forward(
+            Arc::default(),
+            uuid::Uuid::nil(),
+            &forwarding_config(TunnelType::Local, addr),
+            CancellationToken::new(),
+            TauriChannel::new(|_| Ok(())),
+        )
+        .await
+        .unwrap();
+        TcpStream::connect(addr).await.unwrap();
+        stop_tunnel(&mut local);
+        // Use another port: aborting the first task does not synchronously close its listener.
+        let addr = TcpListener::bind(("::1", 0))
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mut dynamic = dynamic_test_listener(addr).await;
+        TcpStream::connect(addr).await.unwrap();
+        stop_tunnel(&mut dynamic);
+    }
+
+    #[tokio::test]
+    async fn t4_preserves_bracketed_ipv6_listeners() {
+        let Some(addr) = ipv6_loopback_addr().await else {
+            return;
+        };
+        let mut config = forwarding_config(TunnelType::Local, addr);
+        config.bind_host = "[::1]".into();
+        let mut local = start_local_forward(
+            Arc::default(),
+            uuid::Uuid::nil(),
+            &config,
+            CancellationToken::new(),
+            TauriChannel::new(|_| Ok(())),
+        )
+        .await
+        .unwrap();
+        TcpStream::connect(addr).await.unwrap();
+        stop_tunnel(&mut local);
+
+        let addr = ipv6_loopback_addr().await.unwrap();
+        config.tunnel_type = TunnelType::Dynamic;
+        config.bind_port = addr.port();
+        let mut dynamic = start_dynamic_forward(
+            Arc::default(),
+            uuid::Uuid::nil(),
+            &config,
+            CancellationToken::new(),
+            TauriChannel::new(|_| Ok(())),
+        )
+        .await
+        .unwrap();
+        TcpStream::connect(addr).await.unwrap();
+        stop_tunnel(&mut dynamic);
+    }
 
     #[test]
     fn remote_forward_key_equality() {
