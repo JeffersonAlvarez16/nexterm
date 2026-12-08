@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::error::AppError;
 use crate::ssh::session::{ssh_request, SSH_REQUEST_TIMEOUT};
-use crate::ssh::tunnel::{self, TunnelInfo};
+use crate::ssh::tunnel::{self, RemoteStartError, TunnelInfo};
 use crate::state::{
     AppState, SessionHandle, SessionState, TunnelConfig, TunnelEvent, TunnelHandle, TunnelId,
     TunnelState, TunnelType,
@@ -178,12 +178,18 @@ async fn reserve_and_start<F: Future<Output = ()>>(
                 remote_guard = Some(guard);
                 // A stop during the request needs the confirmed (possibly
                 // assigned) port for rollback. Only session close interrupts it.
-                tunnel::start_remote_forward(ssh, &config, &session_cancel, &token)
-                    .await
-                    .map(Some)
+                tunnel::start_remote_forward(
+                    ssh,
+                    &config,
+                    &session_cancel,
+                    &token,
+                    SSH_REQUEST_TIMEOUT,
+                )
+                .await
+                .map(Some)
             }
-            Err(_) if token.is_cancelled() => Err(cancelled()),
-            Err(error) => Err(error),
+            Err(_) if token.is_cancelled() => Err(RemoteStartError::Other(cancelled())),
+            Err(error) => Err(RemoteStartError::Other(error)),
         }
     } else if let Some(listener) = listener {
         publish = Some(listener.publish);
@@ -192,6 +198,7 @@ async fn reserve_and_start<F: Future<Output = ()>>(
             .await
             .unwrap_or_else(|_| Err(cancelled()))
             .map(|()| None)
+            .map_err(RemoteStartError::Other)
     } else {
         unreachable!("every tunnel has a remote request or a listener");
     };
@@ -250,7 +257,7 @@ async fn reserve_and_start<F: Future<Output = ()>>(
                         } else {
                             session.tunnels.remove(&id);
                         }
-                        return Err(error);
+                        return Err(error.into());
                     }
                 }
             }
@@ -270,11 +277,18 @@ async fn reserve_and_start<F: Future<Output = ()>>(
                 &handle.bytes_in,
                 registry,
                 &session_cancel,
+                SSH_REQUEST_TIMEOUT,
             )
             .await;
             cancelled()
         }
-        (Err(AppError::ConnectionTimeout), _) => AppError::ConnectionTimeout,
+        (
+            Err(
+                error @ (RemoteStartError::UnconfirmedAssignedPort
+                | RemoteStartError::Other(AppError::ConnectionTimeout)),
+            ),
+            _,
+        ) => error.into(),
         _ => cancelled(),
     };
     drop(remote_guard);
@@ -374,7 +388,15 @@ async fn stop_or_remove(
             .map(|entry| entry.cancel_token.clone());
         if let Some(token) = registered_token {
             token.cancel();
-            tunnel::cancel_remote_forward(ssh, &config, &owner, registry, &session_cancel).await;
+            tunnel::cancel_remote_forward(
+                ssh,
+                &config,
+                &owner,
+                registry,
+                &session_cancel,
+                SSH_REQUEST_TIMEOUT,
+            )
+            .await;
         }
         Some(guard)
     } else {

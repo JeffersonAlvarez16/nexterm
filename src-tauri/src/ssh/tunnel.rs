@@ -31,7 +31,7 @@ use tokio::sync::{oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::AppError;
-use crate::ssh::session::{disconnect_ssh, ssh_request, with_ssh_read, SSH_REQUEST_TIMEOUT};
+use crate::ssh::session::{ssh_request, with_ssh_read, SSH_REQUEST_TIMEOUT};
 use crate::state::{
     SessionId, SharedSessions, TunnelConfig, TunnelEvent, TunnelHandle, TunnelId, TunnelState,
 };
@@ -340,18 +340,36 @@ pub fn start_local_forward(
     )
 }
 
+pub(crate) enum RemoteStartError {
+    UnconfirmedAssignedPort,
+    Other(AppError),
+}
+
+impl From<RemoteStartError> for AppError {
+    fn from(error: RemoteStartError) -> Self {
+        match error {
+            RemoteStartError::UnconfirmedAssignedPort => Self::TunnelError(
+                "Remote port forward timed out; the server-side listener may remain until disconnect."
+                    .into(),
+            ),
+            RemoteStartError::Other(error) => error,
+        }
+    }
+}
+
 /// Start a remote port forward (-R style).
 ///
 /// Requests the SSH server to listen on `config.bind_host:config.bind_port`.
 /// When connections arrive on the remote side, the handler's
 /// `server_channel_open_forwarded_tcpip` callback handles them via the
 /// RemoteForwardRegistry.
-pub async fn start_remote_forward(
-    ssh_handle: &crate::state::SharedSshHandle,
+pub(crate) async fn start_remote_forward<H: russh::client::Handler>(
+    ssh_handle: &tokio::sync::RwLock<russh::client::Handle<H>>,
     config: &TunnelConfig,
     session_cancel: &CancellationToken,
     start_cancel: &CancellationToken,
-) -> Result<TunnelHandle, AppError> {
+    limit: Duration,
+) -> Result<TunnelHandle, RemoteStartError> {
     let tunnel_id = config.id;
     let tunnel_cancel = start_cancel.child_token();
     let active_connections = Arc::new(AtomicU32::new(0));
@@ -367,11 +385,12 @@ pub async fn start_remote_forward(
     );
 
     let result = {
-        let mut ssh = ssh_request(start_cancel, SSH_REQUEST_TIMEOUT, async {
-            Ok(ssh_handle.write().await)
-        })
-        .await?;
-        ssh_request(session_cancel, SSH_REQUEST_TIMEOUT, async {
+        let mut ssh = ssh_request(start_cancel, limit, async { Ok(ssh_handle.write().await) })
+            .await
+            .map_err(RemoteStartError::Other)?;
+        // russh 0.50 requires &mut self for this request, so readers can
+        // still wait up to the request deadline for the write lock.
+        ssh_request(session_cancel, limit, async {
             ssh.tcpip_forward(&bind_addr, u32::from(bind_port))
                 .await
                 .map_err(|e| match e {
@@ -387,12 +406,16 @@ pub async fn start_remote_forward(
         }).await
     };
     if matches!(result, Err(AppError::ConnectionTimeout)) {
-        // A late success may create a server listener whose assigned port we
-        // cannot know. Close the transport rather than leave that listener up.
-        session_cancel.cancel();
-        disconnect_ssh(ssh_handle).await;
+        if bind_port == 0 {
+            return Err(RemoteStartError::UnconfirmedAssignedPort);
+        }
+        // A late success can leave a listener on the requested port. Ask the
+        // server to close it without taking the SSH write lock again.
+        if let Err(error) = request_remote_cancel(ssh_handle, config, session_cancel, limit).await {
+            tracing::warn!("Tunnel {tunnel_id}: cancel after remote start timeout failed: {error}");
+        }
     }
-    let actual_port = result?;
+    let actual_port = result.map_err(RemoteStartError::Other)?;
 
     let effective_port = if actual_port > 0 {
         actual_port as u16
@@ -894,38 +917,37 @@ pub fn start_dynamic_forward(
     )
 }
 
+async fn request_remote_cancel<H: russh::client::Handler>(
+    ssh: &tokio::sync::RwLock<russh::client::Handle<H>>,
+    config: &TunnelConfig,
+    session_cancel: &CancellationToken,
+    limit: Duration,
+) -> Result<(), AppError> {
+    with_ssh_read(ssh, session_cancel, limit, async |ssh| {
+        ssh.cancel_tcpip_forward(&config.bind_host, u32::from(config.bind_port))
+            .await
+            .map_err(AppError::Ssh)
+    })
+    .await
+}
+
 /// Cancel a confirmed remote forward using its effective (possibly assigned)
 /// port. The caller serializes this with starts using the forwarding transaction lock.
-pub async fn cancel_remote_forward(
-    ssh: &crate::state::SharedSshHandle,
+pub(crate) async fn cancel_remote_forward<H: russh::client::Handler>(
+    ssh: &tokio::sync::RwLock<russh::client::Handle<H>>,
     config: &TunnelConfig,
     owner: &Arc<AtomicU64>,
     registry: &RemoteForwardRegistry,
     session_cancel: &CancellationToken,
+    limit: Duration,
 ) {
+    if let Err(error) = request_remote_cancel(ssh, config, session_cancel, limit).await {
+        tracing::warn!("Tunnel {}: cancel_tcpip_forward failed: {error}", config.id);
+    }
     let key = RemoteForwardKey {
         address: config.bind_host.clone(),
         port: u32::from(config.bind_port),
     };
-    let result = with_ssh_read(
-        ssh,
-        session_cancel,
-        SSH_REQUEST_TIMEOUT,
-        async |ssh: &crate::state::SshHandle| {
-            ssh.cancel_tcpip_forward(&key.address, key.port)
-                .await
-                .map_err(AppError::Ssh)
-        },
-    )
-    .await;
-    if let Err(error) = result {
-        tracing::warn!("Tunnel {}: cancel_tcpip_forward failed: {error}", config.id);
-        if matches!(error, AppError::ConnectionTimeout) {
-            // The server may still be listening; close the transport.
-            session_cancel.cancel();
-            disconnect_ssh(ssh).await;
-        }
-    }
     let mut registry = registry.lock().await;
     if registry
         .get(&key)
@@ -1009,6 +1031,377 @@ pub struct TunnelInfo {
 mod tests {
     use super::*;
     use crate::state::TunnelType;
+    use russh::{client, keys, server};
+    use tokio::sync::{mpsc, RwLock};
+
+    const REMOTE_TEST_LIMIT: Duration = Duration::from_millis(100);
+    const REMOTE_TEST_DEADLINE: Duration = Duration::from_secs(3);
+    const STALLED_PORT: u16 = 24001;
+    const ASSIGNED_PORT: u16 = 24002;
+    const SIBLING_PORT: u16 = 24003;
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum ForwardRequest {
+        Start(String, u32),
+        Cancel(String, u32),
+    }
+
+    struct ForwardServer {
+        stalled: Option<ForwardRequest>,
+        release: oneshot::Receiver<()>,
+        requests: mpsc::UnboundedSender<ForwardRequest>,
+    }
+
+    impl ForwardServer {
+        async fn request(&mut self, request: ForwardRequest) {
+            let stall = self.stalled.as_ref() == Some(&request);
+            self.requests.send(request).unwrap();
+            if stall {
+                self.stalled = None;
+                // Hold the reply past the deadline, then allow late replies
+                // and other SSH traffic to run through the same transport.
+                let _ = (&mut self.release).await;
+            }
+        }
+    }
+
+    impl server::Handler for ForwardServer {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _: &str) -> Result<server::Auth, Self::Error> {
+            Ok(server::Auth::Accept)
+        }
+
+        async fn tcpip_forward(
+            &mut self,
+            host: &str,
+            port: &mut u32,
+            _: &mut server::Session,
+        ) -> Result<bool, Self::Error> {
+            self.request(ForwardRequest::Start(host.into(), *port))
+                .await;
+            if *port == 0 {
+                *port = u32::from(ASSIGNED_PORT);
+            }
+            Ok(true)
+        }
+
+        async fn cancel_tcpip_forward(
+            &mut self,
+            host: &str,
+            port: u32,
+            _: &mut server::Session,
+        ) -> Result<bool, Self::Error> {
+            self.request(ForwardRequest::Cancel(host.into(), port))
+                .await;
+            Ok(true)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _: russh::Channel<server::Msg>,
+            _: &mut server::Session,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+
+    struct ForwardClient(keys::PublicKey, crate::ssh::handler::SshClientHandler);
+
+    impl client::Handler for ForwardClient {
+        type Error = russh::Error;
+
+        async fn check_server_key(&mut self, key: &keys::PublicKey) -> Result<bool, Self::Error> {
+            Ok(key == &self.0)
+        }
+
+        async fn server_channel_open_forwarded_tcpip(
+            &mut self,
+            channel: russh::Channel<Msg>,
+            host: &str,
+            port: u32,
+            origin: &str,
+            origin_port: u32,
+            session: &mut client::Session,
+        ) -> Result<(), Self::Error> {
+            self.1
+                .server_channel_open_forwarded_tcpip(
+                    channel,
+                    host,
+                    port,
+                    origin,
+                    origin_port,
+                    session,
+                )
+                .await
+        }
+    }
+
+    struct ForwardTest {
+        ssh: RwLock<client::Handle<ForwardClient>>,
+        server: server::Handle,
+        registry: RemoteForwardRegistry,
+        requests: mpsc::UnboundedReceiver<ForwardRequest>,
+        release: Option<oneshot::Sender<()>>,
+        session_cancel: CancellationToken,
+    }
+
+    impl ForwardTest {
+        async fn new(stalled: Option<ForwardRequest>) -> Self {
+            let key =
+                keys::PrivateKey::random(&mut rand::rngs::OsRng, keys::Algorithm::Ed25519).unwrap();
+            let (handler, _, _, registry, _) =
+                crate::ssh::handler::SshClientHandler::new("test.invalid".into(), 22);
+            let client = ForwardClient(key.public_key().clone(), handler);
+            let config = server::Config {
+                keys: vec![key],
+                ..Default::default()
+            };
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (release, wait) = oneshot::channel();
+            let (requests_tx, requests) = mpsc::unbounded_channel();
+            let server = ForwardServer {
+                stalled,
+                release: wait,
+                requests: requests_tx,
+            };
+            let (ssh, server) = tokio::time::timeout(REMOTE_TEST_DEADLINE, async {
+                let (server, ssh) = tokio::join!(
+                    server::run_stream(Arc::new(config), server_io, server),
+                    client::connect_stream(Arc::default(), client_io, client),
+                );
+                let mut ssh = ssh.unwrap();
+                assert!(ssh.authenticate_none("test").await.unwrap().success());
+                (RwLock::new(ssh), server.unwrap().handle())
+            })
+            .await
+            .expect("in-memory SSH handshake timed out");
+            Self {
+                ssh,
+                server,
+                registry,
+                requests,
+                release: Some(release),
+                session_cancel: CancellationToken::new(),
+            }
+        }
+
+        async fn start(
+            &self,
+            config: &TunnelConfig,
+            limit: Duration,
+        ) -> Result<TunnelHandle, AppError> {
+            start_remote_forward(
+                &self.ssh,
+                config,
+                &self.session_cancel,
+                &self.session_cancel.child_token(),
+                limit,
+            )
+            .await
+            .map_err(AppError::from)
+        }
+
+        async fn register(&self, handle: &TunnelHandle) {
+            register_remote_forward(
+                &mut *self.registry.lock().await,
+                handle,
+                TauriChannel::new(|_| Ok(())),
+            );
+        }
+
+        async fn start_sibling(&mut self) -> (TunnelHandle, TcpListener) {
+            let target = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let mut config = remote_config(SIBLING_PORT);
+            config.target_host = "127.0.0.1".into();
+            config.target_port = target.local_addr().unwrap().port();
+            let handle = self.start(&config, REMOTE_TEST_DEADLINE).await.unwrap();
+            self.expect_request(ForwardRequest::Start(config.bind_host, SIBLING_PORT.into()))
+                .await;
+            self.register(&handle).await;
+            (handle, target)
+        }
+
+        async fn expect_request(&mut self, expected: ForwardRequest) {
+            assert_eq!(
+                tokio::time::timeout(REMOTE_TEST_DEADLINE, self.requests.recv())
+                    .await
+                    .unwrap(),
+                Some(expected)
+            );
+        }
+
+        async fn assert_sibling_works(&self, sibling: TunnelHandle, target: TcpListener) {
+            assert!(
+                !sibling.cancel_token.is_cancelled(),
+                "timeout cancelled another tunnel"
+            );
+            tokio::time::timeout(REMOTE_TEST_DEADLINE, async {
+                let channel = self
+                    .server
+                    .channel_open_forwarded_tcpip(
+                        &sibling.config.bind_host,
+                        SIBLING_PORT.into(),
+                        "127.0.0.1",
+                        12345,
+                    )
+                    .await
+                    .unwrap();
+                channel.data(&b"a"[..]).await.unwrap();
+                let (mut stream, _) = target.accept().await.unwrap();
+                assert_eq!(stream.read_u8().await.unwrap(), b'a');
+            })
+            .await
+            .expect("another remote tunnel could not forward data after the timeout");
+        }
+
+        async fn assert_reader_works(&self) {
+            assert!(
+                !self.session_cancel.is_cancelled(),
+                "forward timeout cancelled the session"
+            );
+            with_ssh_read(
+                &self.ssh,
+                &self.session_cancel,
+                REMOTE_TEST_DEADLINE,
+                async |ssh| ssh.channel_open_session().await.map_err(AppError::Ssh),
+            )
+            .await
+            .expect("SSH reader could not open a channel after the timeout");
+        }
+    }
+
+    fn remote_config(port: u16) -> TunnelConfig {
+        forwarding_config(TunnelType::Remote, ([127, 0, 0, 1], port).into())
+    }
+
+    async fn check_start_timeout(port: u16) {
+        let config = remote_config(port);
+        let request = ForwardRequest::Start(config.bind_host.clone(), port.into());
+        let mut fixture = ForwardTest::new(Some(request.clone())).await;
+        let (sibling, target) = fixture.start_sibling().await;
+
+        let result = tokio::time::timeout(
+            REMOTE_TEST_DEADLINE,
+            fixture.start(&config, REMOTE_TEST_LIMIT),
+        )
+        .await
+        .expect("remote start (including best-effort cleanup) was not bounded");
+        let error = result
+            .err()
+            .expect("timed-out forward must not become active");
+        assert!(
+            !fixture.session_cancel.is_cancelled(),
+            "start timeout cancelled the session"
+        );
+        fixture.release.take().unwrap().send(()).unwrap();
+        fixture.expect_request(request).await;
+        if port == 0 {
+            assert_eq!(error.to_string(), "Tunnel error: Remote port forward timed out; the server-side listener may remain until disconnect.");
+        } else {
+            assert_eq!(error.to_string(), "Connection timeout");
+            fixture
+                .expect_request(ForwardRequest::Cancel(
+                    config.bind_host.clone(),
+                    port.into(),
+                ))
+                .await;
+        }
+        fixture.assert_reader_works().await;
+        fixture.assert_sibling_works(sibling, target).await;
+        // The channel opens fence previous requests on the transport: there
+        // were no extra cancels (in particular, none for port zero).
+        assert!(matches!(
+            fixture.requests.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn t4d_fixed_port_start_timeout_cancels_only_the_requested_forward() {
+        check_start_timeout(STALLED_PORT).await;
+    }
+
+    #[tokio::test]
+    async fn t4d_assigned_port_start_timeout_warns_without_cancelling() {
+        check_start_timeout(0).await;
+    }
+
+    #[tokio::test]
+    async fn t4d_cancel_timeout_leaves_session_and_other_tunnels_alive() {
+        let config = remote_config(STALLED_PORT);
+        let mut fixture = ForwardTest::new(Some(ForwardRequest::Cancel(
+            config.bind_host.clone(),
+            STALLED_PORT.into(),
+        )))
+        .await;
+        let (sibling, target) = fixture.start_sibling().await;
+        let handle = fixture.start(&config, REMOTE_TEST_DEADLINE).await.unwrap();
+        fixture
+            .expect_request(ForwardRequest::Start(
+                config.bind_host.clone(),
+                STALLED_PORT.into(),
+            ))
+            .await;
+        fixture.register(&handle).await;
+        tokio::time::timeout(
+            REMOTE_TEST_DEADLINE,
+            cancel_remote_forward(
+                &fixture.ssh,
+                &handle.config,
+                &handle.bytes_in,
+                &fixture.registry,
+                &fixture.session_cancel,
+                REMOTE_TEST_LIMIT,
+            ),
+        )
+        .await
+        .expect("remote cancellation was not bounded");
+        assert!(
+            !fixture.session_cancel.is_cancelled(),
+            "cancel timeout cancelled the session"
+        );
+        fixture.release.take().unwrap().send(()).unwrap();
+        fixture
+            .expect_request(ForwardRequest::Cancel(
+                config.bind_host,
+                STALLED_PORT.into(),
+            ))
+            .await;
+        fixture.assert_reader_works().await;
+        fixture.assert_sibling_works(sibling, target).await;
+    }
+
+    #[tokio::test]
+    async fn t4d_preserves_successful_start_and_cancel_on_assigned_port() {
+        let mut fixture = ForwardTest::new(None).await;
+        let handle = fixture
+            .start(&remote_config(0), REMOTE_TEST_DEADLINE)
+            .await
+            .unwrap();
+        assert_eq!(handle.config.bind_port, ASSIGNED_PORT);
+        assert_eq!(handle.state, TunnelState::Active { connections: 0 });
+        fixture
+            .expect_request(ForwardRequest::Start(handle.config.bind_host.clone(), 0))
+            .await;
+        fixture.register(&handle).await;
+        cancel_remote_forward(
+            &fixture.ssh,
+            &handle.config,
+            &handle.bytes_in,
+            &fixture.registry,
+            &fixture.session_cancel,
+            REMOTE_TEST_DEADLINE,
+        )
+        .await;
+        fixture
+            .expect_request(ForwardRequest::Cancel(
+                handle.config.bind_host,
+                ASSIGNED_PORT.into(),
+            ))
+            .await;
+        fixture.assert_reader_works().await;
+    }
 
     fn forwarding_config(tunnel_type: TunnelType, addr: std::net::SocketAddr) -> TunnelConfig {
         TunnelConfig {
