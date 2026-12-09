@@ -5,7 +5,6 @@ import { SettingsDialog } from "../settings/SettingsDialog";
 import { useSessionStore, type SessionEntry } from "../../stores/sessionStore";
 import { RemoteSettings } from "./RemoteSettings";
 import { PairingApprovalDialog } from "./PairingApprovalDialog";
-import { TerminalApprovalDialog } from "./TerminalApprovalDialog";
 import { listen } from "@tauri-apps/api/event";
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
@@ -93,24 +92,6 @@ it("pairs with a QR and offers only the toggle, device revocation and terminal c
   await waitFor(() => expect(screen.queryByText("Tablet")).not.toBeInTheDocument());
 });
 
-it.each([false, true])("shows the upload path, size and overwrite choice (%s)", async overwrite => {
-  vi.mocked(listen).mockResolvedValue(() => {});
-  vi.mocked(invoke).mockImplementation(async cmd => cmd === "remote_status" ? {
-    devices: [{ id: "phone", name: "My phone" }],
-    terminalApprovals: [{
-      id: "upload", device: "phone", sessionLabel: "Production box",
-      upload: { path: "/target/report", size: "9007199254741001", overwrite },
-    }],
-  } : undefined);
-  render(<TerminalApprovalDialog />);
-  expect(await screen.findByRole("dialog", { name: "remote.uploadApprovalTitle" })).toBeInTheDocument();
-  expect(screen.getByText("/target/report")).toBeInTheDocument();
-  expect(screen.getByText("9007199254741001")).toBeInTheDocument();
-  expect(screen.getByText(overwrite ? "remote.uploadOverwriteYes" : "remote.uploadOverwriteNo")).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "remote.approve" }));
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith("remote_terminal_decide", { id: "upload", approve: true }));
-});
-
 it("prompts outside Settings and approves in one tap with an optional visual code", async () => {
   let pending: { id: string; name: string; code: string } | null = null;
   let changed: (() => void) | undefined;
@@ -154,58 +135,6 @@ it("prompts outside Settings and approves in one tap with an optional visual cod
   await act(async () => changed?.());
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "remote_pair_decide")).toHaveLength(2);
-  view.unmount();
-  expect(unlisten).toHaveBeenCalledOnce();
-});
-
-it("prompts outside settings and decides each request independently", async () => {
-  const pending = [
-    { id: "one", device: "phone", sessionLabel: "Production box" },
-    { id: "two", device: "phone", sessionLabel: "Unclassified box", downloadPath: "/target/example" },
-  ];
-  const status = {
-    devices: [{ id: "phone", name: "My phone" }],
-    terminalApprovals: [] as typeof pending,
-  };
-  const unlisten = vi.fn();
-  let changed: (() => void) | undefined;
-  vi.mocked(listen).mockImplementation(async (event, handler, options) => {
-    expect(event).toBe("remote-terminal-approvals-changed");
-    expect(options?.target).toEqual({ kind: "WebviewWindow", label: "main" });
-    changed = () => handler({ event, id: 0, payload: undefined });
-    return unlisten;
-  });
-  vi.mocked(invoke).mockImplementation(async (cmd, args) => {
-    if (cmd === "remote_status") return { ...status, terminalApprovals: [...status.terminalApprovals] };
-    if (cmd === "remote_terminal_decide") {
-      status.terminalApprovals = status.terminalApprovals.filter(row => row.id !== (args && "id" in args ? args.id : undefined));
-      changed?.();
-    }
-    return undefined;
-  });
-  const view = render(<TerminalApprovalDialog />);
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith("remote_status"));
-  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-  status.terminalApprovals = pending;
-  await act(async () => { changed?.(); });
-  expect(await screen.findByText("Production box")).toBeInTheDocument();
-  expect(screen.getByText("My phone")).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "remote.approve" }));
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith("remote_terminal_decide", { id: "one", approve: true }));
-  expect(await screen.findByText("Unclassified box")).toBeInTheDocument();
-  expect(screen.getByRole("dialog", { name: "remote.downloadApprovalTitle" })).toBeInTheDocument();
-  expect(screen.getByText("/target/example")).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "remote.deny" }));
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith("remote_terminal_decide", { id: "two", approve: false }));
-  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-
-  status.terminalApprovals = [{ id: "three", device: "phone", sessionLabel: "Canceled box" }];
-  await act(async () => { changed?.(); });
-  expect(await screen.findByText("Canceled box")).toBeInTheDocument();
-  status.terminalApprovals = [];
-  await act(async () => { changed?.(); });
-  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-  expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "remote_terminal_decide")).toHaveLength(2);
   view.unmount();
   expect(unlisten).toHaveBeenCalledOnce();
 });

@@ -1,8 +1,9 @@
 # NexTerm remote control from Android
 
-**Status:** N1–N8 implement experimental macOS transport, persistent enablement, one-tap pairing,
+**Status:** N1–N9 implement experimental macOS transport, persistent enablement, one-tap pairing,
 access to connected sessions, phone terminals, and SFTP browse, stat, download and upload.
-Protected terminals and transfers, and all overwrites, require desktop approval.
+Only pairing requires desktop approval. N9 exposes protected-session classification for
+phone-side warnings and biometrics (L8).
 Android integration is separate.
 Scope and policy decisions are tracked in `odd/tasks/audit-fixes.md`, S35–S37.
 
@@ -217,17 +218,23 @@ credentials, SSH config, usernames, or vault/password store state.
 | `sessions.read` | `sessions.list` | All connected sessions with a live SSH connection. |
 | `terminal.use` | `terminal.open`, input data, `terminal.resize`, `terminal.close` | A new PTY on the existing SSH connection; one authenticated writer, owning device only; no desktop PTY attach, shell startup command or remote exec. |
 | `sftp.read` | `sftp.list`, `sftp.stat`, `sftp.download` | Metadata and regular-file reads with the connected session's SSH identity. |
-| `sftp.write` | `sftp.upload` | Regular files only. Single-use desktop approval for protected sessions or overwrite. |
+| `sftp.write` | `sftp.upload` | Regular files only. Replacing an existing file requires explicit `overwrite:true`. |
 | Transfer owner | `cancel` channel control | Cancels only the authenticated connection's transfer. |
 
-The desktop paste guard is not backend authorization. Use the desktop-owned profile's
-`environment`. Treat production and unclassified sessions as protected. S37 requires explicit
-desktop approval for each protected phone PTY or upload and a separate Android biometric prompt
-for each new PTY or upload. L14 also requires single-use desktop approval for each protected
-download. Listing and stat do not require per-request approval.
-Launcher-side biometrics are separate from desktop approval; no phone field asserts it.
-Invalidate affected work when the classification changes or the session disconnects. Keep risky-paste confirmation
-in the phone UI for eligible PTYs; never try to parse shell bytes as a production safety filter.
+The desktop projects its profile's `environment` as the `protected` flag described below.
+L18 supersedes S37's and L14's desktop approval requirements: an authenticated phone
+can open a terminal, download, or upload (including an explicit overwrite) in any listed
+session without desktop approval. Pairing still requires one tap on the desktop.
+Before sending `terminal.open`, `sftp.download`, or `sftp.upload` for a protected session,
+the phone shows `Esto es PRODUCCIÓN` before requiring biometrics. Require biometrics for
+every new terminal and upload, even on unprotected sessions. For any overwrite, confirm
+the specific destination on the phone before biometrics. Listing and stat need neither
+an operation warning nor biometrics. These user-presence controls are phone-side only;
+the wire carries no biometric proof or operation approval field.
+
+Invalidate affected work when the classification changes or the session disconnects.
+Keep risky-paste confirmation in the phone UI for eligible PTYs; never try to parse shell
+bytes as a production safety filter.
 
 Vault records, passwords, reusable SSH credentials, private keys and desktop access to
 secrets never get a wire representation. Terminal and SFTP data may nevertheless contain
@@ -254,9 +261,9 @@ Treat target output and filenames as untrusted
   `lstat` and rename only on `NoSuchFile`. This fallback has a race between the check and
   rename: a file created in that interval may be overwritten by some servers. An advertised
   operation that fails is not silently retried using the fallback.
-- The phone must explicitly send `overwrite:true` to replace a file. First confirm the
-  destination in the launcher; this never substitutes for one desktop approval with path,
-  size and overwrite choice. With `posix-rename@openssh.com` v1, replace by atomic rename;
+- The phone must explicitly send `overwrite:true` to replace a file. Confirm the
+  destination and require biometrics in the launcher. With `posix-rename@openssh.com` v1,
+  replace by atomic rename;
   without it, remove the existing regular file then rename. The fallback is not atomic:
   the old file can be lost even if the rename fails. Neither path provides revision-conditional
   replacement; another writer may change the destination between checks and publication.
@@ -438,7 +445,7 @@ work. Reconnect with a fresh challenge, re-list, and offer a new PTY or explicit
 retry. Do not replay input, resize, confirmations or uploads. If the final transfer outcome
 was lost, refresh destination state first. Policy changes apply during an open connection.
 
-### Connected sessions and terminals (N4, N8)
+### Connected sessions and terminals (N4, N8, N9)
 
 After a valid `auth.start` for the current desktop, the desktop sends one of these fatal
 kind 1 controls then EOF if the device cannot start authentication. `DEVICE_BUSY` means the
@@ -458,7 +465,7 @@ a fresh alias. No session identifier from local IPC is on the wire.
 
 | Phone control after `auth.ok` | Desktop success |
 | --- | --- |
-| `{"type":"request","rid":"s1","op":"sessions.list"}` | `{"type":"response","rid":"s1","result":{"sessions":[{"id":"70533dda-8e87-40ab-a78c-356d9875f08a","profileLabel":"Build box","host":"build.example","production":false,"sftpRead":true,"sftpWrite":true}]}}` |
+| `{"type":"request","rid":"s1","op":"sessions.list"}` | `{"type":"response","rid":"s1","result":{"sessions":[{"id":"70533dda-8e87-40ab-a78c-356d9875f08a","profileLabel":"Build box","host":"build.example","production":false,"protected":true,"sftpRead":true,"sftpWrite":true}]}}` |
 | `{"type":"request","rid":"t1","op":"terminal.open","params":{"session":"70533dda-8e87-40ab-a78c-356d9875f08a","cols":80,"rows":24}}` | `{"type":"response","rid":"t1","result":{"channel":1}}` then `{"type":"credit","channel":1,"bytes":32768}`. |
 | `{"type":"request","rid":"t2","op":"terminal.resize","params":{"channel":1,"cols":92,"rows":28}}` | `{"type":"response","rid":"t2","result":{}}` when queued. |
 | `{"type":"close","channel":1}` | `{"type":"closed","channel":1}`. `cancel` uses `CANCELED` as in N2. |
@@ -466,9 +473,19 @@ a fresh alias. No session identifier from local IPC is on the wire.
 - `sessions.list` has no defined parameters. It returns an empty `sessions` array if nothing
   is currently connected. If the response would exceed the v1 JSON frame limit, NexTerm
   returns `BACKPRESSURE` rather than a partial list. `id` is an opaque UUID. `profileLabel` and `host` are
-  at most 128 Unicode scalar values each. `production` is true for the `production` tag only;
-  an unclassified session is also protected even though this flag is false. No username,
-  credentials, startup commands, or SSH configuration are returned.
+  at most 128 Unicode scalar values each. Every row includes both JSON booleans (never
+  strings, null, or omitted). No username, credentials, startup commands, or SSH configuration
+  are returned. The table above shows an unclassified session.
+
+  | Desktop profile environment | `production` | `protected` |
+  | --- | --- | --- |
+  | Production | `true` | `true` |
+  | Unclassified (no environment) | `false` | `true` |
+  | Development or staging | `false` | `false` |
+
+  `production` is unchanged for compatibility. If `protected` is absent, the desktop is
+  older than N9 and `production:false` alone cannot distinguish an unclassified session
+  from development or staging.
 - `terminal.open` uses the device's session alias and allocates a new PTY on the existing SSH connection.
   Both dimensions are required: integer `cols` is 1–512 and `rows` is 1–256 for open and resize.
   The desktop waits for explicit SSH PTY and shell acknowledgments, ignoring interleaved SSH
@@ -477,15 +494,10 @@ a fresh alias. No session identifier from local IPC is on the wire.
   desktop → phone raw SSH data (including extended data) requires separate credits from the phone.
   After clean SSH EOF, the desktop drains queued output before `closed`, subject to N2 deadlines.
   On phone EOF, discard queued data and close its PTYs only, including SSH channels that open late.
-- Development and staging opens need no desktop prompt. Production and unclassified opens
-  wait up to 60 seconds for approval in the experimental desktop UI, even when Settings is
-  closed. Keep sending `ping` while waiting: the 30-second inbound-frame deadline still
-  applies. The connection remains usable; other requests can finish first and are matched
-  by `rid`. The desktop decision is bound to that exact connection, device, session alias and
-  request ID, and can only be used once. No SSH channel opens before approval. Disconnect,
-  revocation, disable or vault reset cancels the request and closes the link without an
-  application response. The desktop still requires vault unlock to decide approvals.
-  Reclassification or a lost target cancels in-flight work with `SESSION_GONE` while the link remains alive.
+- `terminal.open` starts without a desktop prompt for any environment. Disconnect,
+  revocation, disable or vault reset cancels pending work and closes the link without an
+  application response. Reclassification or a lost target cancels in-flight work with
+  `SESSION_GONE` while the link remains alive.
 - In Settings, **Close terminal** targets one listed phone PTY, discards its queued output
   and sends `closed` with `CANCELED` on that channel. Other phone and desktop PTYs are
   unaffected. A partially written frame can finish first. Valid credit and already-credited
@@ -495,9 +507,9 @@ a fresh alias. No session identifier from local IPC is on the wire.
   Codes: `UNAUTHENTICATED` before `auth.ok`; `UNSUPPORTED` for an unknown operation;
   `INVALID_PARAMS` for missing/invalid values; `FORBIDDEN` without a matching device session alias;
   `SESSION_GONE` if the target session or requested resize channel is no longer live;
-  `APPROVAL_DENIED` after an explicit desktop denial; `APPROVAL_TIMEOUT` if no decision arrives
-  within 60 seconds; `TERMINAL_FAILED` for SSH open/PTY/shell failures; `BACKPRESSURE` at capacity.
-  No approval fields are defined on the socket; phone parameters cannot approve an open.
+  `TERMINAL_FAILED` for SSH open/PTY/shell failures; `BACKPRESSURE` at capacity.
+  Legacy `APPROVAL_DENIED` and `APPROVAL_TIMEOUT` are no longer sent by N9 or newer desktops.
+  Pairing errors (`PAIRING_*`) are unchanged.
   After open, terminal failure or policy loss may instead send `closed` with `TERMINAL_FAILED`
   or `SESSION_GONE`. Reconnect and re-list if a policy change interrupts a frame.
 - Eight PTYs per authenticated device/link, including pending opens and cleanup. Up to 4,096
@@ -505,12 +517,13 @@ a fresh alias. No session identifier from local IPC is on the wire.
   is fatal `BACKPRESSURE`. Credit grants bound input bytes; a 16-entry PTY input queue bounds
   tiny frames/resizes, and exhaustion closes that PTY with `BACKPRESSURE` for a data frame.
 
-Exact desktop frames for request ID `t1` and desktop close of channel `1` (hex length and
-kind, then UTF-8 without a trailing newline; JSON member order is insignificant to receivers):
+Exact `sessions.list` request and unclassified-session response, then desktop close of
+channel `1` (hex length and kind, then UTF-8 without a trailing newline; JSON member order
+is insignificant to receivers):
 
 ```text
-00 00 00 42 01 | {"error":{"code":"APPROVAL_DENIED"},"rid":"t1","type":"response"}
-00 00 00 43 01 | {"error":{"code":"APPROVAL_TIMEOUT"},"rid":"t1","type":"response"}
+00 00 00 33 01 | {"op":"sessions.list","rid":"s1","type":"request"}
+00 00 00 dc 01 | {"result":{"sessions":[{"host":"build.example","id":"70533dda-8e87-40ab-a78c-356d9875f08a","production":false,"profileLabel":"Build box","protected":true,"sftpRead":true,"sftpWrite":true}]},"rid":"s1","type":"response"}
 00 00 00 30 01 | {"channel":1,"code":"CANCELED","type":"closed"}
 ```
 
@@ -532,10 +545,8 @@ the phone still interprets an absent field as false.
   Names are 1–255 UTF-8 bytes and exclude `.`, `..`, `/` and NUL. Invalid names are omitted.
   `kind` is `file`, `directory`, `symlink` or `other`. Stat follows target symlinks. `size`
   and `modified` are unsigned bytes and Unix seconds respectively, or null when unknown.
-- Production and unclassified downloads wait for single-use N4b approval before requesting
-  file I/O; development and staging do not. The desktop shows device, session and requested
-  path. Phone parameters cannot approve. Ping while waiting. SFTP shares the link's eight
-  worker slots with terminals and uses the existing eight-channel cap.
+- Downloads in any environment start without desktop approval. SFTP shares the link's
+  eight worker slots with terminals and uses the existing eight-channel cap.
 - Use N2 `credit` after the download response. Grant at least 32,768 bytes for a full chunk.
   Downloads are one-way: the desktop grants no credit. `progress.bytes` is cumulative bytes
   written to the bridge, not bytes persisted on the phone. The initial `size` is advisory.
@@ -570,11 +581,10 @@ work and removes access to all sessions.
   point); zero is allowed. `overwrite` is an optional JSON boolean, default false.
   Upload paths obey the absolute UTF-8 path rules above. The final component cannot be
   empty, `.` or `..`; an existing replacement target must be a regular file.
-- Production and unclassified sessions always need desktop approval; development and
-  staging need it only if `overwrite` is true. N4's single-use grant is bound to the
-  request, link and session alias. The desktop shows device, session, path, exact size, and overwrite
-  yes/no. Wait for the response before sending any channel frames; keep sending `ping`
-  during the approval wait. Never send any approval field from the phone.
+- Uploads (including replacements) start without desktop approval. Only the JSON boolean
+  `"overwrite":true` permits replacement. Omitting `overwrite` or setting it to `false`
+  yields `EXISTS` for an existing destination; non-boolean values yield `INVALID_PARAMS`.
+  Wait for the successful response before sending any channel frames.
 - After the response, the desktop grants up to 32,768 bytes, replenished after a target
   write is acknowledged, without granting more cumulatively than `size`. Only the phone
   sends data, and only the desktop sends credit. `progress.bytes` counts acknowledged SFTP
@@ -654,8 +664,11 @@ interoperability gates pass. Finish NexTerm's socket contract before wiring the 
    capability fallbacks, cancellation and final outcomes; preserve desktop transfers.
 7. **N7 — Persistent enablement:** verify launch with a locked vault, wake, revocation, reset,
    and migration from Keychain and the vault to the device registry file.
-8. **N8 — Desktop simplification:** verify one-tap approval, automatic session access for existing
-   and newly paired phones, and unchanged protected-operation and overwrite approvals.
+8. **N8 — Desktop simplification:** verify one-tap pairing approval and automatic session
+   access for existing and newly paired phones.
+9. **N9 — Phone operation confirmation:** remove the desktop operation approval introduced in
+   N4–N6. Verify the `protected` flag, protected terminals and transfers without desktop approval,
+   explicit overwrites, unchanged pairing approval, and desktop close isolation.
 
 ### Launcher units (new branch, no push)
 

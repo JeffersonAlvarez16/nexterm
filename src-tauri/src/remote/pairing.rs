@@ -13,7 +13,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{
-    desktop::{ApprovalView, Desktop, TerminalView},
+    desktop::{Desktop, TerminalView},
     device_store::DeviceStore,
     pair_crypto::{encode, random, Key, Transcript},
     policy::Policy,
@@ -37,8 +37,6 @@ pub(super) struct Gate {
     pub(super) terminal_ui: Arc<Desktop>,
     #[cfg(test)]
     pub(super) elapsed_for_test: std::sync::atomic::AtomicU64,
-    #[cfg(test)]
-    pub(super) approval_ttl_ms: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
@@ -99,8 +97,6 @@ pub(crate) struct RemoteStatus {
         skip_serializing_if = "std::ops::Not::not"
     )]
     devices_unavailable: bool,
-    #[serde(rename = "terminalApprovals")]
-    terminal_approvals: Vec<ApprovalView>,
     terminals: Vec<TerminalView>,
 }
 
@@ -210,19 +206,7 @@ impl Gate {
             terminal_ui: Arc::new(terminal_ui),
             #[cfg(test)]
             elapsed_for_test: 0.into(),
-            #[cfg(test)]
-            approval_ttl_ms: 60_000.into(),
         }
-    }
-
-    pub(super) fn approval_ttl(&self) -> Duration {
-        #[cfg(test)]
-        return Duration::from_millis(
-            self.approval_ttl_ms
-                .load(std::sync::atomic::Ordering::Relaxed),
-        );
-        #[cfg(not(test))]
-        Duration::from_secs(60)
     }
 
     pub(super) fn now(&self) -> Instant {
@@ -437,7 +421,6 @@ pub(super) fn status(
     let live = gate.as_ref().filter(|g| g.live());
     RemoteStatus {
         devices_unavailable,
-        terminal_approvals: live.map_or_else(Vec::new, |g| g.terminal_ui.approvals()),
         terminals: live.map_or_else(Vec::new, |g| g.terminal_ui.terminals()),
         enabled: state.is_some(),
         unlocked,

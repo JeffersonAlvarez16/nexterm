@@ -24,8 +24,6 @@ pub(super) enum Code {
     Forbidden,
     SessionGone,
     InvalidParams,
-    ApprovalDenied,
-    ApprovalTimeout,
     TerminalFailed,
     SftpFailed,
     NotAFile,

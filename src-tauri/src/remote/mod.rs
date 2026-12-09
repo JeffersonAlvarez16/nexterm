@@ -29,7 +29,6 @@ mod sftp;
 mod terminal;
 mod upload;
 mod wire;
-pub(crate) use desktop::ApprovalChange;
 use device_store::DeviceStore;
 use endpoint::{check_parent, check_peer, owned_socket, socket_path, uid, CONNECT_TIMEOUT};
 use pairing::{Gate, Registry, VaultHandle};
@@ -83,7 +82,7 @@ impl RemoteAccess {
         vault: VaultHandle,
         sessions: SharedSessions,
         profiles: &[ConnectionProfile],
-        changed: impl Fn(ApprovalChange) + Send + Sync + 'static,
+        pairing_changed: impl Fn() + Send + Sync + 'static,
     ) -> Result<(), AppError> {
         let mut active = self.active.lock().await;
         self.store().prepare();
@@ -93,7 +92,7 @@ impl RemoteAccess {
                 data,
                 vault,
                 Policy::new(sessions, profiles),
-                changed,
+                pairing_changed,
                 false,
             )
             .await?;
@@ -108,7 +107,7 @@ impl RemoteAccess {
         vault: VaultHandle,
         sessions: SharedSessions,
     ) -> Result<(), AppError> {
-        self.enable_with_notifications(data, vault, sessions, &[], |_| {})
+        self.enable_with_notifications(data, vault, sessions, &[], || {})
             .await
     }
 
@@ -118,7 +117,7 @@ impl RemoteAccess {
         vault: VaultHandle,
         sessions: SharedSessions,
         profiles: &[ConnectionProfile],
-        changed: impl Fn(ApprovalChange) + Send + Sync + 'static,
+        pairing_changed: impl Fn() + Send + Sync + 'static,
     ) -> Result<(), AppError> {
         // Lock order: shared vault, listener slot, then gate state.
         let guard = vault.lock().await;
@@ -129,7 +128,7 @@ impl RemoteAccess {
             data,
             vault.clone(),
             Policy::new(sessions, profiles),
-            changed,
+            pairing_changed,
             true,
         )
         .await
@@ -141,7 +140,7 @@ impl RemoteAccess {
         data: &Path,
         vault: VaultHandle,
         policy: Policy,
-        changed: impl Fn(ApprovalChange) + Send + Sync + 'static,
+        pairing_changed: impl Fn() + Send + Sync + 'static,
         persist: bool,
     ) -> Result<(), AppError> {
         if active.as_ref().is_some_and(|listener| listener.gate.live()) {
@@ -152,7 +151,7 @@ impl RemoteAccess {
             vault,
             self.store().clone(),
             policy,
-            desktop::Desktop::new(changed),
+            desktop::Desktop::new(pairing_changed),
         ));
         let path = socket_path(data)?;
         let parent = parent_for(&path);
@@ -232,17 +231,6 @@ impl RemoteAccess {
         let vault = vault.lock().await;
         Registry::require_migrated(unlocked(vault.as_ref())?)?;
         self.gate().await.ok_or_else(inactive)?.decide(id, approve)
-    }
-
-    pub(crate) async fn decide_terminal(
-        &self,
-        vault: &VaultHandle,
-        id: Uuid,
-        approve: bool,
-    ) -> Result<(), AppError> {
-        let vault = vault.lock().await;
-        unlocked(vault.as_ref())?;
-        self.live_gate().await?.terminal_ui.decide(id, approve)
     }
 
     pub(crate) async fn close_terminal(&self, id: Uuid) -> Result<(), AppError> {

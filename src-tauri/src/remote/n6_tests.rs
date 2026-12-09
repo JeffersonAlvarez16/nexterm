@@ -241,7 +241,7 @@ async fn upload(phone: &mut UnixStream, rid: &str, alias: &Value, size: u64, ove
     send(
         phone,
         json!({"type":"request","rid":rid,"op":"sftp.upload","params":{
-            "session":alias,"path":PATH,"size":size,"overwrite":overwrite,"approve":true
+            "session":alias,"path":PATH,"size":size,"overwrite":overwrite
         }}),
     )
     .await;
@@ -318,84 +318,102 @@ async fn n6_publish_tracks_capabilities_conflicts_and_lost_result() {
     }
 }
 
-async fn pending(desktop: &Desktop, rid: &str, overwrite: bool) -> Uuid {
-    let row = timeout(Duration::from_secs(2), async {
-        loop {
-            let status = desktop.status().await;
-            if !status["terminalApprovals"][0].is_null() {
-                break status["terminalApprovals"][0].clone();
-            }
-            desktop.approval_changed.notified().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(row["requestId"], rid);
-    assert_eq!(
-        row["upload"],
-        json!({"path":PATH,"size":"0","overwrite":overwrite})
-    );
-    Uuid::parse_str(row["id"].as_str().unwrap()).unwrap()
-}
-
-async fn decide(desktop: &Desktop, id: Uuid, allow: bool) -> Result<(), crate::error::AppError> {
-    desktop
-        .app
-        .remote
-        .decide_terminal(&desktop.app.vault, id, allow)
-        .await
+#[tokio::test]
+async fn n9_protected_uploads_publish_without_desktop_interaction() {
+    for (env, extensions) in [(Some(Environment::Production), true), (None, false)] {
+        let (desktop, _, _, mut phone, disk, _) = setup(env, extensions).await;
+        lock_vault_at(&desktop.app).await;
+        let a = alias(&mut phone).await;
+        upload(&mut phone, "upload", &a, 4, false).await;
+        let channel = opened(&mut phone, "upload", 4).await;
+        chunk(&mut phone, channel, 1, DATA, 4).await;
+        assert_eq!(
+            read_control(&mut phone).await,
+            json!({"type":"closed","channel":channel,"bytes":4,"finalSequence":1})
+        );
+        let snapshot = disk.lock().unwrap();
+        assert_eq!(snapshot.target.as_deref(), Some(DATA));
+        assert!(snapshot.staged.is_none());
+    }
 }
 
 #[tokio::test]
-async fn n6_approval_denial_single_use_and_session_disconnect() {
-    for (env, ext, overwrite) in [
-        (Some(Environment::Development), false, true),
-        (Some(Environment::Staging), true, true),
-        (Some(Environment::Production), true, false),
-        (None, false, false),
+async fn n9_overwrite_requires_explicit_true_but_no_desktop_interaction() {
+    for (env, extensions) in [
+        (Some(Environment::Production), true),
+        (None, false),
+        (Some(Environment::Staging), true),
+        (Some(Environment::Development), false),
     ] {
-        let (desktop, _, session, mut phone, disk, _) = setup(env, ext).await;
+        let (desktop, _, _, mut phone, disk, _) = setup(env, extensions).await;
+        lock_vault_at(&desktop.app).await;
         let a = alias(&mut phone).await;
-        let initial = overwrite.then(|| vec![9]);
-        disk.lock().unwrap().target = initial.clone();
-        upload(&mut phone, "deny", &a, 0, overwrite).await;
-        let denied = pending(&desktop, "deny", overwrite).await;
-        decide(&desktop, denied, false).await.unwrap();
-        terminal_error(&mut phone, "deny", "APPROVAL_DENIED").await;
-        assert_eq!(disk.lock().unwrap().target, initial);
-        assert!(disk.lock().unwrap().actions.is_empty());
-        upload(&mut phone, "allow", &a, 0, overwrite).await;
-        let allowed = pending(&desktop, "allow", overwrite).await;
-        assert!(decide(&desktop, denied, true).await.is_err());
-        assert!(disk.lock().unwrap().actions.is_empty());
-        decide(&desktop, allowed, true).await.unwrap();
-        let id = opened(&mut phone, "allow", 0).await;
+        disk.lock().unwrap().target = Some(vec![9]);
+        upload(&mut phone, "replace", &a, 4, true).await;
+        let channel = opened(&mut phone, "replace", 4).await;
+        chunk(&mut phone, channel, 1, DATA, 4).await;
         assert_eq!(
             read_control(&mut phone).await,
-            json!({"type":"closed","channel":id,"bytes":0,"finalSequence":0})
+            json!({"type":"closed","channel":channel,"bytes":4,"finalSequence":1})
         );
-        let actions = disk.lock().unwrap().actions.clone();
-        assert_eq!(&actions[..2], &["open", "close"]);
+        let taken = disk.lock().unwrap().actions.clone();
+        assert_eq!(&taken[..3], &["open", "write", "close"]);
         assert_eq!(
-            &actions[2..],
-            match (overwrite, ext) {
-                (true, true) => &["posix-rename"][..],
-                (true, false) => &["remove target", "rename"][..],
-                (false, true) => &["hardlink", "cleanup"][..],
-                (false, false) => &["rename"][..],
+            &taken[3..],
+            if extensions {
+                &["posix-rename"][..]
+            } else {
+                &["remove target", "rename"][..]
             }
         );
-        assert_eq!(disk.lock().unwrap().target, Some(vec![]));
-        upload(&mut phone, "stale", &a, 0, true).await;
-        let stale = pending(&desktop, "stale", true).await;
-        desktop.app.sessions.lock().await[&session]
-            .cancel_token
-            .cancel();
-        assert!(decide(&desktop, stale, true).await.is_err());
-        terminal_error(&mut phone, "stale", "SESSION_GONE").await;
-        assert_eq!(disk.lock().unwrap().target, Some(vec![]));
-        assert_eq!(disk.lock().unwrap().actions, actions);
+
+        for (rid, overwrite, code) in [
+            ("omitted", None, "EXISTS"),
+            ("false", Some(json!(false)), "EXISTS"),
+            ("string", Some(json!("true")), "INVALID_PARAMS"),
+        ] {
+            let mut params = json!({"session":a,"path":PATH,"size":0});
+            if let Some(value) = overwrite {
+                params["overwrite"] = value;
+            }
+            send(
+                &mut phone,
+                json!({"type":"request","rid":rid,"op":"sftp.upload","params":params}),
+            )
+            .await;
+            terminal_error(&mut phone, rid, code).await;
+            let snapshot = disk.lock().unwrap();
+            assert_eq!(snapshot.target.as_deref(), Some(DATA));
+            assert!(snapshot.staged.is_none());
+            assert_eq!(snapshot.actions, taken);
+        }
     }
+}
+
+#[tokio::test]
+async fn n6_session_loss_prevents_publishing_staged_overwrite() {
+    let (desktop, _, session, mut phone, disk, mut cleanups) =
+        setup(Some(Environment::Production), true).await;
+    let a = alias(&mut phone).await;
+    disk.lock().unwrap().target = Some(vec![9]);
+    upload(&mut phone, "replace", &a, 4, true).await;
+    let channel = opened(&mut phone, "replace", 4).await;
+    chunk(&mut phone, channel, 1, &DATA[..2], 2).await;
+    desktop.app.sessions.lock().await[&session]
+        .cancel_token
+        .cancel();
+    assert_eq!(
+        read_control(&mut phone).await,
+        json!({"type":"closed","channel":channel,"code":"SESSION_GONE"})
+    );
+    timeout(Duration::from_secs(2), cleanups.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let snapshot = disk.lock().unwrap();
+    assert_eq!(snapshot.target, Some(vec![9]));
+    assert!(snapshot.staged.is_none());
+    assert_eq!(snapshot.actions, ["open", "write", "close", "cleanup"]);
 }
 
 #[tokio::test]

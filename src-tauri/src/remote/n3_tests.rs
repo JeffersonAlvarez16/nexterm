@@ -25,7 +25,6 @@ struct Desktop {
     _dir: tempfile::TempDir,
     data: PathBuf,
     app: AppState,
-    approval_changed: Arc<tokio::sync::Notify>,
     pairing_changed: Arc<tokio::sync::Notify>,
     store: Arc<device_store::MemoryStore>,
 }
@@ -55,7 +54,6 @@ impl Desktop {
             _dir,
             data,
             app,
-            approval_changed: Arc::default(),
             pairing_changed: Arc::default(),
             store,
         };
@@ -64,7 +62,6 @@ impl Desktop {
     }
 
     async fn enable(&self) {
-        let changed = self.approval_changed.clone();
         let pairing = self.pairing_changed.clone();
         let profiles = self.app.profiles.lock().await;
         self.app
@@ -74,10 +71,7 @@ impl Desktop {
                 self.app.vault.clone(),
                 self.app.sessions.clone(),
                 &profiles,
-                move |event| match event {
-                    ApprovalChange::Operation => changed.notify_one(),
-                    ApprovalChange::Pairing => pairing.notify_one(),
-                },
+                move || pairing.notify_one(),
             )
             .await
             .unwrap();
@@ -434,13 +428,13 @@ async fn n7_paired_device_authenticates_after_restart_without_vault_unlock() {
             desktop.app.vault.clone(),
             desktop.app.sessions.clone(),
             &[],
-            |_| {},
+            || {},
         )
         .await
         .unwrap();
     assert_eq!(
         desktop.status().await,
-        json!({"enabled":true,"unlocked":false,"invite":null,"pending":null,"devices":[{"id":device.id,"name":"Phone","connected":false}],"terminalApprovals":[],"terminals":[]})
+        json!({"enabled":true,"unlocked":false,"invite":null,"pending":null,"devices":[{"id":device.id,"name":"Phone","connected":false}],"terminals":[]})
     );
     let mut phone = desktop.peer().await;
     let proof = device.challenge(&mut phone).await;
@@ -592,7 +586,6 @@ async fn n7_first_unlock_migrates_legacy_devices_and_revocations_once() {
         _dir: _scratch,
         data,
         app,
-        approval_changed: Arc::default(),
         pairing_changed: Arc::default(),
         store,
     };
@@ -626,7 +619,7 @@ async fn n7_reset_closes_links_clears_devices_and_prevents_restart() {
     eof(&mut challenge).await;
     assert_eq!(
         desktop.status().await,
-        json!({"enabled":false,"unlocked":false,"invite":null,"pending":null,"devices":[],"terminalApprovals":[],"terminals":[]})
+        json!({"enabled":false,"unlocked":false,"invite":null,"pending":null,"devices":[],"terminals":[]})
     );
     assert!(desktop.store.read().unwrap().is_none());
     desktop
@@ -637,7 +630,7 @@ async fn n7_reset_closes_links_clears_devices_and_prevents_restart() {
             desktop.app.vault.clone(),
             desktop.app.sessions.clone(),
             &[],
-            |_| {},
+            || {},
         )
         .await
         .unwrap();
@@ -740,7 +733,7 @@ async fn n8_existing_device_lists_current_and_new_sessions_without_grants() {
     let device = desktop.pair().await;
     desktop.app.remote.shutdown().await;
     desktop.enable().await;
-    let (local, mut ssh, _) = fixture(&desktop, Some(Environment::Production), false).await;
+    let (local, _, _) = fixture(&desktop, Some(Environment::Production), false).await;
     let mut phone = authenticate(&desktop, &device).await;
     let list = |rid| json!({"type":"request","rid":rid,"op":"sessions.list"});
     send(&mut phone, list("initial")).await;
@@ -751,7 +744,7 @@ async fn n8_existing_device_lists_current_and_new_sessions_without_grants() {
         first,
         json!({"type":"response","rid":"initial","result":{"sessions":[
             {"id":alias,"profileLabel":"Fixture","host":"target.invalid","production":true,
-             "sftpRead":true,"sftpWrite":true}
+             "protected":true,"sftpRead":true,"sftpWrite":true}
         ]}})
     );
     let (new_local, _, _) = fixture(&desktop, Some(Environment::Development), false).await;
@@ -765,19 +758,71 @@ async fn n8_existing_device_lists_current_and_new_sessions_without_grants() {
     assert_eq!(
         *new,
         json!({"id":new["id"],"profileLabel":"Fixture","host":"target.invalid",
-        "production":false,"sftpRead":true,"sftpWrite":true})
+        "production":false,"protected":false,"sftpRead":true,"sftpWrite":true})
     );
+}
 
-    let approval = pending_terminal(&desktop, &mut phone, &device, "protected", &alias).await;
-    assert!(ssh.try_recv().is_err());
-    desktop
-        .app
-        .remote
-        .decide_terminal(&desktop.app.vault, approval, false)
-        .await
-        .unwrap();
-    terminal_error(&mut phone, "protected", "APPROVAL_DENIED").await;
-    assert!(ssh.try_recv().is_err());
+#[tokio::test]
+async fn n9_sessions_list_classifies_protected_sessions() {
+    use crate::profile::Environment;
+    for (env, production, protected) in [
+        (Some(Environment::Production), true, true),
+        (None, false, true),
+        (Some(Environment::Development), false, false),
+        (Some(Environment::Staging), false, false),
+    ] {
+        let desktop = Desktop::new().await;
+        let device = desktop.pair().await;
+        let (local, _, _) = fixture(&desktop, env, false).await;
+        let mut phone = authenticate(&desktop, &device).await;
+        send(
+            &mut phone,
+            json!({"type":"request","rid":"list","op":"sessions.list"}),
+        )
+        .await;
+        let reply = read_control(&mut phone).await;
+        let alias = &reply["result"]["sessions"][0]["id"];
+        assert_ne!(*alias, json!(local));
+        assert!(alias.as_str().is_some_and(|id| Uuid::parse_str(id).is_ok()));
+        assert_eq!(
+            reply,
+            json!({"type":"response","rid":"list","result":{"sessions":[
+                {"id":alias,"profileLabel":"Fixture","host":"target.invalid","production":production,
+                 "protected":protected,"sftpRead":true,"sftpWrite":true}
+            ]}}),
+            "{env:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn n9_protected_terminals_open_without_desktop_interaction() {
+    for env in [Some(crate::profile::Environment::Production), None] {
+        let desktop = Desktop::new().await;
+        let device = desktop.pair().await;
+        let (_, mut ssh, _) = fixture(&desktop, env, false).await;
+        lock_vault_at(&desktop.app).await;
+        let mut phone = authenticate(&desktop, &device).await;
+        let alias = terminal_alias(&mut phone).await;
+        let open = terminal_open("open", &alias);
+        send(&mut phone, open.clone()).await;
+        let channel = opened_terminal(&mut phone, "open").await;
+        event(&mut ssh, "open").await;
+        event(&mut ssh, "shell").await;
+        assert_eq!(desktop.status().await["terminals"][0]["channel"], channel);
+
+        send(&mut phone, json!({"type":"close","channel":channel})).await;
+        assert_eq!(
+            read_control(&mut phone).await,
+            json!({"type":"closed","channel":channel})
+        );
+        event(&mut ssh, "close").await;
+        assert_eq!(desktop.status().await["terminals"], json!([]));
+
+        send(&mut phone, open).await;
+        fatal(&mut phone, "PROTOCOL_ERROR").await;
+        assert!(ssh.try_recv().is_err());
+    }
 }
 
 #[tokio::test]
@@ -1150,45 +1195,33 @@ async fn n4_classification_change_and_late_open_cleanup_outside_sessions_lock() 
     let (_, mut ssh, release) = fixture(&desktop, None, true).await;
     let mut phone = authenticate(&desktop, &device).await;
     let list = |rid| json!({"type":"request","rid":rid,"op":"sessions.list"});
-    let open = |rid, alias: Value| json!({"type":"request","rid":rid,"op":"terminal.open","params":{"session":alias,"cols":80,"rows":24,"approved":true}});
-    send(&mut phone, list("protected")).await;
-    let alias = read_control(&mut phone).await["result"]["sessions"][0]["id"].clone();
-    pending_terminal(&desktop, &mut phone, &device, "denied", &alias).await;
-    assert!(ssh.try_recv().is_err());
+    let alias = terminal_alias(&mut phone).await;
+    send(&mut phone, terminal_open("opening", &alias)).await;
+    event(&mut ssh, "open").await;
+
+    // A second list must acquire the global sessions lock during the stalled SSH open.
+    send(&mut phone, list("concurrent")).await;
+    assert_eq!(read_control(&mut phone).await["rid"], "concurrent");
 
     let mut profiles = desktop.app.profiles.lock().await;
     profiles[0].environment = Some(crate::profile::Environment::Production);
     desktop.app.remote.sync_profiles(&profiles).await;
     drop(profiles);
-    terminal_error(&mut phone, "denied", "SESSION_GONE").await;
-    send(&mut phone, open("old-alias", alias.clone())).await;
+    release.send(()).unwrap();
+    terminal_error(&mut phone, "opening", "SESSION_GONE").await;
+    event(&mut ssh, "close").await; // Receiving 'shell' here would be a leaked late open.
+    send(&mut phone, terminal_open("old-alias", &alias)).await;
     terminal_error(&mut phone, "old-alias", "FORBIDDEN").await;
     send(&mut phone, list("production")).await;
     let production = read_control(&mut phone).await;
     assert_eq!(production["result"]["sessions"][0]["production"], true);
+    assert_eq!(production["result"]["sessions"][0]["protected"], true);
     assert_ne!(production["result"]["sessions"][0]["id"], alias);
-
-    // Reclassifying rotates the alias; staging can open without prompting.
-    let mut profiles = desktop.app.profiles.lock().await;
-    profiles[0].environment = Some(crate::profile::Environment::Staging);
-    desktop.app.remote.sync_profiles(&profiles).await;
-    drop(profiles);
-    send(&mut phone, list("staging")).await;
-    let alias = read_control(&mut phone).await["result"]["sessions"][0]["id"].clone();
-    send(&mut phone, open("late", alias)).await;
-    event(&mut ssh, "open").await;
-    // A second list must acquire the global sessions lock during the stalled SSH open.
-    send(&mut phone, list("concurrent")).await;
-    assert_eq!(read_control(&mut phone).await["rid"], "concurrent");
-    phone.shutdown().await.unwrap();
-    eof(&mut phone).await;
-    release.send(()).unwrap();
-    event(&mut ssh, "close").await; // Receiving 'shell' here would be a leaked late open.
 }
 
 fn terminal_open(rid: &str, alias: &Value) -> Value {
     json!({"type":"request","rid":rid,"op":"terminal.open",
-        "params":{"session":alias,"cols":80,"rows":24,"approved":true}})
+        "params":{"session":alias,"cols":80,"rows":24}})
 }
 
 async fn terminal_alias(phone: &mut UnixStream) -> Value {
@@ -1198,27 +1231,6 @@ async fn terminal_alias(phone: &mut UnixStream) -> Value {
     )
     .await;
     read_control(phone).await["result"]["sessions"][0]["id"].clone()
-}
-
-async fn pending_terminal(
-    desktop: &Desktop,
-    phone: &mut UnixStream,
-    device: &Device,
-    rid: &str,
-    alias: &Value,
-) -> Uuid {
-    send(phone, terminal_open(rid, alias)).await;
-    send(phone, json!({"type":"ping"})).await;
-    assert_eq!(read_control(phone).await, json!({"type":"pong"}));
-    timeout(Duration::from_secs(2), desktop.approval_changed.notified())
-        .await
-        .unwrap();
-    let pending = &desktop.status().await["terminalApprovals"][0];
-    assert_eq!(pending["device"], json!(device.id));
-    assert_eq!(pending["sessionLabel"], "Fixture");
-    assert_eq!(pending["session"], *alias);
-    assert_eq!(pending["requestId"], rid);
-    Uuid::parse_str(pending["id"].as_str().unwrap()).unwrap()
 }
 
 async fn terminal_error(phone: &mut UnixStream, rid: &str, code: &str) {
@@ -1246,105 +1258,15 @@ async fn opened_terminal(phone: &mut UnixStream, rid: &str) -> u32 {
 }
 
 #[tokio::test]
-async fn n4_desktop_approval_is_explicit_and_single_use() {
-    let desktop = Desktop::new().await;
-    let device = desktop.pair().await;
-    let (_, mut ssh, _) = fixture(
-        &desktop,
-        Some(crate::profile::Environment::Production),
-        false,
-    )
-    .await;
-    let mut phone = authenticate(&desktop, &device).await;
-    let alias = terminal_alias(&mut phone).await;
-
-    let first = pending_terminal(&desktop, &mut phone, &device, "first", &alias).await;
-    assert!(ssh.try_recv().is_err());
-    desktop
-        .app
-        .remote
-        .decide_terminal(&desktop.app.vault, first, true)
-        .await
-        .unwrap();
-    assert!(desktop
-        .app
-        .remote
-        .decide_terminal(&desktop.app.vault, first, true)
-        .await
-        .is_err());
-    event(&mut ssh, "open").await;
-    event(&mut ssh, "shell").await;
-    opened_terminal(&mut phone, "first").await;
-    assert_eq!(desktop.status().await["terminalApprovals"], json!([]));
-
-    // Ignore the notification for the first request's removal.
-    timeout(Duration::from_secs(2), desktop.approval_changed.notified())
-        .await
-        .unwrap();
-    let second = pending_terminal(&desktop, &mut phone, &device, "second", &alias).await;
-    assert_ne!(first, second);
-    assert!(desktop
-        .app
-        .remote
-        .decide_terminal(&desktop.app.vault, first, true)
-        .await
-        .is_err());
-    assert!(ssh.try_recv().is_err());
-    desktop
-        .app
-        .remote
-        .decide_terminal(&desktop.app.vault, second, false)
-        .await
-        .unwrap();
-    terminal_error(&mut phone, "second", "APPROVAL_DENIED").await;
-    assert_eq!(desktop.status().await["terminalApprovals"], json!([]));
-    assert_eq!(
-        desktop.status().await["terminals"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    assert!(ssh.try_recv().is_err());
-
-    send(&mut phone, terminal_open("first", &alias)).await;
-    fatal(&mut phone, "PROTOCOL_ERROR").await;
-    event(&mut ssh, "close").await;
-}
-
-#[tokio::test]
-async fn n4_unclassified_approval_timeout_opens_nothing() {
-    let desktop = Desktop::new().await;
-    let gate = desktop.app.remote.gate().await.unwrap();
-    gate.approval_ttl_ms.store(250, Ordering::Relaxed);
-    let device = desktop.pair().await;
-    let (_, mut ssh, _) = fixture(&desktop, None, false).await;
-    let mut phone = authenticate(&desktop, &device).await;
-    let alias = terminal_alias(&mut phone).await;
-    let id = pending_terminal(&desktop, &mut phone, &device, "timeout", &alias).await;
-    terminal_error(&mut phone, "timeout", "APPROVAL_TIMEOUT").await;
-    assert!(desktop
-        .app
-        .remote
-        .decide_terminal(&desktop.app.vault, id, true)
-        .await
-        .is_err());
-    assert_eq!(desktop.status().await["terminalApprovals"], json!([]));
-    assert_eq!(desktop.status().await["terminals"], json!([]));
-    assert!(ssh.try_recv().is_err());
-    send(&mut phone, json!({"type":"ping"})).await;
-    assert_eq!(read_control(&mut phone).await, json!({"type":"pong"}));
-}
-
-#[tokio::test]
-async fn n4_disconnect_and_lifecycle_cancel_pending_terminal_approval() {
+async fn n4_disconnect_and_lifecycle_cancel_pending_terminal_open() {
     for reason in ["disconnect", "disable", "revoke", "reset"] {
         let desktop = Desktop::new().await;
         let device = desktop.pair().await;
-        let (_, mut ssh, _) = fixture(&desktop, None, false).await;
+        let (_, mut ssh, release) = fixture(&desktop, None, true).await;
         let mut phone = authenticate(&desktop, &device).await;
         let alias = terminal_alias(&mut phone).await;
-        let id = pending_terminal(&desktop, &mut phone, &device, "canceled", &alias).await;
+        send(&mut phone, terminal_open("opening", &alias)).await;
+        event(&mut ssh, "open").await;
         match reason {
             "revoke" => desktop.app.remote.revoke(device.id).await.unwrap(),
             "disable" => desktop.app.remote.disable(&desktop.data).await.unwrap(),
@@ -1352,20 +1274,11 @@ async fn n4_disconnect_and_lifecycle_cancel_pending_terminal_approval() {
             _ => phone.shutdown().await.unwrap(),
         }
         eof(&mut phone).await;
-        timeout(Duration::from_secs(2), desktop.approval_changed.notified())
-            .await
-            .unwrap();
-        assert!(desktop
-            .app
-            .remote
-            .decide_terminal(&desktop.app.vault, id, true)
-            .await
-            .is_err());
+        release.send(()).unwrap();
+        event(&mut ssh, "close").await;
         let status = desktop.status().await;
-        assert_eq!(status["terminalApprovals"], json!([]));
         assert_eq!(status["terminals"], json!([]));
         assert_eq!(status["enabled"], matches!(reason, "disconnect" | "revoke"));
-        assert!(ssh.try_recv().is_err());
     }
 }
 
@@ -1404,7 +1317,6 @@ async fn n4_desktop_close_only_closes_the_selected_phone_channel() {
     event(&mut ssh, "close").await;
     assert!(desktop.app.remote.close_terminal(id).await.is_err());
     let status = desktop.status().await;
-    assert_eq!(status["terminalApprovals"], json!([]));
     assert_eq!(
         status["terminals"],
         json!([active.iter().find(|row| row["channel"] == two).unwrap()])

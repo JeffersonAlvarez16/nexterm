@@ -245,53 +245,33 @@ async fn n5_credit_progress_cancel_and_disconnect() {
 }
 
 #[tokio::test]
-async fn n5_protected_download_approval_is_single_use() {
+async fn n9_protected_downloads_stream_without_desktop_interaction() {
     for env in [Some(crate::profile::Environment::Production), None] {
         let desktop = Desktop::new().await;
         let device = desktop.pair().await;
         let (_, _, mut events) = files(&desktop, env).await;
+        lock_vault_at(&desktop.app).await;
         let mut phone = authenticate(&desktop, &device).await;
         let alias = terminal_alias(&mut phone).await;
-        let mut previous = None;
-        for (rid, approve) in [("allowed", true), ("denied", false)] {
-            request!(&mut phone,rid,"sftp.download",{"session":alias,"path":PATH,"approve":true});
-            check_alive(&mut phone).await;
-            let pending = timeout(Duration::from_secs(2), async {
-                loop {
-                    let status = desktop.status().await;
-                    if !status["terminalApprovals"][0].is_null() {
-                        break status["terminalApprovals"][0].clone();
-                    }
-                    desktop.approval_changed.notified().await;
-                }
-            })
-            .await
-            .unwrap();
-            assert_eq!(pending["downloadPath"], PATH);
-            assert_eq!(pending["requestId"], rid);
-            assert!(events.try_recv().is_err());
-            let id = Uuid::parse_str(pending["id"].as_str().unwrap()).unwrap();
-            let decide = |id, approve| {
-                desktop
-                    .app
-                    .remote
-                    .decide_terminal(&desktop.app.vault, id, approve)
-            };
-            if let Some(old) = previous {
-                assert!(decide(old, true).await.is_err());
-            }
-            decide(id, approve).await.unwrap();
-            previous = Some(id);
-            if approve {
-                let channel = opened_download(&mut phone, rid).await;
-                event(&mut events, "file open").await;
-                send(&mut phone, json!({"type":"cancel","channel":channel})).await;
-                check!(&mut phone,{"type":"closed","channel":channel,"code":"CANCELED"});
-                event(&mut events, "file close").await;
-            } else {
-                terminal_error(&mut phone, rid, "APPROVAL_DENIED").await;
-                assert!(events.try_recv().is_err());
-            }
+
+        request!(&mut phone,"download","sftp.download",{"session":alias,"path":PATH});
+        let channel = opened_download(&mut phone, "download").await;
+        event(&mut events, "file open").await;
+        send(
+            &mut phone,
+            json!({"type":"credit","channel":channel,"bytes":4}),
+        )
+        .await;
+        for (index, part) in BYTES.as_chunks::<2>().0.iter().enumerate() {
+            let sequence = index as u64 + 1;
+            assert_eq!(
+                read_wire(&mut phone).await,
+                (2, binary(channel, sequence, part)[5..].to_vec())
+            );
+            check!(&mut phone,{"type":"progress","channel":channel,"bytes":sequence * 2});
         }
+        check!(&mut phone,{"type":"closed","channel":channel,"finalSequence":2,"bytes":4});
+        event(&mut events, "file close").await;
+        check_alive(&mut phone).await;
     }
 }

@@ -135,14 +135,14 @@ async fn n7_keychain_access_denial_does_not_block_startup_or_vault_migration() {
         ..AppState::default()
     };
     app.remote
-        .restore_with_notifications(&data, app.vault.clone(), app.sessions.clone(), &[], |_| {})
+        .restore_with_notifications(&data, app.vault.clone(), app.sessions.clone(), &[], || {})
         .await
         .unwrap();
     assert_eq!(legacy.reads.load(Relaxed), 1);
     let status = serde_json::to_value(app.remote.status(&app.vault).await).unwrap();
     assert_eq!(
         status,
-        json!({"enabled":true,"unlocked":false,"invite":null,"pending":null,"devices":[],"terminalApprovals":[],"terminals":[]})
+        json!({"enabled":true,"unlocked":false,"invite":null,"pending":null,"devices":[],"terminals":[]})
     );
     assert!(!registry_path(&data).exists());
     assert_eq!(legacy.clears.load(Relaxed), 0);
@@ -186,7 +186,7 @@ async fn n7_keychain_records_are_cleared_only_after_a_durable_file_commit() {
         }
         let vault = VaultHandle::default();
         remote
-            .restore_with_notifications(&data, vault.clone(), Default::default(), &[], |_| {})
+            .restore_with_notifications(&data, vault.clone(), Default::default(), &[], || {})
             .await
             .unwrap();
         let status = serde_json::to_value(remote.status(&vault).await).unwrap();
@@ -200,7 +200,7 @@ async fn n7_keychain_records_are_cleared_only_after_a_durable_file_commit() {
         remote.reset(&data).await.unwrap();
         let reopened = RemoteAccess::with_store(file_store(&data, legacy.clone()));
         reopened
-            .restore_with_notifications(&data, vault.clone(), Default::default(), &[], |_| {})
+            .restore_with_notifications(&data, vault.clone(), Default::default(), &[], || {})
             .await
             .unwrap();
         let status = serde_json::to_value(reopened.status(&vault).await).unwrap();

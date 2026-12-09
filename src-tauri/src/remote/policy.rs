@@ -19,6 +19,7 @@ pub(super) struct SessionView {
     profile_label: String,
     host: String,
     production: bool,
+    protected: bool,
     sftp_read: bool,
     sftp_write: bool,
 }
@@ -34,7 +35,7 @@ pub(super) struct Share {
 }
 
 impl Share {
-    pub(super) fn requires_approval(&self) -> bool {
+    pub(super) fn protected(&self) -> bool {
         !matches!(
             self.environment,
             Some(Environment::Development | Environment::Staging)
@@ -164,6 +165,7 @@ impl Policy {
                         profile_label: session_label(session),
                         host: session.profile.host.chars().take(128).collect(),
                         production: share.environment == Some(Environment::Production),
+                        protected: share.protected(),
                         sftp_read: true,
                         sftp_write: true,
                     },

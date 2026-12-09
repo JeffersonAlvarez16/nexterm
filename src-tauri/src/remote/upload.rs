@@ -16,7 +16,7 @@ use crate::ssh::{
 
 use super::{
     auth_peer::Peer,
-    desktop::{ApprovalRequest, Fence, UploadApproval},
+    desktop::Fence,
     pairing::Gate,
     sftp::file_kind,
     terminal::Target,
@@ -90,7 +90,7 @@ pub(super) async fn start(
     }
     let temporary = format!("{directory}/.nexterm-upload-{}", Uuid::new_v4());
     let (gate, stop) = peer.guard();
-    let (share, target, session_label) = gate.policy.resolve(device, params.session).await?;
+    let (share, target, _) = gate.policy.resolve(device, params.session).await?;
     let fence = Fence {
         share,
         stop: stop.child_token(),
@@ -104,23 +104,11 @@ pub(super) async fn start(
     let (input, receive) = mpsc::channel(16);
     let upload = Upload {
         fence: fence.clone(),
-        pending: Some(rid.clone()),
+        pending: Some(rid),
         opened: None,
         stopped: None,
         input,
     };
-    let request = (params.overwrite || fence.share.requires_approval()).then(|| ApprovalRequest {
-        device,
-        session: params.session,
-        session_label,
-        request_id: rid,
-        download_path: None,
-        upload: Some(UploadApproval {
-            path: params.path.clone(),
-            size: params.size.to_string(),
-            overwrite: params.overwrite,
-        }),
-    });
     tokio::spawn(async move {
         let (_link, _permit) = (link, permit);
         let mut worker = Worker {
@@ -132,7 +120,7 @@ pub(super) async fn start(
             events,
             receive,
         };
-        let result = worker.run(target, request).await;
+        let result = worker.run(target).await;
         let _ = worker.events.send((id, Event::End(result))).await;
     });
     Ok(upload)
@@ -164,18 +152,7 @@ impl Worker {
         Ok(())
     }
 
-    async fn run(
-        &mut self,
-        target: Target,
-        request: Option<ApprovalRequest>,
-    ) -> Result<Published, Code> {
-        self.active()?;
-        if let Some(request) = request {
-            self.gate
-                .terminal_ui
-                .ask(request, &self.fence, self.gate.approval_ttl())
-                .await?;
-        }
+    async fn run(&mut self, target: Target) -> Result<Published, Code> {
         self.active()?;
         let sftp = match target {
             Target::Ssh(ssh) => ssh_request(&self.fence.stop, SSH_REQUEST_TIMEOUT, async {

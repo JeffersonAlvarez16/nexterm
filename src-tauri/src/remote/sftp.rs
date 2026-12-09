@@ -14,7 +14,7 @@ use crate::commands::sftp::session_sftp;
 
 use super::{
     auth_peer::Peer,
-    desktop::{ApprovalRequest, Fence},
+    desktop::Fence,
     policy::Share,
     wire::{Code, MAX_CHUNK},
 };
@@ -145,7 +145,7 @@ pub(super) async fn start(
         return Err(Code::InvalidParams);
     }
     let (gate, stop) = peer.guard();
-    let (share, _, session_label) = gate.policy.resolve(device, params.session).await?;
+    let (share, _, _) = gate.policy.resolve(device, params.session).await?;
     let link = peer.lease();
     let permit = link
         .work_slots
@@ -166,22 +166,6 @@ pub(super) async fn start(
     tokio::spawn(async move {
         let (_link, _permit) = (link, permit);
         let result = async {
-            if !gate.live() || !fence.live() {
-                return Err(Code::SessionGone);
-            }
-            if channel.is_some() && fence.share.requires_approval() {
-                let request = ApprovalRequest {
-                    device,
-                    session: params.session,
-                    session_label,
-                    request_id: rid.clone(),
-                    download_path: Some(params.path.clone()),
-                    upload: None,
-                };
-                gate.terminal_ui
-                    .ask(request, &fence, gate.approval_ttl())
-                    .await?;
-            }
             if !gate.live() || !fence.live() {
                 return Err(Code::SessionGone);
             }

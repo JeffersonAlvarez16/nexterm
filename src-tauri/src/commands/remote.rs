@@ -33,17 +33,14 @@ fn unsupported() -> AppError {
 }
 
 #[cfg(all(desktop, unix))]
-fn approval_notifier(
-    app: AppHandle,
-) -> impl Fn(crate::remote::ApprovalChange) + Send + Sync + 'static {
-    use crate::remote::ApprovalChange;
+fn pairing_notifier(app: AppHandle) -> impl Fn() + Send + Sync + 'static {
     use tauri::{Emitter, EventTarget};
-    move |change| {
-        let event = match change {
-            ApprovalChange::Operation => "remote-terminal-approvals-changed",
-            ApprovalChange::Pairing => "remote-pairing-changed",
-        };
-        let _ = app.emit_to(EventTarget::webview_window("main"), event, ());
+    move || {
+        let _ = app.emit_to(
+            EventTarget::webview_window("main"),
+            "remote-pairing-changed",
+            (),
+        );
     }
 }
 
@@ -77,7 +74,7 @@ pub(crate) fn restore_at_startup(app: AppHandle) {
                 vault,
                 sessions,
                 &profiles,
-                approval_notifier(app.clone()),
+                pairing_notifier(app.clone()),
             )
             .await
         {
@@ -103,7 +100,7 @@ pub async fn enable_remote_access(
                 state.vault.clone(),
                 state.sessions.clone(),
                 &profiles,
-                approval_notifier(app),
+                pairing_notifier(app),
             )
             .await
     }
@@ -181,28 +178,6 @@ pub async fn remote_pair_decide(
     {
         local_window(&window)?;
         state.remote.decide(&state.vault, id, approve).await
-    }
-    #[cfg(not(all(desktop, unix)))]
-    {
-        let _ = (window, state, id, approve);
-        Err(unsupported())
-    }
-}
-
-#[tauri::command]
-pub async fn remote_terminal_decide(
-    window: Window,
-    state: State<'_, AppState>,
-    id: Uuid,
-    approve: bool,
-) -> Result<(), AppError> {
-    #[cfg(all(desktop, unix))]
-    {
-        local_window(&window)?;
-        state
-            .remote
-            .decide_terminal(&state.vault, id, approve)
-            .await
     }
     #[cfg(not(all(desktop, unix)))]
     {

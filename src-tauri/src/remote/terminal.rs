@@ -16,7 +16,7 @@ use crate::{
 };
 
 use super::{
-    desktop::{ActiveRegistration, ApprovalRequest, Desktop, Fence},
+    desktop::{ActiveRegistration, Desktop, Fence},
     pairing::{Gate, Link},
     policy::Share,
     wire::{Code, MAX_CHUNK},
@@ -149,14 +149,6 @@ pub(super) async fn start(
         share: share.clone(),
         stop: stop.clone(),
     };
-    let approval = share.requires_approval().then(|| ApprovalRequest {
-        device,
-        session: params.session,
-        session_label: session_label.clone(),
-        request_id: rid.clone(),
-        download_path: None,
-        upload: None,
-    });
     let pty = Pty {
         pending: Some(rid),
         input,
@@ -172,10 +164,6 @@ pub(super) async fn start(
         // Keep the device slot until the late-open/close path has finished.
         let (_lease, _permit) = (link, permit);
         let result = async {
-            if let Some(request) = approval {
-                if !gate.live() || !fence.live() { return Err(Code::SessionGone); }
-                gate.terminal_ui.ask(request, &fence, gate.approval_ttl()).await?;
-            }
             if !gate.live() || !fence.live() {
                 return Err(Code::SessionGone);
             }
