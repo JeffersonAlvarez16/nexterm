@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::{
     ssh::{
         session::{open_ssh_channel, ssh_request, SSH_REQUEST_TIMEOUT},
-        terminal::request_phone_pty,
+        terminal::{request_phone_pty, request_phone_shell},
     },
     state::SharedSshHandle,
 };
@@ -38,8 +38,13 @@ impl Target {
             #[cfg(test)]
             Self::Fixture(ssh) => ssh.open(stop).await,
         }
-        .map_err(|_| Code::TerminalFailed)
+        .map_err(|error| terminal_failed("channel_open", error))
     }
+}
+
+fn terminal_failed(stage: &'static str, error: impl std::fmt::Display) -> Code {
+    tracing::warn!(stage, error = %error, "Remote terminal SSH operation failed");
+    Code::TerminalFailed
 }
 
 pub(super) const INPUT_CREDIT: u32 = MAX_CHUNK as u32;
@@ -182,19 +187,26 @@ pub(super) async fn start(
                 _ = fence.canceled() => Err(Code::SessionGone),
                 result = async {
                     if !gate.live() { return Err(Code::SessionGone); }
-                    ssh_request(&share.session_stop, SSH_REQUEST_TIMEOUT,
-                        request_phone_pty(&mut channel, params.cols, params.rows))
-                        .await.map_err(|_| Code::TerminalFailed)?;
+                    let mut stage = "request_pty";
+                    ssh_request(&share.session_stop, SSH_REQUEST_TIMEOUT, async {
+                        request_phone_pty(&mut channel, params.cols, params.rows).await?;
+                        stage = "request_shell";
+                        request_phone_shell(&mut channel).await
+                    })
+                    .await
+                    .map_err(|error| terminal_failed(stage, error))?;
                     emit(&output, id, Output::Opened).await?;
                     loop {
                         if !gate.live() || !fence.live() { return Err(Code::SessionGone); }
                         tokio::select! {
                             command = commands.recv() => match command {
                                 Some(Input::Data(data)) => {
-                                    channel.data(data.as_slice()).await.map_err(|_| Code::TerminalFailed)?;
+                                    channel.data(data.as_slice()).await
+                                        .map_err(|error| terminal_failed("data", error))?;
                                     emit(&output, id, Output::Consumed(data.len() as u32)).await?;
                                 }
-                                Some(Input::Resize(cols, rows)) => channel.window_change(cols, rows, 0, 0).await.map_err(|_| Code::TerminalFailed)?,
+                                Some(Input::Resize(cols, rows)) => channel.window_change(cols, rows, 0, 0).await
+                                    .map_err(|error| terminal_failed("window_change", error))?,
                                 None => return Ok(()),
                             },
                             msg = channel.wait() => match msg {

@@ -899,10 +899,14 @@ impl Application {
                 if let Some(rid) = pty.pending.take() {
                     self.ptys.remove(&id);
                     channels.close(id)?;
-                    return writer.respond(Packet::response(
-                        rid,
-                        Err(code.unwrap_or(Code::TerminalFailed)),
-                    ));
+                    let code = code.unwrap_or_else(|| {
+                        tracing::warn!(
+                            stage = "open_completion",
+                            "Remote terminal ended without an open result or an SSH error"
+                        );
+                        Code::TerminalFailed
+                    });
+                    return writer.respond(Packet::response(rid, Err(code)));
                 }
                 if let Some(code) = code {
                     code

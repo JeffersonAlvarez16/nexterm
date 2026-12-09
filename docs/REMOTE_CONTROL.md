@@ -470,8 +470,10 @@ a fresh alias. No session identifier from local IPC is on the wire.
   an unclassified session is also protected even though this flag is false. No username,
   credentials, startup commands, or SSH configuration are returned.
 - `terminal.open` uses the device's session alias and allocates a new PTY on the existing SSH connection.
-  Integer `cols` is 1–512 and `rows` is 1–256 for open and resize. Do not send channel controls or
-  data before the successful response. Phone → desktop raw input uses the desktop's credits;
+  Both dimensions are required: integer `cols` is 1–512 and `rows` is 1–256 for open and resize.
+  The desktop waits for explicit SSH PTY and shell acknowledgments, ignoring interleaved SSH
+  flow-control notifications. Do not send channel controls or data before the successful response.
+  Phone → desktop raw input uses the desktop's credits;
   desktop → phone raw SSH data (including extended data) requires separate credits from the phone.
   After clean SSH EOF, the desktop drains queued output before `closed`, subject to N2 deadlines.
   On phone EOF, discard queued data and close its PTYs only, including SSH channels that open late.

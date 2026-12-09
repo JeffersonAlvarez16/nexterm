@@ -111,25 +111,45 @@ pub async fn open_pty(
     Ok(handle)
 }
 
-/// Negotiate an actual PTY and shell before announcing a phone channel.
+/// Negotiate a PTY before requesting a shell on a phone channel.
 #[cfg(all(desktop, unix))]
 pub(crate) async fn request_phone_pty(
     channel: &mut russh::Channel<russh::client::Msg>,
     cols: u32,
     rows: u32,
 ) -> Result<(), AppError> {
-    use russh::ChannelMsg;
     channel
         .request_pty(true, TERM_TYPE, cols, rows, 0, 0, PTY_MODES)
         .await?;
-    if !matches!(channel.wait().await, Some(ChannelMsg::Success)) {
-        return Err(AppError::Other("SSH PTY request failed".into()));
-    }
+    wait_for_request_reply(channel).await
+}
+
+#[cfg(all(desktop, unix))]
+pub(crate) async fn request_phone_shell(
+    channel: &mut russh::Channel<russh::client::Msg>,
+) -> Result<(), AppError> {
     channel.request_shell(true).await?;
-    if !matches!(channel.wait().await, Some(ChannelMsg::Success)) {
-        return Err(AppError::Other("SSH shell request failed".into()));
+    wait_for_request_reply(channel).await
+}
+
+#[cfg(all(desktop, unix))]
+async fn wait_for_request_reply(
+    channel: &mut russh::Channel<russh::client::Msg>,
+) -> Result<(), AppError> {
+    use russh::ChannelMsg;
+    loop {
+        let reason = match channel.wait().await {
+            Some(ChannelMsg::Success) => return Ok(()),
+            Some(ChannelMsg::Failure) => "SSH server rejected the channel request",
+            Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
+                "SSH channel ended before replying to the request"
+            }
+            // russh delivers asynchronous flow-control notifications on the same stream.
+            Some(ChannelMsg::WindowAdjusted { .. } | ChannelMsg::XonXoff { .. }) => continue,
+            Some(_) => "Unexpected SSH channel message before the request reply",
+        };
+        return Err(AppError::Other(reason.into()));
     }
-    Ok(())
 }
 
 // ─── Terminal Task (reader + command processor) ─────────

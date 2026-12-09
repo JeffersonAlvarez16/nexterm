@@ -817,8 +817,13 @@ async fn n8_session_list_keeps_large_responses_within_the_v1_wire_limit() {
     }
 }
 
+const FLOW_CONTROL_PROBE: [u8; 1024] = [0; 1024];
+
 #[derive(Clone)]
-pub(super) struct TestSsh(Arc<Mutex<russh::client::Handle<TestClient>>>);
+pub(super) struct TestSsh {
+    client: Arc<Mutex<russh::client::Handle<TestClient>>>,
+    interleave_flow_control: bool,
+}
 
 impl TestSsh {
     pub(super) async fn open(
@@ -826,7 +831,13 @@ impl TestSsh {
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<russh::Channel<russh::client::Msg>, AppError> {
         crate::ssh::session::ssh_request(cancel, Duration::from_secs(3), async {
-            Ok(self.0.lock().await.channel_open_session().await?)
+            let channel = self.client.lock().await.channel_open_session().await?;
+            if self.interleave_flow_control {
+                // Exhaust the fixture's receive window so russh sends a real WINDOW_ADJUST
+                // before the fixture receives or replies to the next client request.
+                channel.data(FLOW_CONTROL_PROBE.as_slice()).await?;
+            }
+            Ok(channel)
         })
         .await
     }
@@ -850,6 +861,7 @@ use tokio::sync::{mpsc, oneshot};
 struct TestServer {
     events: mpsc::UnboundedSender<&'static str>,
     stall: Option<oneshot::Receiver<()>>,
+    interleave_flow_control: bool,
 }
 
 impl server::Handler for TestServer {
@@ -874,14 +886,23 @@ impl server::Handler for TestServer {
     async fn pty_request(
         &mut self,
         id: ChannelId,
-        _: &str,
-        _: u32,
-        _: u32,
+        term: &str,
+        cols: u32,
+        rows: u32,
         _: u32,
         _: u32,
         _: &[(Pty, u32)],
         s: &mut server::Session,
     ) -> Result<(), Self::Error> {
+        if self.interleave_flow_control {
+            assert_eq!(term, "xterm-256color");
+            assert_eq!(rows, 24);
+            if cols == 81 {
+                self.events.send("pty_refused").unwrap();
+                return s.channel_failure(id);
+            }
+            assert_eq!(cols, 80);
+        }
         s.channel_success(id)
     }
 
@@ -891,6 +912,9 @@ impl server::Handler for TestServer {
         s: &mut server::Session,
     ) -> Result<(), Self::Error> {
         self.events.send("shell").unwrap();
+        if self.interleave_flow_control {
+            s.xon_xoff_request(id, true)?;
+        }
         s.channel_success(id)
     }
 
@@ -914,6 +938,9 @@ impl server::Handler for TestServer {
         bytes: &[u8],
         s: &mut server::Session,
     ) -> Result<(), Self::Error> {
+        if self.interleave_flow_control && bytes == FLOW_CONTROL_PROBE {
+            return Ok(());
+        }
         s.data(id, CryptoVec::from_slice(bytes))?;
         s.eof(id)
     }
@@ -937,20 +964,35 @@ async fn fixture(
     mpsc::UnboundedReceiver<&'static str>,
     oneshot::Sender<()>,
 ) {
+    fixture_with_flow_control(desktop, environment, stall, false).await
+}
+
+async fn fixture_with_flow_control(
+    desktop: &Desktop,
+    environment: Option<crate::profile::Environment>,
+    stall: bool,
+    interleave_flow_control: bool,
+) -> (
+    Uuid,
+    mpsc::UnboundedReceiver<&'static str>,
+    oneshot::Sender<()>,
+) {
+    let mut cfg = server::Config::default();
+    if interleave_flow_control {
+        cfg.window_size = FLOW_CONTROL_PROBE.len() as u32;
+    }
     let key =
         russh::keys::PrivateKey::random(&mut rand::rngs::OsRng, russh::keys::Algorithm::Ed25519)
             .unwrap();
     let client = TestClient(key.public_key().clone());
-    let cfg = server::Config {
-        keys: vec![key],
-        ..Default::default()
-    };
+    cfg.keys.push(key);
     let (a, b) = tokio::io::duplex(64 * 1024);
     let (send, wait) = oneshot::channel();
     let (events, rx) = mpsc::unbounded_channel();
     let peer = TestServer {
         events,
         stall: stall.then_some(wait),
+        interleave_flow_control,
     };
     let (_, client) = timeout(Duration::from_secs(3), async {
         tokio::join!(
@@ -974,11 +1016,13 @@ async fn fixture(
         desktop.app.remote.sync_profiles(&profiles).await;
     }
     let gate = desktop.app.remote.gate().await.unwrap();
-    gate.policy
-        .fixture
-        .lock()
-        .unwrap()
-        .insert(id, TestSsh(Arc::new(Mutex::new(client))));
+    gate.policy.fixture.lock().unwrap().insert(
+        id,
+        TestSsh {
+            client: Arc::new(Mutex::new(client)),
+            interleave_flow_control,
+        },
+    );
     desktop.app.sessions.lock().await.insert(id, session);
     (id, rx, send)
 }
@@ -996,6 +1040,43 @@ async fn event(rx: &mut mpsc::UnboundedReceiver<&'static str>, expected: &str) {
         timeout(Duration::from_secs(2), rx.recv()).await.unwrap(),
         Some(expected)
     );
+}
+
+#[tokio::test]
+async fn n4_launcher_terminal_open_waits_for_replies_amid_flow_control() {
+    let desktop = Desktop::new().await;
+    let device = desktop.pair().await;
+    let (_, mut ssh, _) = fixture_with_flow_control(
+        &desktop,
+        Some(crate::profile::Environment::Development),
+        false,
+        true,
+    )
+    .await;
+    let mut phone = authenticate(&desktop, &device).await;
+    let alias = terminal_alias(&mut phone).await;
+    let request = |rid: &str, cols: u32| {
+        json!({"type":"request","rid":rid,"op":"terminal.open",
+            "params":{"session":alias,"cols":cols,"rows":24}})
+    };
+
+    send(&mut phone, request("r2", 80)).await;
+    let channel = opened_terminal(&mut phone, "r2").await;
+    event(&mut ssh, "open").await;
+    event(&mut ssh, "shell").await;
+    send(&mut phone, json!({"type":"close","channel":channel})).await;
+    assert_eq!(
+        read_control(&mut phone).await,
+        json!({"type":"closed","channel":channel})
+    );
+    event(&mut ssh, "close").await;
+
+    send(&mut phone, request("r3", 81)).await;
+    terminal_error(&mut phone, "r3", "TERMINAL_FAILED").await;
+    for expected in ["open", "pty_refused", "close"] {
+        event(&mut ssh, expected).await;
+    }
+    assert_eq!(desktop.status().await["terminals"], json!([]));
 }
 
 #[tokio::test]
