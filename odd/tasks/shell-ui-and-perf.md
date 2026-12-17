@@ -13,12 +13,13 @@ Branch `feat/shell-ui-and-perf`. Two independent fronts: (A) a visual redesign o
 
 ## Tasks
 
-- T1 — S1, S3, S6 — worker (perf) — commit: pending
-- T2 — S2, S4, S5 — worker (redesign) — commit: pending
-- T3 — S1–S6 — parent: integrate, run full test suites, build, visual check of the running app — pending
+- T1 — S1, S3, S6 — worker (perf) — commit: ce7ab03 (worker: cargo test 640 ok, pnpm test 1391 ok, tsc ok); independent verify: REQUIRES FIXES (see L4); fixes in c2cfe46 (worker: cargo test 649 ok, pnpm test 1391 ok, tsc ok); re-verify (mxs3ktz7): APPROVED, defects 1-4 fixed, S6a/d/e pass, 338/338 offline; non-blocking: forced terminal close under extreme backpressure
+- T2 — S2, S4, S5 — worker (redesign) — commit: 04a7d55 (focused vitest 222/222; full suite, build and visual check in T3)
+- T3 — S1–S6 — parent: tsc ok, pnpm test 1391/1391, cargo test 649 ok (645 lib + 4 bridge), release .app built (updater signing skipped: no TAURI_SIGNING_PRIVATE_KEY); visual check on real app and real-server speed test pending on user
 
 ## Log
 
 - L1 (user, original request in this thread): "revisa este proyecto y dime con que esta hecho?" → "es mejor tauri o migrar a rust para que sea mas fluida como gentle shell desktop" → "solo se usa en mac mismo en archivos grandes o directororios pesados es super lento y revisa como esta ahora mi UI" → "ya esta activado el permiso quiero una ionterfaz como gentle shell desktop"
 - L2 (user answers): Enfoque = "Rediseño visual en Tauri (recomendado)"; Rendimiento = "Sí, en paralelo"; Acento = "Configurable por tema".
+- L4 (verify mxs32f7a, on ce7ab03): S6b pass, S6c pass, S6a fail, S6d/S6e partial, S1 not proven (no real-server measurement). Defects: (1 high) cancel leaves queued pipelined writes in RawSftpSession; (2 high) pipeline handles lack guaranteed close on error/cancel; (3 medium) finish() result and cancel-during-close ignored -> Completed; (4 medium) disconnect aborts terminal task before OutputBatcher flush. Sent back to the T1 worker.
 - L3 (evidence): explorer diagnosis ranked causes: sequential 64 KiB SFTP I/O (sftp.rs:32,647-683,755-786); double tree walk before folder download (useSftpTransfers.ts:66-78, sftp.rs:980-1001,1763); non-virtualized FilePane (FilePane.tsx:717-733); per-symlink sequential metadata (sftp.rs:248-280, commands/sftp.rs:1018-1045); per-chunk progress cloning Map (transferStore.ts:35-42, useSftp.ts:65); unbatched terminal output (ssh/terminal.rs:178-198, useTerminal.ts:560-568).
