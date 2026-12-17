@@ -5,6 +5,7 @@
 // each multi-file loop resolves its conflicts sequentially.
 
 import { useCallback, useRef } from "react";
+import { selectedRemoteEntries } from "./listingEntries";
 import { joinRemotePath } from "./remotePath";
 import { useI18n } from "../../lib/i18n";
 import { tauriInvoke } from "../../lib/tauri";
@@ -258,9 +259,7 @@ export function useSftpTransfers({
 	/** Download every selected remote entry (toolbar action). */
 	const downloadSelected = useCallback(() => {
 		const resolveConflict = beginOperation();
-		const downloadEntries = [...remoteSelected]
-			.map((path) => sftp.remotePane.entries.find((e) => e.path === path))
-			.filter((entry): entry is FileEntry => !!entry);
+		const downloadEntries = selectedRemoteEntries(sftp.remotePane.entries, sftp.remotePane.path, remoteSelected);
 
 		void (async () => {
 			const errors: string[] = [];

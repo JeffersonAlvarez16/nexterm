@@ -705,6 +705,9 @@ export const es: Record<TranslationKey, string> = {
   "sftp.conflict.skipAll": "Omitir todo",
   "sftp.conflict.overwrite": "Sobreescribir",
   "sftp.conflict.overwriteAll": "Sobreescribir todo",
+  "sftp.entryCount": "{count} elementos",
+  "sftp.filteredEntryCount": "{count} elementos · {filtered} filtrados",
+  "sftp.loadingEntryCount": "Cargando… {count}",
 
   // General
   "general.ok": "OK",

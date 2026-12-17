@@ -7,6 +7,7 @@ import { tauriInvoke } from "../../lib/tauri";
 import type { FileEntry } from "../../lib/types";
 import { useToastStore } from "../../stores/toastStore";
 import { useSftp } from "./useSftp";
+import type { CompactRemoteEntry } from "./listingEntries";
 import { useSftpConflicts } from "./useSftpConflicts";
 import { useSftpTransfers } from "./useSftpTransfers";
 
@@ -49,7 +50,10 @@ async function setup(local: FileEntry[] = [], remote: FileEntry[] = []) {
   }, { wrapper });
   invoke.mockResolvedValueOnce(local).mockImplementationOnce(async (_command, args) => {
     const channel = args?.onEntries as { onmessage: (message: object) => void };
-    channel.onmessage({ type: "batch", entries: remote });
+    const entries = remote.map(({ name, size, modified, permissions, fileType }): CompactRemoteEntry =>
+      fileType === "directory" ? [name, size, modified, permissions, 1] : [name, size, modified, permissions],
+    );
+    channel.onmessage({ type: "batch", entries });
   });
   await act(async () => {
     await result.current.sftp.listLocalDir("/local");
@@ -112,7 +116,7 @@ describe("SFTP transfers", () => {
       invoke.mockImplementation(async (command, args) => {
         if (command === "sftp_list_dir" && args?.path === "/B") {
           const channel = args.onEntries as { onmessage: (event: object) => void };
-          channel.onmessage({ type: "batch", entries: [{ ...entry("remote", "other"), path: "/B/other" }] });
+          channel.onmessage({ type: "batch", entries: [["other", 42, 0, 0]] });
           await listing;
         }
         return null;

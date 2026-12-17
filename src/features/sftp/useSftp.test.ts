@@ -5,6 +5,7 @@ import type { FileEntry, TransferEvent } from "../../lib/types";
 import { tauriInvoke } from "../../lib/tauri";
 import { useTransferStore } from "../../stores/transferStore";
 import { useSftp } from "./useSftp";
+import type { CompactRemoteEntry } from "./listingEntries";
 import { useSftpBootstrap } from "./useSftpPaneNavigation";
 
 vi.mock("@tauri-apps/api/path", () => ({ homeDir: async () => "/local-home" }));
@@ -57,6 +58,11 @@ it("cancels a superseded remote listing even if its registration arrives late", 
     sessionId: "session", requestId: first?.requestId,
   });
 
+  const stream = first?.onEntries as { onmessage: (message: object) => void };
+  invoke.mockClear();
+  act(() => stream.onmessage({ type: "batch", entries: [["old", 1, null, 0]], checkpoint: 4 }));
+  expect(invoke).not.toHaveBeenCalled();
+  expect(result.current.remotePreview).toMatchObject({ path: "/light", count: 0, entries: [] });
   await act(async () => newest.resolve([]));
   await act(async () => older.reject("stale error"));
   expect(result.current.remotePane).toEqual({
@@ -87,15 +93,15 @@ it("previews a 75k-entry stream without committing or copying the whole listing 
   invoke.mockReset().mockImplementation(async (command) => command === "sftp_list_dir" ? done.promise : undefined);
   const { result } = renderHook(() => useSftp("session"));
   act(() => result.current.navigateRemote("/heavy"));
-  type Stream = { onmessage: (value: { type: "batch"; entries: FileEntry[]; checkpoint?: number }) => void };
+  type Row = [string, number, number | null, number];
+  type Stream = { onmessage: (value: { type: "batch"; entries: Row[]; checkpoint?: number }) => void };
   const stream = invoke.mock.calls[0]?.[1]?.onEntries as Stream;
   expect(stream).toBeDefined();
-  const batch = (start: number, count: number) => Array.from({ length: count }, (_, i) => {
-    const name = `FACTURA${start + i}.txt`;
-    return { name, path: `/heavy/${name}`, fileType: "file", size: 1, permissions: 0,
-      permissionsStr: "", modified: null, accessed: null, owner: null, group: null } as FileEntry;
-  });
-  act(() => stream.onmessage({ type: "batch", entries: batch(0, 128) }));
+  const batch = (start: number, count: number) => Array.from({ length: count }, (_, i): Row =>
+    [`FACTURA${start + i}.txt`, 1, null, 0],
+  );
+  const first = batch(0, 128);
+  act(() => stream.onmessage({ type: "batch", entries: first }));
   expect(result.current.remotePreview).toMatchObject({ path: "/heavy", count: 128 });
   const preview = result.current.remotePreview?.entries;
   expect(preview).toHaveLength(128);
@@ -115,7 +121,8 @@ it("previews a 75k-entry stream without committing or copying the whole listing 
   });
   await act(async () => done.resolve());
   expect(result.current.remotePane.entries).toHaveLength(total);
-  expect(result.current.remotePane.entries[total - 1]?.name).toBe(`FACTURA${total - 1}.txt`);
+  expect(result.current.remotePane.entries[0]).toBe(first[0]);
+  expect(result.current.remotePane.entries[total - 1]).toEqual([`FACTURA${total - 1}.txt`, 1, null, 0]);
   expect(result.current.remotePane).toMatchObject({ path: "/heavy", loading: false, error: null });
   expect(result.current.remotePreview).toBeNull();
 });
@@ -197,12 +204,9 @@ it("does not navigate back to a stale path when a directory mutation finishes", 
 
 it("refreshes after both same-directory mutations and ignores the older refresh", async () => {
   const finishB = deferred<void>();
-  const olderListing = deferred<FileEntry[]>();
-  const entries: FileEntry[] = [];
-  const addFolder = (path: string) => entries.push({
-    name: path.split("/").pop()!, path, fileType: "directory", size: 0,
-    permissions: 0, permissionsStr: "", modified: null, accessed: null, owner: null, group: null,
-  });
+  const olderListing = deferred<CompactRemoteEntry[]>();
+  const entries: CompactRemoteEntry[] = [];
+  const addFolder = (path: string) => entries.push([path.split("/").pop()!, 0, null, 0, 1]);
   let listings = 0;
   invoke.mockReset().mockImplementation(async (command, args) => {
     if (command === "sftp_list_dir") {
@@ -224,13 +228,13 @@ it("refreshes after both same-directory mutations and ignores the older refresh"
     path: "/parent", entries, loading: false, error: null,
     history: ["/parent"], historyIndex: 0,
   });
-  expect(result.current.remotePane.entries.map(({ name }) => name)).toEqual(["a", "b"]);
+  expect(result.current.remotePane.entries.map(([name]) => name)).toEqual(["a", "b"]);
   expect(invoke.mock.calls.filter(([command]) => command === "sftp_list_dir")).toEqual(
     Array.from({ length: 3 }, () => ["sftp_list_dir", expect.objectContaining({ sessionId: "session", path: "/parent" })]),
   );
 
   await act(async () => olderListing.resolve(olderEntries));
-  expect(result.current.remotePane.entries.map(({ name }) => name)).toEqual(["a", "b"]);
+  expect(result.current.remotePane.entries.map(([name]) => name)).toEqual(["a", "b"]);
 });
 
 it.each([

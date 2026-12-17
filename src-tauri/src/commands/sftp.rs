@@ -393,12 +393,39 @@ impl Drop for ListingRegistration {
     }
 }
 
+// Desktop listing IPC only; keep FileEntry intact for stat and other consumers.
+// The webview retains these tuples and reconstructs paths from the listed directory.
+// Keep the optional kind codes in sync with CompactRemoteEntry in listingEntries.ts.
+#[derive(serde::Serialize)]
+struct CompactListingEntry(
+    String,
+    u64,
+    Option<i64>,
+    u32,
+    #[serde(skip_serializing_if = "Option::is_none")] Option<u8>,
+);
+
+impl From<FileEntry> for CompactListingEntry {
+    fn from(entry: FileEntry) -> Self {
+        let kind = match (entry.file_type, entry.link_target.as_deref()) {
+            (FileType::File, _) => None,
+            (FileType::Directory, _) => Some(1),
+            (FileType::Symlink, Some("directory")) => Some(2),
+            (FileType::Symlink, Some("file")) => Some(3),
+            (FileType::Symlink, Some("broken")) => Some(4),
+            (FileType::Other, _) => Some(5),
+            (FileType::Symlink, _) => Some(6),
+        };
+        Self(entry.name, entry.size, entry.modified, entry.permissions, kind)
+    }
+}
+
 #[derive(serde::Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum ListingEvent {
     Ready,
     Batch {
-        entries: Vec<FileEntry>,
+        entries: Vec<CompactListingEntry>,
         #[serde(skip_serializing_if = "Option::is_none")]
         checkpoint: Option<u32>,
     },
@@ -436,6 +463,7 @@ impl ListingOutput {
         // Bound messages queued in Tauri and the webview. A final checkpoint
         // also guarantees that IPC completion cannot overtake the final batch.
         let checkpoint = (finish || self.batches % LISTING_BATCH_WINDOW == 0).then_some(self.batches);
+        let entries = entries.into_iter().map(CompactListingEntry::from).collect();
         self.send(ListingEvent::Batch { entries, checkpoint })?;
         if self.entries != 0 && self.first_batch.is_none() {
             self.first_batch = Some(self.started.elapsed());
@@ -1505,6 +1533,84 @@ pub async fn sftp_check_conflicts(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn listing_ipc_is_at_least_three_times_smaller_for_75k_files() {
+        use super::*;
+        use serde_json::{json, Value};
+        use tauri::ipc::InvokeResponseBody;
+
+        let cancel = CancellationToken::new();
+        let (ack_tx, ack) = watch::channel(u32::MAX);
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let captured = messages.clone();
+        let channel = Channel::new(move |body| {
+            let InvokeResponseBody::Json(body) = body else { panic!("expected JSON event"); };
+            captured.lock().unwrap().push(body);
+            Ok(())
+        });
+        let mut output = ListingOutput {
+            channel, cancel, ack, started: Instant::now(), first_batch: None,
+            batches: 0, bytes: 0, entries: 0, serialize: Duration::ZERO, wait: Duration::ZERO,
+        };
+        let make_file = |i| {
+            let name = format!("FACTURA{i:05}.xml");
+            FileEntry {
+                path: format!("/home/example/BUZZSRI/errores/{name}"),
+                name, file_type: FileType::File, size: 8192 + i, permissions: 0o100644,
+                permissions_str: "-rw-r--r--".into(), modified: Some(1_700_000_000 + i as i64),
+                accessed: Some(1_700_000_000), owner: Some(1000), group: Some(1000), link_target: None,
+            }
+        };
+        const TOTAL: usize = 75_000;
+        output.send(ListingEvent::Ready).unwrap();
+        let mut before = r#"{"type":"ready"}"#.len();
+        for (i, start) in (0..TOTAL).step_by(listing::BATCH_SIZE).enumerate() {
+            let entries: Vec<_> = (start..(start + listing::BATCH_SIZE).min(TOTAL))
+                .map(|index| make_file(index as u64)).collect();
+            let mut legacy = json!({ "type": "batch", "entries": &entries });
+            if (i + 1) % LISTING_BATCH_WINDOW as usize == 0 {
+                legacy["checkpoint"] = json!(i + 1);
+            }
+            before += legacy.to_string().len();
+            output.batch(entries, false).await.unwrap();
+        }
+        let final_checkpoint = output.batches + 1;
+        before += json!({ "type": "batch", "entries": [], "checkpoint": final_checkpoint }).to_string().len();
+        output.batch(Vec::new(), true).await.unwrap();
+        let messages = messages.lock().unwrap();
+        let after: usize = messages.iter().map(String::len).sum();
+        assert!(after * 3 <= before, "listing JSON bytes (old -> compact): {before} -> {after}");
+        assert_eq!((before, after), (17_625_611, 3_300_611));
+        assert_eq!(output.bytes, after);
+        assert_eq!(output.entries, TOTAL);
+        let first: Value = serde_json::from_str(&messages[1]).unwrap();
+        assert_eq!(first["entries"][0], json!(["FACTURA00000.xml", 8192, 1_700_000_000, 0o100644]));
+        let final_event: Value = serde_json::from_str(messages.last().unwrap()).unwrap();
+        assert_eq!(final_event, json!({ "type": "batch", "entries": [], "checkpoint": final_checkpoint }));
+        drop(ack_tx);
+    }
+
+    #[test]
+    fn listing_wire_kinds_preserve_directories_symlinks_and_other_entries() {
+        use super::*;
+        use serde_json::json;
+        for (file_type, link_target, kind) in [
+            (FileType::Directory, None, 1),
+            (FileType::Symlink, Some("directory"), 2),
+            (FileType::Symlink, Some("file"), 3),
+            (FileType::Symlink, Some("broken"), 4),
+            (FileType::Other, None, 5),
+            (FileType::Symlink, None, 6),
+        ] {
+            let row = CompactListingEntry::from(FileEntry {
+                name: "é\".txt".into(), path: "/parent/é\".txt".into(), file_type, size: 7,
+                permissions: 0o755, permissions_str: "unused".into(), modified: None,
+                accessed: None, owner: None, group: None, link_target: link_target.map(str::to_owned),
+            });
+            assert_eq!(serde_json::to_value(row).unwrap(), json!(["é\".txt", 7, null, 0o755, kind]));
+        }
+    }
+
     #[tokio::test]
     async fn listing_waits_for_browser_checkpoint_before_producing_more_batches() {
         use super::*;

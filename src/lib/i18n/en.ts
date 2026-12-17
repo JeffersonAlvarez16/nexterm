@@ -688,6 +688,9 @@ export const en = {
   "sftp.conflict.skipAll": "Skip All",
   "sftp.conflict.overwrite": "Overwrite",
   "sftp.conflict.overwriteAll": "Overwrite All",
+  "sftp.entryCount": "{count} items",
+  "sftp.filteredEntryCount": "{count} items · {filtered} filtered",
+  "sftp.loadingEntryCount": "Loading… {count}",
 
   // General
   "general.ok": "OK",

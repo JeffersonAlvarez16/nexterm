@@ -7,9 +7,11 @@ import type { FileEntry, SearchResult } from "../../lib/types";
 import type { TranslationKey } from "../../lib/i18n";
 import type { SortConfig } from "./sftp.types";
 import type { SearchMode } from "./filePaneTypes";
+import { isCompact, listingName, listingPath, listingPermissions, materializeEntry, remoteEntryName, type ListingEntry } from "./listingEntries";
 
 /** Check if an entry is navigable (directory or symlink pointing to a directory). */
-export function isNavigable(entry: FileEntry): boolean {
+export function isNavigable(entry: ListingEntry): boolean {
+  if (isCompact(entry)) return entry[4] === 1 || entry[4] === 2;
   return (
     entry.fileType === "directory" ||
     (entry.fileType === "symlink" && entry.linkTarget === "directory")
@@ -94,7 +96,7 @@ export const SORT_RUN_SIZE = 4_096;
 
 function entryComparator(sort: SortConfig) {
   const dir = sort.direction === "asc" ? 1 : -1;
-  return (a: FileEntry, b: FileEntry) => {
+  return (a: ListingEntry, b: ListingEntry) => {
     // Directories (and symlinks to directories) always first
     const aIsDir = isNavigable(a);
     const bIsDir = isNavigable(b);
@@ -103,30 +105,30 @@ function entryComparator(sort: SortConfig) {
 
     switch (sort.field) {
       case "name":
-        return dir * NAME_COLLATOR.compare(a.name, b.name);
+        return dir * NAME_COLLATOR.compare(listingName(a), listingName(b));
       case "size":
-        return dir * (a.size - b.size);
+        return dir * ((isCompact(a) ? a[1] : a.size) - (isCompact(b) ? b[1] : b.size));
       case "modified":
-        return dir * ((a.modified ?? 0) - (b.modified ?? 0));
+        return dir * (((isCompact(a) ? a[2] : a.modified) ?? 0) - ((isCompact(b) ? b[2] : b.modified) ?? 0));
       case "permissions":
-        return dir * a.permissionsStr.localeCompare(b.permissionsStr);
+        return dir * listingPermissions(a).localeCompare(listingPermissions(b));
       default:
         return 0;
     }
   };
 }
 
-export function sortEntries(entries: FileEntry[], sort: SortConfig): FileEntry[] {
+export function sortEntries<T extends ListingEntry>(entries: T[], sort: SortConfig): T[] {
   return [...entries].sort(entryComparator(sort));
 }
 
 /** Stable merge of small native sorts; yield to input and paint between slices. */
-export async function sortEntriesInSlices(
-  entries: FileEntry[], sort: SortConfig, signal: AbortSignal,
-): Promise<FileEntry[] | undefined> {
+export async function sortEntriesInSlices<T extends ListingEntry>(
+  entries: T[], sort: SortConfig, signal: AbortSignal,
+): Promise<T[] | undefined> {
   const compare = entryComparator(sort);
-  let source: FileEntry[] = new Array(entries.length);
-  let target: FileEntry[] = new Array(entries.length);
+  let source: T[] = new Array(entries.length);
+  let target: T[] = new Array(entries.length);
   let deadline = performance.now() + 8;
   const yieldToUi = async () => {
     if (performance.now() >= deadline) {
@@ -162,14 +164,14 @@ export async function sortEntriesInSlices(
 }
 
 /** Apply the local name filter, active only in "filter" search mode. */
-export function filterEntries(
-  entries: FileEntry[],
+export function filterEntries<T extends ListingEntry>(
+  entries: T[],
   searchQuery: string | undefined,
   searchMode: SearchMode | undefined,
-): FileEntry[] {
+): T[] {
   if (!searchQuery || searchMode !== "filter") return entries;
   const q = searchQuery.toLowerCase();
-  return entries.filter((e) => e.name.toLowerCase().includes(q));
+  return entries.filter((e) => listingName(e).toLowerCase().includes(q));
 }
 
 export function nextSortConfig(
@@ -198,7 +200,8 @@ export function nextRowClickSelection(
   entry: FileEntry,
   modifiers: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean },
   selectedEntries: Set<string> | undefined,
-  sortedEntries: FileEntry[],
+  sortedEntries: ListingEntry[],
+  directory = "",
 ): Set<string> {
   if (modifiers.ctrlKey || modifiers.metaKey) {
     const next = new Set(selectedEntries);
@@ -213,14 +216,15 @@ export function nextRowClickSelection(
   if (modifiers.shiftKey && selectedEntries && selectedEntries.size > 0) {
     const lastSelected = Array.from(selectedEntries).pop();
     if (!lastSelected) return new Set([entry.path]);
-    const lastIdx = sortedEntries.findIndex((e) => e.path === lastSelected);
-    const curIdx = sortedEntries.findIndex((e2) => e2.path === entry.path);
+    const lastName = remoteEntryName(directory, lastSelected);
+    const lastIdx = sortedEntries.findIndex((e) => isCompact(e) ? e[0] === lastName : e.path === lastSelected);
+    const curIdx = sortedEntries.findIndex((e) => isCompact(e) ? e[0] === entry.name : e.path === entry.path);
     const [start, end] =
       lastIdx < curIdx ? [lastIdx, curIdx] : [curIdx, lastIdx];
     const next = new Set(selectedEntries);
     for (let i = start; i <= end; i++) {
       const e = sortedEntries[i];
-      if (e) next.add(e.path);
+      if (e) next.add(listingPath(e, directory));
     }
     return next;
   }
@@ -232,11 +236,14 @@ export function nextRowClickSelection(
 export function draggedEntries(
   entry: FileEntry,
   selectedEntries: Set<string> | undefined,
-  sortedEntries: FileEntry[],
+  sortedEntries: ListingEntry[],
+  directory = "",
 ): FileEntry[] {
-  return selectedEntries && selectedEntries.has(entry.path)
-    ? sortedEntries.filter((en) => selectedEntries.has(en.path))
-    : [entry];
+  if (!selectedEntries?.has(entry.path)) return [entry];
+  const selectedNames = new Set(Array.from(selectedEntries, (path) => remoteEntryName(directory, path)));
+  return sortedEntries
+    .filter((en) => isCompact(en) ? selectedNames.has(en[0]) : selectedEntries.has(en.path))
+    .map((en) => materializeEntry(en, directory));
 }
 
 /** Serialize dragged entries, preserving fileType so folder transfers survive the drop. */
@@ -319,11 +326,11 @@ export function isTypeSearchKey(
 
 /** Index of the first entry whose name starts with the query (case-insensitive). */
 export function findPrefixMatchIndex(
-  entries: FileEntry[],
+  entries: ListingEntry[],
   query: string,
 ): number {
   const lowerQuery = query.toLowerCase();
   return entries.findIndex((item) =>
-    item.name.toLowerCase().startsWith(lowerQuery),
+    listingName(item).toLowerCase().startsWith(lowerQuery),
   );
 }
