@@ -151,6 +151,48 @@ async fn eof_before_data_preserves_request_order() {
 }
 
 #[tokio::test]
+async fn abandoned_open_does_not_stall_later_listings() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::{oneshot, Semaphore};
+
+    let slot = Arc::new(Semaphore::new(1));
+    let cancel = CancellationToken::new();
+    let (started, in_flight) = oneshot::channel();
+    let (release, pending) = oneshot::channel();
+    let first = ssh_request(
+        &cancel,
+        SSH_REQUEST_TIMEOUT,
+        listing::acquire_listing_channel(slot.clone(), move |_| async move {
+            started.send(()).unwrap();
+            // The cancelled browser request has not received confirmation.
+            let _ = pending.await;
+            Err(AppError::NotConnected)
+        }),
+    );
+    tokio::pin!(first);
+    tokio::select! {
+        begun = in_flight => begun.unwrap(),
+        _ = &mut first => panic!("first listing must still be awaiting confirmation"),
+    }
+    cancel.cancel();
+    assert!(matches!(first.await, Err(AppError::NotConnected)));
+
+    let sends = Arc::new(AtomicUsize::new(0));
+    let second_sends = sends.clone();
+    let later = tokio::time::timeout(
+        Duration::from_secs(1),
+        listing::acquire_listing_channel(slot, move |_| async move {
+            second_sends.fetch_add(1, Ordering::Relaxed);
+            Err(AppError::NotConnected)
+        }),
+    ).await.expect("later listing waited for the abandoned CHANNEL_OPEN");
+    assert!(matches!(later, Err(AppError::Sftp(ref message))
+        if message == "Dedicated SFTP listing channel is busy"));
+    assert_eq!(sends.load(Ordering::Relaxed), 0, "fallback must not send a second CHANNEL_OPEN");
+    release.send(()).unwrap();
+}
+
+#[tokio::test]
 async fn cancelled_channel_open_sends_close_after_late_confirmation() {
     use russh::{client, keys, server, ChannelId};
     use tokio::sync::{mpsc, oneshot};
@@ -236,14 +278,10 @@ async fn cancelled_channel_open_sends_close_after_late_confirmation() {
         assert!(matches!(attempt.await, Err(AppError::NotConnected)));
         assert!(closed.try_recv().is_err(), "server has not confirmed the channel");
 
-        let next_listing = open_listing();
-        tokio::pin!(next_listing);
-        assert!(futures_util::poll!(&mut next_listing).is_pending());
         release.send(()).unwrap();
-        let reopened = next_listing.await.expect("next listing should be able to open");
+        assert_eq!(closed.recv().await, Some(channel), "the late confirmation must be closed");
+        let reopened = open_listing().await.expect("a later listing should be able to open after cleanup");
         let next_channel = opened.recv().await.unwrap();
-        // The next OPEN may not overtake the CLOSE for the abandoned channel.
-        assert_eq!(closed.try_recv(), Ok(channel), "cancelled CHANNEL_OPEN never sent CLOSE before the next OPEN");
         assert_ne!(next_channel, channel);
         drop(reopened);
         assert_eq!(closed.recv().await, Some(next_channel));

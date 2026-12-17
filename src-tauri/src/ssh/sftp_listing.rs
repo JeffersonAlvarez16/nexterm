@@ -6,7 +6,7 @@ use super::*;
 use futures_util::stream::{self, FuturesOrdered};
 use russh_sftp::client::{error::Error, RawSftpSession};
 use russh_sftp::protocol::{FileAttributes, FileType as RemoteFileType, StatusCode};
-use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 const READDIR_WINDOW: usize = 16;
 const STAT_WINDOW: usize = 8;
@@ -71,7 +71,10 @@ pub(super) async fn acquire_listing_channel<F>(
 where
     F: Future<Output = Result<SshChannel, AppError>> + Send + 'static,
 {
-    let permit = slot.acquire_owned().await.map_err(|_| AppError::NotConnected)?;
+    let permit = slot.try_acquire_owned().map_err(|error| match error {
+        TryAcquireError::NoPermits => AppError::Sftp("Dedicated SFTP listing channel is busy".into()),
+        TryAcquireError::Closed => AppError::NotConnected,
+    })?;
     let (send, receive) = oneshot::channel();
     let abandoned = CancellationToken::new();
     let _abandon_on_drop = abandoned.clone().drop_guard();
@@ -103,8 +106,9 @@ pub(crate) async fn open(
                 _ = abandoned.cancelled() => return Err(AppError::NotConnected),
                 ssh = ssh.read() => ssh,
             };
-            // Cancellation before we have a handle skips the request. Once
-            // this future is polled, it owns cleanup through confirmation.
+            // russh 0.50.4 borrows the handle until CHANNEL_OPEN completes.
+            // Keep this read lock to close late confirmations; if the peer
+            // never replies, it can remain held until the transport closes.
             ssh.channel_open_session().await.map_err(AppError::Ssh)
         }).await?;
         opened.channel.as_ref().unwrap().request_subsystem(true, "sftp").await

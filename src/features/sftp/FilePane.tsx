@@ -163,6 +163,7 @@ export function FilePane({
     const sortedEntries = currentSort ?? sortedSmall;
     const readOnly = loading || sorting;
     const shownPath = listingPreview?.path ?? path;
+    const canDrop = !!onDrop && (source === "local" || (!!path && shownPath === path));
     const transferTitle = source === "local" ? t("sftp.uploadTitle") : t("sftp.downloadTitle");
     const transferLabel = transferDisabledReason ? `${transferTitle} — ${transferDisabledReason}` : transferTitle;
 
@@ -414,13 +415,13 @@ export function FilePane({
 
     const handleDragOver = useCallback((e: React.DragEvent) => {
         e.preventDefault();
-        e.dataTransfer.dropEffect = "copy";
-    }, []);
+        e.dataTransfer.dropEffect = canDrop ? "copy" : "none";
+    }, [canDrop]);
 
     const handleDrop = useCallback(
         (e: React.DragEvent) => {
             e.preventDefault();
-            if (!onDrop) return;
+            if (!canDrop || !onDrop) return;
             // SftpBrowser handles the actual cross-pane transfer logic; we just
             // reconstruct FileEntry objects from the dragged metadata.
             const syntheticEntries = parseDragPayload(
@@ -429,7 +430,7 @@ export function FilePane({
             if (!syntheticEntries) return;
             onDrop(syntheticEntries);
         },
-        [onDrop],
+        [canDrop, onDrop],
     );
 
     // Handle search result double-click: navigate to containing directory
@@ -463,7 +464,7 @@ export function FilePane({
         <div
             className={`sftp-pane ${isFocused ? "sftp-pane-focused" : ""}`}
             onDragOver={handleDragOver}
-            onDrop={listingPreview ? undefined : handleDrop}
+            onDrop={handleDrop}
             onContextMenu={(e) => {
                 e.preventDefault();
                 if (!listingPreview) onContextMenu?.(e, null);

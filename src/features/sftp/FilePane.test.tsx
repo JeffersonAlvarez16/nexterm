@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../../lib/i18n";
 import type { FileEntry } from "../../lib/types";
 import { FilePane } from "./FilePane";
+import { serializeDragPayload } from "./filePaneLogic";
 
 function entry(name: string): FileEntry {
     return {
@@ -56,6 +57,34 @@ describe("FilePane", () => {
         fireEvent.change(path, { target: { value: "/light" } });
         fireEvent.keyDown(path, { key: "Enter" });
         expect(navigate).toHaveBeenCalledExactlyOnceWith("/light");
+    });
+
+    it.each([
+        ["accepts drops during a refresh of the displayed directory", "/remote", true],
+        ["rejects drops during navigation to a different directory", "/other", false],
+    ] as const)("%s", (_rule, previewPath, accepts) => {
+        const onDrop = vi.fn();
+        const file = { ...entry("invoice.txt"), path: "/local/invoice.txt", modified: null };
+        const dataTransfer = { getData: vi.fn(() => serializeDragPayload([file])), dropEffect: "none" };
+        const { container } = render(
+            <I18nProvider>
+                <FilePane source="remote" path="/remote" entries={[]} loading
+                    listingPreview={{ path: previewPath, entries: [], count: 0 }}
+                    error={null} onNavigate={vi.fn()} onNavigateUp={vi.fn()} onRefresh={vi.fn()} onDrop={onDrop} />
+            </I18nProvider>,
+        );
+        expect(screen.getByRole("textbox", { name: /navigate|navegar/i })).toHaveValue(previewPath);
+        const pane = container.querySelector(".sftp-pane")!;
+        fireEvent.dragOver(pane, { dataTransfer });
+        fireEvent.drop(pane, { dataTransfer });
+        if (accepts) {
+            expect(onDrop).toHaveBeenCalledExactlyOnceWith([file]);
+            expect(dataTransfer.getData).toHaveBeenCalledExactlyOnceWith("text/plain");
+        } else {
+            expect(onDrop).not.toHaveBeenCalled();
+            expect(dataTransfer.getData).not.toHaveBeenCalled();
+        }
+        expect(dataTransfer.dropEffect).toBe(accepts ? "copy" : "none");
     });
 
     it("bounds row rendering and per-batch work when a 32k-entry stream reports a huge viewport", async () => {

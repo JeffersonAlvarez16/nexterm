@@ -512,8 +512,8 @@ pub async fn sftp_list_dir(
             }
             Err(_) if cancel.is_cancelled() => return Err(AppError::TransferCancelled),
             Err(_) => {
-                // Some SSH servers only allow one subsystem. Preserve browsing
-                // on the shared SFTP connection without cancelling other work.
+                // Use the shared subsystem if the dedicated open was refused,
+                // or if an earlier CHANNEL_OPEN is still pending.
                 let shared = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(AppError::TransferCancelled),
