@@ -2,8 +2,10 @@
 //! only polls one read/write future at a time and keeps its handle private.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use futures_util::{stream, StreamExt, TryStreamExt};
+use futures_util::stream::{FuturesOrdered, FuturesUnordered};
+use futures_util::{Stream, StreamExt};
 use russh_sftp::client::{error::Error, rawsession::Limits, RawSftpSession};
 use russh_sftp::extensions;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
@@ -17,6 +19,7 @@ use crate::state::SharedSshHandle;
 use super::open_sftp_stream;
 
 const WINDOW: usize = 16;
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_REQUEST: u64 = 32 * 1024;
 const MAX_REQUEST: u64 = 64 * 1024;
 const FOLDER_FILES: u64 = 3;
@@ -32,6 +35,16 @@ pub(super) struct BulkSession {
 
 fn sftp_error(operation: &str) -> impl FnOnce(Error) -> AppError + '_ {
     move |error| AppError::Sftp(format!("{operation}: {error}"))
+}
+
+/// RawSftpSession writes to an independent queue before awaiting the response.
+/// Dropping its request futures does not stop those packets from being sent.
+async fn drain_requests(mut pending: impl Stream + Unpin) -> Result<(), AppError> {
+    tokio::time::timeout(DRAIN_TIMEOUT, async {
+        while pending.next().await.is_some() {}
+    })
+    .await
+    .map_err(|_| AppError::Sftp("Timed out draining in-flight SFTP requests".into()))
 }
 
 impl BulkSession {
@@ -89,16 +102,23 @@ impl BulkSession {
         sync.and(close.map(|_| ()))
     }
 
-    async fn read_range(&self, handle: &str, start: u64) -> Result<Vec<u8>, AppError> {
+    async fn read_range(
+        &self,
+        handle: &str,
+        start: u64,
+        stop: &CancellationToken,
+    ) -> Result<Vec<u8>, AppError> {
         let mut data = Vec::new();
-        while data.len() < self.read_len as usize {
+        while data.len() < self.read_len as usize && !stop.is_cancelled() {
             let remaining = self.read_len - data.len() as u32;
             match self.session.read(handle, start + data.len() as u64, remaining).await {
                 Ok(response) if response.data.len() > remaining as usize => {
                     return Err(AppError::Sftp("Server returned more SFTP data than requested".into()));
                 }
                 Ok(response) if response.data.is_empty() => break,
-                Ok(response) if data.is_empty() && response.data.len() == remaining as usize => return Ok(response.data),
+                Ok(response) if data.is_empty() && response.data.len() == remaining as usize => {
+                    return Ok(response.data);
+                }
                 Ok(response) => data.extend_from_slice(&response.data),
                 Err(Error::Status(status)) if status.status_code == StatusCode::Eof => break,
                 Err(error) => return Err(sftp_error("Failed to read from remote file")(error)),
@@ -107,50 +127,117 @@ impl BulkSession {
         Ok(data)
     }
 
-    pub(super) async fn download(&self, handle: &str, local: &mut tokio::fs::File, size_hint: Option<u64>, progress: impl Fn(u64)) -> Result<(), AppError> {
-        // Consume the first EOF in offset order even if replies are reordered.
-        // Restrict speculation for small files; a stale size never truncates a file.
-        let step = self.read_len as u64;
-        let mut offset = 0;
-        let max_ranges = u64::MAX / step;
-        let mut range_count = size_hint.map_or(max_ranges, |size| (size / step).saturating_add(1).min(max_ranges));
-        loop {
-            let ranges = stream::iter(0..range_count)
-                .map(move |index| self.read_range(handle, offset + index * step))
-                .buffered(WINDOW);
-            tokio::pin!(ranges);
-            while let Some(data) = ranges.try_next().await? {
+    pub(super) async fn download(
+        &self,
+        handle: &str,
+        local: &mut tokio::fs::File,
+        size_hint: Option<u64>,
+        cancel: &CancellationToken,
+        progress: impl Fn(u64),
+    ) -> Result<(), AppError> {
+        let stop = cancel.child_token();
+        let mut pending = FuturesOrdered::new();
+        let result = async {
+            // Consume EOF in offset order even when replies are reordered.
+            // Restrict speculation for small files, without trusting the size as EOF.
+            let step = self.read_len as u64;
+            let max_ranges = u64::MAX / step;
+            let first_ranges = size_hint
+                .map_or(max_ranges, |size| (size / step).saturating_add(1).min(max_ranges));
+            let mut next = 0;
+            let mut end = first_ranges * step;
+            loop {
+                while !stop.is_cancelled() && next < end && pending.len() < WINDOW {
+                    pending.push_back(self.read_range(handle, next, &stop));
+                    next += step;
+                }
+                let data = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Err(AppError::TransferCancelled),
+                    data = pending.next() => data.transpose()?,
+                };
+                let Some(data) = data else {
+                    // The file grew beyond the original estimate.
+                    if end / step == max_ranges {
+                        return Err(AppError::Sftp("SFTP file offset overflow".into()));
+                    }
+                    end = max_ranges * step;
+                    continue;
+                };
                 if !data.is_empty() {
-                    local.write_all(&data).await.map_err(AppError::Io)?;
+                    super::cancellable(&stop, async {
+                        local.write_all(&data).await.map_err(AppError::Io)
+                    }).await?;
                     progress(data.len() as u64);
                 }
-                if data.len() < self.read_len as usize { return Ok(()); }
+                if data.len() < self.read_len as usize {
+                    return Ok(());
+                }
             }
-            // The file grew beyond the last speculative range. Read to EOF.
-            offset = offset.checked_add(range_count.saturating_mul(step))
-                .ok_or_else(|| AppError::Sftp("SFTP file offset overflow".into()))?;
-            range_count = (u64::MAX - offset) / step;
-            if range_count == 0 { return Err(AppError::Sftp("SFTP file offset overflow".into())); }
-        }
+        }.await;
+        // Even on EOF some speculative reads can be pending. Do not start
+        // more requests (including short-read retries) during the drain.
+        stop.cancel();
+        drain_requests(pending).await.and(result)
     }
 
-    pub(super) async fn upload(&self, handle: &str, local: tokio::fs::File, progress: impl Fn(u64)) -> Result<(), AppError> {
-        let len = (self.write_len as u64).min(self.write_packet_budget.saturating_sub(handle.len() as u64)).max(1) as usize;
-        let chunks = stream::try_unfold((local, 0u64), move |(mut local, offset): (tokio::fs::File, u64)| async move {
-            let mut data = vec![0; len];
-            let n = local.read(&mut data).await.map_err(AppError::Io)?;
-            if n == 0 { return Ok(None); }
-            data.truncate(n);
-            Ok(Some(((offset, data), (local, offset + n as u64))))
-        });
-        let writes = chunks.map_ok(|(offset, data)| async move {
-            let n = data.len() as u64;
-            self.session.write(handle, offset, data).await.map_err(sftp_error("Failed to write to remote file"))?;
-            Ok::<_, AppError>(n)
-        }).try_buffer_unordered(WINDOW);
-        tokio::pin!(writes);
-        while let Some(acknowledged) = writes.try_next().await? { progress(acknowledged); }
-        Ok(())
+    async fn write_chunk(
+        &self,
+        handle: &str,
+        offset: u64,
+        data: Vec<u8>,
+        stop: &CancellationToken,
+    ) -> Result<u64, AppError> {
+        // A queued future that hasn't sent its packet yet must not do so
+        // while draining. Once sent, keep polling it to its reply.
+        if stop.is_cancelled() {
+            return Ok(0);
+        }
+        let n = data.len() as u64;
+        self.session.write(handle, offset, data).await
+            .map_err(sftp_error("Failed to write to remote file"))?;
+        Ok(n)
+    }
+
+    pub(super) async fn upload(
+        &self,
+        handle: &str,
+        mut local: tokio::fs::File,
+        cancel: &CancellationToken,
+        progress: impl Fn(u64),
+    ) -> Result<(), AppError> {
+        let len = (self.write_len as u64)
+            .min(self.write_packet_budget.saturating_sub(handle.len() as u64))
+            .max(1) as usize;
+        let stop = cancel.child_token();
+        let mut pending = FuturesUnordered::new();
+        let result = async {
+            let mut offset = 0;
+            let mut eof = false;
+            let mut buffer = vec![0; len];
+            while !eof || !pending.is_empty() {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Err(AppError::TransferCancelled),
+                    reply = pending.next(), if !pending.is_empty() => {
+                        progress(reply.expect("pending write")?);
+                    }
+                    n = local.read(&mut buffer), if !eof && pending.len() < WINDOW => {
+                        let n = n.map_err(AppError::Io)?;
+                        eof = n == 0;
+                        if !eof {
+                            let mut data = std::mem::replace(&mut buffer, vec![0; len]);
+                            data.truncate(n);
+                            pending.push(self.write_chunk(handle, offset, data, &stop));
+                            offset += n as u64;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }.await;
+        stop.cancel();
+        drain_requests(pending).await.and(result)
     }
 }
 
@@ -207,7 +294,7 @@ mod tests {
             let bulk = BulkSession::initialize(stream).await.unwrap();
             let handle = bulk.open("/file", OpenFlags::READ).await.unwrap();
             let mut file = tokio::fs::File::create(&path).await.unwrap();
-            bulk.download(&handle, &mut file, Some(expected.len() as u64), |n| bytes.set(bytes.get() + n))
+            bulk.download(&handle, &mut file, Some(expected.len() as u64), &CancellationToken::new(), |n| bytes.set(bytes.get() + n))
                 .await.unwrap();
             file.flush().await.unwrap();
             bulk.finish(handle, false).await.unwrap();
@@ -269,7 +356,7 @@ mod tests {
             let bulk = BulkSession::initialize(stream).await.unwrap();
             let handle = bulk.open("/file", flags).await.unwrap();
             let file = tokio::fs::File::open(path).await.unwrap();
-            bulk.upload(&handle, file, |n| bytes.set(bytes.get() + n)).await.unwrap();
+            bulk.upload(&handle, file, &CancellationToken::new(), |n| bytes.set(bytes.get() + n)).await.unwrap();
             bulk.finish(handle, true).await.unwrap();
         };
         let server = async {
@@ -293,5 +380,183 @@ mod tests {
         };
         tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(client, server); })
             .await.expect("write window did not complete");
+    }
+
+    // Give the client a chance to fail before we release a held server reply.
+    async fn assert_not_finished(done: &Cell<bool>, phase: &str) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!done.get(), "transfer finished before {phase}");
+    }
+
+    async fn cancel_open_file(writing: bool) {
+        use super::super::{download_open_file, upload_open_file, Progress, TransferFile, UPLOAD_FLAGS};
+
+        let (stream, mut peer) = tokio::io::duplex(128 * 1024);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        if writing {
+            let mut contents = fixture();
+            contents.extend(fixture());
+            tokio::fs::write(&path, contents).await.unwrap();
+        }
+        let flags = if writing { UPLOAD_FLAGS } else { OpenFlags::READ };
+        let cancel = CancellationToken::new();
+        let done = Cell::new(false);
+        let client = async {
+            let bulk = BulkSession::initialize(stream).await.unwrap();
+            let handle = bulk.open("/file", flags).await.unwrap();
+            let file = TransferFile::Pipeline(&bulk, handle);
+            let channel = tauri::ipc::Channel::new(|_| Ok(()));
+            let progress = Progress::new(&channel, uuid::Uuid::nil(), 0);
+            let result = if writing {
+                upload_open_file(file, tokio::fs::File::open(&path).await.unwrap(), &progress, &cancel).await
+            } else {
+                download_open_file(file, &path, None, &progress, &cancel).await
+            };
+            done.set(true);
+            result
+        };
+        let server = async {
+            init_and_open(&mut peer, flags).await;
+            let mut ids = Vec::new();
+            for _ in 0..WINDOW {
+                let packet = request(&mut peer).await;
+                assert!(matches!((&packet, writing), (Packet::Write(_), true) | (Packet::Read(_), false)));
+                ids.push(packet.get_request_id());
+            }
+            cancel.cancel();
+            assert!(tokio::time::timeout(Duration::from_millis(20), peer.read_u8()).await.is_err(),
+                "client sent additional requests before the in-flight replies arrived");
+            assert!(!done.get(), "transfer finished before pending requests were acknowledged");
+            for id in ids {
+                status(&mut peer, id, if writing { StatusCode::Ok } else { StatusCode::Eof }).await;
+            }
+            let Packet::Close(close) = request(&mut peer).await else { panic!("expected CLOSE, not another data request") };
+            assert_eq!(close.handle, "file");
+            assert_not_finished(&done, "CLOSE was acknowledged").await;
+            status(&mut peer, close.id, StatusCode::Ok).await;
+            // The dedicated subsystem is now done; not even a queued write may follow CLOSE.
+            let mut extra = [0; 1];
+            assert_eq!(peer.read(&mut extra).await.unwrap(), 0);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(client, server) })
+            .await.expect("cancel did not drain and close the handle");
+        assert!(matches!(result, Err(AppError::TransferCancelled)), "{result:?}");
+        assert_eq!(path.exists(), writing);
+    }
+
+    #[tokio::test]
+    async fn cancelled_upload_drains_writes_and_closes_before_returning() {
+        cancel_open_file(true).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_download_drains_reads_and_closes_before_returning() {
+        cancel_open_file(false).await;
+    }
+
+    #[tokio::test]
+    async fn unacknowledged_writes_time_out_and_still_attempt_close() {
+        use super::super::{upload_open_file, Progress, TransferFile, UPLOAD_FLAGS};
+
+        let (stream, mut peer) = tokio::io::duplex(128 * 1024);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        tokio::fs::write(&path, fixture()).await.unwrap();
+        let cancel = CancellationToken::new();
+        let client = async {
+            let bulk = BulkSession::initialize(stream).await.unwrap();
+            let handle = bulk.open("/file", UPLOAD_FLAGS).await.unwrap();
+            let channel = tauri::ipc::Channel::new(|_| Ok(()));
+            let progress = Progress::new(&channel, uuid::Uuid::nil(), 0);
+            upload_open_file(TransferFile::Pipeline(&bulk, handle), tokio::fs::File::open(path).await.unwrap(), &progress, &cancel).await
+        };
+        let server = async {
+            init_and_open(&mut peer, UPLOAD_FLAGS).await;
+            for _ in 0..WINDOW {
+                assert!(matches!(request(&mut peer).await, Packet::Write(_)));
+            }
+            cancel.cancel();
+            // The server never acknowledges any WRITE requests.
+            let Packet::Close(close) = request(&mut peer).await else { panic!("expected CLOSE") };
+            assert_eq!(close.handle, "file");
+            status(&mut peer, close.id, StatusCode::Ok).await;
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(client, server) })
+            .await.expect("drain timeout did not lead to CLOSE");
+        assert!(matches!(result, Err(AppError::Sftp(ref error)) if error == "Timed out draining in-flight SFTP requests"));
+    }
+
+    async fn download_close_event(create_fails: bool, cancel_during_close: bool) {
+        use super::super::{download_open_file, finish_transfer, Progress, TransferFile};
+
+        let (stream, mut peer) = tokio::io::duplex(128 * 1024);
+        let dir = tempfile::tempdir().unwrap();
+        let path = if create_fails { dir.path().to_path_buf() } else { dir.path().join("download") };
+        let cancel = CancellationToken::new();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let channel = tauri::ipc::Channel::new({
+            let events = events.clone();
+            move |body| {
+                let tauri::ipc::InvokeResponseBody::Json(body) = body else { panic!("expected JSON") };
+                events.lock().unwrap().push(serde_json::from_str::<serde_json::Value>(&body).unwrap());
+                Ok(())
+            }
+        });
+        let id = uuid::Uuid::nil();
+        let done = Cell::new(false);
+        let client = async {
+            let bulk = BulkSession::initialize(stream).await.unwrap();
+            let handle = bulk.open("/file", OpenFlags::READ).await.unwrap();
+            let progress = Progress::new(&channel, id, 0);
+            let result = download_open_file(TransferFile::Pipeline(&bulk, handle), &path, Some(0), &progress, &cancel).await;
+            done.set(true);
+            finish_transfer(result, id, &channel)
+        };
+        let server = async {
+            init_and_open(&mut peer, OpenFlags::READ).await;
+            if !create_fails {
+                let Packet::Read(read) = request(&mut peer).await else { panic!("expected READ") };
+                status(&mut peer, read.id, StatusCode::Eof).await;
+            }
+            let Packet::Close(close) = request(&mut peer).await else { panic!("expected CLOSE") };
+            assert_eq!(close.handle, "file");
+            if cancel_during_close {
+                cancel.cancel();
+                assert_not_finished(&done, "CLOSE was acknowledged").await;
+            }
+            status(&mut peer, close.id, if create_fails || cancel_during_close { StatusCode::Ok } else { StatusCode::PermissionDenied }).await;
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(client, server) })
+            .await.expect("download did not close its handle");
+        let error = result.unwrap_err();
+        if create_fails {
+            assert!(matches!(error, AppError::Io(_)));
+            assert!(path.is_dir());
+        } else if cancel_during_close {
+            assert!(matches!(error, AppError::TransferCancelled));
+            assert!(!path.exists());
+        } else {
+            assert!(matches!(error, AppError::Sftp(_)));
+            assert!(error.to_string().contains("Permission denied"));
+        }
+        assert_eq!(*events.lock().unwrap(), [serde_json::json!({
+            "event": "failed", "data": { "transferId": id, "error": error.to_string() }
+        })]);
+    }
+
+    #[tokio::test]
+    async fn local_create_failure_closes_the_open_remote_handle() {
+        download_close_event(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn download_close_error_emits_failed_not_completed() {
+        download_close_event(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn cancel_during_download_close_waits_for_ack_and_emits_failed() {
+        download_close_event(false, true).await;
     }
 }

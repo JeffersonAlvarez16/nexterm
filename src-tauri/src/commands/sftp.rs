@@ -12,7 +12,7 @@
 // Transfer progress is streamed via Tauri Channel. The command returns
 // the TransferId once the transfer completes (or fails/cancels).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, Weak};
@@ -21,6 +21,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use russh_sftp::client::SftpSession;
 use tauri::ipc::Channel;
 use tauri::State;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -249,13 +250,64 @@ pub(crate) async fn session_sftp(
     Ok(sftp.clone())
 }
 
+// The active transfer record supplies the stop signal; this one-shot outcome
+// lets cancel IPC wait for cleanup without retaining the sessions lock.
+type TransferOutcome = Option<Result<(), String>>;
+static TRANSFER_OUTCOMES: Mutex<BTreeMap<TransferId, watch::Receiver<TransferOutcome>>> =
+    Mutex::new(BTreeMap::new());
+
+struct TransferCompletion {
+    id: TransferId,
+    sender: watch::Sender<TransferOutcome>,
+}
+
+impl TransferCompletion {
+    fn track(id: TransferId) -> Self {
+        let (sender, receiver) = watch::channel(None);
+        TRANSFER_OUTCOMES.lock().unwrap().insert(id, receiver);
+        Self { id, sender }
+    }
+
+    fn mark_finished(&self, result: &Result<TransferId, AppError>) {
+        let outcome = match result {
+            Err(AppError::TransferCancelled) => Ok(()),
+            Err(error) => Err(error.to_string()),
+            Ok(_) => Err("Transfer already completed".into()),
+        };
+        self.sender.send_replace(Some(outcome));
+    }
+}
+
+impl Drop for TransferCompletion {
+    fn drop(&mut self) {
+        TRANSFER_OUTCOMES.lock().unwrap().remove(&self.id);
+    }
+}
+
+async fn unregister_transfer(
+    state: &AppState,
+    session_id: SessionId,
+    sftp_session: &Arc<SftpSession>,
+    completion: TransferCompletion,
+    result: Result<TransferId, AppError>,
+) -> Result<TransferId, AppError> {
+    if let Some(sftp) = state.sessions.lock().await.get_mut(&session_id)
+        .and_then(|session| session.sftp.as_mut())
+        .filter(|sftp| Arc::ptr_eq(&sftp.session, sftp_session))
+    {
+        sftp.active_transfers.remove(&completion.id);
+    }
+    completion.mark_finished(&result);
+    result
+}
+
 /// Register only against the SFTP instance that will run this transfer.
 async fn register_transfer(
     state: &AppState,
     session_id: SessionId,
     sftp_session: &Arc<SftpSession>,
     transfer: TransferState,
-) -> Result<SharedSshHandle, AppError> {
+) -> Result<(SharedSshHandle, TransferCompletion), AppError> {
     let mut sessions = state.sessions.lock().await;
     let session = sessions
         .get_mut(&session_id)
@@ -269,8 +321,9 @@ async fn register_transfer(
         .as_mut()
         .filter(|sftp| Arc::ptr_eq(&sftp.session, sftp_session))
         .ok_or(AppError::NotConnected)?;
+    let completion = TransferCompletion::track(transfer.id);
     sftp.active_transfers.insert(transfer.id, transfer);
-    Ok(ssh)
+    Ok((ssh, completion))
 }
 
 /// Open the SFTP subsystem on an existing SSH session.
@@ -495,7 +548,7 @@ pub async fn sftp_upload(
     let transfer_id = Uuid::new_v4();
 
     let sftp_session = ensure_sftp(&state, session_id).await?;
-    let ssh = register_transfer(
+    let (ssh, completion) = register_transfer(
         &state,
         session_id,
         &sftp_session,
@@ -523,17 +576,7 @@ pub async fn sftp_upload(
     )
     .await;
 
-    // Clean up transfer state (brief lock)
-    {
-        let mut sessions = state.sessions.lock().await;
-        if let Some(handle) = sessions.get_mut(&session_id) {
-            if let Some(ref mut sftp_handle) = handle.sftp {
-                sftp_handle.active_transfers.remove(&transfer_id);
-            }
-        }
-    }
-
-    result
+    unregister_transfer(&state, session_id, &sftp_session, completion, result).await
 }
 
 /// Download a remote file to the local filesystem with chunked progress.
@@ -569,7 +612,7 @@ pub async fn sftp_download(
         .await
         .map_err(|e| AppError::Sftp(format!("Failed to stat remote file: {e}")))?
         .size;
-    let ssh = register_transfer(
+    let (ssh, completion) = register_transfer(
         &state,
         session_id,
         &sftp_session,
@@ -598,17 +641,7 @@ pub async fn sftp_download(
     )
     .await;
 
-    // Clean up transfer state (brief lock)
-    {
-        let mut sessions = state.sessions.lock().await;
-        if let Some(handle) = sessions.get_mut(&session_id) {
-            if let Some(ref mut sftp_handle) = handle.sftp {
-                sftp_handle.active_transfers.remove(&transfer_id);
-            }
-        }
-    }
-
-    result
+    unregister_transfer(&state, session_id, &sftp_session, completion, result).await
 }
 
 /// Recursively download a remote directory tree to the local filesystem.
@@ -662,9 +695,9 @@ async fn sftp_download_folder_inner(
     let cancel_token = CancellationToken::new();
     let transfer_id = Uuid::new_v4();
 
-    let (sftp_session, ssh) = async {
+    let (sftp_session, ssh, completion) = async {
         let sftp_session = ensure_sftp(state, session_id).await?;
-        let ssh = register_transfer(
+        let (ssh, completion) = register_transfer(
             state,
             session_id,
             &sftp_session,
@@ -678,7 +711,7 @@ async fn sftp_download_folder_inner(
             },
         )
         .await?;
-        Ok((sftp_session, ssh))
+        Ok((sftp_session, ssh, completion))
     }
     .await
     .inspect_err(|error| sftp::report_download_failure(error, transfer_id, &on_progress))?;
@@ -697,16 +730,7 @@ async fn sftp_download_folder_inner(
     )
     .await;
 
-    {
-        let mut sessions = state.sessions.lock().await;
-        if let Some(handle) = sessions.get_mut(&session_id) {
-            if let Some(ref mut sftp_handle) = handle.sftp {
-                sftp_handle.active_transfers.remove(&transfer_id);
-            }
-        }
-    }
-
-    result
+    unregister_transfer(state, session_id, &sftp_session, completion, result).await
 }
 
 /// Recursively upload a local directory tree to the remote server.
@@ -738,7 +762,7 @@ pub async fn sftp_upload_folder(
     let transfer_id = Uuid::new_v4();
 
     let sftp_session = ensure_sftp(&state, session_id).await?;
-    let ssh = register_transfer(
+    let (ssh, completion) = register_transfer(
         &state,
         session_id,
         &sftp_session,
@@ -767,41 +791,45 @@ pub async fn sftp_upload_folder(
     )
     .await;
 
-    {
-        let mut sessions = state.sessions.lock().await;
-        if let Some(handle) = sessions.get_mut(&session_id) {
-            if let Some(ref mut sftp_handle) = handle.sftp {
-                sftp_handle.active_transfers.remove(&transfer_id);
-            }
-        }
-    }
-
-    result
+    unregister_transfer(&state, session_id, &sftp_session, completion, result).await
 }
 
-/// Cancel an active file transfer.
+/// Cancel an active file transfer and wait for its remote cleanup before acknowledging it.
 #[tauri::command]
 pub async fn sftp_cancel_transfer(
     state: State<'_, AppState>,
     session_id: SessionId,
     transfer_id: TransferId,
 ) -> Result<(), AppError> {
-    let sessions = state.sessions.lock().await;
-    let handle = sessions
-        .get(&session_id)
-        .ok_or(AppError::SessionNotFound(session_id))?;
-    let sftp_handle = handle
-        .sftp
-        .as_ref()
-        .ok_or_else(|| AppError::Sftp("SFTP session not available".to_string()))?;
+    cancel_transfer_inner(&state, session_id, transfer_id).await
+}
 
-    if let Some(transfer) = sftp_handle.active_transfers.get(&transfer_id) {
+async fn cancel_transfer_inner(
+    state: &AppState,
+    session_id: SessionId,
+    transfer_id: TransferId,
+) -> Result<(), AppError> {
+    let mut outcome = {
+        let sessions = state.sessions.lock().await;
+        let handle = sessions
+            .get(&session_id)
+            .ok_or(AppError::SessionNotFound(session_id))?;
+        let sftp_handle = handle
+            .sftp
+            .as_ref()
+            .ok_or_else(|| AppError::Sftp("SFTP session not available".into()))?;
+        let transfer = sftp_handle.active_transfers.get(&transfer_id)
+            .ok_or_else(|| AppError::Sftp(format!("Transfer not found: {transfer_id}")))?;
+        let outcome = TRANSFER_OUTCOMES.lock().unwrap().get(&transfer_id).cloned()
+            .ok_or_else(|| AppError::Sftp("SFTP transfer cleanup could not be confirmed".into()))?;
         transfer.cancel_token.cancel();
-        tracing::info!("Cancelled transfer {transfer_id}");
-        Ok(())
-    } else {
-        Err(AppError::Sftp(format!("Transfer not found: {transfer_id}")))
-    }
+        outcome
+    };
+    let status = outcome.wait_for(Option::is_some).await
+        .map_err(|_| AppError::Sftp("SFTP transfer cleanup could not be confirmed".into()))?;
+    status.as_ref().expect("watch predicate checked").clone().map_err(AppError::Sftp)?;
+    tracing::info!("Cancelled transfer {transfer_id}");
+    Ok(())
 }
 
 // ─── Open with External Application ─────────────────────
@@ -1335,6 +1363,47 @@ mod tests {
             cancel_token: tokio_util::sync::CancellationToken::new(),
             remote_forward_registry: None,
         }
+    }
+
+    #[tokio::test]
+    async fn cancel_ipc_acknowledges_only_after_transfer_cleanup() {
+        use russh_sftp::{protocol::StatusCode, server};
+        use super::*;
+
+        struct Peer;
+        impl server::Handler for Peer {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> Self::Error { StatusCode::OpUnsupported }
+        }
+        let (client, peer) = tokio::io::duplex(1024);
+        server::run(peer, Peer).await;
+        let sftp = Arc::new(SftpSession::new(client).await.unwrap());
+        let state = make_empty_state();
+        let session_id = Uuid::new_v4();
+        let transfer_id = Uuid::new_v4();
+        let token = CancellationToken::new();
+        let mut session = make_disconnected_session(session_id);
+        session.sftp = Some(crate::state::SftpSessionHandle {
+            session: sftp.clone(),
+            active_transfers: [(transfer_id, TransferState {
+                id: transfer_id, direction: TransferDirection::Upload, file_name: "file".into(),
+                total_bytes: 42, bytes_transferred: 0, cancel_token: token.clone(),
+            })].into(),
+        });
+        state.sessions.lock().await.insert(session_id, session);
+        let completion = TransferCompletion::track(transfer_id);
+        let mut cancel = std::pin::pin!(cancel_transfer_inner(&state, session_id, transfer_id));
+        tokio::select! {
+            biased;
+            result = &mut cancel => panic!("cancel acknowledged before cleanup: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(token.is_cancelled());
+        assert!(state.sessions.try_lock().is_ok(), "cancel held the sessions lock while waiting");
+        let result = unregister_transfer(&state, session_id, &sftp, completion, Err(AppError::TransferCancelled)).await;
+        assert!(matches!(result, Err(AppError::TransferCancelled)));
+        cancel.await.unwrap();
+        assert!(state.sessions.lock().await[&session_id].sftp.as_ref().unwrap().active_transfers.is_empty());
     }
 
     #[tokio::test]

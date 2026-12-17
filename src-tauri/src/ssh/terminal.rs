@@ -130,6 +130,45 @@ mod output_tests {
         assert_eq!(events, [b"prompt".to_vec(), b"pending typed".to_vec(), b"tail".to_vec()]);
     }
 
+    #[tokio::test]
+    async fn session_disconnect_flushes_buffered_terminal_output() {
+        use russh::keys::ssh_encoding::Decode;
+        use crate::state::{SessionHandle, SessionState};
+
+        let id = uuid::Uuid::new_v4();
+        let mut session = SessionHandle {
+            id, profile: Default::default(), user_id: uuid::Uuid::nil(), username: String::new(),
+            state: SessionState::Connected, ssh_handle: None, bastion_handle: None,
+            terminals: Default::default(), sftp: None, tunnels: Default::default(),
+            keepalive_task: None, monitoring_task: None, cancel_token: CancellationToken::new(),
+            remote_forward_registry: None,
+        };
+        let (command_tx, mut commands) = mpsc::channel(1);
+        let (ready_tx, ready) = tokio::sync::oneshot::channel();
+        let (output_tx, mut output) = mpsc::unbounded_channel();
+        let reader_task = tokio::spawn(async move {
+            let now = Instant::now();
+            let mut batch = OutputBatcher::default();
+            let mut send = |bytes| output_tx.send(bytes).is_ok();
+            batch.push(now, b"first", &mut send);
+            batch.push(now, b"tail", &mut send);
+            ready_tx.send(()).unwrap();
+            assert!(matches!(commands.recv().await, Some(TerminalCommand::Close)));
+            batch.flush(Instant::now(), &mut send);
+        });
+        session.terminals.insert(id, TerminalChannelHandle {
+            id, channel_id: russh::ChannelId::decode(&mut &[0; 4][..]).unwrap(), command_tx,
+            reader_task: Some(reader_task), cols: 80, rows: 24,
+        });
+        ready.await.unwrap();
+        assert_eq!(output.try_recv().unwrap(), b"first");
+        assert!(output.try_recv().is_err());
+        crate::ssh::session::disconnect(&mut session).await.unwrap();
+        assert_eq!(output.try_recv().expect("disconnect lost the pending batch"), b"tail");
+        assert!(session.terminals.is_empty());
+        assert_eq!(session.state, SessionState::Disconnected);
+    }
+
     #[test]
     fn terminal_output_is_capped_without_changing_byte_order() {
         let mut batch = OutputBatcher::default();
@@ -347,6 +386,7 @@ fn spawn_terminal_task(
                         }
                         Some(TerminalCommand::Close) => {
                             tracing::debug!("Terminal {terminal_id} close requested");
+                            batch.flush(tokio::time::Instant::now(), &mut send_output);
                             if let Err(e) = channel.close().await {
                                 tracing::warn!(
                                     "Terminal {terminal_id} close error (may already be closed): {e}"
@@ -359,6 +399,7 @@ fn spawn_terminal_task(
                             tracing::debug!(
                                 "Terminal {terminal_id} command channel closed (handle dropped)"
                             );
+                            batch.flush(tokio::time::Instant::now(), &mut send_output);
                             let _ = channel.close().await;
                             break Some("Terminal handle dropped".to_string());
                         }
