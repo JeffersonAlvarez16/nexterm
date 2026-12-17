@@ -89,14 +89,12 @@ export function formatDate(timestamp: number | null): string {
   });
 }
 
-export function sortEntries(
-  entries: FileEntry[],
-  sort: SortConfig,
-): FileEntry[] {
-  const sorted = [...entries];
-  const dir = sort.direction === "asc" ? 1 : -1;
+const NAME_COLLATOR = new Intl.Collator(undefined, { sensitivity: "base" });
+export const SORT_RUN_SIZE = 4_096;
 
-  sorted.sort((a, b) => {
+function entryComparator(sort: SortConfig) {
+  const dir = sort.direction === "asc" ? 1 : -1;
+  return (a: FileEntry, b: FileEntry) => {
     // Directories (and symlinks to directories) always first
     const aIsDir = isNavigable(a);
     const bIsDir = isNavigable(b);
@@ -105,9 +103,7 @@ export function sortEntries(
 
     switch (sort.field) {
       case "name":
-        return (
-          dir * a.name.localeCompare(b.name, undefined, { sensitivity: "base" })
-        );
+        return dir * NAME_COLLATOR.compare(a.name, b.name);
       case "size":
         return dir * (a.size - b.size);
       case "modified":
@@ -117,9 +113,52 @@ export function sortEntries(
       default:
         return 0;
     }
-  });
+  };
+}
 
-  return sorted;
+export function sortEntries(entries: FileEntry[], sort: SortConfig): FileEntry[] {
+  return [...entries].sort(entryComparator(sort));
+}
+
+/** Stable merge of small native sorts; yield to input and paint between slices. */
+export async function sortEntriesInSlices(
+  entries: FileEntry[], sort: SortConfig, signal: AbortSignal,
+): Promise<FileEntry[] | undefined> {
+  const compare = entryComparator(sort);
+  let source: FileEntry[] = new Array(entries.length);
+  let target: FileEntry[] = new Array(entries.length);
+  let deadline = performance.now() + 8;
+  const yieldToUi = async () => {
+    if (performance.now() >= deadline) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      deadline = performance.now() + 8;
+    }
+    return !signal.aborted;
+  };
+
+  for (let start = 0; start < entries.length; start += SORT_RUN_SIZE) {
+    const run = entries.slice(start, start + SORT_RUN_SIZE).sort(compare);
+    for (let i = 0; i < run.length; i++) source[start + i] = run[i]!;
+    if (!(await yieldToUi())) return;
+  }
+  for (let width = SORT_RUN_SIZE; width < entries.length; width *= 2) {
+    for (let start = 0; start < entries.length; start += width * 2) {
+      const middle = Math.min(start + width, entries.length);
+      const end = Math.min(start + width * 2, entries.length);
+      let left = start;
+      let right = middle;
+      for (let i = start; i < end; i++) {
+        if (left < middle && (right === end || compare(source[left]!, source[right]!) <= 0)) {
+          target[i] = source[left++]!;
+        } else {
+          target[i] = source[right++]!;
+        }
+        if ((i + 1) % SORT_RUN_SIZE === 0 && !(await yieldToUi())) return;
+      }
+    }
+    [source, target] = [target, source];
+  }
+  return source;
 }
 
 /** Apply the local name filter, active only in "filter" search mode. */

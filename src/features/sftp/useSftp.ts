@@ -16,6 +16,8 @@ import type {
 } from "../../lib/types";
 import type { PaneState } from "./sftp.types";
 import type { WorkspacePaneSnapshot } from "../../stores/workspaceStore";
+import { normalizeRemotePath } from "./remotePath";
+import { startRemoteListing, type RemoteListingPreview } from "./remoteListing";
 
 const INITIAL_PANE_STATE: PaneState = {
   path: "",
@@ -39,11 +41,13 @@ interface UseSftpOptions {
   initialRemotePane?: WorkspacePaneSnapshot;
 }
 
-function toPaneState(snapshot?: WorkspacePaneSnapshot): PaneState {
+function toPaneState(snapshot?: WorkspacePaneSnapshot, remote = false): PaneState {
+  const path = snapshot?.path ?? "";
+  const history = snapshot?.history ?? [];
   return {
     ...INITIAL_PANE_STATE,
-    path: snapshot?.path ?? "",
-    history: [...(snapshot?.history ?? [])],
+    path: remote ? normalizeRemotePath(path) : path,
+    history: remote ? history.map(normalizeRemotePath) : [...history],
     historyIndex: snapshot?.historyIndex ?? -1,
   };
 }
@@ -61,8 +65,14 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
     toPaneState(options?.initialLocalPane),
   );
   const [remotePane, setRemotePane] = useState<PaneState>(() =>
-    toPaneState(options?.initialRemotePane),
+    toPaneState(options?.initialRemotePane, true),
   );
+  const [remotePreview, setRemotePreview] = useState<RemoteListingPreview | null>(null);
+  const remoteListing = useRef<ReturnType<typeof startRemoteListing> | null>(null);
+  const stopRemoteListing = useCallback(() => {
+    remoteListing.current?.cancel();
+    remoteListing.current = null;
+  }, []);
 
   // Progress changes the transfer map, not the actions. Do not re-render the
   // directory panes in response to bytes arriving on the IPC channel.
@@ -88,10 +98,11 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
     return () => {
       activeScope.current = null;
       generation.current++;
+      stopRemoteListing();
       sftpInitializedRef.current = false;
       initializingRef.current = false;
     };
-  }, [scope]);
+  }, [scope, stopRemoteListing]);
 
   const initSftp = useCallback(async () => {
     if (activeScope.current !== scope || sftpInitializedRef.current || initializingRef.current) return;
@@ -104,7 +115,7 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
       if (generation.current !== startedIn) return;
       sftpInitializedRef.current = true;
       setSftpInitialized(true);
-      setRemoteHome(homePath);
+      setRemoteHome(normalizeRemotePath(homePath));
     } catch (err) {
       if (generation.current === startedIn) setInitError(String(err));
     } finally {
@@ -116,7 +127,8 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
     setSftpInitialized(false);
     setInitError(null);
     setRemoteHome(null);
-    setRemotePane(toPaneState(options?.initialRemotePane));
+    setRemotePreview(null);
+    setRemotePane(toPaneState(options?.initialRemotePane, true));
     setLocalPane(toPaneState(options?.initialLocalPane));
   }, [options?.initialLocalPane, options?.initialRemotePane]);
 
@@ -124,10 +136,11 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
   const resetSftp = useCallback(() => {
     if (activeScope.current !== scope) return;
     generation.current++;
+    stopRemoteListing();
     sftpInitializedRef.current = false;
     initializingRef.current = false;
     resetPaneState();
-  }, [scope, resetPaneState]);
+  }, [scope, resetPaneState, stopRemoteListing]);
 
   // Reset before committing the new session so other hooks never see the old
   // initialized flag or panes under the new session ID.
@@ -158,14 +171,25 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
       const request = ++directoryRequest.current[pane];
       const isCurrent = () => generation.current === startedIn && directoryRequest.current[pane] === request;
       const setPane = pane === "remote" ? setRemotePane : setLocalPane;
+      const remote = pane === "remote";
+      if (remote) stopRemoteListing();
       setPane((prev) => ({ ...prev, loading: true, error: null }));
 
       try {
-        const path = typeof target === "string" ? target : await target();
+        const targetPath = typeof target === "string" ? target : await target();
         if (!isCurrent()) return;
-        const entries = await (pane === "remote"
-          ? tauriInvoke<FileEntry[]>("sftp_list_dir", { sessionId: scope.sessionId, path })
-          : tauriInvoke<FileEntry[]>("list_local_dir", { path }));
+        const path = remote ? normalizeRemotePath(targetPath) : targetPath;
+        let entries: FileEntry[];
+        if (remote) {
+          setRemotePreview({ path, entries: [], count: 0 });
+          const listing = startRemoteListing(scope.sessionId, path, (preview) => {
+            if (isCurrent()) setRemotePreview(preview);
+          });
+          remoteListing.current = listing;
+          entries = await listing.result;
+        } else {
+          entries = await tauriInvoke<FileEntry[]>("list_local_dir", { path });
+        }
         if (!isCurrent()) return;
         if (navigation) navigation.path = path;
         setPane((prev) => {
@@ -182,10 +206,14 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
         if (!isCurrent()) return;
         setPane((prev) => ({ ...prev, loading: false, error: String(err) }));
       } finally {
+        if (remote && isCurrent()) {
+          remoteListing.current = null;
+          setRemotePreview(null);
+        }
         if (navigation) navigation.pending = false;
       }
     },
-    [scope],
+    [scope, stopRemoteListing],
   );
 
   const listRemoteDir = useCallback(
@@ -199,7 +227,8 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
   );
 
   const navigateRemoteUp = useCallback(() => {
-    const parent = remotePane.path.replace(/\/[^/]+\/?$/, "") || "/";
+    const path = remoteListing.current?.path ?? remotePane.path;
+    const parent = path.replace(/\/[^/]+\/?$/, "") || "/";
     void listRemoteDir(parent);
   }, [remotePane.path, listRemoteDir]);
 
@@ -628,6 +657,7 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
     initError,
     localPane,
     remotePane,
+    remotePreview,
     remoteHome,
 
     // Init

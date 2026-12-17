@@ -47,7 +47,10 @@ async function setup(local: FileEntry[] = [], remote: FileEntry[] = []) {
       }),
     };
   }, { wrapper });
-  invoke.mockResolvedValueOnce(local).mockResolvedValueOnce(remote);
+  invoke.mockResolvedValueOnce(local).mockImplementationOnce(async (_command, args) => {
+    const channel = args?.onEntries as { onmessage: (message: object) => void };
+    channel.onmessage({ type: "batch", entries: remote });
+  });
   await act(async () => {
     await result.current.sftp.listLocalDir("/local");
     await result.current.sftp.listRemoteDir("/remote");
@@ -95,6 +98,14 @@ describe("SFTP transfers", () => {
       remotePath: "/remote/report",
     }));
     expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("joins uploads at remote root with a single slash", async () => {
+    const result = await setup();
+    await act(() => result.current.sftp.listRemoteDir("///"));
+    await act(async () => result.current.transfers.uploadEntry(entry("local", "invoice.txt")));
+    expect(invoke).toHaveBeenCalledWith("sftp_remote_exists", expect.objectContaining({ path: "/invoice.txt" }));
+    expect(invoke).toHaveBeenCalledWith("sftp_upload", expect.objectContaining({ remotePath: "/invoice.txt" }));
   });
 
   it("passes the same prepared plan from a folder's conflict check to the transfer", async () => {

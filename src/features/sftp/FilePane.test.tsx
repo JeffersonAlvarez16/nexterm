@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../../lib/i18n";
 import type { FileEntry } from "../../lib/types";
@@ -29,15 +29,42 @@ function setup(entries: FileEntry[]) {
 }
 
 describe("FilePane", () => {
-    it("mounts only a window of a heavy directory and scrolls to a keyboard match outside it", () => {
-        const files = Array.from({ length: 2_000 }, (_, i) => entry(`file-${String(i).padStart(4, "0")}`));
+    it("announces loading and keeps remote navigation available on the first listing", () => {
+        const navigate = vi.fn();
+        const view = (listingPreview?: { path: string; entries: FileEntry[]; count: number }) => (
+            <I18nProvider>
+                <FilePane source="remote" path="" entries={[]} loading listingPreview={listingPreview}
+                    error={null} onNavigate={navigate} onNavigateUp={vi.fn()} onRefresh={vi.fn()} />
+            </I18nProvider>
+        );
+        const { rerender } = render(view());
+        expect(screen.getByRole("status")).toHaveTextContent(/loading|cargando/i);
+        rerender(view({ path: "/remote", entries: [entry("invoice.txt")], count: 128 }));
+        expect(screen.getByRole("status")).toHaveTextContent("128");
+        expect(screen.getByText("invoice.txt")).toBeInTheDocument();
+        const path = screen.getByRole("textbox", { name: /navigate|navegar/i });
+        expect(path).toHaveValue("/remote");
+        fireEvent.change(path, { target: { value: "/light" } });
+        fireEvent.keyDown(path, { key: "Enter" });
+        expect(navigate).toHaveBeenCalledExactlyOnceWith("/light");
+    });
+
+    it("mounts and measures only a window of 75k+ entries, even when jumping to the last row", async () => {
+        let keyReads = 0;
+        const files = Array.from({ length: 75_000 }, (_, i) => {
+            const file = entry(`file-${String(i).padStart(5, "0")}`);
+            const path = file.path;
+            return { ...file, get path() { keyReads++; return path; } };
+        });
         const target = entry("z-last");
         const { pane, scroller, onSelectionChange, onFileAction } = setup([...files, target]);
-        expect(screen.getByText("file-0000")).toBeInTheDocument();
+        expect(screen.getByText("file-00000")).toBeInTheDocument();
+        await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+        expect(keyReads).toBeLessThan(1_500);
         expect(scroller.querySelectorAll(".sftp-row").length).toBeLessThan(50);
         expect(screen.queryByText(target.name)).toBeNull();
         Object.defineProperties(scroller, {
-            scrollHeight: { value: 2_001 * 28 },
+            scrollHeight: { value: 75_001 * 28 },
             clientHeight: { value: 240 },
         });
         scroller.scrollTo = vi.fn(({ top }: ScrollToOptions) => {
@@ -50,7 +77,9 @@ describe("FilePane", () => {
         expect(onSelectionChange).toHaveBeenLastCalledWith(new Set([target.path]));
         expect(scroller.scrollTo).toHaveBeenCalled();
         expect(screen.getByText(target.name).closest(".sftp-row")).toHaveClass("sftp-row-focused");
-        expect(screen.queryByText("file-0000")).toBeNull();
+        expect(screen.queryByText("file-00000")).toBeNull();
+        expect(scroller.querySelectorAll(".sftp-row").length).toBeLessThan(50);
+        expect(keyReads).toBeLessThan(1_500);
         fireEvent.keyDown(pane, { key: "Enter" });
         expect(onFileAction).toHaveBeenCalledWith({ type: "open", entry: target });
     });

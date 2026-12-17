@@ -6,6 +6,7 @@ import { useSftp } from "./useSftp";
 import { useSftpSearch } from "./useSftpSearch";
 
 vi.mock("../../lib/tauri", () => ({ tauriInvoke: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({ Channel: class {} }));
 const invoke = vi.mocked(tauriInvoke);
 
 function deferred<T>() {
@@ -39,6 +40,8 @@ it.each(["query", "mode", "clear", "directory", "workspace", "session"] as const
   "discards a running search when the %s changes",
   async (change) => {
     const { result, rerender, pending } = setup();
+    const listing = deferred<void>();
+    if (change === "directory") invoke.mockReturnValueOnce(listing.promise);
     await act(async () => {
       switch (change) {
         case "query": result.current.search.handleSearchQueryChange("second"); break;
@@ -50,7 +53,10 @@ it.each(["query", "mode", "clear", "directory", "workspace", "session"] as const
       }
     });
     expect(result.current.search.searchLoading).toBe(false);
-    await act(async () => pending.resolve([match]));
+    await act(async () => {
+      pending.resolve([match]);
+      listing.resolve();
+    });
     expect(result.current.search.searchResults).toEqual([]);
     expect(result.current.search.searchLoading).toBe(false);
   },

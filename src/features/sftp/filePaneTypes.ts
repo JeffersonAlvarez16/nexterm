@@ -5,6 +5,7 @@
 
 import type { FileEntry, SearchResult } from "../../lib/types";
 import type { PaneSource, FileAction } from "./sftp.types";
+import type { RemoteListingPreview } from "./remoteListing";
 
 export type SearchMode = "filter" | "search";
 
@@ -13,6 +14,7 @@ export interface FilePaneProps {
   path: string;
   entries: FileEntry[];
   loading: boolean;
+  listingPreview?: RemoteListingPreview | null;
   error: string | null;
   onNavigate: (path: string) => void;
   onNavigateUp: () => void;

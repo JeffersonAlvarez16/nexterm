@@ -29,6 +29,8 @@ export function useSftpSearch({
 
 	const generation = useRef(0);
 	const { searchFiles, remotePane: { path } } = sftp;
+	const pendingPath = sftp.remotePreview?.path;
+	const searchPath = pendingPath ?? path;
 
 	const invalidateSearch = useCallback(() => {
 		generation.current++;
@@ -46,7 +48,7 @@ export function useSftpSearch({
 	useLayoutEffect(() => {
 		invalidateSearch();
 		return () => { generation.current++; };
-	}, [workspaceKey, path, searchFiles, invalidateSearch]);
+	}, [workspaceKey, searchPath, searchFiles, invalidateSearch]);
 
 	const handleSearchQueryChange = useCallback(
 		(query: string) => {
@@ -67,14 +69,14 @@ export function useSftpSearch({
 		setSearchLoading(true);
 		setSearchResults([]);
 		try {
-			const results = await searchFiles(path, searchQuery.trim());
+			const results = await searchFiles(searchPath, searchQuery.trim());
 			if (generation.current === request) setSearchResults(results);
 		} catch (err) {
 			if (generation.current === request) console.error("Search failed:", err);
 		} finally {
 			if (generation.current === request) setSearchLoading(false);
 		}
-	}, [searchQuery, searchMode, path, searchFiles]);
+	}, [searchQuery, searchMode, searchPath, searchFiles]);
 
 	const handleSearchClear = useCallback(() => {
 		invalidateSearch();

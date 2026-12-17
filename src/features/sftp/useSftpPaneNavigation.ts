@@ -3,8 +3,7 @@
 // Mount-time SFTP init and initial directory listing, plus the window-level
 // keyboard shortcuts that drive the active pane (Alt+Arrows, Tab).
 
-import { useEffect, type RefObject } from "react";
-import { homeDir } from "@tauri-apps/api/path";
+import { useEffect, useRef, type RefObject } from "react";
 import type { PaneSource } from "./sftp.types";
 import type { useSftp } from "./useSftp";
 
@@ -19,34 +18,29 @@ export function useSftpBootstrap(
 		void sftp.initSftp();
 	}, [sftp.initSftp]);
 
-	// Load initial directories once SFTP is ready
+	// Load initial directories once per initialization, not after every path
+	// commit. Re-listing here used to repeat the remote network walk.
+	const bootstrapped = useRef(false);
 	useEffect(() => {
-		if (sftp.sftpInitialized) {
-			const initialRemotePath =
-				sftp.remotePane.path || startupDirectory || sftp.remoteHome;
-			if (initialRemotePath) {
-				if (sftp.remotePane.path === initialRemotePath) {
-					sftp.refreshRemote();
-				} else {
-					void sftp.listRemoteDir(initialRemotePath);
-				}
-			}
-			// Load local home directory (use Tauri path API for cross-platform support)
-			if (sftp.localPane.path) {
-				sftp.refreshLocal();
-			} else {
-				void homeDir()
-					.then((home) => sftp.listLocalDir(home))
-					.catch(() => sftp.listLocalDir("/"));
-			}
+		if (!sftp.sftpInitialized) {
+			bootstrapped.current = false;
+			return;
 		}
+		if (bootstrapped.current) return;
+		bootstrapped.current = true;
+
+		const initialRemotePath = sftp.remotePane.path || startupDirectory || sftp.remoteHome;
+		if (sftp.remotePane.path) sftp.refreshRemote();
+		else if (initialRemotePath) void sftp.listRemoteDir(initialRemotePath);
+		if (sftp.localPane.path) sftp.refreshLocal();
+		else void sftp.goLocalHome();
 	}, [
 		sftp.sftpInitialized,
 		sftp.remoteHome,
 		sftp.remotePane.path,
 		sftp.localPane.path,
 		sftp.listRemoteDir,
-		sftp.listLocalDir,
+		sftp.goLocalHome,
 		sftp.refreshLocal,
 		sftp.refreshRemote,
 		startupDirectory,

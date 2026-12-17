@@ -19,14 +19,14 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use russh_sftp::client::SftpSession;
-use tauri::ipc::Channel;
+use tauri::ipc::{Channel, Response};
 use tauri::State;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::error::AppError;
-use crate::ssh::sftp;
+use crate::ssh::sftp::{self, listing};
 use crate::state::{
     AppState, FileContent, FileEntry, FileType, SearchResult, SessionId, SharedSessions,
     SharedSshHandle, TransferDirection, TransferEvent, TransferId, TransferState,
@@ -349,6 +349,11 @@ pub async fn sftp_close(state: State<'_, AppState>, session_id: SessionId) -> Re
             .ssh_handle
             .as_ref()
             .and_then(|ssh| ssh.sftp_open.lock().unwrap().take());
+        for ((id, _), active) in LISTINGS.lock().unwrap().iter() {
+            if *id == session_id {
+                active.cancel.cancel();
+            }
+        }
         (session.sftp.take(), opening)
     };
     // Dropping an unpublished subsystem can close its stream, so do so
@@ -370,15 +375,184 @@ pub async fn sftp_close(state: State<'_, AppState>, session_id: SessionId) -> Re
 // All operations below use ensure_sftp() to clone the shared session.
 // The sessions map is used only for lookup and publication, never for I/O.
 
-/// List remote directory contents.
+type ListingKey = (SessionId, Uuid);
+static LISTINGS: Mutex<BTreeMap<ListingKey, ListingControl>> = Mutex::new(BTreeMap::new());
+const LISTING_BATCH_WINDOW: u32 = 4;
+const LISTING_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct ListingControl {
+    cancel: CancellationToken,
+    ack: watch::Sender<u32>,
+}
+
+struct ListingRegistration(ListingKey);
+
+impl Drop for ListingRegistration {
+    fn drop(&mut self) {
+        LISTINGS.lock().unwrap().remove(&self.0);
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+enum ListingEvent {
+    Ready,
+    Batch {
+        entries: Vec<FileEntry>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        checkpoint: Option<u32>,
+    },
+}
+
+struct ListingOutput {
+    channel: Channel<Response>,
+    cancel: CancellationToken,
+    ack: watch::Receiver<u32>,
+    started: Instant,
+    first_batch: Option<Duration>,
+    batches: u32,
+    bytes: usize,
+    entries: usize,
+    serialize: Duration,
+    wait: Duration,
+}
+
+impl ListingOutput {
+    fn send(&mut self, event: ListingEvent) -> Result<(), AppError> {
+        let start = Instant::now();
+        let json = serde_json::to_string(&event)?;
+        self.serialize += start.elapsed();
+        self.bytes += json.len();
+        self.channel.send(Response::new(json))
+            .map_err(|_| AppError::Sftp("Could not send directory listing to the browser".into()))
+    }
+
+    async fn batch(&mut self, entries: Vec<FileEntry>, finish: bool) -> Result<(), AppError> {
+        if self.cancel.is_cancelled() {
+            return Err(AppError::TransferCancelled);
+        }
+        self.batches += 1;
+        self.entries += entries.len();
+        // Bound messages queued in Tauri and the webview. A final checkpoint
+        // also guarantees that IPC completion cannot overtake the final batch.
+        let checkpoint = (finish || self.batches % LISTING_BATCH_WINDOW == 0).then_some(self.batches);
+        self.send(ListingEvent::Batch { entries, checkpoint })?;
+        if self.entries != 0 && self.first_batch.is_none() {
+            self.first_batch = Some(self.started.elapsed());
+        }
+        if let Some(checkpoint) = checkpoint {
+            let start = Instant::now();
+            let result = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => Err(AppError::TransferCancelled),
+                result = tokio::time::timeout(LISTING_ACK_TIMEOUT, self.ack.wait_for(|ack| *ack >= checkpoint)) => {
+                    result.ok().and_then(Result::ok).map(|_| ())
+                        .ok_or_else(|| AppError::Sftp("Directory listing browser acknowledgement timed out".into()))
+                }
+            };
+            self.wait += start.elapsed();
+            result?;
+        }
+        Ok(())
+    }
+}
+
+impl listing::BatchSink for ListingOutput {
+    async fn send_batch(&mut self, entries: Vec<FileEntry>) -> Result<(), AppError> {
+        self.batch(entries, false).await
+    }
+}
+
+/// Stream directory entries in bounded batches while the browser consumes them.
 #[tauri::command]
 pub async fn sftp_list_dir(
     state: State<'_, AppState>,
     session_id: SessionId,
+    request_id: Uuid,
     path: String,
-) -> Result<Vec<FileEntry>, AppError> {
-    let sftp_session = ensure_sftp(&state, session_id).await?;
-    sftp::list_dir(&sftp_session, &path).await
+    on_entries: Channel<Response>,
+) -> Result<(), AppError> {
+    let key = (session_id, request_id);
+    let (ssh, cancel, ack) = {
+        let sessions = state.sessions.lock().await;
+        let session = sessions.get(&session_id).ok_or(AppError::SessionNotFound(session_id))?;
+        if session.state != crate::state::SessionState::Connected {
+            return Err(AppError::NotConnected);
+        }
+        let ssh = session.ssh_handle.clone().ok_or(AppError::NotConnected)?;
+        let cancel = session.cancel_token.child_token();
+        let (ack_tx, ack_rx) = watch::channel(0);
+        let mut active = LISTINGS.lock().unwrap();
+        match active.entry(key) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(ListingControl { cancel: cancel.clone(), ack: ack_tx });
+            }
+            std::collections::btree_map::Entry::Occupied(_) => {
+                return Err(AppError::Sftp("Directory listing request is already active".into()));
+            }
+        }
+        (ssh, cancel, ack_rx)
+    };
+    let _registration = ListingRegistration(key);
+    let started = Instant::now();
+    let mut output = ListingOutput {
+        channel: on_entries, cancel: cancel.clone(), ack, started, first_batch: None,
+        batches: 0, bytes: 0, entries: 0, serialize: Duration::ZERO, wait: Duration::ZERO,
+    };
+
+    output.send(ListingEvent::Ready)?;
+    tracing::info!(target: crate::SFTP_LISTING_LOG_TARGET, %request_id, "SFTP listing started");
+    let result = async {
+        let raw = listing::open(&ssh, &cancel).await;
+        tracing::info!(target: crate::SFTP_LISTING_LOG_TARGET, %request_id, isolated = raw.is_ok(),
+            open_ms = started.elapsed().as_millis() as u64, "SFTP listing channel ready");
+        match raw {
+            Ok(raw) => {
+                listing::stream_raw(raw, &path, request_id, &cancel, &mut output).await?;
+            }
+            Err(_) if cancel.is_cancelled() => return Err(AppError::TransferCancelled),
+            Err(_) => {
+                // Some SSH servers only allow one subsystem. Preserve browsing
+                // on the shared SFTP connection without cancelling other work.
+                let shared = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(AppError::TransferCancelled),
+                    shared = ensure_sftp(&state, session_id) => shared?,
+                };
+                listing::stream_shared(shared, &path, request_id, &cancel, &mut output).await?;
+            }
+        }
+        output.batch(Vec::new(), true).await
+    }.await;
+    tracing::info!(target: crate::SFTP_LISTING_LOG_TARGET, %request_id, successful = result.is_ok(),
+        cancelled = cancel.is_cancelled(), entries = output.entries, batches = output.batches,
+        json_bytes = output.bytes, serialize_ms = output.serialize.as_millis() as u64,
+        first_batch_ms = ?output.first_batch.map(|duration| duration.as_millis()),
+        ack_wait_ms = output.wait.as_millis() as u64, total_ms = started.elapsed().as_millis() as u64,
+        "SFTP listing IPC phases");
+    result
+}
+
+/// Acknowledge receipt of the current batch window.
+#[tauri::command]
+pub fn sftp_list_dir_ack(session_id: SessionId, request_id: Uuid, checkpoint: u32) {
+    if let Some(active) = LISTINGS.lock().unwrap().get(&(session_id, request_id)) {
+        active.ack.send_if_modified(|ack| {
+            if checkpoint <= *ack {
+                return false;
+            }
+            *ack = checkpoint;
+            true
+        });
+    }
+}
+
+/// Stop a superseded directory listing without closing the shared SFTP session.
+#[tauri::command]
+pub fn sftp_cancel_list_dir(session_id: SessionId, request_id: Uuid) {
+    if let Some(active) = LISTINGS.lock().unwrap().get(&(session_id, request_id)) {
+        active.cancel.cancel();
+    }
 }
 
 /// Get metadata for a remote file/directory.
@@ -1331,6 +1505,33 @@ pub async fn sftp_check_conflicts(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn listing_waits_for_browser_checkpoint_before_producing_more_batches() {
+        use super::*;
+        let (ack_tx, ack) = watch::channel(0);
+        let cancel = CancellationToken::new();
+        let channel = Channel::new(|_| Ok(()));
+        let mut output = ListingOutput {
+            channel, cancel: cancel.clone(), ack, started: Instant::now(), first_batch: None,
+            batches: 0, bytes: 0, entries: 0, serialize: Duration::ZERO, wait: Duration::ZERO,
+        };
+
+        for _ in 1..LISTING_BATCH_WINDOW {
+            output.batch(Vec::new(), false).await.unwrap();
+        }
+        {
+            let mut batch = std::pin::pin!(output.batch(Vec::new(), false));
+            assert!(futures_util::poll!(&mut batch).is_pending());
+            ack_tx.send_replace(LISTING_BATCH_WINDOW);
+            assert!(batch.await.is_ok());
+        }
+
+        let mut finish = std::pin::pin!(output.batch(Vec::new(), true));
+        assert!(futures_util::poll!(&mut finish).is_pending());
+        cancel.cancel();
+        assert!(matches!(finish.await, Err(AppError::TransferCancelled)));
+    }
+
     use std::collections::HashMap;
     use std::sync::Arc;
 

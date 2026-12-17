@@ -141,14 +141,68 @@ fn spawn_auto_lock_task(
     });
 }
 
+pub(crate) const SFTP_LISTING_LOG_TARGET: &str = "nexterm_sftp_listing";
+
+#[cfg(any(target_os = "macos", test))]
+fn open_daily_listing_log(dir: &std::path::Path, date: chrono::NaiveDate) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    options.append(true).create(true).open(dir.join(format!("sftp-{date}.log")))
+}
+
+#[cfg(test)]
+#[test]
+fn listing_log_appends_and_rolls_daily() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let day = chrono::NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+    let next = day.succ_opt().unwrap();
+    open_daily_listing_log(dir.path(), day).unwrap().write_all(b"read\n").unwrap();
+    open_daily_listing_log(dir.path(), day).unwrap().write_all(b"serialized\n").unwrap();
+    open_daily_listing_log(dir.path(), next).unwrap().write_all(b"read\n").unwrap();
+    assert_eq!(std::fs::read(dir.path().join("sftp-2025-01-01.log")).unwrap(), b"read\nserialized\n");
+    assert_eq!(std::fs::read(dir.path().join("sftp-2025-01-02.log")).unwrap(), b"read\n");
+}
+
+fn init_tracing() {
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+    let stderr_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let stderr = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
+    use tracing_subscriber::Layer;
+    let subscriber = tracing_subscriber::registry().with(stderr.with_filter(stderr_filter));
+
+    #[cfg(target_os = "macos")]
+    let subscriber = subscriber.with(dirs::home_dir().and_then(|home| {
+        let dir = home.join("Library/Logs/com.jeffersonalvarez.nexterm");
+        if std::fs::create_dir_all(&dir).is_err() {
+            eprintln!("Could not initialize persistent SFTP listing diagnostics");
+            return None;
+        }
+        Some(tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(move || -> Box<dyn std::io::Write> {
+                match open_daily_listing_log(&dir, chrono::Utc::now().date_naive()) {
+                    Ok(file) => Box::new(file),
+                    Err(_) => Box::new(std::io::sink()),
+                }
+            })
+            // Allow only the dedicated, path-free listing diagnostics on disk;
+            // existing app/dependency traces may carry command arguments.
+            .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
+                meta.target() == SFTP_LISTING_LOG_TARGET
+            })))
+    }));
+    subscriber.init();
+}
+
 /// Initialize and run the Tauri application
 pub fn run() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    init_tracing();
 
     let app_state = AppState::default();
     // Clone the shared handles the background auto-lock task needs *before*
@@ -310,6 +364,8 @@ pub fn run() {
             commands::sftp::sftp_open,
             commands::sftp::sftp_close,
             commands::sftp::sftp_list_dir,
+            commands::sftp::sftp_list_dir_ack,
+            commands::sftp::sftp_cancel_list_dir,
             commands::sftp::sftp_stat,
             commands::sftp::sftp_mkdir,
             commands::sftp::sftp_delete,

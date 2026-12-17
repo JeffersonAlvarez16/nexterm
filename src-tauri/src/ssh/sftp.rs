@@ -31,6 +31,9 @@ use crate::state::{
 #[path = "sftp_bulk.rs"]
 mod bulk;
 
+#[path = "sftp_listing.rs"]
+pub(crate) mod listing;
+
 use bulk::BulkSession;
 use russh_sftp::client::{fs::File as SftpFile, SftpSession};
 use russh_sftp::protocol::OpenFlags;
@@ -1755,6 +1758,10 @@ pub(crate) async fn check_conflicts(
 }
 
 // ─── Tests ──────────────────────────────────────────────
+
+#[cfg(test)]
+#[path = "sftp_listing_tests.rs"]
+mod listing_tests;
 
 #[cfg(test)]
 mod tests {

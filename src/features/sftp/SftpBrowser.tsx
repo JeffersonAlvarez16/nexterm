@@ -293,6 +293,7 @@ export function SftpBrowser({
 						path={sftp.remotePane.path}
 						entries={sftp.remotePane.entries}
 						loading={sftp.remotePane.loading}
+						listingPreview={sftp.remotePreview}
 						error={sftp.remotePane.error}
 						onNavigate={sftp.navigateRemote}
 						onNavigateUp={sftp.navigateRemoteUp}

@@ -5,10 +5,120 @@ import type { FileEntry, TransferEvent } from "../../lib/types";
 import { tauriInvoke } from "../../lib/tauri";
 import { useTransferStore } from "../../stores/transferStore";
 import { useSftp } from "./useSftp";
+import { useSftpBootstrap } from "./useSftpPaneNavigation";
 
-vi.mock("../../lib/tauri", () => ({ tauriInvoke: vi.fn() }));
+vi.mock("@tauri-apps/api/path", () => ({ homeDir: async () => "/local-home" }));
+
+const { invoke } = vi.hoisted(() => ({ invoke: vi.fn<typeof tauriInvoke>() }));
+vi.mock("../../lib/tauri", () => ({
+  tauriInvoke: async (...args: Parameters<typeof tauriInvoke>) => {
+    const response = await invoke(...args);
+    if (args[0] === "sftp_list_dir" && Array.isArray(response)) {
+      const channel = args[1]?.onEntries as { onmessage: (message: object) => void };
+      channel.onmessage({ type: "batch", entries: response });
+    }
+    return response;
+  },
+}));
 vi.mock("@tauri-apps/api/core", () => ({ Channel: class {} }));
-const invoke = vi.mocked(tauriInvoke);
+
+it("normalizes the remote navigation path and history, including root", async () => {
+  invoke.mockReset().mockResolvedValue([]);
+  const { result } = renderHook(() => useSftp("session"));
+  await act(() => result.current.listRemoteDir("/home/fitbank//BUZZSRI/"));
+  await act(() => result.current.listRemoteDir("///"));
+  const listings = invoke.mock.calls.filter(([name]) => name === "sftp_list_dir");
+  expect(listings.map(([, args]) => args?.path)).toEqual(["/home/fitbank/BUZZSRI", "/"]);
+  expect(result.current.remotePane).toMatchObject({
+    path: "/", history: ["/home/fitbank/BUZZSRI", "/"], loading: false, error: null,
+  });
+});
+
+it("cancels a superseded remote listing even if its registration arrives late", async () => {
+  const older = deferred<FileEntry[]>();
+  const newest = deferred<FileEntry[]>();
+  invoke.mockReset().mockImplementation(async (command, args) => {
+    if (command === "sftp_list_dir") return args?.path === "/heavy" ? older.promise : newest.promise;
+  });
+  const { result } = renderHook(() => useSftp("session"));
+  act(() => result.current.navigateRemote("/heavy"));
+  const first = invoke.mock.calls[0]?.[1];
+  expect(result.current.remotePane.loading).toBe(true);
+
+  act(() => result.current.navigateRemote("/light"));
+  const second = invoke.mock.calls[1]?.[1];
+  expect(result.current.remotePane.loading).toBe(true);
+  expect(invoke.mock.calls.map(([name]) => name)).toEqual(["sftp_list_dir", "sftp_list_dir"]);
+
+  expect(first?.requestId).toEqual(expect.any(String));
+  expect(second?.requestId).not.toBe(first?.requestId);
+  act(() => (first?.onEntries as { onmessage: (value: { type: "ready" }) => void }).onmessage({ type: "ready" }));
+  expect(invoke).toHaveBeenLastCalledWith("sftp_cancel_list_dir", {
+    sessionId: "session", requestId: first?.requestId,
+  });
+
+  await act(async () => newest.resolve([]));
+  await act(async () => older.reject("stale error"));
+  expect(result.current.remotePane).toEqual({
+    path: "/light", entries: [], history: ["/light"], historyIndex: 0, loading: false, error: null,
+  });
+});
+
+it("bootstraps each pane once and does not relist when either path changes", async () => {
+  invoke.mockReset().mockImplementation(async (command) => command === "sftp_open" ? "/remote-home" : []);
+  const { result } = renderHook(() => {
+    const sftp = useSftp("session");
+    useSftpBootstrap(sftp, undefined);
+    return sftp;
+  });
+  await act(async () => {});
+  expect(result.current.remotePane.path).toBe("/remote-home");
+  expect(result.current.localPane.path).toBe("/local-home");
+  await act(() => result.current.listRemoteDir("/next"));
+  const listings = invoke.mock.calls.filter(([name]) => name.endsWith("list_dir") || name === "list_local_dir");
+  expect(listings.map(([name, args]) => [name, args?.path])).toEqual([
+    ["sftp_list_dir", "/remote-home"], ["list_local_dir", "/local-home"],
+    ["sftp_list_dir", "/next"],
+  ]);
+});
+
+it("previews a 75k-entry stream without committing or copying the whole listing on every batch", async () => {
+  const done = deferred<void>();
+  invoke.mockReset().mockImplementation(async (command) => command === "sftp_list_dir" ? done.promise : undefined);
+  const { result } = renderHook(() => useSftp("session"));
+  act(() => result.current.navigateRemote("/heavy"));
+  type Stream = { onmessage: (value: { type: "batch"; entries: FileEntry[]; checkpoint?: number }) => void };
+  const stream = invoke.mock.calls[0]?.[1]?.onEntries as Stream;
+  expect(stream).toBeDefined();
+  const batch = (start: number, count: number) => Array.from({ length: count }, (_, i) => {
+    const name = `FACTURA${start + i}.txt`;
+    return { name, path: `/heavy/${name}`, fileType: "file", size: 1, permissions: 0,
+      permissionsStr: "", modified: null, accessed: null, owner: null, group: null } as FileEntry;
+  });
+  act(() => stream.onmessage({ type: "batch", entries: batch(0, 128) }));
+  expect(result.current.remotePreview).toMatchObject({ path: "/heavy", count: 128 });
+  const preview = result.current.remotePreview?.entries;
+  expect(preview).toHaveLength(128);
+  expect(result.current.remotePane).toMatchObject({ path: "", entries: [], loading: true });
+
+  const total = 75_123;
+  act(() => {
+    for (let start = 128; start < total; start += 1_024) {
+      stream.onmessage({ type: "batch", entries: batch(start, Math.min(total - start, 1_024)) });
+    }
+    stream.onmessage({ type: "batch", entries: [], checkpoint: 1 });
+  });
+  expect(result.current.remotePreview?.entries).toBe(preview);
+  expect(result.current.remotePreview?.count).toBe(total);
+  expect(invoke).toHaveBeenLastCalledWith("sftp_list_dir_ack", {
+    sessionId: "session", requestId: expect.any(String), checkpoint: 1,
+  });
+  await act(async () => done.resolve());
+  expect(result.current.remotePane.entries).toHaveLength(total);
+  expect(result.current.remotePane.entries[total - 1]?.name).toBe(`FACTURA${total - 1}.txt`);
+  expect(result.current.remotePane).toMatchObject({ path: "/heavy", loading: false, error: null });
+  expect(result.current.remotePreview).toBeNull();
+});
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -116,7 +226,7 @@ it("refreshes after both same-directory mutations and ignores the older refresh"
   });
   expect(result.current.remotePane.entries.map(({ name }) => name)).toEqual(["a", "b"]);
   expect(invoke.mock.calls.filter(([command]) => command === "sftp_list_dir")).toEqual(
-    Array.from({ length: 3 }, () => ["sftp_list_dir", { sessionId: "session", path: "/parent" }]),
+    Array.from({ length: 3 }, () => ["sftp_list_dir", expect.objectContaining({ sessionId: "session", path: "/parent" })]),
   );
 
   await act(async () => olderListing.resolve(olderEntries));
@@ -152,7 +262,7 @@ it.each([
   });
 
   expect(invoke.mock.calls.map(([name]) => name)).toEqual([command, list]);
-  expect(invoke).toHaveBeenLastCalledWith(list, listArgs);
+  expect(invoke).toHaveBeenLastCalledWith(list, expect.objectContaining(listArgs));
   expect(result.current[`${pane}Pane`]).toEqual({
     path, entries: [], loading: false, error: null, history: [path], historyIndex: 0,
   });

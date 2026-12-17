@@ -4,6 +4,7 @@
 // handlers that talk to the SFTP session.
 
 import { useCallback, useState } from "react";
+import { joinRemotePath } from "./remotePath";
 import type { FileEntry } from "../../lib/types";
 import type { PaneSource } from "./sftp.types";
 import type { useSftp } from "./useSftp";
@@ -54,7 +55,7 @@ export function useSftpDialogs(sftp: SftpApi) {
 			newFolderDialog.source === "local"
 				? sftp.localPane.path
 				: sftp.remotePane.path;
-		const fullPath = basePath + "/" + newFolderName.trim();
+		const fullPath = joinRemotePath(basePath, newFolderName.trim());
 
 		try {
 			if (newFolderDialog.source === "remote") {
@@ -72,7 +73,7 @@ export function useSftpDialogs(sftp: SftpApi) {
 		if (!renameDialog || !renameName.trim()) return;
 		const oldPath = renameDialog.entry.path;
 		const parentPath = oldPath.replace(/\/[^/]+$/, "");
-		const newPath = parentPath + "/" + renameName.trim();
+		const newPath = joinRemotePath(parentPath, renameName.trim());
 
 		try {
 			if (renameDialog.source === "remote") {

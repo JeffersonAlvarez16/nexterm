@@ -5,7 +5,7 @@
 // Supports keyboard navigation: Arrow Up/Down, Enter, Backspace.
 
 import { useState, useMemo, useCallback, useRef, useEffect } from "react";
-import { defaultRangeExtractor, observeElementRect, useVirtualizer } from "@tanstack/react-virtual";
+import { defaultRangeExtractor, observeElementOffset, observeElementRect, useVirtualizer } from "@tanstack/react-virtual";
 import { Spinner } from "../../components/ui/Spinner";
 import { PathBar } from "./PathBar";
 import { FilePaneRow } from "./FilePaneRow";
@@ -28,6 +28,8 @@ import {
     searchResultEntry,
     serializeDragPayload,
     sortEntries,
+    sortEntriesInSlices,
+    SORT_RUN_SIZE,
 } from "./filePaneLogic";
 
 export type { SearchMode };
@@ -36,6 +38,7 @@ const TYPE_SEARCH_RESET_MS = 1500;
 const INITIAL_RECT = { width: 0, height: 240 };
 const ROW_HEIGHT = 28;
 const SEARCH_ROW_HEIGHT = 42;
+const ignore = () => {};
 const EMPTY_ROWS: FileEntry[] = [];
 
 // ─── Column Header ──────────────────────────────────────
@@ -77,6 +80,7 @@ export function FilePane({
     path,
     entries,
     loading,
+    listingPreview,
     error,
     onNavigate,
     onNavigateUp,
@@ -114,6 +118,9 @@ export function FilePane({
     const searchInputRef = useRef<HTMLInputElement>(null);
     const tableBodyRef = useRef<HTMLDivElement>(null);
     const [focusedIndex, setFocusedIndex] = useState(-1);
+    const [segmentStart, setSegmentStart] = useState(0);
+    const [measuredHeight, setMeasuredHeight] = useState(INITIAL_RECT.height);
+    const [sortedLarge, setSortedLarge] = useState<{ input: FileEntry[]; order: SortConfig; rows: FileEntry[] }>();
     const [typeSearchQuery, setTypeSearchQuery] = useState("");
     const typeSearchTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(
         null,
@@ -123,29 +130,61 @@ export function FilePane({
         setSort((prev) => nextSortConfig(prev, field));
     }, []);
 
+    const input = loading ? listingPreview?.entries ?? EMPTY_ROWS : entries;
     const filteredEntries = useMemo(
-        () => filterEntries(entries, searchQuery, searchMode),
-        [entries, searchQuery, searchMode],
+        () => filterEntries(input, searchQuery, searchMode),
+        [input, searchQuery, searchMode],
     );
+    const needsSlices = source === "remote" && filteredEntries.length > SORT_RUN_SIZE;
+    useEffect(() => {
+        if (!needsSlices) {
+            setSortedLarge(undefined);
+            return;
+        }
+        const stop = new AbortController();
+        void sortEntriesInSlices(filteredEntries, sort, stop.signal).then((rows) => {
+            if (rows && !stop.signal.aborted) setSortedLarge({ input: filteredEntries, order: sort, rows });
+        });
+        return () => stop.abort();
+    }, [filteredEntries, sort, needsSlices]);
 
-    const sortedEntries = useMemo(
-        () => sortEntries(filteredEntries, sort),
-        [filteredEntries, sort],
+    const sortedSmall = useMemo(
+        () => sortEntries(needsSlices ? filteredEntries.slice(0, 128) : filteredEntries, sort),
+        [filteredEntries, sort, needsSlices],
     );
+    const currentSort = sortedLarge?.input === filteredEntries && sortedLarge.order === sort ? sortedLarge.rows : undefined;
+    const sorting = needsSlices && !currentSort;
+    const sortedEntries = currentSort ?? sortedSmall;
+    const readOnly = loading || sorting;
+    const shownPath = listingPreview?.path ?? path;
 
-    const visibleSearchResults = searchMode === "search" && searchResults?.length && !searchLoading
+    const visibleSearchResults = searchMode === "search" && searchResults?.length && !searchLoading && !loading
         ? searchResults : undefined;
-    const items = visibleSearchResults ?? (loading || searchLoading || error ? EMPTY_ROWS : sortedEntries);
+    const items = visibleSearchResults ?? (searchLoading || error ? EMPTY_ROWS : sortedEntries);
     const rowHeight = visibleSearchResults ? SEARCH_ROW_HEIGHT : ROW_HEIGHT;
+    // TanStack caches a measurement object for each index. Our rows are fixed
+    // height, so only measure the segment around the viewport, with arithmetic
+    // padding for the rest of the directory.
+    const segmentSize = 128;
+    const firstIndex = Math.min(segmentStart, Math.max(0, Math.floor((items.length - 1) / segmentSize - 1) * segmentSize));
+    const count = Math.min(items.length - firstIndex, Math.ceil(measuredHeight / rowHeight) + segmentSize * 3);
     const virtualizer = useVirtualizer({
-        count: items.length,
+        count,
+        paddingStart: firstIndex * rowHeight,
+        paddingEnd: (items.length - firstIndex - count) * rowHeight,
         getScrollElement: () => tableBodyRef.current,
-        getItemKey: useCallback((index: number) => items[index]!.path, [items]),
+        getItemKey: useCallback((index: number) => items[firstIndex + index]!.path, [items, firstIndex]),
         estimateSize: () => rowHeight,
         initialRect: INITIAL_RECT,
         observeElementRect: (instance, callback) => observeElementRect(instance, (rect) => {
             // A layoutless/hidden pane still gets a small, bounded initial window.
-            callback(rect.height ? rect : INITIAL_RECT);
+            const size = rect.height ? rect : INITIAL_RECT;
+            setMeasuredHeight(size.height);
+            callback(size);
+        }),
+        observeElementOffset: (instance, callback) => observeElementOffset(instance, (offset, scrolling) => {
+            setSegmentStart(Math.max(0, Math.floor(offset / rowHeight / segmentSize) - 1) * segmentSize);
+            callback(offset, scrolling);
         }),
         overscan: 8,
         rangeExtractor: (range) => {
@@ -181,7 +220,8 @@ export function FilePane({
         setFocusedIndex(-1);
         setTypeSearchQuery("");
         virtualizer.scrollToOffset(0);
-    }, [path, virtualizer]);
+        setSegmentStart(0);
+    }, [shownPath, virtualizer]);
 
     // Clean up type-search timeout on unmount
     useEffect(() => {
@@ -199,9 +239,17 @@ export function FilePane({
             if (entry && onSelectionChange) {
                 onSelectionChange(new Set([entry.path]));
             }
-            if (!visibleSearchResults) virtualizer.scrollToIndex(index, { align: "auto" });
+            const el = tableBodyRef.current;
+            if (!visibleSearchResults && el) {
+                const top = index * rowHeight;
+                const bottom = top + rowHeight;
+                const viewport = el.clientHeight || measuredHeight;
+                if (top < el.scrollTop || bottom > el.scrollTop + viewport) {
+                    virtualizer.scrollToOffset(top < el.scrollTop ? top : bottom - viewport);
+                }
+            }
         },
-        [onSelectionChange, virtualizer, visibleSearchResults],
+        [onSelectionChange, virtualizer, visibleSearchResults, rowHeight, measuredHeight],
     );
 
     /** Open an entry: navigate into directories, delegate files to onFileAction. */
@@ -249,7 +297,7 @@ export function FilePane({
             }
 
             const items = sortedEntries;
-            if (items.length === 0) return;
+            if (readOnly || items.length === 0) return;
 
             switch (e.key) {
                 case "ArrowDown": {
@@ -303,6 +351,7 @@ export function FilePane({
         },
         [
             sortedEntries,
+            readOnly,
             focusedIndex,
             typeSearchQuery,
             focusEntryAt,
@@ -397,15 +446,19 @@ export function FilePane({
     );
 
     const hasSearch = !!onSearchQueryChange;
+    const typeSearchFound = useMemo(
+        () => !typeSearchQuery || findPrefixMatchIndex(sortedEntries, typeSearchQuery) !== -1,
+        [sortedEntries, typeSearchQuery],
+    );
 
     return (
         <div
             className={`sftp-pane ${isFocused ? "sftp-pane-focused" : ""}`}
             onDragOver={handleDragOver}
-            onDrop={handleDrop}
+            onDrop={listingPreview ? undefined : handleDrop}
             onContextMenu={(e) => {
                 e.preventDefault();
-                onContextMenu?.(e, null);
+                if (!listingPreview) onContextMenu?.(e, null);
             }}
             onClick={onPaneFocus}
             onKeyDown={handleKeyDown}
@@ -421,7 +474,7 @@ export function FilePane({
                         className="sftp-icon-btn"
                         onClick={onNavigateUp}
                         title={t("sftp.goUp")}
-                        disabled={!path || path === "/"}
+                        disabled={!shownPath || shownPath === "/"}
                     >
                         <svg
                             width="14"
@@ -445,7 +498,7 @@ export function FilePane({
                                 ? t("sftp.uploadTitle")
                                 : t("sftp.downloadTitle")
                         }
-                        disabled={!onTransfer || !selectedCount}
+                        disabled={!onTransfer || !selectedCount || !!listingPreview}
                     >
                         {source === "local" ? (
                             <svg
@@ -502,6 +555,7 @@ export function FilePane({
                         <button
                             className="sftp-icon-btn"
                             onClick={onNewFolder}
+                            disabled={!!listingPreview}
                             title={t("sftp.newFolderTitle")}
                         >
                             <svg
@@ -524,10 +578,10 @@ export function FilePane({
             </div>
 
             {/* PathBar (nav buttons + always-editable path input) */}
-            {path && !visibleSearchResults && (
+            {(shownPath || source === "remote") && !visibleSearchResults && (
                 <PathBar
                     source={source}
-                    path={path}
+                    path={shownPath}
                     onNavigate={onNavigate}
                     canGoBack={canGoBack ?? false}
                     canGoForward={canGoForward ?? false}
@@ -633,7 +687,7 @@ export function FilePane({
                     <div className="sftp-table-body" ref={tableBodyRef}>
                         <div style={rowWindowStyle}>
                             {rows.map(({ index, key }) => {
-                                const result = visibleSearchResults[index]!;
+                                const result = visibleSearchResults[firstIndex + index]!;
                                 return (
                                     <div
                                         key={key}
@@ -709,18 +763,17 @@ export function FilePane({
                         />
                     </div>
 
-                    {/* Content */}
+                    {/* Status sits outside the fixed-height scroller. */}
+                    {(loading || searchLoading || sorting) && (
+                        <div className="sftp-state-message" role="status" style={{ padding: "4px 8px", flexShrink: 0 }}>
+                            <span aria-hidden="true"><Spinner size={16} /></span>
+                            <span>
+                                {searchLoading ? t("sftp.searching") : t("general.loading")}
+                                {listingPreview ? ` · ${listingPreview.count.toLocaleString()}` : ""}
+                            </span>
+                        </div>
+                    )}
                     <div className="sftp-table-body" ref={tableBodyRef}>
-                        {(loading || searchLoading) && (
-                            <div className="sftp-state-message">
-                                <Spinner size={20} />
-                                <span>
-                                    {searchLoading
-                                        ? t("sftp.searching")
-                                        : t("general.loading")}
-                                </span>
-                            </div>
-                        )}
 
                         {error && !loading && (
                             <div className="sftp-state-message sftp-state-error">
@@ -734,7 +787,7 @@ export function FilePane({
                             </div>
                         )}
 
-                        {!loading &&
+                        {!readOnly &&
                             !searchLoading &&
                             !error &&
                             sortedEntries.length === 0 && (
@@ -746,19 +799,19 @@ export function FilePane({
                         {rows.length > 0 && (
                             <div style={rowWindowStyle}>
                                 {rows.map(({ index, key }) => {
-                                    const entry = sortedEntries[index]!;
+                                    const entry = sortedEntries[firstIndex + index]!;
                                     return (
                                         <FilePaneRow
                                             key={key}
                                             style={rowStyle}
                                             entry={entry}
                                             isSelected={selectedEntries?.has(entry.path) ?? false}
-                                            isKeyboardFocused={index === focusedIndex}
-                                            draggable={!!onDragStart}
-                                            onRowClick={handleRowClick}
-                                            onRowDoubleClick={openEntry}
-                                            onRowContextMenu={handleRowContextMenu}
-                                            onRowDragStart={handleDragStart}
+                                            isKeyboardFocused={firstIndex + index === focusedIndex}
+                                            draggable={!readOnly && !!onDragStart}
+                                            onRowClick={readOnly ? ignore : handleRowClick}
+                                            onRowDoubleClick={readOnly ? ignore : openEntry}
+                                            onRowContextMenu={readOnly ? ignore : handleRowContextMenu}
+                                            onRowDragStart={readOnly ? ignore : handleDragStart}
                                         />
                                     );
                                 })}
@@ -772,8 +825,7 @@ export function FilePane({
             {typeSearchQuery && (
                 <div
                     className={`sftp-type-search-badge ${
-                        findPrefixMatchIndex(sortedEntries, typeSearchQuery) ===
-                        -1
+                        !typeSearchFound
                             ? "sftp-type-search-badge-no-match"
                             : ""
                     }`}
