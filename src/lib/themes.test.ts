@@ -10,12 +10,13 @@ import {
 } from "./themes";
 
 describe("themes — core exports", () => {
-  it("DEFAULT_THEME_ID is lamplight", () => {
-    expect(DEFAULT_THEME_ID).toBe("lamplight");
+  it("DEFAULT_THEME_ID is Graphite Orange", () => {
+    expect(DEFAULT_THEME_ID).toBe("graphite-orange");
   });
 
-  it("THEME_IDS has exactly 6 members", () => {
-    expect(THEME_IDS).toHaveLength(6);
+  it("THEME_IDS lists the six legacy themes and four Graphite variants", () => {
+    expect(THEME_IDS).toHaveLength(10);
+    expect(THEME_IDS).toEqual(expect.arrayContaining(["graphite-orange", "graphite-rose", "graphite-blue", "graphite-green"]));
     expect(THEME_IDS).toContain("lamplight");
     expect(THEME_IDS).toContain("dark");
     expect(THEME_IDS).toContain("solarized-dark");
@@ -84,7 +85,7 @@ describe("THEMES — terminalTheme completeness", () => {
 
   const CSS_COLOR_RE = /#[0-9a-fA-F]{3,8}|rgba?\(|oklch\(/;
 
-  for (const id of ["lamplight", "dark", "solarized-dark", "gruvbox-dark", "catppuccin-mocha", "nord"] as const) {
+  for (const id of THEME_IDS) {
     describe(`THEMES.${id}.terminalTheme`, () => {
       it("has all required base keys (background, foreground, cursor, cursorAccent, selectionBackground)", () => {
         const theme = THEMES[id].terminalTheme;
@@ -144,24 +145,24 @@ describe("parseStoredThemeId", () => {
     expect(parseStoredThemeId(raw)).toBe("nord");
   });
 
-  it("returns lamplight for null", () => {
-    expect(parseStoredThemeId(null)).toBe("lamplight");
+  it("returns Graphite Orange for null", () => {
+    expect(parseStoredThemeId(null)).toBe("graphite-orange");
   });
 
-  it("returns lamplight for garbage string", () => {
-    expect(parseStoredThemeId("not-json")).toBe("lamplight");
+  it("returns Graphite Orange for garbage string", () => {
+    expect(parseStoredThemeId("not-json")).toBe("graphite-orange");
   });
 
-  it("returns lamplight for malformed JSON (missing state)", () => {
-    expect(parseStoredThemeId(JSON.stringify({ themeId: "dark" }))).toBe("lamplight");
+  it("returns Graphite Orange for malformed JSON (missing state)", () => {
+    expect(parseStoredThemeId(JSON.stringify({ themeId: "dark" }))).toBe("graphite-orange");
   });
 
-  it("returns lamplight for invalid union value", () => {
+  it("returns Graphite Orange for invalid union value", () => {
     const raw = JSON.stringify({ state: { themeId: "light" }, version: 0 });
-    expect(parseStoredThemeId(raw)).toBe("lamplight");
+    expect(parseStoredThemeId(raw)).toBe("graphite-orange");
   });
 
-  it("returns lamplight for empty string", () => {
-    expect(parseStoredThemeId("")).toBe("lamplight");
+  it("returns Graphite Orange for empty string", () => {
+    expect(parseStoredThemeId("")).toBe("graphite-orange");
   });
 });

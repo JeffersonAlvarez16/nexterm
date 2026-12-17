@@ -70,6 +70,7 @@ function renderLayout() {
       connectingProfileId={null}
       connectError={null}
       onClearError={noop}
+      sidePanel={<div data-testid="session-tools" />}
     >
       <div data-testid="content" />
     </AppLayout>,
@@ -79,6 +80,20 @@ function renderLayout() {
 beforeEach(() => {
   lsStore.clear();
   vi.clearAllMocks();
+});
+
+it("provides a window drag region and separates session tools from the main panel", () => {
+  const { container } = renderLayout();
+  const dragRegion = container.querySelector("[data-tauri-drag-region]");
+  const main = screen.getByRole("main");
+  const status = screen.getByTestId("status-bar");
+  const tools = screen.getByTestId("session-tools");
+
+  expect(dragRegion).toBeInTheDocument();
+  expect(dragRegion).toHaveAttribute("aria-hidden", "true");
+  expect(main).toContainElement(screen.getByTestId("content"));
+  expect(main.parentElement).toContainElement(status);
+  expect(main.parentElement).not.toContainElement(tools);
 });
 
 describe("AppLayout — sidebar resize handle", () => {

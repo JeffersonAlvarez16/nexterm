@@ -5,19 +5,19 @@
 // flag. Sessions whose transport died stay listed so they remain reachable.
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, within } from "@testing-library/react";
 
 // ── i18n mock ─────────────────────────────────────────────────────────────────
 vi.mock("../../lib/i18n", () => ({
   useI18n: () => ({
-    t: (k: string) => {
+    t: (k: string, params?: { username?: string }) => {
       const labels: Record<string, string> = {
         "sidebar.passwords": "Passwords",
         "session.connected": "Connected",
         "session.disconnected": "Disconnected",
         "session.error": "Error",
       };
-      return labels[k] ?? k;
+      return k === "sidebar.connectAs" ? `Connect as ${params?.username}` : labels[k] ?? k;
     },
   }),
 }));
@@ -116,12 +116,39 @@ function session(
   };
 }
 
-function renderSidebar(collapsed = false) {
+it.each([false, true])("pins New beside Passwords when collapsed=%s", (collapsed) => {
+  const onNewProfile = vi.fn();
+  renderSidebar(collapsed, onNewProfile);
+  const footer = screen.getByRole("button", { name: "Passwords" }).parentElement!;
+  const newProfile = within(footer).getByRole("button", { name: "sidebar.newProfile" });
+
+  fireEvent.click(newProfile);
+  expect(onNewProfile).toHaveBeenCalledOnce();
+});
+
+it("expands an offline profile to show its credential and connects as that user", () => {
+  _profiles = [profile];
+  const onConnect = vi.fn();
+  renderSidebar(false, noop, onConnect);
+  const disclosure = screen.getByRole("button", { name: /^Prod box/ });
+  expect(disclosure).toHaveAttribute("aria-expanded", "false");
+  expect(screen.queryByRole("button", { name: "Connect as deploy" })).not.toBeInTheDocument();
+
+  fireEvent.click(disclosure);
+  expect(disclosure).toHaveAttribute("aria-expanded", "true");
+  fireEvent.click(screen.getByRole("button", { name: "Connect as deploy" }));
+  expect(onConnect).toHaveBeenCalledExactlyOnceWith(profile.id, "u1");
+
+  fireEvent.click(disclosure);
+  expect(screen.queryByRole("button", { name: "Connect as deploy" })).not.toBeInTheDocument();
+});
+
+function renderSidebar(collapsed = false, onNewProfile = noop, onConnect = noop) {
   return render(
     <Sidebar
-      onConnect={noop}
+      onConnect={onConnect}
       onDisconnect={noop}
-      onNewProfile={noop}
+      onNewProfile={onNewProfile}
       onEditProfile={noop}
       connectingProfileId={null}
       connectError={null}
@@ -299,9 +326,7 @@ describe("Sidebar — actions overflow menu", () => {
 
   it("keeps a single prominent New action outside the menu", () => {
     renderSidebar();
-    expect(
-      screen.getByRole("button", { name: "sidebar.newProfileShort" }),
-    ).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "sidebar.newProfile" })).toHaveLength(1);
     expect(screen.queryByText("sidebar.import")).toBeNull();
     expect(screen.queryByText("sidebar.export")).toBeNull();
   });

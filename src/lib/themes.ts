@@ -5,29 +5,17 @@
 //   - The xterm.js ITheme for each preset (terminal colors only)
 //   - Label strings for UI controls
 //
-// UI token overrides live in globals.css [data-theme] blocks.
+// UI token overrides live in globals.css and shell.css [data-theme] blocks.
 // The two are intentionally separate: CSS handles ~60 tokens via cascade;
 // this module handles xterm (which has no CSS hook).
 
 import type { ITheme } from "@xterm/xterm";
 
-export type ThemeId =
-  | "lamplight"
-  | "dark"
-  | "solarized-dark"
-  | "gruvbox-dark"
-  | "catppuccin-mocha"
-  | "nord";
-
-export interface ThemePreset {
-  /** Picker label — proper noun, not i18n'd (theme names are brand names) */
-  label: string;
-  /** xterm.js theme: bg/fg/cursor/cursorAccent/selection + all 16 ANSI */
-  terminalTheme: ITheme;
-}
-
-export const DEFAULT_THEME_ID: ThemeId = "lamplight";
-export const THEME_IDS: readonly ThemeId[] = [
+export const THEME_IDS = [
+  "graphite-orange",
+  "graphite-rose",
+  "graphite-blue",
+  "graphite-green",
   "lamplight",
   "dark",
   "solarized-dark",
@@ -36,7 +24,53 @@ export const THEME_IDS: readonly ThemeId[] = [
   "nord",
 ] as const;
 
+export type ThemeId = (typeof THEME_IDS)[number];
+
+export interface ThemePreset {
+  /** Picker label — proper noun, not i18n'd (theme names are brand names) */
+  label: string;
+  /** xterm.js theme: bg/fg/cursor/cursorAccent/selection + all 16 ANSI */
+  terminalTheme: ITheme;
+}
+
+export const DEFAULT_THEME_ID: ThemeId = "graphite-orange";
+
+// Match the Graphite UI accents in shell.css. ANSI colors remain independent
+// of the chrome accent so CLI output is consistent between Graphite variants.
+function graphite(label: string, cursor: string, selection: string): ThemePreset {
+  return {
+    label: `Graphite ${label}`,
+    terminalTheme: {
+      background: "#191a1c",
+      foreground: "#e7e8eb",
+      cursor,
+      cursorAccent: "#191a1c",
+      selectionBackground: selection,
+      black: "#36383e",
+      red: "#e87978",
+      green: "#8ed09e",
+      yellow: "#e0b46c",
+      blue: "#8bb9fb",
+      magenta: "#c9a3ed",
+      cyan: "#7fcac9",
+      white: "#b9bbc2",
+      brightBlack: "#80838c",
+      brightRed: "#f6a19e",
+      brightGreen: "#ade5ba",
+      brightYellow: "#f2cb8d",
+      brightBlue: "#b1d1fe",
+      brightMagenta: "#dfc1f7",
+      brightCyan: "#a5e1e0",
+      brightWhite: "#f0f1f4",
+    },
+  };
+}
+
 export const THEMES: Record<ThemeId, ThemePreset> = {
+  "graphite-orange": graphite("Orange", "#ea9e51", "#694a2bb3"),
+  "graphite-rose": graphite("Rose", "#f198b2", "#63384ab3"),
+  "graphite-blue": graphite("Blue", "#8bb9fb", "#324f76b3"),
+  "graphite-green": graphite("Green", "#8ed09e", "#355b40b3"),
   lamplight: {
     label: "Lamplight",
     terminalTheme: {
@@ -241,14 +275,7 @@ export const THEMES: Record<ThemeId, ThemePreset> = {
 
 /** Type guard — narrows unknown to ThemeId */
 export function isThemeId(v: unknown): v is ThemeId {
-  return (
-    v === "lamplight" ||
-    v === "dark" ||
-    v === "solarized-dark" ||
-    v === "gruvbox-dark" ||
-    v === "catppuccin-mocha" ||
-    v === "nord"
-  );
+  return THEME_IDS.some((id) => id === v);
 }
 
 /**
@@ -257,7 +284,7 @@ export function isThemeId(v: unknown): v is ThemeId {
  * The FOUC inline script in index.html shares the same parse logic.
  *
  * @param raw - Raw string from localStorage.getItem(), or null
- * @returns ThemeId — valid id or DEFAULT_THEME_ID ("lamplight") as fallback
+ * @returns ThemeId — valid id or DEFAULT_THEME_ID as fallback
  */
 export function parseStoredThemeId(raw: string | null): ThemeId {
   try {

@@ -81,14 +81,6 @@ export function SidebarRail({
 
 			<div className="sidebar-rail-actions" aria-label={t("sidebar.profiles")}>
 				<button
-					className="sidebar-rail-btn sidebar-rail-btn-primary"
-					onClick={onNewProfile}
-					title={t("sidebar.newProfile")}
-					aria-label={t("sidebar.newProfile")}
-				>
-					<PlusIcon size={15} strokeWidth={2.5} hidden />
-				</button>
-				<button
 					className="sidebar-rail-btn"
 					onClick={onImportClick}
 					title={t("sidebar.import")}
@@ -144,6 +136,15 @@ export function SidebarRail({
 					aria-pressed={passwordsViewOpen}
 				>
 					<PadlockIcon />
+				</button>
+				<button
+					type="button"
+					className="sidebar-rail-btn sidebar-rail-btn-primary"
+					onClick={onNewProfile}
+					title={t("sidebar.newProfile")}
+					aria-label={t("sidebar.newProfile")}
+				>
+					<PlusIcon size={15} strokeWidth={2.5} hidden />
 				</button>
 			</div>
 		</div>

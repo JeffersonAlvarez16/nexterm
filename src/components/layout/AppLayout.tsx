@@ -12,6 +12,7 @@ import { StatusBar } from "./StatusBar";
 
 interface AppLayoutProps {
   children: ReactNode;
+  sidePanel?: ReactNode;
   onConnect: (profileId: string, userId?: string) => void;
   onDisconnect: (sessionId: string) => void;
   onNewProfile: () => void;
@@ -46,6 +47,7 @@ function readStoredSidebarWidth(): number {
 
 export function AppLayout({
   children,
+  sidePanel,
   onConnect,
   onDisconnect,
   onNewProfile,
@@ -133,6 +135,7 @@ export function AppLayout({
             }
       }
     >
+      <div className="shell-drag-region" data-tauri-drag-region aria-hidden="true" />
       <Sidebar
         onConnect={onConnect}
         onDisconnect={onDisconnect}
@@ -162,8 +165,13 @@ export function AppLayout({
           onKeyDown={handleResizeKeyDown}
         />
       )}
-      <main className="app-content">{children}</main>
-      <StatusBar onStartTour={onStartTour} />
+      <div className="shell-workspace">
+        <div className="shell-main-panel">
+          <main className="app-content">{children}</main>
+          <StatusBar onStartTour={onStartTour} />
+        </div>
+        {sidePanel}
+      </div>
     </div>
   );
 }

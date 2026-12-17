@@ -4,6 +4,7 @@ import App from "./App";
 import { I18nProvider } from "./lib/i18n";
 import { ThemeProvider } from "./lib/theme/ThemeProvider";
 import "./styles/globals.css";
+import "./styles/shell.css";
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>

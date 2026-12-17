@@ -34,16 +34,30 @@ vi.mock("../features/terminal/useTerminal", () => ({
 import { useThemeStore, applyThemeSideEffects } from "./themeStore";
 
 beforeEach(() => {
+  useThemeStore.setState(useThemeStore.getInitialState());
   localStorageMap.clear();
-  // Merge-reset themeId to lamplight (do NOT use replace=true or setTheme action is lost)
-  useThemeStore.setState({ themeId: "lamplight" });
   mockApplyThemeToAllTerminals.mockClear();
   document.documentElement.removeAttribute("data-theme");
 });
 
 describe("themeStore — initial state", () => {
-  it("has themeId === lamplight by default (no storage)", () => {
-    expect(useThemeStore.getState().themeId).toBe("lamplight");
+  it("starts in Graphite Orange without a saved selection", () => {
+    expect(useThemeStore.getInitialState().themeId).toBe("graphite-orange");
+  });
+
+  it.each(["orange", "rose", "blue", "green"] as const)("applies and persists Graphite %s", async (accent) => {
+    const id = `graphite-${accent}` as const;
+    useThemeStore.getState().setTheme(id);
+    expect(useThemeStore.getState().themeId).toBe(id);
+    expect(document.documentElement.dataset.theme).toBe(id);
+    expect(mockApplyThemeToAllTerminals).toHaveBeenCalledWith(THEMES[id].terminalTheme);
+    expect(localStorage.getItem("nexterm-theme")).toBe(JSON.stringify({ state: { themeId: id }, version: 0 }));
+
+    const saved = localStorage.getItem("nexterm-theme")!;
+    useThemeStore.getState().setTheme("dark");
+    localStorage.setItem("nexterm-theme", saved);
+    await useThemeStore.persist.rehydrate();
+    expect(useThemeStore.getState().themeId).toBe(id);
   });
 });
 
@@ -70,7 +84,7 @@ describe("themeStore — setTheme", () => {
   it("setTheme with invalid id is a no-op (state unchanged)", () => {
     // @ts-expect-error — intentional invalid id for test
     useThemeStore.getState().setTheme("light");
-    expect(useThemeStore.getState().themeId).toBe("lamplight");
+    expect(useThemeStore.getState().themeId).toBe("graphite-orange");
   });
 
   it("setTheme(dark) calls applyThemeToAllTerminals with THEMES.dark.terminalTheme", () => {
@@ -98,27 +112,27 @@ describe("themeStore — restore from localStorage", () => {
     expect(useThemeStore.getState().themeId).toBe("dark");
   });
 
-  it("MAJOR-3: corrupt persisted themeId falls back to lamplight, no crash", async () => {
+  it("MAJOR-3: corrupt persisted themeId falls back to Graphite Orange, no crash", async () => {
     // Seed localStorage with an invalid themeId (e.g., a future value or corrupt data)
     const corrupt = JSON.stringify({ state: { themeId: "blue" }, version: 0 });
     localStorageMap.set("nexterm-theme", corrupt);
     // Trigger real Zustand persist rehydration
     await useThemeStore.persist.rehydrate();
-    // Must fall back to lamplight — NOT "blue", and NOT crash
-    expect(useThemeStore.getState().themeId).toBe("lamplight");
+    // Must fall back to Graphite Orange — NOT "blue", and NOT crash
+    expect(useThemeStore.getState().themeId).toBe("graphite-orange");
   });
 
-  it("MAJOR-3: malformed JSON in storage falls back to lamplight, no crash", async () => {
+  it("MAJOR-3: malformed JSON in storage falls back to Graphite Orange, no crash", async () => {
     localStorageMap.set("nexterm-theme", "{{not valid json}}");
     await expect(useThemeStore.persist.rehydrate()).resolves.not.toThrow();
-    expect(useThemeStore.getState().themeId).toBe("lamplight");
+    expect(useThemeStore.getState().themeId).toBe("graphite-orange");
   });
 
-  it("MAJOR-3: missing themeId in stored state falls back to lamplight", async () => {
+  it("MAJOR-3: missing themeId in stored state falls back to Graphite Orange", async () => {
     const corrupt = JSON.stringify({ state: {}, version: 0 });
     localStorageMap.set("nexterm-theme", corrupt);
     await useThemeStore.persist.rehydrate();
-    expect(useThemeStore.getState().themeId).toBe("lamplight");
+    expect(useThemeStore.getState().themeId).toBe("graphite-orange");
   });
 });
 
@@ -135,18 +149,11 @@ describe("applyThemeSideEffects", () => {
     );
   });
 
-  it("MINOR-2: lamplight REMOVES the data-theme attribute (not sets it to 'lamplight')", () => {
-    // First set it to dark so the attribute is present
-    document.documentElement.dataset.theme = "dark";
-    applyThemeSideEffects("lamplight");
-    // Spec: no [data-theme] attribute for LAMPLIGHT (it is the CSS default)
-    expect(document.documentElement.hasAttribute("data-theme")).toBe(false);
-  });
-
-  it("MINOR-2: setTheme(lamplight) removes data-theme attribute", () => {
-    useThemeStore.setState({ themeId: "dark" });
-    document.documentElement.dataset.theme = "dark";
-    useThemeStore.getState().setTheme("lamplight");
-    expect(document.documentElement.hasAttribute("data-theme")).toBe(false);
+  it("applies saved Lamplight explicitly instead of falling through to Graphite", async () => {
+    localStorage.setItem("nexterm-theme", JSON.stringify({ state: { themeId: "lamplight" }, version: 0 }));
+    await useThemeStore.persist.rehydrate();
+    applyThemeSideEffects(useThemeStore.getState().themeId);
+    expect(document.documentElement.dataset.theme).toBe("lamplight");
+    expect(mockApplyThemeToAllTerminals).toHaveBeenCalledWith(THEMES.lamplight.terminalTheme);
   });
 });

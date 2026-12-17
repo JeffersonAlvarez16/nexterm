@@ -23,6 +23,7 @@ export function ThemePicker() {
   const [focusedIdx, setFocusedIdx] = useState(0);
 
   const wrapperRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const listboxRef = useRef<HTMLUListElement>(null);
 
   // Close on outside click
@@ -43,6 +44,9 @@ export function ThemePicker() {
     const handler = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setOpen(false);
+        if (wrapperRef.current?.contains(document.activeElement)) {
+          triggerRef.current?.focus();
+        }
       }
     };
     document.addEventListener("keydown", handler);
@@ -61,6 +65,7 @@ export function ThemePicker() {
     (id: ThemeId) => {
       setTheme(id);
       setOpen(false);
+      triggerRef.current?.focus();
     },
     [setTheme],
   );
@@ -92,12 +97,19 @@ export function ThemePicker() {
   return (
     <div className="theme-picker-wrapper" ref={wrapperRef}>
       <button
+        type="button"
+        ref={triggerRef}
         className="statusbar-theme-toggle theme-picker-trigger"
         onClick={handleToggle}
         aria-label={t("theme.picker")}
         aria-haspopup="listbox"
         aria-expanded={open}
       >
+        <span
+          className="theme-picker-trigger-swatch"
+          style={{ backgroundColor: THEMES[themeId].terminalTheme.cursor }}
+          aria-hidden="true"
+        />
         {THEMES[themeId].label}
       </button>
 

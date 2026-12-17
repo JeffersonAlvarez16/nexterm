@@ -14,6 +14,7 @@ export const es: Record<TranslationKey, string> = {
   "sidebar.newProfile": "Nuevo perfil",
   "sidebar.connecting": "Conectando...",
   "sidebar.connect": "Conectar",
+  "sidebar.connectAs": "Conectar como {username}",
   "sidebar.disconnect": "Desconectar",
   "sidebar.edit": "Editar",
   "sidebar.delete": "Eliminar",
@@ -518,7 +519,7 @@ export const es: Record<TranslationKey, string> = {
   "settings.open": "Ajustes",
   "settings.theme": "Tema",
   "settings.themeHint":
-    "Se aplica a la interfaz y a todas las terminales abiertas.",
+    "Elige la paleta y el color de acento para la interfaz y todas las terminales abiertas.",
   "settings.themeLabel": "Tema de color",
   "settings.languageHint":
     "Idioma de la interfaz. Se guarda en este dispositivo.",

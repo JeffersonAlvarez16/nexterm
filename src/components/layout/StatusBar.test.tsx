@@ -59,6 +59,7 @@ vi.mock("../../stores/updateStore", () => ({
 }));
 
 import { StatusBar } from "./StatusBar";
+import { THEME_IDS, THEMES } from "../../lib/themes";
 import { useThemeStore } from "../../stores/themeStore";
 
 beforeEach(() => {
@@ -99,12 +100,12 @@ describe("StatusBar — ThemePicker integration", () => {
     expect(themeBtn.getAttribute("title")).not.toBe("Dark");
   });
 
-  it("clicking trigger opens listbox with all 6 themes", () => {
+  it("clicking trigger offers the legacy palettes and Graphite accents", () => {
     render(<StatusBar />);
-    const btn = screen.getByRole("button", { name: /theme\.picker/i });
-    fireEvent.click(btn);
-    const options = screen.getAllByRole("option");
-    expect(options).toHaveLength(6);
+    fireEvent.click(screen.getByRole("button", { name: /theme\.picker/i }));
+    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual(
+      THEME_IDS.map((id) => THEMES[id].label),
+    );
   });
 
   it("clicking Dark option in picker sets theme to dark", () => {
