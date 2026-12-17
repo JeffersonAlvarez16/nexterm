@@ -12,10 +12,11 @@
 // Transfer progress is streamed via Tauri Channel. The command returns
 // the TransferId once the transfer completes (or fails/cancels).
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use russh_sftp::client::SftpSession;
 use tauri::ipc::Channel;
@@ -27,7 +28,7 @@ use crate::error::AppError;
 use crate::ssh::sftp;
 use crate::state::{
     AppState, FileContent, FileEntry, FileType, SearchResult, SessionId, SharedSessions,
-    TransferDirection, TransferEvent, TransferId, TransferState,
+    SharedSshHandle, TransferDirection, TransferEvent, TransferId, TransferState,
 };
 
 fn open_with_selected_app(path: &Path, app_path: &str) -> Result<(), AppError> {
@@ -254,7 +255,7 @@ async fn register_transfer(
     session_id: SessionId,
     sftp_session: &Arc<SftpSession>,
     transfer: TransferState,
-) -> Result<(), AppError> {
+) -> Result<SharedSshHandle, AppError> {
     let mut sessions = state.sessions.lock().await;
     let session = sessions
         .get_mut(&session_id)
@@ -262,13 +263,14 @@ async fn register_transfer(
     if session.state != crate::state::SessionState::Connected {
         return Err(AppError::NotConnected);
     }
+    let ssh = session.ssh_handle.clone().ok_or(AppError::NotConnected)?;
     let sftp = session
         .sftp
         .as_mut()
         .filter(|sftp| Arc::ptr_eq(&sftp.session, sftp_session))
         .ok_or(AppError::NotConnected)?;
     sftp.active_transfers.insert(transfer.id, transfer);
-    Ok(())
+    Ok(ssh)
 }
 
 /// Open the SFTP subsystem on an existing SSH session.
@@ -493,7 +495,7 @@ pub async fn sftp_upload(
     let transfer_id = Uuid::new_v4();
 
     let sftp_session = ensure_sftp(&state, session_id).await?;
-    register_transfer(
+    let ssh = register_transfer(
         &state,
         session_id,
         &sftp_session,
@@ -512,6 +514,7 @@ pub async fn sftp_upload(
     // Pass the same transfer_id down so events and cancellation use ONE id
     let result = sftp::upload(
         &sftp_session,
+        &ssh,
         &local,
         &remote_path,
         transfer_id,
@@ -561,13 +564,12 @@ pub async fn sftp_download(
     let transfer_id = Uuid::new_v4();
 
     let sftp_session = ensure_sftp(&state, session_id).await?;
-    let total_bytes = sftp_session
+    let size_hint = sftp_session
         .metadata(&remote_path)
         .await
         .map_err(|e| AppError::Sftp(format!("Failed to stat remote file: {e}")))?
-        .size
-        .unwrap_or(0);
-    register_transfer(
+        .size;
+    let ssh = register_transfer(
         &state,
         session_id,
         &sftp_session,
@@ -575,7 +577,7 @@ pub async fn sftp_download(
             id: transfer_id,
             direction: TransferDirection::Download,
             file_name,
-            total_bytes,
+            total_bytes: size_hint.unwrap_or(0),
             bytes_transferred: 0,
             cancel_token: cancel_token.clone(),
         },
@@ -586,8 +588,10 @@ pub async fn sftp_download(
     // Pass the same transfer_id down so events and cancellation use ONE id
     let result = sftp::download(
         &sftp_session,
+        &ssh,
         &remote_path,
         &local,
+        size_hint,
         transfer_id,
         on_progress,
         cancel_token,
@@ -626,6 +630,7 @@ pub async fn sftp_download_folder(
     // Optional conflict policy: "skip" | "overwrite" (default "overwrite").
     // Existing callers that omit this parameter get the historic overwrite behavior.
     conflict_policy: Option<String>,
+    plan_id: Option<Uuid>,
 ) -> Result<TransferId, AppError> {
     sftp_download_folder_inner(
         &state,
@@ -634,6 +639,7 @@ pub async fn sftp_download_folder(
         PathBuf::from(local_path),
         on_progress,
         conflict_policy.into(),
+        plan_id,
     )
     .await
 }
@@ -645,6 +651,7 @@ async fn sftp_download_folder_inner(
     local: PathBuf,
     on_progress: Channel<TransferEvent>,
     policy: sftp::ConflictPolicy,
+    plan_id: Option<Uuid>,
 ) -> Result<TransferId, AppError> {
     let folder_name = remote_path
         .rsplit('/')
@@ -655,9 +662,9 @@ async fn sftp_download_folder_inner(
     let cancel_token = CancellationToken::new();
     let transfer_id = Uuid::new_v4();
 
-    let sftp_session = async {
+    let (sftp_session, ssh) = async {
         let sftp_session = ensure_sftp(state, session_id).await?;
-        register_transfer(
+        let ssh = register_transfer(
             state,
             session_id,
             &sftp_session,
@@ -671,19 +678,22 @@ async fn sftp_download_folder_inner(
             },
         )
         .await?;
-        Ok(sftp_session)
+        Ok((sftp_session, ssh))
     }
     .await
     .inspect_err(|error| sftp::report_download_failure(error, transfer_id, &on_progress))?;
 
+    let prepared = plan_id.and_then(|id| take_download_plan(id, &sftp_session, &remote_path, &local));
     let result = sftp::download_dir(
         &sftp_session,
+        &ssh,
         &remote_path,
         &local,
         transfer_id,
         on_progress,
         cancel_token,
         policy,
+        prepared,
     )
     .await;
 
@@ -728,7 +738,7 @@ pub async fn sftp_upload_folder(
     let transfer_id = Uuid::new_v4();
 
     let sftp_session = ensure_sftp(&state, session_id).await?;
-    register_transfer(
+    let ssh = register_transfer(
         &state,
         session_id,
         &sftp_session,
@@ -747,6 +757,7 @@ pub async fn sftp_upload_folder(
 
     let result = sftp::upload_dir(
         &sftp_session,
+        &ssh,
         &local,
         &remote_path,
         transfer_id,
@@ -1220,6 +1231,46 @@ pub async fn local_stat(path: String) -> Result<Option<sftp::LocalFileStat>, App
     sftp::local_stat_internal(std::path::Path::new(&path)).await
 }
 
+// Only cache a small number of transfer plans. Plans are short-lived, tied to
+// the exact session instance and both paths, and never trusted from the UI.
+const PLAN_TTL: Duration = Duration::from_secs(300);
+const MAX_PLANS: usize = 8;
+const MAX_PLAN_BYTES: usize = 8 * 1024 * 1024;
+
+struct PreparedDownload {
+    id: Uuid,
+    session: Weak<SftpSession>,
+    remote: String,
+    local: PathBuf,
+    prepared_at: Instant,
+    plan: sftp::DownloadPlan,
+}
+
+static DOWNLOAD_PLANS: Mutex<VecDeque<PreparedDownload>> = Mutex::new(VecDeque::new());
+
+fn expire_download_plans(plans: &mut VecDeque<PreparedDownload>) {
+    plans.retain(|plan| plan.prepared_at.elapsed() < PLAN_TTL && plan.session.strong_count() > 0);
+}
+
+fn remember_download_plan(plan: PreparedDownload) {
+    if plan.plan.approximate_size() > MAX_PLAN_BYTES { return; }
+    let mut plans = DOWNLOAD_PLANS.lock().unwrap();
+    expire_download_plans(&mut plans);
+    plans.retain(|existing| existing.id != plan.id || !existing.session.ptr_eq(&plan.session));
+    if plans.len() == MAX_PLANS { plans.pop_front(); }
+    plans.push_back(plan);
+}
+
+fn take_download_plan(id: Uuid, session: &Arc<SftpSession>, remote: &str, local: &Path) -> Option<sftp::DownloadPlan> {
+    let mut plans = DOWNLOAD_PLANS.lock().unwrap();
+    expire_download_plans(&mut plans);
+    let owner = Arc::downgrade(session);
+    let index = plans.iter().position(|plan| {
+        plan.id == id && plan.session.ptr_eq(&owner) && plan.remote == remote && plan.local == local
+    })?;
+    plans.remove(index).map(|plan| plan.plan)
+}
+
 /// Pre-walk a remote directory and return every file that conflicts with an
 /// existing local file at the corresponding destination path.
 ///
@@ -1234,14 +1285,18 @@ pub async fn sftp_check_conflicts(
     session_id: SessionId,
     remote_path: String,
     local_path: String,
+    plan_id: Option<Uuid>,
 ) -> Result<Vec<sftp::ConflictEntry>, AppError> {
     let sftp_session = ensure_sftp(&state, session_id).await?;
-    sftp::check_conflicts(
-        &sftp_session,
-        &remote_path,
-        std::path::Path::new(&local_path),
-    )
-    .await
+    let local = PathBuf::from(local_path);
+    let (conflicts, plan) = sftp::check_conflicts(&sftp_session, &remote_path, &local).await?;
+    if let Some(id) = plan_id {
+        remember_download_plan(PreparedDownload {
+            id, session: Arc::downgrade(&sftp_session), remote: remote_path,
+            local, prepared_at: Instant::now(), plan,
+        });
+    }
+    Ok(conflicts)
 }
 
 // ─── Tests ────────────────────────────────────────────────
@@ -1309,6 +1364,7 @@ mod tests {
             destination.clone(),
             on_progress,
             super::sftp::ConflictPolicy::Overwrite,
+            None,
         )
         .await
         .unwrap_err();

@@ -2689,6 +2689,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "dirs",
+ "futures-util",
  "hmac",
  "libc",
  "open",

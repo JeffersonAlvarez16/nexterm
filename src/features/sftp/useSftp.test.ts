@@ -3,6 +3,7 @@ import { useEffect } from "react";
 import { expect, it, vi } from "vitest";
 import type { FileEntry, TransferEvent } from "../../lib/types";
 import { tauriInvoke } from "../../lib/tauri";
+import { useTransferStore } from "../../stores/transferStore";
 import { useSftp } from "./useSftp";
 
 vi.mock("../../lib/tauri", () => ({ tauriInvoke: vi.fn() }));
@@ -155,6 +156,30 @@ it.each([
   expect(result.current[`${pane}Pane`]).toEqual({
     path, entries: [], loading: false, error: null, history: [path], historyIndex: 0,
   });
+});
+
+it("updates transfer progress without re-rendering the SFTP panes", async () => {
+  invoke.mockReset().mockResolvedValue(undefined);
+  const render = vi.fn();
+  const { result } = renderHook(() => {
+    render();
+    return useSftp("session");
+  });
+  await act(() => result.current.downloadFile("/remote/file", "/local/file"));
+  const [, args] = invoke.mock.calls[0]!;
+  const channel = args?.onProgress as { onmessage: (event: TransferEvent) => void };
+  const transferId = "transfer-with-progress";
+  act(() => channel.onmessage({ event: "started", data: {
+    transferId, fileName: "file", direction: "download", totalBytes: 100,
+  } }));
+  render.mockClear();
+  try {
+    act(() => channel.onmessage({ event: "progress", data: { transferId, bytesTransferred: 20, totalBytes: 100 } }));
+    expect(useTransferStore.getState().transfers.get(transferId)?.bytesTransferred).toBe(20);
+    expect(render).not.toHaveBeenCalled();
+  } finally {
+    act(() => useTransferStore.getState().removeTransfer(transferId));
+  }
 });
 
 it.each(["remote", "local"] as const)("keeps the newest %s directory when responses finish out of order", async (pane) => {

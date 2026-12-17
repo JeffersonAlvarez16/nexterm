@@ -63,24 +63,26 @@ export function useSftpTransfers({
 	const dragSourceRef = useRef<PaneSource | null>(null);
 
 	/**
-	 * Decide the overwrite policy for a folder download by pre-scanning the
-	 * destination. Returns "overwrite" when nothing would be clobbered.
+	 * Prepare a folder download, retaining the server's walk for the transfer.
+	 * Returns "overwrite" when nothing would be clobbered.
 	 */
 	const resolveFolderPolicy = useCallback(
 		async (
 			remotePath: string,
 			localDest: string,
 			resolveConflict: ResolveConflict,
-		): Promise<"skip" | "overwrite"> => {
+		): Promise<{ policy: "skip" | "overwrite"; planId: string }> => {
+			const planId = crypto.randomUUID();
 			const conflictEntries = await tauriInvoke<ConflictEntry[]>(
 				"sftp_check_conflicts",
 				{
 					sessionId,
 					remotePath,
 					localPath: localDest,
+					planId,
 				},
 			);
-			if (conflictEntries.length === 0) return "overwrite";
+			if (conflictEntries.length === 0) return { policy: "overwrite", planId };
 
 			// Show a batch dialog (we reuse ConflictDialog with a representative entry)
 			const rep = conflictEntries[0]!;
@@ -93,7 +95,7 @@ export function useSftpTransfers({
 				direction: "download",
 			};
 			const decision = await resolveConflict(folderConflictInfo);
-			return decision === "skip" ? "skip" : "overwrite";
+			return { policy: decision === "skip" ? "skip" : "overwrite", planId };
 		},
 		[sessionId],
 	);
@@ -170,8 +172,8 @@ export function useSftpTransfers({
 			void (async () => {
 				try {
 					if (isDir) {
-						const policy = await resolveFolderPolicy(entry.path, localDest, resolveConflict);
-						await sftp.downloadFolder(entry.path, localDest, policy);
+						const { policy, planId } = await resolveFolderPolicy(entry.path, localDest, resolveConflict);
+						await sftp.downloadFolder(entry.path, localDest, policy, planId);
 					} else {
 						const conflictInfo = await checkDownloadConflict(
 							entry.path,
@@ -261,8 +263,8 @@ export function useSftpTransfers({
 				const localDest = sftp.localPane.path + "/" + entry.name;
 				try {
 					if (isDirectoryEntry(entry)) {
-						const policy = await resolveFolderPolicy(entry.path, localDest, resolveConflict);
-						await sftp.downloadFolder(entry.path, localDest, policy);
+						const { policy, planId } = await resolveFolderPolicy(entry.path, localDest, resolveConflict);
+						await sftp.downloadFolder(entry.path, localDest, policy, planId);
 					} else if (isFileEntry(entry)) {
 						const conflictInfo = await checkDownloadConflict(
 							entry.path,
@@ -311,8 +313,8 @@ export function useSftpTransfers({
 					const localDest = sftp.localPane.path + "/" + entry.name;
 					try {
 						if (isDirectoryEntry(entry)) {
-							const policy = await resolveFolderPolicy(entry.path, localDest, resolveConflict);
-							await sftp.downloadFolder(entry.path, localDest, policy);
+							const { policy, planId } = await resolveFolderPolicy(entry.path, localDest, resolveConflict);
+							await sftp.downloadFolder(entry.path, localDest, policy, planId);
 						} else {
 							const conflictInfo = await checkDownloadConflict(
 								entry.path,

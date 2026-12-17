@@ -64,8 +64,12 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
     toPaneState(options?.initialRemotePane),
   );
 
-  const { addTransfer, updateProgress, completeTransfer, failTransfer } =
-    useTransferStore();
+  // Progress changes the transfer map, not the actions. Do not re-render the
+  // directory panes in response to bytes arriving on the IPC channel.
+  const addTransfer = useTransferStore((state) => state.addTransfer);
+  const updateProgress = useTransferStore((state) => state.updateProgress);
+  const completeTransfer = useTransferStore((state) => state.completeTransfer);
+  const failTransfer = useTransferStore((state) => state.failTransfer);
 
   // A distinct identity also rejects callbacks retained from an earlier visit
   // to the same session (e.g. an old transfer's completion callback).
@@ -514,7 +518,7 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
   );
 
   const downloadFolder = useCallback(
-    async (remotePath: string, localPath: string, conflictPolicy?: string) => {
+    async (remotePath: string, localPath: string, conflictPolicy?: string, planId?: string) => {
       const refresh = capturePaneRefresh("local");
       const channel = new Channel<TransferEvent>();
 
@@ -553,6 +557,7 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
         localPath,
         onProgress: channel,
         conflictPolicy: conflictPolicy ?? null,
+        ...(planId && { planId }),
       });
     },
     [

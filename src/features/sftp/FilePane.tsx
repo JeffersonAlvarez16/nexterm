@@ -5,6 +5,7 @@
 // Supports keyboard navigation: Arrow Up/Down, Enter, Backspace.
 
 import { useState, useMemo, useCallback, useRef, useEffect } from "react";
+import { defaultRangeExtractor, observeElementRect, useVirtualizer } from "@tanstack/react-virtual";
 import { Spinner } from "../../components/ui/Spinner";
 import { PathBar } from "./PathBar";
 import { FilePaneRow } from "./FilePaneRow";
@@ -32,6 +33,10 @@ import {
 export type { SearchMode };
 
 const TYPE_SEARCH_RESET_MS = 1500;
+const INITIAL_RECT = { width: 0, height: 240 };
+const ROW_HEIGHT = 28;
+const SEARCH_ROW_HEIGHT = 42;
+const EMPTY_ROWS: FileEntry[] = [];
 
 // ─── Column Header ──────────────────────────────────────
 
@@ -128,6 +133,36 @@ export function FilePane({
         [filteredEntries, sort],
     );
 
+    const visibleSearchResults = searchMode === "search" && searchResults?.length && !searchLoading
+        ? searchResults : undefined;
+    const items = visibleSearchResults ?? (loading || searchLoading || error ? EMPTY_ROWS : sortedEntries);
+    const rowHeight = visibleSearchResults ? SEARCH_ROW_HEIGHT : ROW_HEIGHT;
+    const virtualizer = useVirtualizer({
+        count: items.length,
+        getScrollElement: () => tableBodyRef.current,
+        getItemKey: useCallback((index: number) => items[index]!.path, [items]),
+        estimateSize: () => rowHeight,
+        initialRect: INITIAL_RECT,
+        observeElementRect: (instance, callback) => observeElementRect(instance, (rect) => {
+            // A layoutless/hidden pane still gets a small, bounded initial window.
+            callback(rect.height ? rect : INITIAL_RECT);
+        }),
+        overscan: 8,
+        rangeExtractor: (range) => {
+            const indexes = defaultRangeExtractor(range);
+            // Keep CSS :nth-child striping anchored to the full list.
+            const first = indexes[0];
+            if (first !== undefined && first % 2 === 1) indexes.unshift(first - 1);
+            return indexes;
+        },
+    });
+    const rows = virtualizer.getVirtualItems();
+    const rowWindowStyle = {
+        paddingTop: rows[0]?.start ?? 0,
+        paddingBottom: virtualizer.getTotalSize() - (rows[rows.length - 1]?.end ?? 0),
+    };
+    const rowStyle = useMemo(() => ({ height: rowHeight, boxSizing: "border-box" as const }), [rowHeight]);
+
     // Focus search input on Ctrl+F / Cmd+F
     useEffect(() => {
         if (!onSearchQueryChange) return; // only for panes with search enabled
@@ -145,7 +180,8 @@ export function FilePane({
     useEffect(() => {
         setFocusedIndex(-1);
         setTypeSearchQuery("");
-    }, [path]);
+        virtualizer.scrollToOffset(0);
+    }, [path, virtualizer]);
 
     // Clean up type-search timeout on unmount
     useEffect(() => {
@@ -163,12 +199,9 @@ export function FilePane({
             if (entry && onSelectionChange) {
                 onSelectionChange(new Set([entry.path]));
             }
-            const row = tableBodyRef.current?.children[index] as
-                | HTMLElement
-                | undefined;
-            row?.scrollIntoView({ block: "nearest" });
+            if (!visibleSearchResults) virtualizer.scrollToIndex(index, { align: "auto" });
         },
-        [onSelectionChange],
+        [onSelectionChange, virtualizer, visibleSearchResults],
     );
 
     /** Open an entry: navigate into directories, delegate files to onFileAction. */
@@ -278,13 +311,6 @@ export function FilePane({
             runTypeSearch,
         ],
     );
-
-    // Whether we're showing search results (recursive mode with results)
-    const showSearchResults =
-        searchMode === "search" &&
-        searchResults &&
-        searchResults.length > 0 &&
-        !searchLoading;
 
     const handleRowClick = useCallback(
         (entry: FileEntry, e: React.MouseEvent) => {
@@ -498,7 +524,7 @@ export function FilePane({
             </div>
 
             {/* PathBar (nav buttons + always-editable path input) */}
-            {path && !showSearchResults && (
+            {path && !visibleSearchResults && (
                 <PathBar
                     source={source}
                     path={path}
@@ -594,7 +620,7 @@ export function FilePane({
             )}
 
             {/* Search results view (recursive mode) */}
-            {showSearchResults ? (
+            {visibleSearchResults ? (
                 <>
                     <div className="sftp-table-header">
                         <div className="sftp-col-header sftp-col-name">
@@ -604,43 +630,49 @@ export function FilePane({
                             {t("sftp.colSize")}
                         </div>
                     </div>
-                    <div className="sftp-table-body">
-                        {searchResults.map((result) => (
-                            <div
-                                key={result.path}
-                                className="sftp-row"
-                                onDoubleClick={() =>
-                                    handleSearchResultDoubleClick(result)
-                                }
-                            >
-                                <div className="sftp-col-name">
-                                    <span className="sftp-file-icon">
-                                        {result.fileType === "directory"
-                                            ? "\u{1F4C1}"
-                                            : "\u{1F4C4}"}
-                                    </span>
-                                    <div className="sftp-search-result-name">
-                                        <span
-                                            className="sftp-file-name"
-                                            title={result.fileName}
-                                        >
-                                            {result.fileName}
-                                        </span>
-                                        <span
-                                            className="sftp-search-result-path"
-                                            title={result.relativePath}
-                                        >
-                                            {result.relativePath}
-                                        </span>
+                    <div className="sftp-table-body" ref={tableBodyRef}>
+                        <div style={rowWindowStyle}>
+                            {rows.map(({ index, key }) => {
+                                const result = visibleSearchResults[index]!;
+                                return (
+                                    <div
+                                        key={key}
+                                        style={rowStyle}
+                                        className="sftp-row"
+                                        onDoubleClick={() =>
+                                            handleSearchResultDoubleClick(result)
+                                        }
+                                    >
+                                        <div className="sftp-col-name">
+                                            <span className="sftp-file-icon">
+                                                {result.fileType === "directory"
+                                                    ? "\u{1F4C1}"
+                                                    : "\u{1F4C4}"}
+                                            </span>
+                                            <div className="sftp-search-result-name">
+                                                <span
+                                                    className="sftp-file-name"
+                                                    title={result.fileName}
+                                                >
+                                                    {result.fileName}
+                                                </span>
+                                                <span
+                                                    className="sftp-search-result-path"
+                                                    title={result.relativePath}
+                                                >
+                                                    {result.relativePath}
+                                                </span>
+                                            </div>
+                                        </div>
+                                        <div className="sftp-col-size">
+                                            {result.fileType === "directory"
+                                                ? "\u2014"
+                                                : formatSize(result.size)}
+                                        </div>
                                     </div>
-                                </div>
-                                <div className="sftp-col-size">
-                                    {result.fileType === "directory"
-                                        ? "\u2014"
-                                        : formatSize(result.size)}
-                                </div>
-                            </div>
-                        ))}
+                                );
+                            })}
+                        </div>
                     </div>
                 </>
             ) : (
@@ -711,25 +743,27 @@ export function FilePane({
                                 </div>
                             )}
 
-                        {!loading &&
-                            !searchLoading &&
-                            !error &&
-                            sortedEntries.map((entry, idx) => (
-                                <FilePaneRow
-                                    key={entry.path}
-                                    entry={entry}
-                                    isSelected={
-                                        selectedEntries?.has(entry.path) ??
-                                        false
-                                    }
-                                    isKeyboardFocused={idx === focusedIndex}
-                                    draggable={!!onDragStart}
-                                    onRowClick={handleRowClick}
-                                    onRowDoubleClick={openEntry}
-                                    onRowContextMenu={handleRowContextMenu}
-                                    onRowDragStart={handleDragStart}
-                                />
-                            ))}
+                        {rows.length > 0 && (
+                            <div style={rowWindowStyle}>
+                                {rows.map(({ index, key }) => {
+                                    const entry = sortedEntries[index]!;
+                                    return (
+                                        <FilePaneRow
+                                            key={key}
+                                            style={rowStyle}
+                                            entry={entry}
+                                            isSelected={selectedEntries?.has(entry.path) ?? false}
+                                            isKeyboardFocused={index === focusedIndex}
+                                            draggable={!!onDragStart}
+                                            onRowClick={handleRowClick}
+                                            onRowDoubleClick={openEntry}
+                                            onRowContextMenu={handleRowContextMenu}
+                                            onRowDragStart={handleDragStart}
+                                        />
+                                    );
+                                })}
+                            </div>
+                        )}
                     </div>
                 </>
             )}

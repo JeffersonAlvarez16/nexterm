@@ -97,6 +97,26 @@ describe("SFTP transfers", () => {
     expect(screen.queryByRole("status")).toBeNull();
   });
 
+  it("passes the same prepared plan from a folder's conflict check to the transfer", async () => {
+    const result = await setup();
+    const folder = entry("remote", "report", "directory");
+    invoke.mockResolvedValueOnce([{
+      remotePath: "/remote/report/file", localPath: "/local/report/file",
+      incomingSize: 42, existingSize: 12, existingModified: 0,
+    }]);
+    await act(async () => result.current.transfers.downloadEntry(folder));
+    const planId = invoke.mock.calls[0]?.[1]?.planId;
+    expect(invoke.mock.calls).toEqual([["sftp_check_conflicts", {
+      sessionId: "session", remotePath: "/remote/report", localPath: "/local/report",
+      planId: expect.any(String),
+    }]]);
+    await act(async () => result.current.conflicts.resolveDialog("skip_all"));
+    expect(invoke).toHaveBeenLastCalledWith("sftp_download_folder", {
+      sessionId: "session", remotePath: "/remote/report", localPath: "/local/report",
+      conflictPolicy: "skip", planId, onProgress: expect.any(Object),
+    });
+  });
+
   it("keeps Overwrite All inside its own batch when downloads overlap", async () => {
     const selected = [entry("remote", "selected-1"), entry("remote", "selected-2")];
     const dropped = [entry("remote", "dropped-1"), entry("remote", "dropped-2")];
