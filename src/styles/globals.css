@@ -87,6 +87,8 @@
 	--accent-wash: oklch(
 		0.3 0.04 var(--hue-accent)
 	); /* #3c2918  selected-row / badge bg */
+	--accent-selection-wash: color-mix(in srgb, var(--accent) 10%, transparent);
+	--selection-text: var(--text-primary);
 	--focus-ring: oklch(0.8 0.13 66); /* #f6ac5c  brighter amber, 2px outer ring */
 	/* back-compat */
 	--accent-emphasis: var(--accent-strong);
@@ -347,6 +349,8 @@
 	--text-secondary: oklch(0.48 0.03 200); /* #586e75 base01 */
 	--text-muted: oklch(0.42 0.028 200); /* #657b83 base00 */
 	--text-faint: oklch(0.37 0.026 200); /* #586e75 darker */
+	/* Base0 is below AA on its own; keep selected row text legible over the wash. */
+	--selection-text: color-mix(in srgb, var(--text-primary) 75%, white);
 
 	/* ─── Accent — amber-yellow ─── */
 	--accent: oklch(0.7 0.14 45); /* #b58900 yellow */
@@ -1793,12 +1797,6 @@ body {
 	background-color: var(--bg-raised);
 	border-color: var(--border-subtle);
 	border-left-color: var(--hairline-strong);
-}
-
-.sidebar-nested-session-active {
-	background-color: var(--accent-wash);
-	border-color: var(--drag-accent-border);
-	border-left-color: var(--accent);
 }
 
 /* Dead session: still listed so it can be reconnected or closed, but visibly
@@ -3398,24 +3396,6 @@ body {
    tracks "where I am", not a stale keyboard-focus index. */
 .lp-profile-row-focused {
 	background-color: var(--bg-raised);
-}
-
-/* The active connection (its session is the one shown in the terminal): the
-   persistent "you are here" marker, a copper bar on the leading edge. A bar
-   rather than a full outline so it reads as a marker, not as a selected box. */
-.lp-profile-row-active {
-	background-color: var(--bg-active);
-}
-
-.lp-profile-row-active::before {
-	content: "";
-	position: absolute;
-	left: 0;
-	top: 6px;
-	bottom: 6px;
-	width: 2px;
-	border-radius: 1px;
-	background-color: var(--accent);
 }
 
 /* ─── Status Dots ─────────────────────────────────── */
@@ -6628,23 +6608,18 @@ dialog::backdrop {
 	color: var(--text-secondary);
 }
 
-.sftp-row-selected {
-	background-color: var(--accent-subtle) !important;
-	border-bottom-color: var(--drag-accent-border) !important;
+.sftp-row.sftp-row-selected {
+	background-color: var(--accent-selection-wash);
+	border-bottom-color: transparent;
+	box-shadow: inset 2px 0 var(--accent);
 }
 
-.sftp-row-selected:hover {
-	background-color: var(--accent-wash) !important;
+.sftp-row.sftp-row-selected :is(.sftp-file-name, .sftp-col-size, .sftp-col-date, .sftp-col-perms .sftp-perms) {
+	color: var(--selection-text);
 }
 
-.sftp-row-selected .sftp-file-name {
-	color: var(--text-primary);
-}
-
-.sftp-row-selected .sftp-col-size,
-.sftp-row-selected .sftp-col-date,
-.sftp-row-selected .sftp-col-perms .sftp-perms {
-	color: var(--text-secondary);
+.sftp-row-selected .sftp-perms {
+	opacity: 1;
 }
 
 /* Column widths — shared between header and rows */
@@ -9227,20 +9202,19 @@ dialog::backdrop {
 	box-shadow: inset 0 2px 0 var(--accent);
 }
 
-/* Remove default focus outline and add custom focus-visible */
-.sftp-pane:focus {
+/* Keyboard focus remains distinct from the selected row's accent marker. */
+.sftp-pane:focus:not(:focus-visible) {
 	outline: none;
 }
 
-.sftp-pane:focus-visible {
-	outline: none;
-	box-shadow: inset 0 2px 0 var(--accent);
-}
-
-/* Keyboard-focused row (distinct from mouse-selected) */
+.sftp-pane:focus-visible,
 .sftp-row-focused {
-	outline: 1px solid var(--drag-accent-border);
-	outline-offset: -1px;
+	outline: 2px solid var(--focus-ring);
+	outline-offset: -2px;
+}
+
+.sftp-row-focused {
+	outline-offset: -4px;
 	border-radius: var(--radius-sm);
 	background-color: var(--focus-ring-wash);
 }

@@ -10,6 +10,7 @@ import type { SessionEntry } from "../../../stores/sessionStore";
 import type { ConnectionProfile } from "../../../lib/types";
 import {
 	formatElapsed,
+	formatEndpoint,
 	getSessionStateKey,
 	isDeadSession,
 	isLiveSessionState,
@@ -85,23 +86,21 @@ export function SortableProfileCard({
 
 	// Build subtitle: for single-user show user@host:port; for multi show "N credentials · host"
 	const isSingleUser = p.users.length <= 1;
-	const defaultUser = p.users.find((u) => u.isDefault) ?? p.users[0];
-
-	const rawSubtitle =
-		isSingleUser && defaultUser
-			? `${defaultUser.username || "?"}@${p.host}:${p.port}`
-			: `${p.host}:${p.port}`;
-
+	const rawSubtitle = formatEndpoint(p.host, p.port, isSingleUser ? p.users[0]?.username : undefined);
 	const subtitle = middleEllipsis(rawSubtitle, 32);
-
 	const credentialBadge = isSingleUser
 		? null
 		: t("sidebar.credentials", { n: p.users.length });
 
-	// Find live sessions for this profile to show elapsed time
-	const liveSession = connected
-		? profileSessions?.find((s) => s.state === "connected")
-		: undefined;
+	// When collapsed, the profile row stands in for the active session.
+	const activeSession = profileSessions?.find((s) => s.id === activeSessionId);
+	const representsActiveSession = !!activeSession && !isExpanded;
+	const timingSession = representsActiveSession
+		? activeSession
+		: profileSessions?.find((s) => s.state === "connected");
+	const elapsedLabel = timingSession?.state === "connected"
+		? formatElapsed(timingSession.connectedAt)
+		: null;
 
 	// User picker state (for multi-user connect)
 	const [pickerOpen, setPickerOpen] = useState(false);
@@ -150,17 +149,6 @@ export function SortableProfileCard({
 		onConnect(p.id, userId);
 	}
 
-	// Live row shows elapsed time instead of connect button prominence
-	const elapsedLabel = liveSession
-		? formatElapsed(liveSession.connectedAt)
-		: null;
-
-	// Does this profile own the session currently shown in the terminal? That is
-	// the "you are here" marker, distinct from the transient keyboard focus.
-	const ownsActiveSession =
-		!!activeSessionId &&
-		(profileSessions?.some((s) => s.id === activeSessionId) ?? false);
-
 	return (
 		<div ref={setNodeRef} style={style}>
 			{/* Profile card */}
@@ -169,7 +157,7 @@ export function SortableProfileCard({
 					"lp-profile-row",
 					connected ? "lp-profile-row-live" : "",
 					connecting ? "lp-profile-row-connecting" : "",
-					ownsActiveSession && !isExpanded ? "lp-profile-row-active" : "",
+					representsActiveSession ? "lp-profile-row-active" : "",
 					isFocused ? "lp-profile-row-focused" : "",
 				]
 					.filter(Boolean)
@@ -204,6 +192,7 @@ export function SortableProfileCard({
 				<button
 					type="button"
 					className="lp-profile-text"
+					title={elapsedLabel ? `${rawSubtitle} · ${elapsedLabel}` : rawSubtitle}
 					aria-expanded={hasChildren ? isExpanded : undefined}
 					onKeyDown={(e) => {
 						if (e.key === "Enter" || e.key === " ") e.stopPropagation();
@@ -214,7 +203,7 @@ export function SortableProfileCard({
 						{credentialBadge && (
 							<span className="lp-credential-badge">{credentialBadge}</span>
 						)}
-						<span className="lp-profile-host" title={rawSubtitle}>
+						<span className="lp-profile-host" aria-hidden="true">
 							{subtitle}
 						</span>
 					</span>
@@ -238,8 +227,8 @@ export function SortableProfileCard({
 						}
 					}}
 				>
-					{connected && elapsedLabel && (
-						<span className="lp-elapsed">{elapsedLabel}</span>
+					{elapsedLabel && (
+						<span className="lp-elapsed" aria-hidden="true">{elapsedLabel}</span>
 					)}
 
 					{/* Connect action is revealed on hover/focus, or while connecting. */}
@@ -336,6 +325,8 @@ export function SortableProfileCard({
 				<div className="sidebar-nested-sessions">
 					{profileSessions?.map((s) => {
 						const dead = isDeadSession(s.state);
+						const endpoint = formatEndpoint(s.host, s.port, s.username);
+						const elapsed = s.state === "connected" ? formatElapsed(s.connectedAt) : null;
 						return (
 							<div
 								key={s.id}
@@ -347,24 +338,30 @@ export function SortableProfileCard({
 									.filter(Boolean)
 									.join(" ")}
 								onClick={() => onSetActiveSession(s.id)}
-								title={`${s.username}@${s.host}:${s.port}`}
+								title={endpoint}
 							>
 								<button
 									type="button"
 									className="sidebar-nested-session-left"
+									title={elapsed ? `${endpoint} · ${elapsed}` : endpoint}
 									aria-current={s.id === activeSessionId ? "true" : undefined}
 									onKeyDown={(e) => e.stopPropagation()}
 								>
 									<TreeBranchIcon />
-									<span className="sidebar-nested-session-username">{s.username}</span>
+									<span className="sidebar-nested-session-username">
+										{s.username || "?"}
+										<span className="sidebar-nested-session-address" aria-hidden="true">
+											@{formatEndpoint(s.host, s.port)}
+										</span>
+									</span>
 									<SessionStateIndicator state={s.state} />
 									{dead ? (
 										<span className="sidebar-nested-session-state">
 											{t(getSessionStateKey(s.state))}
 										</span>
-									) : s.state === "connected" ? (
-										<span className="sidebar-nested-session-elapsed">
-											{formatElapsed(s.connectedAt)}
+									) : elapsed ? (
+										<span className="sidebar-nested-session-elapsed" aria-hidden="true">
+											{elapsed}
 										</span>
 									) : null}
 								</button>

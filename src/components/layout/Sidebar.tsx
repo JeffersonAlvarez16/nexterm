@@ -141,18 +141,16 @@ export function Sidebar({
 		}
 	}, [connectError, onClearError]);
 
-	const sessionEntries = Array.from(sessions.values());
-
-	// Build a map: profileId -> active sessions for that profile
+	// Build a map: profileId -> sessions for that profile
 	const profileSessionMap = useMemo(() => {
 		const map = new Map<string, SessionEntry[]>();
-		for (const s of sessionEntries) {
+		for (const s of sessions.values()) {
 			const existing = map.get(s.profileId) ?? [];
 			existing.push(s);
 			map.set(s.profileId, existing);
 		}
 		return map;
-	}, [sessionEntries]);
+	}, [sessions]);
 
 	// Track which profiles we've already auto-expanded
 	const autoExpandedRef = useRef<Set<string>>(new Set());
@@ -186,8 +184,8 @@ export function Sidebar({
 	}, [profileSessionMap]);
 
 	const filteredProfiles = useMemo(
-		() => filterProfiles(profiles, searchQuery),
-		[profiles, searchQuery],
+		() => filterProfiles(profiles, searchQuery, profileSessionMap),
+		[profiles, searchQuery, profileSessionMap],
 	);
 
 	// Group the filtered profiles (only group when not searching)

@@ -319,7 +319,16 @@
 
 .sidebar .lp-profile-meta {
   width: 100%;
-  height: 13px;
+  height: auto;
+}
+
+.sidebar .lp-profile-row:not(:hover, :focus-within, .lp-profile-row-active) :is(.lp-profile-host, .lp-elapsed),
+.sidebar .sidebar-nested-session:not(:hover, :focus-within, .sidebar-nested-session-active) :is(.sidebar-nested-session-address, .sidebar-nested-session-elapsed) {
+  display: none;
+}
+
+.sidebar :is(.lp-profile-host, .lp-elapsed, .sidebar-nested-session-elapsed) {
+  color: var(--selection-text);
 }
 
 .sidebar .lp-action-btn {
@@ -362,7 +371,17 @@
 }
 
 .sidebar .sidebar-nested-session-username {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: var(--fs-small);
+}
+
+.sidebar .sidebar-nested-session-elapsed {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-meta);
 }
 
 .sidebar .sidebar-nested-credential {
@@ -392,16 +411,26 @@
   opacity: 1;
 }
 
-.sidebar .sidebar-nested-session-active,
-.sidebar .lp-profile-row-active,
+.sidebar :is(.sidebar-nested-session-active, .lp-profile-row-active) {
+  background-color: var(--accent-selection-wash);
+  box-shadow: inset 2px 0 var(--accent);
+  color: var(--selection-text);
+}
+
+.sidebar .lp-profile-row-active .lp-profile-name,
+.sidebar .sidebar-nested-session-address {
+  color: var(--selection-text);
+}
+
+.sidebar .lp-profile-list:focus-visible .lp-profile-row-focused {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
 .sidebar .sidebar-footer-btn-active,
 .sidebar .sidebar-rail-btn-active {
   background: var(--accent-wash);
   box-shadow: inset 2px 0 var(--accent);
-}
-
-.sidebar .lp-profile-row-active::before {
-  content: none;
 }
 
 .sidebar .sidebar-footer {
