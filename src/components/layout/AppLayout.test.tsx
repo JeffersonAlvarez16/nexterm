@@ -7,6 +7,13 @@
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+// Vitest stubs CSS imports (even ?raw) to empty strings, so read the real
+// stylesheets from disk to assert the shell layout contract.
+const globalsCss = readFileSync(resolve(process.cwd(), "src/styles/globals.css"), "utf8");
+const shellCss = readFileSync(resolve(process.cwd(), "src/styles/shell.css"), "utf8");
 
 // ── localStorage stub ─────────────────────────────────────────────────────────
 const lsStore = vi.hoisted(() => {
@@ -48,7 +55,7 @@ vi.mock("./Sidebar", () => ({
 }));
 
 vi.mock("./StatusBar", () => ({
-  StatusBar: () => <div data-testid="status-bar" />,
+  StatusBar: () => <footer className="statusbar" data-testid="status-bar" />,
 }));
 
 import {
@@ -60,7 +67,7 @@ import {
 
 const noop = () => {};
 
-function renderLayout() {
+function renderLayout(children = <div data-testid="content" />) {
   return render(
     <AppLayout
       onConnect={noop}
@@ -72,7 +79,7 @@ function renderLayout() {
       onClearError={noop}
       sidePanel={<div data-testid="session-tools" />}
     >
-      <div data-testid="content" />
+      {children}
     </AppLayout>,
   );
 }
@@ -94,6 +101,69 @@ it("provides a window drag region and separates session tools from the main pane
   expect(main).toContainElement(screen.getByTestId("content"));
   expect(main.parentElement).toContainElement(status);
   expect(main.parentElement).not.toContainElement(tools);
+});
+
+describe("shell layout styles", () => {
+  // jsdom does not perform layout; check the production cascade and containment.
+  function withShellStyles(assert: () => void) {
+    const styles = [globalsCss, shellCss].map((css) => {
+      const style = document.createElement("style");
+      style.textContent = css;
+      return style;
+    });
+    document.head.append(...styles);
+    try {
+      assert();
+    } finally {
+      styles.forEach((style) => style.remove());
+    }
+  }
+
+  it("lets the session shrink above the status bar without clipping the window header", () => {
+    withShellStyles(() => {
+      renderLayout(<div className="session-view" data-testid="session" />);
+      const main = screen.getByRole("main");
+      const session = screen.getByTestId("session");
+      const status = screen.getByTestId("status-bar");
+
+      expect(session.parentElement).toBe(main);
+      expect(main.nextElementSibling).toBe(status);
+      expect(getComputedStyle(main).minHeight).toBe("0px");
+      expect(getComputedStyle(status).flexShrink).toBe("0");
+      expect(getComputedStyle(session).overflow).toBe("visible");
+      expect(getComputedStyle(session).minHeight).toBe("0px");
+    });
+  });
+
+  it("passes header gaps through to the native drag surface without disabling tab controls", () => {
+    withShellStyles(() => {
+      const { container } = renderLayout(
+        <div className="terminal-tabbar" data-testid="toolbar">
+          <div className="terminal-tabbar-scroll" role="tablist">
+            <div role="tab"><span data-testid="tab-label">Terminal</span></div>
+          </div>
+          <div className="terminal-tabbar-info" data-testid="right-controls">
+            <button>More actions</button>
+          </div>
+        </div>,
+      );
+      const drag = container.querySelector(".shell-drag-region")!;
+      const toolbar = screen.getByTestId("toolbar");
+      const tabLabel = screen.getByTestId("tab-label");
+      const button = screen.getByRole("button", { name: "More actions" });
+
+      expect(drag).toBeEmptyDOMElement();
+      expect(drag).toHaveAttribute("data-tauri-drag-region");
+      expect(getComputedStyle(drag).pointerEvents).toBe("auto");
+      expect(getComputedStyle(toolbar).pointerEvents).toBe("none");
+      expect(getComputedStyle(screen.getByRole("tablist")).pointerEvents).toBe("none");
+      expect(getComputedStyle(screen.getByTestId("right-controls")).pointerEvents).toBe("none");
+      for (const control of [tabLabel, button]) {
+        expect(control.closest("[data-tauri-drag-region]")).toBeNull();
+        expect(getComputedStyle(control).pointerEvents).toBe("auto");
+      }
+    });
+  });
 });
 
 describe("AppLayout — sidebar resize handle", () => {

@@ -9,6 +9,7 @@ import { defaultRangeExtractor, observeElementOffset, observeElementRect, useVir
 import { Spinner } from "../../components/ui/Spinner";
 import { PathBar } from "./PathBar";
 import { FilePaneRow } from "./FilePaneRow";
+import { REMOTE_LISTING_PREVIEW_LIMIT } from "./remoteListing";
 import { useI18n } from "../../lib/i18n";
 import type { FileEntry, SearchResult } from "../../lib/types";
 import type { SortConfig, SortField } from "./sftp.types";
@@ -38,6 +39,8 @@ const TYPE_SEARCH_RESET_MS = 1500;
 const INITIAL_RECT = { width: 0, height: 240 };
 const ROW_HEIGHT = 28;
 const SEARCH_ROW_HEIGHT = 42;
+// Leaves room for overscan and partially visible rows under the 200-row ceiling.
+const MAX_VIEWPORT_HEIGHT = ROW_HEIGHT * 180;
 const ignore = () => {};
 const EMPTY_ROWS: FileEntry[] = [];
 
@@ -131,10 +134,12 @@ export function FilePane({
     }, []);
 
     const input = loading ? listingPreview?.entries ?? EMPTY_ROWS : entries;
-    const filteredEntries = useMemo(
-        () => filterEntries(input, searchQuery, searchMode),
-        [input, searchQuery, searchMode],
-    );
+    const filteredEntries = useMemo(() => {
+        // Only sort/filter the preview during streaming, not the accumulated list.
+        const rows = loading && input.length > REMOTE_LISTING_PREVIEW_LIMIT
+            ? input.slice(0, REMOTE_LISTING_PREVIEW_LIMIT) : input;
+        return filterEntries(rows, searchQuery, searchMode);
+    }, [input, loading, searchQuery, searchMode]);
     const needsSlices = source === "remote" && filteredEntries.length > SORT_RUN_SIZE;
     useEffect(() => {
         if (!needsSlices) {
@@ -149,7 +154,7 @@ export function FilePane({
     }, [filteredEntries, sort, needsSlices]);
 
     const sortedSmall = useMemo(
-        () => sortEntries(needsSlices ? filteredEntries.slice(0, 128) : filteredEntries, sort),
+        () => sortEntries(needsSlices ? filteredEntries.slice(0, REMOTE_LISTING_PREVIEW_LIMIT) : filteredEntries, sort),
         [filteredEntries, sort, needsSlices],
     );
     const currentSort = sortedLarge?.input === filteredEntries && sortedLarge.order === sort ? sortedLarge.rows : undefined;
@@ -177,10 +182,10 @@ export function FilePane({
         estimateSize: () => rowHeight,
         initialRect: INITIAL_RECT,
         observeElementRect: (instance, callback) => observeElementRect(instance, (rect) => {
-            // A layoutless/hidden pane still gets a small, bounded initial window.
-            const size = rect.height ? rect : INITIAL_RECT;
-            setMeasuredHeight(size.height);
-            callback(size);
+            // Ignore runaway layout sizes and keep a small fallback for hidden panes.
+            const height = Math.min(rect.height || INITIAL_RECT.height, MAX_VIEWPORT_HEIGHT);
+            setMeasuredHeight(height);
+            callback({ width: rect.width, height });
         }),
         observeElementOffset: (instance, callback) => observeElementOffset(instance, (offset, scrolling) => {
             setSegmentStart(Math.max(0, Math.floor(offset / rowHeight / segmentSize) - 1) * segmentSize);
@@ -243,7 +248,7 @@ export function FilePane({
             if (!visibleSearchResults && el) {
                 const top = index * rowHeight;
                 const bottom = top + rowHeight;
-                const viewport = el.clientHeight || measuredHeight;
+                const viewport = Math.min(el.clientHeight || measuredHeight, MAX_VIEWPORT_HEIGHT);
                 if (top < el.scrollTop || bottom > el.scrollTop + viewport) {
                     virtualizer.scrollToOffset(top < el.scrollTop ? top : bottom - viewport);
                 }

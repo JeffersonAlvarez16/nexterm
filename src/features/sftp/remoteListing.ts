@@ -2,7 +2,7 @@ import { Channel } from "@tauri-apps/api/core";
 import { tauriInvoke } from "../../lib/tauri";
 import type { FileEntry, SessionId } from "../../lib/types";
 
-const PREVIEW_ROWS = 128;
+export const REMOTE_LISTING_PREVIEW_LIMIT = 128;
 
 export interface RemoteListingPreview {
   path: string;
@@ -48,8 +48,8 @@ export function startRemoteListing(
 
     // Each entry is retained once; no repeated concatenation of the full list.
     entries.push(...message.entries);
-    const growing = preview.length < PREVIEW_ROWS && message.entries.length > 0;
-    if (growing) preview = entries.slice(0, PREVIEW_ROWS);
+    const growing = preview.length < REMOTE_LISTING_PREVIEW_LIMIT && message.entries.length > 0;
+    if (growing) preview = entries.slice(0, REMOTE_LISTING_PREVIEW_LIMIT);
     if (growing || message.checkpoint !== undefined) {
       onPreview({ path, entries: preview, count: entries.length });
     }

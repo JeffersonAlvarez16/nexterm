@@ -6575,7 +6575,10 @@ dialog::backdrop {
 }
 
 .sftp-table-body {
-	flex: 1;
+	flex: 1 1 0px;
+	min-height: 0;
+	/* Virtual row padding contributes to scroll height, not pane sizing. */
+	contain: size;
 	overflow-y: auto;
 	overflow-x: auto;
 	background-color: var(--bg-primary);

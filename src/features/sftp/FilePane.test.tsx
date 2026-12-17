@@ -39,14 +39,69 @@ describe("FilePane", () => {
         );
         const { rerender } = render(view());
         expect(screen.getByRole("status")).toHaveTextContent(/loading|cargando/i);
-        rerender(view({ path: "/remote", entries: [entry("invoice.txt")], count: 128 }));
-        expect(screen.getByRole("status")).toHaveTextContent("128");
-        expect(screen.getByText("invoice.txt")).toBeInTheDocument();
+        const files = [entry("invoice.txt"), ...Array.from({ length: 127 }, (_, i) =>
+            entry(`part-${String(i).padStart(3, "0")}`),
+        )];
+        rerender(view({ path: "/remote", entries: files, count: 128 }));
+        const status = screen.getByRole("status");
+        expect(status).toHaveTextContent("128");
+        const scroller = screen.getByText("invoice.txt").closest<HTMLElement>(".sftp-table-body")!;
+        expect(scroller).not.toContainElement(status);
+        expect(screen.queryByText("part-126")).toBeNull();
+        fireEvent.scroll(scroller, { target: { scrollTop: 120 * 28 } });
+        expect(scroller).toContainElement(screen.getByText("part-126"));
+        expect(screen.queryByText("invoice.txt")).toBeNull();
         const path = screen.getByRole("textbox", { name: /navigate|navegar/i });
         expect(path).toHaveValue("/remote");
         fireEvent.change(path, { target: { value: "/light" } });
         fireEvent.keyDown(path, { key: "Enter" });
         expect(navigate).toHaveBeenCalledExactlyOnceWith("/light");
+    });
+
+    it("bounds row rendering and per-batch work when a 32k-entry stream reports a huge viewport", async () => {
+        const batchSize = 1_024;
+        const total = 32 * batchSize;
+        let entryReads = 0;
+        const files = Array.from({ length: total }, (_, i) => {
+            const file = entry(`file-${String(i).padStart(5, "0")}`);
+            return {
+                ...file,
+                get name() { entryReads++; return file.name; },
+                get path() { entryReads++; return file.path; },
+            };
+        });
+        const hugeHeight = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get")
+            .mockImplementation(function (this: HTMLElement) {
+                return this.matches(".sftp-table-body") ? total * 28 : 0;
+            });
+        const view = (received: number, loading: boolean) => (
+            <I18nProvider>
+                <FilePane source="remote" path="/remote" entries={loading ? [] : files} loading={loading}
+                    listingPreview={loading ? { path: "/remote", entries: files.slice(0, received), count: received } : null}
+                    error={null} onNavigate={vi.fn()} onNavigateUp={vi.fn()} onRefresh={vi.fn()} />
+            </I18nProvider>
+        );
+        try {
+            const { container, rerender } = render(view(0, true));
+            const scroller = container.querySelector<HTMLElement>(".sftp-table-body")!;
+            expect(scroller.offsetHeight).toBe(total * 28);
+            expect(hugeHeight.mock.contexts).toContain(scroller);
+            for (let received = batchSize; received <= total; received += batchSize) {
+                rerender(view(received, true));
+                expect(scroller.querySelectorAll(".sftp-row").length).toBeLessThan(200);
+            }
+            expect(entryReads).toBeLessThan(total * 3);
+            expect(scroller).toContainElement(screen.getByText("file-00000"));
+            expect(screen.getByRole("status")).toHaveTextContent(total.toLocaleString());
+
+            rerender(view(total, false));
+            await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+            expect(scroller.querySelectorAll(".sftp-row").length).toBeLessThan(200);
+            expect(entryReads).toBeLessThan(total * 12);
+            expect(screen.queryByText("file-32767")).toBeNull();
+        } finally {
+            hugeHeight.mockRestore();
+        }
     });
 
     it("mounts and measures only a window of 75k+ entries, even when jumping to the last row", async () => {

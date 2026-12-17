@@ -61,8 +61,8 @@
   --shell-border: color-mix(in srgb, var(--hairline) 78%, var(--bg-panel));
 }
 
-/* The native title bar overlays the WebView. The drag target sits behind the
-   terminal controls and remains exposed at the right and when there is no session. */
+/* The native title bar overlays the WebView. Keep a real hit target behind the
+   transparent parts of the terminal toolbar without covering the traffic lights. */
 .shell-drag-region {
   position: absolute;
   inset: 0 0 auto var(--shell-traffic-inset);
@@ -134,7 +134,9 @@
 .shell-main-panel .session-view {
   display: grid;
   grid-template: minmax(0, 1fr) / minmax(0, 1fr);
-  flex: 1;
+  flex: 1 1 0px;
+  /* Keep the visible-overflow flex item from growing to its content height. */
+  min-height: 0;
   height: auto;
   position: static;
   overflow: visible;
@@ -168,9 +170,16 @@
   align-items: center;
   gap: 6px;
   height: var(--shell-header-height);
-  padding: 0;
+  padding: 0 0 0 var(--shell-gap);
   background: transparent;
   border: 0;
+  pointer-events: none;
+}
+
+/* Tauri needs the drag region itself to receive clicks in the gaps, including
+   the unused width in the tab strip. Re-enable hit testing on actual controls. */
+.shell-main-panel .terminal-tabbar :is(button:not(:disabled), [role="tab"], [role="menu"], [role="dialog"], .terminal-env-badge) {
+  pointer-events: auto;
 }
 
 .shell-main-panel :is(.terminal-tabbar-viewswitch, .terminal-tabbar-actions, .terminal-tabbar-info) {
