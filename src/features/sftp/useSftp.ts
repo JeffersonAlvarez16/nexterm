@@ -89,6 +89,17 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
   const directoryRequest = useRef({ local: 0, remote: 0 });
   const directoryNavigation = useRef<Partial<Record<Pane, DirectoryNavigation>>>({});
   const visiblePaths = useRef({ local: localPane.path, remote: remotePane.path });
+  const canUploadRemote = !!remotePane.path &&
+    (!remotePreview || remotePreview.path === remotePane.path);
+  const uploadTarget = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    uploadTarget.current = canUploadRemote ? remotePane.path : null;
+  }, [canUploadRemote, remotePane, remotePreview?.path]);
+
+  const getRemoteUploadPath = useCallback(
+    () => activeScope.current === scope ? uploadTarget.current : null,
+    [scope],
+  );
   useLayoutEffect(() => {
     visiblePaths.current = { local: localPane.path, remote: remotePane.path };
   }, [localPane.path, remotePane.path]);
@@ -137,6 +148,7 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
     if (activeScope.current !== scope) return;
     generation.current++;
     stopRemoteListing();
+    uploadTarget.current = null;
     sftpInitializedRef.current = false;
     initializingRef.current = false;
     resetPaneState();
@@ -172,7 +184,12 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
       const isCurrent = () => generation.current === startedIn && directoryRequest.current[pane] === request;
       const setPane = pane === "remote" ? setRemotePane : setLocalPane;
       const remote = pane === "remote";
-      if (remote) stopRemoteListing();
+      if (remote) {
+        stopRemoteListing();
+        // Event handlers from the previous commit may still be called before
+        // React has painted the preview for the new destination.
+        if (position !== "refresh") uploadTarget.current = null;
+      }
       setPane((prev) => ({ ...prev, loading: true, error: null }));
 
       try {
@@ -659,6 +676,8 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
     remotePane,
     remotePreview,
     remoteHome,
+    canUploadRemote,
+    getRemoteUploadPath,
 
     // Init
     initSftp,

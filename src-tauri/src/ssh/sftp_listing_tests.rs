@@ -124,6 +124,133 @@ async fn remote_listing_pipelines_regular_file_batches() {
 }
 
 #[tokio::test]
+async fn eof_before_data_preserves_request_order() {
+    let (stream, mut peer) = tokio::io::duplex(65536);
+    let listing = async {
+        let entries = collect(stream, "/out-of-order").await;
+        let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ["first", "second", "already-in-flight"]);
+    };
+    let server = async {
+        open(&mut peer, "/out-of-order").await;
+        let first = read(&mut peer).await;
+        let second = read(&mut peer).await;
+        let eof = read(&mut peer).await;
+        let in_flight = read(&mut peer).await;
+
+        // EOF is the first reply on the wire, not the first request. Even an
+        // already-issued READDIR after that request can still return data.
+        status(&mut peer, eof, StatusCode::Eof).await;
+        for (id, name) in [(in_flight, "already-in-flight"), (second, "second"), (first, "first")] {
+            reply(&mut peer, 104, Name { id, files: vec![file(name, 0o100644)] }).await;
+        }
+        read_eof_and_close(&mut peer).await;
+    };
+    tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(listing, server); })
+        .await.expect("out-of-order EOF must not lose queued READDIR data");
+}
+
+#[tokio::test]
+async fn cancelled_channel_open_sends_close_after_late_confirmation() {
+    use russh::{client, keys, server, ChannelId};
+    use tokio::sync::{mpsc, oneshot};
+
+    struct Peer {
+        opened: mpsc::UnboundedSender<ChannelId>,
+        release: Option<oneshot::Receiver<()>>,
+        closed: mpsc::UnboundedSender<ChannelId>,
+    }
+
+    impl server::Handler for Peer {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _: &str) -> Result<server::Auth, Self::Error> {
+            Ok(server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            channel: russh::Channel<server::Msg>,
+            _: &mut server::Session,
+        ) -> Result<bool, Self::Error> {
+            self.opened.send(channel.id()).unwrap();
+            if let Some(release) = self.release.take() {
+                release.await.unwrap();
+            }
+            Ok(true)
+        }
+
+        async fn channel_close(
+            &mut self,
+            channel: ChannelId,
+            _: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            self.closed.send(channel).unwrap();
+            Ok(())
+        }
+    }
+
+    struct Client(keys::PublicKey);
+
+    impl client::Handler for Client {
+        type Error = russh::Error;
+
+        async fn check_server_key(&mut self, key: &keys::PublicKey) -> Result<bool, Self::Error> {
+            Ok(key == &self.0)
+        }
+    }
+
+    let key = keys::PrivateKey::random(&mut rand::rngs::OsRng, keys::Algorithm::Ed25519).unwrap();
+    let client = Client(key.public_key().clone());
+    let config = Arc::new(server::Config { keys: vec![key], ..Default::default() });
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (opened_tx, mut opened) = mpsc::unbounded_channel();
+    let (release, wait) = oneshot::channel();
+    let (closed_tx, mut closed) = mpsc::unbounded_channel();
+    let peer = Peer { opened: opened_tx, release: Some(wait), closed: closed_tx };
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (peer, client) = tokio::join!(
+            server::run_stream(config, server_io, peer),
+            client::connect_stream(Arc::default(), client_io, client),
+        );
+        let _peer = peer.unwrap();
+        let mut client = client.unwrap();
+        assert!(client.authenticate_none("test").await.unwrap().success());
+        let ssh = Arc::new(client);
+        let slot = Arc::new(tokio::sync::Semaphore::new(1));
+        let cancel = CancellationToken::new();
+        let open_listing = || {
+            let ssh = ssh.clone();
+            listing::acquire_listing_channel(slot.clone(), move |_| async move {
+                ssh.channel_open_session().await.map_err(AppError::Ssh)
+            })
+        };
+        let attempt = ssh_request(&cancel, SSH_REQUEST_TIMEOUT, open_listing());
+        tokio::pin!(attempt);
+        let channel = tokio::select! {
+            got = opened.recv() => got.unwrap(),
+            _ = &mut attempt => panic!("open completed before the server confirmed it"),
+        };
+        cancel.cancel();
+        assert!(matches!(attempt.await, Err(AppError::NotConnected)));
+        assert!(closed.try_recv().is_err(), "server has not confirmed the channel");
+
+        let next_listing = open_listing();
+        tokio::pin!(next_listing);
+        assert!(futures_util::poll!(&mut next_listing).is_pending());
+        release.send(()).unwrap();
+        let reopened = next_listing.await.expect("next listing should be able to open");
+        let next_channel = opened.recv().await.unwrap();
+        // The next OPEN may not overtake the CLOSE for the abandoned channel.
+        assert_eq!(closed.try_recv(), Ok(channel), "cancelled CHANNEL_OPEN never sent CLOSE before the next OPEN");
+        assert_ne!(next_channel, channel);
+        drop(reopened);
+        assert_eq!(closed.recv().await, Some(next_channel));
+    }).await.expect("in-memory SSH scenario timed out");
+}
+
+#[tokio::test]
 async fn remote_listing_resolves_symlinks_concurrently_and_preserves_target_types() {
     let (stream, mut peer) = tokio::io::duplex(65536);
     let listing = async {

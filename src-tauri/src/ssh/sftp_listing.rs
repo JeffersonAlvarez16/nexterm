@@ -1,11 +1,12 @@
 //! Desktop directory browsing: its own SFTP channel, bounded reads and IPC batches.
 
-use std::future::Future;
+use std::{collections::BTreeMap, future::Future, sync::Weak};
 
 use super::*;
 use futures_util::stream::{self, FuturesOrdered};
 use russh_sftp::client::{error::Error, RawSftpSession};
 use russh_sftp::protocol::{FileAttributes, FileType as RemoteFileType, StatusCode};
+use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
 const READDIR_WINDOW: usize = 16;
 const STAT_WINDOW: usize = 8;
@@ -26,12 +27,91 @@ pub(super) fn normalize_path(path: &str) -> String {
     normal
 }
 
+type SshChannel = russh::Channel<russh::client::Msg>;
+type OpeningSlot = (Weak<crate::state::SessionSsh>, Weak<Semaphore>);
+
+fn opening_slot(ssh: &SharedSshHandle) -> Arc<Semaphore> {
+    static SLOTS: Mutex<BTreeMap<usize, OpeningSlot>> = Mutex::new(BTreeMap::new());
+    let mut slots = SLOTS.lock().unwrap();
+    slots.retain(|_, (_, slot)| slot.strong_count() > 0);
+    let key = Arc::as_ptr(ssh) as usize;
+    if let Some(slot) = slots.get(&key).and_then(|(_, permit)| permit.upgrade()) {
+        return slot;
+    }
+    let slot = Arc::new(Semaphore::new(1));
+    slots.insert(key, (Arc::downgrade(ssh), Arc::downgrade(&slot)));
+    slot
+}
+
+pub(super) struct ListingChannel {
+    channel: Option<SshChannel>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Drop for ListingChannel {
+    fn drop(&mut self) {
+        if let Some(channel) = self.channel.take() {
+            let permit = self.permit.take();
+            tokio::spawn(async move {
+                // Keep the opening slot until CLOSE has been queued.
+                let _permit = permit;
+                let _ = channel.close().await;
+            });
+        }
+    }
+}
+
+// russh only constructs the receiver when channel_open_session observes the
+// server's confirmation. Keep polling the wire request if the listing stops
+// waiting, but allow only one such pending open per connection.
+pub(super) async fn acquire_listing_channel<F>(
+    slot: Arc<Semaphore>,
+    request: impl FnOnce(CancellationToken) -> F + Send + 'static,
+) -> Result<ListingChannel, AppError>
+where
+    F: Future<Output = Result<SshChannel, AppError>> + Send + 'static,
+{
+    let permit = slot.acquire_owned().await.map_err(|_| AppError::NotConnected)?;
+    let (send, receive) = oneshot::channel();
+    let abandoned = CancellationToken::new();
+    let _abandon_on_drop = abandoned.clone().drop_guard();
+    tokio::spawn(async move {
+        if abandoned.is_cancelled() {
+            return;
+        }
+        let result = request(abandoned).await.map(|channel| ListingChannel {
+            channel: Some(channel),
+            permit: Some(permit),
+        });
+        // The guard closes a late channel both here and if a successfully
+        // queued result is discarded when the receiver is cancelled.
+        let _ = send.send(result);
+    });
+    receive.await.map_err(|_| AppError::NotConnected)?
+}
+
 pub(crate) async fn open(
     ssh: &SharedSshHandle,
     cancel: &CancellationToken,
 ) -> Result<RawSftpSession, AppError> {
+    let slot = opening_slot(ssh);
+    let ssh = ssh.clone();
     ssh_request(cancel, SSH_REQUEST_TIMEOUT, async {
-        initialize(open_sftp_stream(ssh, cancel).await?).await
+        let mut opened = acquire_listing_channel(slot, move |abandoned| async move {
+            let ssh = tokio::select! {
+                biased;
+                _ = abandoned.cancelled() => return Err(AppError::NotConnected),
+                ssh = ssh.read() => ssh,
+            };
+            // Cancellation before we have a handle skips the request. Once
+            // this future is polled, it owns cleanup through confirmation.
+            ssh.channel_open_session().await.map_err(AppError::Ssh)
+        }).await?;
+        opened.channel.as_ref().unwrap().request_subsystem(true, "sftp").await
+            .map_err(|err| AppError::Sftp(format!("Failed to request SFTP subsystem: {err}")))?;
+        let stream = opened.channel.take().unwrap().into_stream();
+        drop(opened);
+        initialize(stream).await
     }).await
 }
 
@@ -232,8 +312,10 @@ pub(crate) async fn stream_shared(
     let read = {
         let session = session.clone();
         let path = path.clone();
-        // The high-level reader owns OPENDIR/READDIR/CLOSE, with no cancellation
-        // hook. Let it close its handle on success even if IPC has moved on.
+        // Compatibility fallback: the high-level session hides its raw reader.
+        // Cancellation stops delivery, not this READDIR walk. Overlapping calls
+        // may still enumerate independently until the shared session can use
+        // the raw reader without changing other session consumers.
         tokio::spawn(async move { session.read_dir(path).await })
     };
     let listing = cancellable(cancel, async {

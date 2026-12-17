@@ -12,6 +12,8 @@ interface FileContextMenuProps {
   y: number;
   entry: FileEntry | null;
   source: PaneSource;
+  uploadDisabled?: boolean;
+  uploadDisabledReason?: string;
   onAction: (action: FileAction) => void;
   onClose: () => void;
 }
@@ -20,6 +22,7 @@ interface MenuItem {
   label: string;
   action: FileAction;
   danger?: boolean;
+  disabled?: boolean;
 }
 
 export function FileContextMenu({
@@ -27,6 +30,8 @@ export function FileContextMenu({
   y,
   entry,
   source,
+  uploadDisabled,
+  uploadDisabledReason,
   onAction,
   onClose,
 }: FileContextMenuProps) {
@@ -100,7 +105,11 @@ export function FileContextMenu({
 
     // Transfer action
     if (source === "local" && (isFilelike(entry) || isDirlike(entry))) {
-      items.push({ label: t("ctx.upload"), action: { type: "upload", entry } });
+      items.push({
+        label: uploadDisabledReason ? `${t("ctx.upload")} — ${uploadDisabledReason}` : t("ctx.upload"),
+        action: { type: "upload", entry },
+        disabled: uploadDisabled,
+      });
     }
     if (source === "remote" && (isFilelike(entry) || isDirlike(entry))) {
       items.push({
@@ -149,6 +158,7 @@ export function FileContextMenu({
       {entryItems.map((item) => (
         <button
           key={item.label}
+          disabled={item.disabled}
           className={`sftp-context-item ${item.danger ? "sftp-context-danger" : ""}`}
           onClick={(e) => {
             e.stopPropagation();

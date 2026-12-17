@@ -110,9 +110,10 @@ export function FilePane({
     isFocused,
     onPaneFocus,
     onTransfer,
+    transferDisabledReason,
     onNewFolder,
     selectedCount,
-}: FilePaneProps) {
+}: FilePaneProps & { transferDisabledReason?: string }) {
     const { t } = useI18n();
     const [sort, setSort] = useState<SortConfig>({
         field: "name",
@@ -162,6 +163,8 @@ export function FilePane({
     const sortedEntries = currentSort ?? sortedSmall;
     const readOnly = loading || sorting;
     const shownPath = listingPreview?.path ?? path;
+    const transferTitle = source === "local" ? t("sftp.uploadTitle") : t("sftp.downloadTitle");
+    const transferLabel = transferDisabledReason ? `${transferTitle} — ${transferDisabledReason}` : transferTitle;
 
     const visibleSearchResults = searchMode === "search" && searchResults?.length && !searchLoading && !loading
         ? searchResults : undefined;
@@ -498,11 +501,8 @@ export function FilePane({
                     <button
                         className={`sftp-icon-btn sftp-action-btn ${!onTransfer || !selectedCount ? "" : "sftp-action-btn-active"}`}
                         onClick={onTransfer ?? undefined}
-                        title={
-                            source === "local"
-                                ? t("sftp.uploadTitle")
-                                : t("sftp.downloadTitle")
-                        }
+                        title={transferLabel}
+                        aria-label={transferLabel}
                         disabled={!onTransfer || !selectedCount || !!listingPreview}
                     >
                         {source === "local" ? (

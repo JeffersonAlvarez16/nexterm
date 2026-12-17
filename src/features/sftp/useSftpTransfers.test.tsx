@@ -100,6 +100,69 @@ describe("SFTP transfers", () => {
     expect(screen.queryByRole("status")).toBeNull();
   });
 
+  it.each(["uploadEntry", "uploadSelected", "handleRemoteDrop"] as const)(
+    "%s never uploads into the previous directory during preview",
+    async (action) => {
+      const invoice = entry("local", "invoice.txt");
+      const result = await setup([invoice]);
+      await act(() => result.current.sftp.listRemoteDir("/A"));
+      const oldActions = result.current.transfers;
+      let finishListing!: () => void;
+      const listing = new Promise<void>((resolve) => { finishListing = resolve; });
+      invoke.mockImplementation(async (command, args) => {
+        if (command === "sftp_list_dir" && args?.path === "/B") {
+          const channel = args.onEntries as { onmessage: (event: object) => void };
+          channel.onmessage({ type: "batch", entries: [{ ...entry("remote", "other"), path: "/B/other" }] });
+          await listing;
+        }
+        return null;
+      });
+      act(() => result.current.sftp.navigateRemote("/B"));
+      expect(result.current.sftp.remotePane.path).toBe("/A");
+      expect(result.current.sftp.remotePreview).toMatchObject({ path: "/B", count: 1 });
+      invoke.mockClear();
+      const upload = (actions: typeof oldActions) => {
+        if (action === "uploadSelected") actions.uploadSelected();
+        else if (action === "uploadEntry") actions.uploadEntry(invoice);
+        else actions.handleRemoteDrop([invoice]);
+      };
+
+      await act(async () => {
+        upload(result.current.transfers);
+        upload(oldActions);
+      });
+      expect(invoke.mock.calls).toEqual([]);
+      expect(result.current.conflicts.conflictDialog).toBeNull();
+      expect(screen.queryByRole("status")).toBeNull();
+
+      await act(async () => finishListing());
+      expect(result.current.sftp.remotePane.path).toBe("/B");
+      expect(result.current.sftp.remotePreview).toBeNull();
+      await act(async () => upload(result.current.transfers));
+      expect(invoke).toHaveBeenCalledWith("sftp_remote_exists", { sessionId: "session", path: "/B/invoice.txt" });
+      expect(invoke).toHaveBeenCalledWith("sftp_upload", {
+        sessionId: "session", localPath: "/local/invoice.txt", remotePath: "/B/invoice.txt", onProgress: expect.any(Object),
+      });
+      expect(invoke.mock.calls.filter(([command]) => command === "sftp_upload")).toHaveLength(1);
+    },
+  );
+
+  it("still uploads to the shown directory during a same-path refresh", async () => {
+    const invoice = entry("local", "invoice.txt");
+    const result = await setup([invoice]);
+    let finishListing!: () => void;
+    const listing = new Promise<void>((resolve) => { finishListing = resolve; });
+    invoke.mockImplementation(async (command) => {
+      if (command === "sftp_list_dir") await listing;
+      return null;
+    });
+    act(() => result.current.sftp.refreshRemote());
+    expect(result.current.sftp.remotePreview?.path).toBe("/remote");
+    await act(async () => result.current.transfers.uploadEntry(invoice));
+    expect(invoke).toHaveBeenCalledWith("sftp_upload", expect.objectContaining({ remotePath: "/remote/invoice.txt" }));
+    await act(async () => finishListing());
+  });
+
   it("joins uploads at remote root with a single slash", async () => {
     const result = await setup();
     await act(() => result.current.sftp.listRemoteDir("///"));

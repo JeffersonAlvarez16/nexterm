@@ -132,7 +132,9 @@ export function useSftpTransfers({
 	/** Upload one entry to the current remote directory (context-menu action). */
 	const uploadEntry = useCallback(
 		(entry: FileEntry) => {
-			const remoteDest = joinRemotePath(sftp.remotePane.path, entry.name);
+			const target = sftp.getRemoteUploadPath();
+			if (target === null) return;
+			const remoteDest = joinRemotePath(target, entry.name);
 			const isDir = isDirectoryEntry(entry);
 			// Give this transfer its own conflict decisions.
 			const resolveConflict = beginOperation();
@@ -203,6 +205,8 @@ export function useSftpTransfers({
 
 	/** Upload every selected local entry (toolbar action). */
 	const uploadSelected = useCallback(() => {
+		const target = sftp.getRemoteUploadPath();
+		if (target === null) return;
 		const resolveConflict = beginOperation();
 		const selectedEntries = [...localSelected]
 			.map((path) => sftp.localPane.entries.find((e) => e.path === path))
@@ -214,7 +218,7 @@ export function useSftpTransfers({
 			const errors: string[] = [];
 			// Folders first: each one resolves its own policy before transferring.
 			for (const entry of folderEntries) {
-				const remoteDest = joinRemotePath(sftp.remotePane.path, entry.name);
+				const remoteDest = joinRemotePath(target, entry.name);
 				try {
 					const policy = await resolveUploadFolderPolicy(entry.path, remoteDest, resolveConflict);
 					await sftp.uploadFolder(entry.path, remoteDest, policy);
@@ -226,12 +230,12 @@ export function useSftpTransfers({
 			await processTransfersSequentially(
 				fileEntries,
 				async (entry) =>
-					checkUploadConflict(entry.path, joinRemotePath(sftp.remotePane.path, entry.name)),
+					checkUploadConflict(entry.path, joinRemotePath(target, entry.name)),
 				// Pass askConflict directly so processTransfersSequentially receives the full
 				// ConflictResolution (including skip_all / overwrite_all) to drive batch short-circuit.
 				async (info) => askConflict(info as ConflictInfo),
 				async (entry) => {
-					await sftp.uploadFile(entry.path, joinRemotePath(sftp.remotePane.path, entry.name));
+					await sftp.uploadFile(entry.path, joinRemotePath(target, entry.name));
 				},
 				{
 					onError: (entry, err) => {
@@ -349,6 +353,8 @@ export function useSftpTransfers({
 			// A drop on the remote pane only makes sense from the local pane (upload).
 			// Ignore same-pane drops to avoid a bogus self-conflict.
 			if (dragSourceRef.current === "remote") return;
+			const target = sftp.getRemoteUploadPath();
+			if (target === null) return;
 			// Dropped from local → upload with conflict checking.
 			const resolveConflict = beginOperation();
 			const folderEntries = entries.filter(isDirectoryEntry);
@@ -357,7 +363,7 @@ export function useSftpTransfers({
 			void (async () => {
 				const errors: string[] = [];
 				for (const entry of folderEntries) {
-					const remoteDest = joinRemotePath(sftp.remotePane.path, entry.name);
+					const remoteDest = joinRemotePath(target, entry.name);
 					try {
 						const policy = await resolveUploadFolderPolicy(entry.path, remoteDest, resolveConflict);
 						await sftp.uploadFolder(entry.path, remoteDest, policy);
@@ -369,14 +375,14 @@ export function useSftpTransfers({
 				await processTransfersSequentially(
 					fileEntries,
 					async (entry) =>
-						checkUploadConflict(entry.path, joinRemotePath(sftp.remotePane.path, entry.name)),
+						checkUploadConflict(entry.path, joinRemotePath(target, entry.name)),
 					// Pass askConflict directly so processTransfersSequentially receives the full
 					// ConflictResolution (including skip_all / overwrite_all) to drive batch short-circuit.
 					async (info) => askConflict(info as ConflictInfo),
 					async (entry) => {
 						await sftp.uploadFile(
 							entry.path,
-							joinRemotePath(sftp.remotePane.path, entry.name),
+							joinRemotePath(target, entry.name),
 						);
 					},
 					{
