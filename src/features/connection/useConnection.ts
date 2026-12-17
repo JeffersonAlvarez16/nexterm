@@ -7,10 +7,12 @@ import { Channel } from "@tauri-apps/api/core";
 import { AppError, tauriInvoke } from "../../lib/tauri";
 import { useSessionStore } from "../../stores/sessionStore";
 import { useProfileStore } from "../../stores/profileStore";
+import { useToastStore } from "../../stores/toastStore";
 import { useTerminal } from "../terminal/useTerminal";
 import { useI18n } from "../../lib/i18n";
 import { normalizeStartupCommands } from "./startupCommands";
 import type {
+	ConnectionProfile,
 	SessionId,
 	SessionState,
 	HostKeyVerificationRequest,
@@ -27,6 +29,47 @@ type SessionStateEvent =
 			event: "keyboardInteractiveChallenge";
 			data: KeyboardInteractiveChallengeRequest;
 	  };
+
+type AuthRequest = Exclude<SessionStateEvent, { event: "stateChanged" }>;
+
+const QUEUED_CONNECT_TIMEOUT_MS = 180_000;
+
+interface ConnectionAttempt {
+	profile: ConnectionProfile;
+	user: UserCredential;
+	phase: "connecting" | "password" | "retryingPassword" | "cancelled";
+	finished: Promise<void>;
+	release: () => void;
+	queueTimeout?: ReturnType<typeof setTimeout>;
+	sessionId?: SessionId;
+	authRequest?: AuthRequest;
+}
+
+function sendHostKeyResponse(sessionId: SessionId, response: HostKeyVerificationResponse) {
+	return tauriInvoke<void>("respond_host_key_verification", { sessionId, response });
+}
+
+function sendMfaResponse(sessionId: SessionId, answers: string[]) {
+	return tauriInvoke<void>("respond_keyboard_interactive_challenge", {
+		sessionId,
+		responses: { responses: answers },
+	});
+}
+
+function rejectAuthRequest(request: AuthRequest, fallbackSessionId?: SessionId) {
+	const sessionId = request.data.sessionId ?? fallbackSessionId;
+	if (!sessionId) return;
+	const rejection = request.event === "hostKeyVerification"
+		? sendHostKeyResponse(sessionId, "reject")
+		// The backend aborts on a mismatched answer count, before sending any replies.
+		: sendMfaResponse(sessionId, request.data.prompts.length ? [] : [""]);
+	// The backend may already have stopped waiting for the challenge.
+	void rejection.catch(() => {});
+}
+
+function notifyConnectFailure(profile: ConnectionProfile, message: string) {
+	useToastStore.getState().showToast("error", `${profile.name}: ${message}`);
+}
 
 interface UseConnectionOptions {
 	onVaultLocked?: () => void;
@@ -81,95 +124,55 @@ export function useConnection(
 	const { disposeSessionTerminals } = useTerminal();
 	const { t } = useI18n();
 
-	const [connecting, setConnecting] = useState(false);
-	// H6 fix: Use a ref for the connecting guard so the double-connect check
-	// always reads the latest value, avoiding stale closures in useCallback.
-	const connectingProfileIdRef = useRef<string | null>(null);
-	const [connectingProfileId, setConnectingProfileId] = useState<string | null>(
-		null,
-	);
+	const activeAttemptRef = useRef<ConnectionAttempt | null>(null);
+	const [connectionTarget, setConnectionTarget] = useState<ConnectionAttempt | null>(null);
 	const [connectError, setConnectError] = useState<string | null>(null);
-	const [hostKeyRequest, setHostKeyRequest] =
-		useState<HostKeyVerificationRequest | null>(null);
-	const [mfaChallenge, setMfaChallenge] =
-		useState<KeyboardInteractiveChallengeRequest | null>(null);
+	const [authRequest, setAuthRequest] = useState<AuthRequest | null>(null);
 	const [needsPassword, setNeedsPassword] = useState(false);
-	const [pendingProfileId, setPendingProfileId] = useState<string | null>(null);
-	const [pendingUser, setPendingUser] = useState<UserCredential | null>(null);
-	const [pendingSessionId, setPendingSessionId] = useState<string | null>(null);
 
-	// Synchronous mirror of needsPassword: awaiting callers must read the value
-	// right after connect() resolves, before React has flushed the state update.
-	const needsPasswordRef = useRef(false);
-	const passwordWaitersRef = useRef<Array<() => void>>([]);
-
-	const settlePendingPassword = useCallback(() => {
-		const waiters = passwordWaitersRef.current;
-		passwordWaitersRef.current = [];
-		for (const resolve of waiters) resolve();
+	const finishAttempt = useCallback((attempt: ConnectionAttempt) => {
+		if (activeAttemptRef.current !== attempt) return;
+		clearTimeout(attempt.queueTimeout);
+		activeAttemptRef.current = null;
+		setConnectionTarget(null);
+		setAuthRequest(null);
+		setNeedsPassword(false);
+		attempt.release();
 	}, []);
 
+	const cancelAttempt = useCallback((attempt: ConnectionAttempt) => {
+		attempt.phase = "cancelled";
+		if (attempt.authRequest) rejectAuthRequest(attempt.authRequest, attempt.sessionId);
+		finishAttempt(attempt);
+	}, [finishAttempt]);
+
 	const waitForPendingPassword = useCallback(async () => {
-		// Loop rather than wait once: a rejected password re-opens the prompt.
-		while (needsPasswordRef.current) {
-			await new Promise<void>((resolve) => {
-				passwordWaitersRef.current.push(resolve);
-			});
+		const attempt = activeAttemptRef.current;
+		if (attempt?.phase === "password" || attempt?.phase === "retryingPassword") {
+			await attempt.finished;
 		}
 	}, []);
 
-	const connect = useCallback(
-		async (profileId: string, password?: string, userId?: string) => {
-			// Read profiles from Zustand's latest state — NOT the closure.
-			// When called immediately after saveProfile (e.g. "Save & Connect"),
-			// the closure's `profiles` is stale (captured before the store update).
-			// getState() always returns the current value.
-			const currentProfiles = useProfileStore.getState().profiles;
-			const profile = currentProfiles.find((p) => p.id === profileId);
-			if (!profile) {
-				setConnectError(t("connection.errorProfileNotFound"));
-				return;
-			}
-
-			// Resolve which user to connect as (frontend mirrors backend logic)
-			let resolvedUser: UserCredential | undefined;
-			if (userId) {
-				resolvedUser = profile.users.find((u) => u.id === userId);
-			} else if (profile.users.length === 1) {
-				resolvedUser = profile.users[0];
-			} else {
-				// Multiple users, no userId — backend will return UserSelectionRequired.
-				// Let the caller handle the picker.
-				const defaultUser = profile.users.find((u) => u.isDefault);
-				resolvedUser = defaultUser ?? profile.users[0];
-			}
-
-			if (!resolvedUser) {
-				setConnectError(t("connection.errorUserNotFound"));
-				return;
-			}
-
-			// Double-connect guard: use ref for latest value (H6 stale closure fix)
-			if (connectingProfileIdRef.current === profileId) {
-				return;
-			}
-
-			connectingProfileIdRef.current = profileId;
-			setConnecting(true);
-			setConnectingProfileId(profileId);
-			setConnectError(null);
-			setHostKeyRequest(null);
-			setNeedsPassword(false);
-			needsPasswordRef.current = false;
-			setPendingProfileId(profileId);
-			setPendingUser(resolvedUser);
-
+	const runAttempt = useCallback(
+		async (attempt: ConnectionAttempt, password?: string) => {
+			const { profile, user } = attempt;
+			let running = true;
+			let connected = false;
 			try {
 				// Create Channel for session state events
 				const onEvent = new Channel<SessionStateEvent>();
 				onEvent.onmessage = (message) => {
+					if (attempt.phase === "cancelled") {
+						if (running && message.event !== "stateChanged") {
+							rejectAuthRequest(message, attempt.sessionId);
+						}
+						return;
+					}
 					if (message.event === "stateChanged") {
+						// After connect resolves, keep handling state changes for live sessions.
+						if (!running && !connected) return;
 						const { sessionId, state } = message.data;
+						if (running) attempt.sessionId = sessionId;
 						updateSessionState(sessionId, state);
 						// Server-initiated disconnect: tear down the terminals but keep
 						// the session entry so its tab survives with a Reconnect CTA.
@@ -182,40 +185,35 @@ export function useConnection(
 							disposeSessionTerminals(sessionId);
 							clearSessionTerminals(sessionId);
 						}
-					} else if (message.event === "hostKeyVerification") {
-						// The Rust side injects sessionId into the HK event so we can
-						// respond immediately — without waiting for the connect promise.
-						// This fixes the race where pendingSessionId is still null when
-						// the user accepts the host key (C3 bug fix).
-						if (message.data.sessionId) {
-							setPendingSessionId(message.data.sessionId);
-						}
-						setHostKeyRequest(message.data);
-					} else if (message.event === "keyboardInteractiveChallenge") {
-						if (message.data.sessionId) {
-							setPendingSessionId(message.data.sessionId);
-						}
-						setMfaChallenge(message.data);
+					} else if (running) {
+						attempt.authRequest = message;
+						setAuthRequest(message);
 					}
 				};
 
 				const sessionId = await tauriInvoke<SessionId>("connect", {
-					profileId,
-					userId: resolvedUser.id,
+					profileId: profile.id,
+					userId: user.id,
 					password: password ?? null,
 					onEvent,
 				});
 
-				setPendingSessionId(sessionId);
+				if (attempt.phase === "cancelled") {
+					// The backend registers the session before returning its id.
+					await tauriInvoke<void>("disconnect", { sessionId }).catch((err) => {
+						console.warn("Failed to close a cancelled connection", err);
+					});
+					return;
+				}
 
-				// Add session to store
+				connected = true;
 				addSession({
 					id: sessionId,
-					profileId,
+					profileId: profile.id,
 					profileName: profile.name,
 					host: `${profile.host}:${profile.port}`,
-					userId: resolvedUser.id,
-					username: resolvedUser.username,
+					userId: user.id,
+					username: user.username,
 					port: profile.port,
 					connectedAt: Date.now(),
 					state: "connected",
@@ -232,38 +230,26 @@ export function useConnection(
 						profileName: profile.name,
 					});
 				}
-
-				setConnecting(false);
-				connectingProfileIdRef.current = null;
-				setConnectingProfileId(null);
-				setPendingProfileId(null);
-				setPendingUser(null);
 			} catch (err) {
+				if (attempt.phase === "cancelled") return;
 				const msg = String(err);
 				if (isVaultLockedError(err)) {
 					setConnectError(null);
-					setConnecting(false);
-					connectingProfileIdRef.current = null;
-					setConnectingProfileId(null);
-					setNeedsPassword(false);
-					needsPasswordRef.current = false;
-					setPendingProfileId(null);
-					setPendingUser(null);
-					setPendingSessionId(null);
+					finishAttempt(attempt);
 					onVaultLocked?.();
 				} else if (msg.includes("Password or passphrase required")) {
+					attempt.phase = "password";
 					setNeedsPassword(true);
-					needsPasswordRef.current = true;
-					// Clear the double-connect guard so submitPassword → connect() isn't blocked.
-					// We keep connecting=true (visual indicator) but allow the same profileId
-					// to be passed to connect() again with the password.
-					connectingProfileIdRef.current = null;
 				} else {
-					setConnectError(msg);
-					setConnecting(false);
-					connectingProfileIdRef.current = null;
-					setConnectingProfileId(null);
+					// A queued connect may start before React renders the inline error.
+					notifyConnectFailure(profile, msg);
 				}
+			} finally {
+				running = false;
+				attempt.authRequest = undefined;
+				attempt.sessionId = undefined;
+				if (attempt.phase === "password") setAuthRequest(null);
+				else finishAttempt(attempt);
 			}
 		},
 		[
@@ -273,8 +259,55 @@ export function useConnection(
 			setStartupPreview,
 			disposeSessionTerminals,
 			onVaultLocked,
-			t,
+			finishAttempt,
 		],
+	);
+
+	const connect = useCallback(
+		async (profileId: string, password?: string, userId?: string) => {
+			for (;;) {
+				const active = activeAttemptRef.current;
+				if (active?.profile.id === profileId) return;
+
+				// Read the latest profiles (e.g. after Save & Connect or a queue wait).
+				const profile = useProfileStore.getState().profiles.find((p) => p.id === profileId);
+				if (!profile) {
+					setConnectError(t("connection.errorProfileNotFound"));
+					return;
+				}
+
+				const user = userId
+					? profile.users.find((u) => u.id === userId)
+					: profile.users.find((u) => u.isDefault) ?? profile.users[0];
+				if (!user) {
+					setConnectError(t("connection.errorUserNotFound"));
+					return;
+				}
+
+				if (active) {
+					// Keep one auth flow at a time, but don't let it hold the queue indefinitely.
+					active.queueTimeout ??= setTimeout(() => {
+						if (activeAttemptRef.current !== active) return;
+						cancelAttempt(active);
+						notifyConnectFailure(active.profile, "Connection attempt timed out");
+					}, QUEUED_CONNECT_TIMEOUT_MS);
+					await active.finished;
+					continue;
+				}
+
+				let release!: () => void;
+				const finished = new Promise<void>((resolve) => { release = resolve; });
+				const attempt: ConnectionAttempt = { profile, user, phase: "connecting", finished, release };
+				activeAttemptRef.current = attempt;
+				setConnectionTarget(attempt);
+				setConnectError(null);
+				// Cancellation releases callers immediately; runAttempt still drains
+				// the native result and closes any session that arrives afterwards.
+				await Promise.race([runAttempt(attempt, password), finished]);
+				return;
+			}
+		},
+		[cancelAttempt, runAttempt, t],
 	);
 
 	const disconnect = useCallback(
@@ -292,88 +325,60 @@ export function useConnection(
 		[removeSession, disposeSessionTerminals],
 	);
 
-	const respondHostKey = useCallback(
-		(response: HostKeyVerificationResponse) => {
-			// Use session ID from the HK event payload (primary, always available)
-			// with fallback to pendingSessionId (set after connect resolves).
-			// This ensures we can respond even when the connect promise is still blocked.
-			const sessionId = hostKeyRequest?.sessionId ?? pendingSessionId;
+	const respondToAuth = useCallback(
+		(event: AuthRequest["event"], send: (sessionId: SessionId) => Promise<void>) => {
+			const attempt = activeAttemptRef.current;
+			if (!attempt || authRequest?.event !== event || attempt.authRequest !== authRequest) return;
+			const sessionId = authRequest.data.sessionId ?? attempt.sessionId;
 			if (!sessionId) return;
-			setHostKeyRequest(null);
-			void tauriInvoke<void>("respond_host_key_verification", {
-				sessionId,
-				response,
-			}).catch((err) => {
-				setConnectError(String(err));
+			attempt.authRequest = undefined;
+			setAuthRequest(null);
+			void send(sessionId).catch((err) => {
+				if (activeAttemptRef.current === attempt) setConnectError(String(err));
 			});
 		},
-		[hostKeyRequest, pendingSessionId],
+		[authRequest],
+	);
+
+	const respondHostKey = useCallback(
+		(response: HostKeyVerificationResponse) => respondToAuth(
+			"hostKeyVerification", (sessionId) => sendHostKeyResponse(sessionId, response),
+		),
+		[respondToAuth],
 	);
 
 	const respondMfa = useCallback(
-		(answers: string[]) => {
-			const sessionId = mfaChallenge?.sessionId ?? pendingSessionId;
-			if (!sessionId) return;
-			setMfaChallenge(null);
-			void tauriInvoke<void>("respond_keyboard_interactive_challenge", {
-				sessionId,
-				responses: { responses: answers },
-			}).catch((err) => {
-				setConnectError(String(err));
-			});
-		},
-		[mfaChallenge, pendingSessionId],
+		(answers: string[]) => respondToAuth(
+			"keyboardInteractiveChallenge", (sessionId) => sendMfaResponse(sessionId, answers),
+		),
+		[respondToAuth],
 	);
 
 	const submitPassword = useCallback(
 		(password: string, remember: boolean) => {
+			const attempt = activeAttemptRef.current;
+			if (attempt?.phase !== "password" || attempt !== connectionTarget) return;
+			attempt.phase = "retryingPassword";
 			setNeedsPassword(false);
-			needsPasswordRef.current = false;
-			if (pendingProfileId && pendingUser) {
-				// If user wants to remember, store in keychain (with userId for vault key)
-				if (remember && password.trim()) {
-					void storeCredential(pendingProfileId, pendingUser.id, password);
-				}
-				// Waiters are released only once the retry settles, so a rejected
-				// password keeps the queue paused on the re-opened prompt.
-				void connect(pendingProfileId, password, pendingUser.id).finally(
-					settlePendingPassword,
-				);
-			} else {
-				settlePendingPassword();
+			if (remember && password.trim()) {
+				void storeCredential(attempt.profile.id, attempt.user.id, password);
 			}
+			void runAttempt(attempt, password);
 		},
-		[
-			pendingProfileId,
-			pendingUser,
-			connect,
-			storeCredential,
-			settlePendingPassword,
-		],
+		[connectionTarget, runAttempt, storeCredential],
 	);
 
 	const cancelConnect = useCallback(() => {
-		setConnecting(false);
-		connectingProfileIdRef.current = null;
-		setConnectingProfileId(null);
 		setConnectError(null);
-		setHostKeyRequest(null);
-		setMfaChallenge(null);
-		setNeedsPassword(false);
-		needsPasswordRef.current = false;
-		setPendingProfileId(null);
-		setPendingUser(null);
-		setPendingSessionId(null);
-		settlePendingPassword();
-	}, [settlePendingPassword]);
+		const attempt = activeAttemptRef.current;
+		if (attempt) cancelAttempt(attempt);
+	}, [cancelAttempt]);
 
 	const clearError = useCallback(() => {
 		setConnectError(null);
 	}, []);
 
 	// Inject startup commands into the active terminal PTY sequentially.
-	// Guards against a missing activeTerminalId (acceptable — confirm latency
-	// means the terminal is essentially always ready, but we never crash).
 	const runStartupCommands = useCallback(
 		async (sessionId: string, commands: string[]) => {
 			// The preview can be confirmed before the PTY is ready: activeTerminalId
@@ -392,7 +397,10 @@ export function useConnection(
 					.getState()
 					.sessions.get(sessionId)?.activeTerminalId;
 			}
-			if (!isReady(terminalId)) return;
+			if (!isReady(terminalId)) {
+				useToastStore.getState().showToast("error", t("terminal.noTerminal"));
+				return;
+			}
 
 			try {
 				for (const cmd of commands) {
@@ -407,18 +415,18 @@ export function useConnection(
 				console.error("Failed to run startup commands", err);
 			}
 		},
-		[],
+		[t],
 	);
 
 	return {
-		connecting,
-		connectingProfileId,
+		connecting: connectionTarget !== null,
+		connectingProfileId: connectionTarget?.profile.id ?? null,
 		connectError,
-		hostKeyRequest,
-		mfaChallenge,
+		hostKeyRequest: authRequest?.event === "hostKeyVerification" ? authRequest.data : null,
+		mfaChallenge: authRequest?.event === "keyboardInteractiveChallenge" ? authRequest.data : null,
 		needsPassword,
-		pendingProfileId,
-		pendingUser,
+		pendingProfileId: connectionTarget?.profile.id ?? null,
+		pendingUser: connectionTarget?.user ?? null,
 		connect,
 		disconnect,
 		respondHostKey,

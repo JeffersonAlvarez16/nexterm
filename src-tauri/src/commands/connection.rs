@@ -420,15 +420,14 @@ pub async fn connect(
 
 #[tauri::command]
 pub async fn disconnect(state: State<'_, AppState>, session_id: SessionId) -> Result<(), AppError> {
-    let mut sessions = state.sessions.lock().await;
-    let handle = sessions
-        .get_mut(&session_id)
+    let mut handle = state
+        .sessions
+        .lock()
+        .await
+        .remove(&session_id)
         .ok_or(AppError::SessionNotFound(session_id))?;
 
-    session::disconnect(handle).await?;
-
-    // Remove from session map
-    sessions.remove(&session_id);
+    session::disconnect(&mut handle).await?;
 
     tracing::info!("Session {session_id} disconnected");
 

@@ -58,20 +58,73 @@ fn tmp_path_for(path: &Path) -> PathBuf {
 /// On error, the temp file is best-effort removed so we don't leak
 /// `<path>.tmp` files on failure.
 pub fn secure_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomically(path, bytes, false)
+}
+
+/// Outcome once the replacement has become visible at the destination.
+pub enum ReplaceOutcome {
+    /// All sync steps supported by this writer succeeded.
+    Published,
+    /// Rename succeeded, but the parent directory could not be synced.
+    DurabilityUnconfirmed(io::Error),
+}
+
+/// Like `secure_write`, but on Unix sync the staged file before publication
+/// and the parent directory after it. `Err` means rename did not succeed.
+pub fn secure_write_durable(path: &Path, bytes: &[u8]) -> io::Result<ReplaceOutcome> {
+    write_atomically(path, bytes, true)?;
+    Ok(match sync_parent_dir(path) {
+        Ok(()) => ReplaceOutcome::Published,
+        Err(error) => ReplaceOutcome::DurabilityUnconfirmed(error),
+    })
+}
+
+fn write_atomically(path: &Path, bytes: &[u8], durable: bool) -> io::Result<()> {
     let tmp = tmp_path_for(path);
 
     std::fs::write(&tmp, bytes)?;
 
-    if let Err(e) = platform::set_owner_only(&tmp) {
+    let publish = || {
+        platform::set_owner_only(&tmp)?;
+        if durable && cfg!(unix) {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&tmp)?
+                .sync_all()?;
+        }
+        std::fs::rename(&tmp, path)
+    };
+    if let Err(e) = publish() {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
 
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
+    Ok(())
+}
 
+#[cfg(all(test, unix))]
+thread_local! {
+    static FAIL_NEXT_PARENT_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn fail_next_parent_sync_for_test() {
+    FAIL_NEXT_PARENT_SYNC.set(true);
+}
+
+/// Sync the directory entry for a published file on Unix.
+pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    #[cfg(all(test, unix))]
+    if FAIL_NEXT_PARENT_SYNC.replace(false) {
+        return Err(io::Error::other("injected parent-directory sync failure"));
+    }
+    if cfg!(unix) {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::File::open(parent)?.sync_all()?;
+    }
     Ok(())
 }
 

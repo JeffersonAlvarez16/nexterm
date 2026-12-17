@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::passwords::PasswordStore;
@@ -29,12 +29,48 @@ pub type SessionId = Uuid;
 pub type TerminalId = Uuid;
 pub type TunnelId = Uuid;
 pub type TransferId = Uuid;
+pub type SshHandle = russh::client::Handle<crate::ssh::handler::SshClientHandler>;
+pub type SharedSshHandle = Arc<SessionSsh>;
+
+type SftpOpening = Arc<tokio::sync::OnceCell<Arc<russh_sftp::client::SftpSession>>>;
+
+pub struct SessionSsh {
+    handle: RwLock<SshHandle>,
+    /// Serializes only remote forward transactions; SSH readers do not wait
+    /// for registry publication or for a remote-forward cancellation.
+    pub(crate) remote_forward: Mutex<()>,
+    /// Only accessed during session-map bookkeeping, never during SFTP I/O.
+    pub(crate) sftp_open: StdMutex<Option<SftpOpening>>,
+}
+
+impl SessionSsh {
+    pub(crate) fn new(handle: SshHandle) -> Self {
+        Self {
+            handle: RwLock::new(handle),
+            remote_forward: Mutex::new(()),
+            sftp_open: StdMutex::new(None),
+        }
+    }
+}
+
+impl std::ops::Deref for SessionSsh {
+    type Target = RwLock<SshHandle>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.handle
+    }
+}
+pub type SharedSessions = Arc<Mutex<HashMap<SessionId, SessionHandle>>>;
 
 // ─── AppState ───────────────────────────────────────────
 
 pub struct AppState {
-    pub sessions: Arc<Mutex<HashMap<SessionId, SessionHandle>>>,
+    /// Only for session lookup and bookkeeping. Release before acquiring a
+    /// session's SSH lock or awaiting I/O.
+    pub sessions: SharedSessions,
     pub profiles: Mutex<Vec<ConnectionProfile>>,
+    #[cfg(all(desktop, unix))]
+    pub(crate) remote: Arc<crate::remote::RemoteAccess>,
     /// `Arc` so the background auto-lock task can share the exact same vault
     /// mutex as the command handlers (one source of truth for the key).
     pub vault: Arc<Mutex<Option<Vault>>>,
@@ -70,6 +106,12 @@ pub struct AppState {
     /// `pw_reauth`. `None` means no active grant. Guarded by a synchronous mutex
     /// because every access is a trivial read/write with no `.await`.
     pub pw_reveal_grant: Arc<StdMutex<Option<(String, Instant)>>>,
+    /// Generation paired with a present grant. Both are published and read
+    /// under `passwords` then `pw_reveal_grant`; a cleared grant has no generation.
+    pub(crate) pw_reveal_store_generation: AtomicU64,
+    /// Lock/reset/rekey epoch, updated under `passwords` even if a blocking
+    /// command has temporarily taken the store out of its slot.
+    pub(crate) passwords_reauth_epoch: AtomicU64,
 }
 
 impl Default for AppState {
@@ -77,6 +119,8 @@ impl Default for AppState {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             profiles: Mutex::new(Vec::new()),
+            #[cfg(all(desktop, unix))]
+            remote: Default::default(),
             vault: Arc::new(Mutex::new(None)),
             // The SSH credential vault never idle-locks (timeout 0): only the
             // independent password store enforces an inactivity lock. Locking
@@ -88,6 +132,8 @@ impl Default for AppState {
                 PW_DEFAULT_IDLE_TIMEOUT_SECS,
             )),
             pw_reveal_grant: Arc::new(StdMutex::new(None)),
+            pw_reveal_store_generation: AtomicU64::new(0),
+            passwords_reauth_epoch: AtomicU64::new(0),
         }
     }
 }
@@ -196,7 +242,7 @@ pub struct SessionHandle {
     /// The username of the UserCredential that initiated this session.
     pub username: String,
     pub state: SessionState,
-    pub ssh_handle: Option<russh::client::Handle<crate::ssh::handler::SshClientHandler>>,
+    pub ssh_handle: Option<SharedSshHandle>,
     /// When the session was established THROUGH a bastion (`ssh -J`), this holds
     /// the live bastion SSH handle. It MUST be kept alive for the lifetime of
     /// the session: the target connection runs over a direct-tcpip channel that
@@ -212,6 +258,26 @@ pub struct SessionHandle {
     pub cancel_token: tokio_util::sync::CancellationToken,
     /// Remote forward registry — shared with the SshClientHandler for remote tunnel callbacks.
     pub remote_forward_registry: Option<RemoteForwardRegistry>,
+}
+
+#[cfg(test)]
+pub(crate) fn test_connected_session(id: SessionId) -> SessionHandle {
+    SessionHandle {
+        id,
+        profile: ConnectionProfile::default(),
+        user_id: Uuid::nil(),
+        username: "testuser".into(),
+        state: SessionState::Connected,
+        ssh_handle: None,
+        bastion_handle: None,
+        terminals: HashMap::new(),
+        sftp: None,
+        tunnels: HashMap::new(),
+        keepalive_task: None,
+        monitoring_task: None,
+        cancel_token: tokio_util::sync::CancellationToken::new(),
+        remote_forward_registry: None,
+    }
 }
 
 // ─── Session State ──────────────────────────────────────
@@ -335,7 +401,7 @@ pub struct TunnelHandle {
     pub config: TunnelConfig,
     pub state: TunnelState,
     pub cancel_token: tokio_util::sync::CancellationToken,
-    pub task: Option<tokio::task::JoinHandle<()>>,
+    pub task: Option<Arc<crate::ssh::tunnel::ListenerTask>>,
     /// Bytes received from the remote side (SSH channel → TCP socket)
     pub bytes_in: Arc<AtomicU64>,
     /// Bytes sent to the remote side (TCP socket → SSH channel)

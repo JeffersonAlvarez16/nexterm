@@ -18,6 +18,7 @@
 // first successful unlock transparently re-encrypts them as version 2.
 
 use std::collections::HashMap;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -144,13 +145,6 @@ impl Vault {
     pub fn create(data_dir: &Path, master_password: &str) -> Result<Self, AppError> {
         let file_path = data_dir.join(VAULT_FILE);
 
-        // Ensure parent directory exists
-        if let Some(parent) = file_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                AppError::VaultError(format!("Failed to create vault directory: {e}"))
-            })?;
-        }
-
         // Generate random salt
         let mut salt = [0u8; SALT_SIZE];
         OsRng.fill_bytes(&mut salt);
@@ -169,7 +163,7 @@ impl Vault {
             credentials: HashMap::new(),
         };
 
-        vault.save_to_disk()?;
+        vault.create_on_disk(data_dir)?;
 
         Ok(vault)
     }
@@ -324,8 +318,9 @@ impl Vault {
     /// Store a credential (encrypt + save to disk).
     pub fn store(&mut self, key: &str, value: &str) -> Result<(), AppError> {
         let encrypted = self.encrypt(value)?;
-        self.credentials.insert(key.to_owned(), encrypted);
-        self.save_to_disk()
+        let mut credentials = self.credentials.clone();
+        credentials.insert(key.to_owned(), encrypted);
+        self.commit_credentials(credentials)
     }
 
     /// Get a credential (decrypt from memory).
@@ -350,44 +345,58 @@ impl Vault {
 
     /// Delete a credential.
     pub fn delete(&mut self, key: &str) -> Result<(), AppError> {
-        self.credentials.remove(key);
-        self.save_to_disk()
+        self.delete_keys([key])
     }
 
-    /// Delete all credentials matching a key prefix (e.g., "profile_id:").
-    pub fn delete_by_prefix(&mut self, prefix: &str) -> Result<(), AppError> {
-        self.credentials.retain(|k, _| !k.starts_with(prefix));
-        self.save_to_disk()
+    /// Delete credential aliases in a single atomic update.
+    pub fn delete_keys<'a>(
+        &mut self,
+        keys: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), AppError> {
+        let mut credentials = self.credentials.clone();
+        for key in keys {
+            credentials.remove(key);
+        }
+        self.commit_credentials(credentials)
+    }
+
+    /// Delete all credentials matching any key prefix in one atomic update.
+    pub fn delete_by_prefixes(&mut self, prefixes: &[impl AsRef<str>]) -> Result<(), AppError> {
+        if prefixes.is_empty() {
+            return Ok(());
+        }
+        let mut credentials = self.credentials.clone();
+        credentials.retain(|key, _| {
+            !prefixes
+                .iter()
+                .any(|prefix| key.starts_with(prefix.as_ref()))
+        });
+        self.commit_credentials(credentials)
     }
 
     /// Change the master password — re-derive key and re-encrypt all credentials.
     pub fn change_master_password(&mut self, new_password: &str) -> Result<(), AppError> {
-        // Decrypt all credentials with current key
-        let mut plaintext_map: HashMap<String, String> = HashMap::new();
+        let mut salt = [0u8; SALT_SIZE];
+        OsRng.fill_bytes(&mut salt);
+        let kdf_params = default_kdf_params();
+        let new_key = Self::derive_key(new_password, &salt, &kdf_params)?;
+        let mut replacement = Vault {
+            file_path: self.file_path.clone(),
+            derived_key: Some(LockedKey::new(*new_key)),
+            salt,
+            kdf_params,
+            credentials: HashMap::with_capacity(self.credentials.len()),
+        };
+
         for (key, encrypted) in &self.credentials {
-            let plain = self.decrypt(encrypted)?;
-            plaintext_map.insert(key.clone(), plain);
+            let plaintext = Zeroizing::new(self.decrypt(encrypted)?);
+            let reencrypted = replacement.encrypt(&plaintext)?;
+            replacement.credentials.insert(key.clone(), reencrypted);
         }
 
-        // Generate new salt and derive new key with the current default params
-        let mut new_salt = [0u8; SALT_SIZE];
-        OsRng.fill_bytes(&mut new_salt);
-        self.kdf_params = default_kdf_params();
-        let new_key = Self::derive_key(new_password, &new_salt, &self.kdf_params)?;
-
-        // Replacing the key drops the old LockedKey (zeroizing + unlocking it);
-        // the new key is moved into a fresh LockedKey (best-effort re-lock).
-        self.salt = new_salt;
-        self.derived_key = Some(LockedKey::new(*new_key));
-
-        // Re-encrypt all credentials with new key
-        self.credentials.clear();
-        for (key, plain) in &plaintext_map {
-            let encrypted = self.encrypt(plain)?;
-            self.credentials.insert(key.clone(), encrypted);
-        }
-
-        self.save_to_disk()
+        replacement.save_to_disk()?;
+        *self = replacement;
+        Ok(())
     }
 
     /// Lock the vault — clear derived key from memory. Dropping the
@@ -447,12 +456,19 @@ impl Vault {
             .map_err(|e| AppError::VaultError(format!("Invalid UTF-8 in credential: {e}")))
     }
 
-    /// Save vault to disk via fs_secure: atomic temp-file write with
-    /// owner-only permissions/ACL applied BEFORE rename.
-    fn save_to_disk(&self) -> Result<(), AppError> {
+    fn commit_credentials(
+        &mut self,
+        credentials: HashMap<String, Vec<u8>>,
+    ) -> Result<(), AppError> {
+        self.save_credentials(&credentials)?;
+        self.credentials = credentials;
+        Ok(())
+    }
+
+    fn serialize(&self, credentials: &HashMap<String, Vec<u8>>) -> Result<String, AppError> {
         // Encode credentials to base64
         let mut encoded_creds = HashMap::new();
-        for (key, bytes) in &self.credentials {
+        for (key, bytes) in credentials {
             encoded_creds.insert(key.clone(), BASE64.encode(bytes));
         }
 
@@ -469,18 +485,57 @@ impl Vault {
             credentials: encoded_creds,
         };
 
-        let json = serde_json::to_string_pretty(&vault_file)
-            .map_err(|e| AppError::VaultError(format!("Failed to serialize vault: {e}")))?;
+        serde_json::to_string_pretty(&vault_file)
+            .map_err(|e| AppError::VaultError(format!("Failed to serialize vault: {e}")))
+    }
 
-        // Ensure parent directory exists
+    fn create_on_disk(&self, data_dir: &Path) -> Result<(), AppError> {
+        Self::ensure_directory(data_dir)?;
+        let json = self.serialize(&self.credentials)?;
+        let write_error = |e| AppError::VaultError(format!("Failed to write vault: {e}"));
+
+        // Stage with owner-only access, then publish without replacing an
+        // existing path. A failed write never exposes a partial vault.
+        let mut temp = tempfile::NamedTempFile::new_in(data_dir).map_err(write_error)?;
+        fs_secure::harden_existing(temp.path()).map_err(write_error)?;
+        temp.write_all(json.as_bytes()).map_err(write_error)?;
+        if cfg!(unix) {
+            temp.as_file().sync_all().map_err(write_error)?;
+        }
+        temp.persist_noclobber(&self.file_path).map_err(|e| {
+            if e.error.kind() == io::ErrorKind::AlreadyExists {
+                AppError::VaultError("Vault already exists".into())
+            } else {
+                write_error(e.error)
+            }
+        })?;
+        fs_secure::sync_parent_dir(&self.file_path).map_err(write_error)
+    }
+
+    fn ensure_directory(dir: &Path) -> Result<(), AppError> {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| AppError::VaultError(format!("Failed to create vault directory: {e}")))
+    }
+
+    fn save_to_disk(&self) -> Result<(), AppError> {
+        self.save_credentials(&self.credentials)
+    }
+
+    /// Atomically replace the vault file with owner-only permissions.
+    /// An error leaves the old file in place; once published, callers adopt
+    /// the replacement even if a warning is logged about its durability.
+    fn save_credentials(&self, credentials: &HashMap<String, Vec<u8>>) -> Result<(), AppError> {
+        let json = self.serialize(credentials)?;
         if let Some(parent) = self.file_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                AppError::VaultError(format!("Failed to create vault directory: {e}"))
-            })?;
+            Self::ensure_directory(parent)?;
         }
 
-        fs_secure::secure_write(&self.file_path, json.as_bytes())
-            .map_err(|e| AppError::VaultError(format!("Failed to write vault: {e}")))
+        let outcome = fs_secure::secure_write_durable(&self.file_path, json.as_bytes())
+            .map_err(|e| AppError::VaultError(format!("Failed to write vault: {e}")))?;
+        if let fs_secure::ReplaceOutcome::DurabilityUnconfirmed(error) = outcome {
+            tracing::warn!(%error, "Vault replacement is visible, but durability is unconfirmed");
+        }
+        Ok(())
     }
 }
 
@@ -564,6 +619,164 @@ mod tests {
             Duration::from_secs(7),
             Duration::from_secs(5),
             Duration::from_secs(2)
+        ));
+    }
+
+    #[test]
+    fn audit_create_refuses_existing_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::create(dir.path(), "old-pass").unwrap();
+        vault.store("profile:password", "original").unwrap();
+        let path = dir.path().join(VAULT_FILE);
+        let before = std::fs::read(&path).unwrap();
+
+        let result = Vault::create(dir.path(), "new-pass").map(|_| ());
+        assert!(
+            matches!(result, Err(AppError::VaultError(ref msg)) if msg == "Vault already exists"),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read(path).unwrap(), before);
+        let reopened = Vault::unlock(dir.path(), "old-pass").unwrap();
+        assert_eq!(
+            reopened
+                .get("profile:password")
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("original")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn t1b_create_and_replace_keep_vault_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(VAULT_FILE);
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let mut vault = Vault::create(dir.path(), "password").unwrap();
+        assert_eq!(mode(), 0o600);
+        vault.store("profile:password", "fixture").unwrap();
+        assert_eq!(mode(), 0o600);
+    }
+
+    fn block_vault_write(dir: &Path) -> (Vec<u8>, PathBuf) {
+        let before = std::fs::read(dir.join(VAULT_FILE)).unwrap();
+        let blocker = dir.join("vault.json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        (before, blocker)
+    }
+
+    #[test]
+    fn audit_failed_store_does_not_replace_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::create(dir.path(), "password").unwrap();
+        vault.store("existing", "original").unwrap();
+        let (before, _) = block_vault_write(dir.path());
+
+        for key in ["existing", "new"] {
+            assert!(
+                matches!(vault.store(key, "changed"), Err(AppError::VaultError(ref msg)) if msg.starts_with("Failed to write vault: "))
+            );
+        }
+        assert_eq!(
+            vault
+                .get("existing")
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("original")
+        );
+        assert!(!vault.has("new"));
+        assert_eq!(std::fs::read(dir.path().join(VAULT_FILE)).unwrap(), before);
+    }
+
+    #[test]
+    fn audit_failed_delete_keeps_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::create(dir.path(), "password").unwrap();
+        vault.store("profile:password", "original").unwrap();
+        let (before, _) = block_vault_write(dir.path());
+
+        assert!(
+            matches!(vault.delete("profile:password"), Err(AppError::VaultError(ref msg)) if msg.starts_with("Failed to write vault: "))
+        );
+        assert_eq!(
+            vault
+                .get("profile:password")
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("original")
+        );
+        assert_eq!(std::fs::read(dir.path().join(VAULT_FILE)).unwrap(), before);
+    }
+
+    #[test]
+    fn audit_failed_prefix_delete_keeps_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::create(dir.path(), "password").unwrap();
+        for key in ["profile:password", "profile:other", "other:password"] {
+            vault.store(key, key).unwrap();
+        }
+        let (before, _) = block_vault_write(dir.path());
+
+        assert!(
+            matches!(vault.delete_by_prefixes(&["profile:"]), Err(AppError::VaultError(ref msg)) if msg.starts_with("Failed to write vault: "))
+        );
+        for key in ["profile:password", "profile:other", "other:password"] {
+            assert_eq!(
+                vault.get(key).unwrap().as_deref().map(String::as_str),
+                Some(key)
+            );
+        }
+        assert_eq!(std::fs::read(dir.path().join(VAULT_FILE)).unwrap(), before);
+    }
+
+    #[test]
+    fn audit_failed_password_change_keeps_original_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::create(dir.path(), "old-pass").unwrap();
+        vault.store("existing", "original").unwrap();
+        let (before, blocker) = block_vault_write(dir.path());
+
+        assert!(
+            matches!(vault.change_master_password("new-pass"), Err(AppError::VaultError(ref msg)) if msg.starts_with("Failed to write vault: "))
+        );
+        assert!(vault.is_unlocked());
+        assert_eq!(
+            vault
+                .get("existing")
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("original")
+        );
+        assert_eq!(std::fs::read(dir.path().join(VAULT_FILE)).unwrap(), before);
+
+        std::fs::remove_dir(blocker).unwrap();
+        vault.store("later", "value").unwrap();
+        let reopened = Vault::unlock(dir.path(), "old-pass").unwrap();
+        assert_eq!(
+            reopened
+                .get("existing")
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("original")
+        );
+        assert_eq!(
+            reopened
+                .get("later")
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("value")
+        );
+        assert!(matches!(
+            Vault::unlock(dir.path(), "new-pass"),
+            Err(AppError::VaultWrongPassword)
         ));
     }
 

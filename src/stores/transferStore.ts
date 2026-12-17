@@ -5,6 +5,7 @@
 
 import { create } from "zustand";
 import { tauriInvoke } from "../lib/tauri";
+import { useToastStore } from "./toastStore";
 import type { TransferId, TransferProgress } from "../lib/types";
 
 interface TransferStoreState {
@@ -36,7 +37,7 @@ export const useTransferStore = create<TransferStoreState>((set, get) => ({
   updateProgress: (transferId, bytesTransferred, totalBytes) =>
     set((state) => {
       const existing = state.transfers.get(transferId);
-      if (!existing) return state;
+      if (existing?.status !== "active") return state;
       const next = new Map(state.transfers);
       next.set(transferId, { ...existing, bytesTransferred, totalBytes });
       return { transfers: next };
@@ -45,7 +46,7 @@ export const useTransferStore = create<TransferStoreState>((set, get) => ({
   completeTransfer: (transferId) =>
     set((state) => {
       const existing = state.transfers.get(transferId);
-      if (!existing) return state;
+      if (existing?.status !== "active") return state;
       const next = new Map(state.transfers);
       next.set(transferId, {
         ...existing,
@@ -58,26 +59,37 @@ export const useTransferStore = create<TransferStoreState>((set, get) => ({
   failTransfer: (transferId, error) =>
     set((state) => {
       const existing = state.transfers.get(transferId);
-      if (!existing) return state;
+      if (existing?.status !== "active") return state;
       const next = new Map(state.transfers);
       next.set(transferId, { ...existing, status: "failed", error });
       return { transfers: next };
     }),
 
   cancelTransfer: async (transferId, sessionId) => {
+    if (get().transfers.get(transferId)?.status !== "active") return;
     try {
       await tauriInvoke<void>("sftp_cancel_transfer", {
         sessionId,
         transferId,
       });
-    } catch {
-      // Transfer may have already completed
+    } catch (err) {
+      if (get().transfers.get(transferId)?.status === "active") {
+        useToastStore.getState().showToast("error", String(err));
+      }
+      return;
     }
     set((state) => {
       const existing = state.transfers.get(transferId);
-      if (!existing) return state;
+      // The transfer channel can report the backend's cancellation before
+      // the cancel IPC is acknowledged. Keep every other terminal outcome.
+      if (
+        existing?.status !== "active" &&
+        !(existing?.status === "failed" && existing.error === "Transfer cancelled")
+      ) return state;
+      const cancelled: TransferProgress = { ...existing, status: "cancelled" };
+      delete cancelled.error;
       const next = new Map(state.transfers);
-      next.set(transferId, { ...existing, status: "cancelled" });
+      next.set(transferId, cancelled);
       return { transfers: next };
     });
   },

@@ -170,6 +170,55 @@ function resetAll() {
   useSessionStore.setState({ sessions: new Map(), activeSessionId: null });
 }
 
+describe("terminal write failures (S24)", () => {
+  beforeEach(resetAll);
+
+  it.each(["data", "binary"] as const)("logs rejected %s writes to source and target", async (kind) => {
+    seedSession();
+    const { result } = renderHook(() => useTerminal());
+    mockTauriInvoke.mockResolvedValueOnce("term-write-src");
+    const id = await result.current.openTerminal(document.createElement("div"), SESSION_ID);
+    usePaneLayoutStore.setState({
+      layouts: {
+        [SESSION_ID]: {
+          direction: "horizontal",
+          slots: [
+            { id: "slot-1", terminalId: id, ratio: 0.5 },
+            { id: "slot-2", terminalId: "term-write-target", ratio: 0.5 },
+          ],
+          focusedSlotId: "slot-1",
+          broadcastEnabled: true,
+        },
+      },
+    });
+    const sourceError = new Error("source write rejected");
+    const targetError = new Error("target write rejected");
+    mockTauriInvoke.mockClear()
+      .mockRejectedValueOnce(sourceError)
+      .mockRejectedValueOnce(targetError);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      const input = kind === "data" ? capturedOnData : capturedOnBinary;
+      expect(input).toBeTypeOf("function");
+      input?.("x");
+      await Promise.resolve();
+
+      expect(mockTauriInvoke.mock.calls).toEqual([
+        ["write_terminal", { sessionId: SESSION_ID, terminalId: id, data: [120] }],
+        ["write_terminal", { sessionId: SESSION_ID, terminalId: "term-write-target", data: [120] }],
+      ]);
+      expect(log.mock.calls).toEqual([
+        ["[terminal] write_terminal failed:", id, sourceError],
+        ["[terminal] write_terminal failed:", "term-write-target", targetError],
+      ]);
+    } finally {
+      await result.current.closeTerminal(id, SESSION_ID);
+      log.mockRestore();
+    }
+  });
+});
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 describe("useTerminal — broadcast fan-out (onData)", () => {

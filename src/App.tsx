@@ -28,6 +28,7 @@ import { UpdateDialog } from "./features/updater/UpdateDialog";
 import { CriticalUpdateScreen } from "./features/updater/CriticalUpdateScreen";
 import { TerminalTabs } from "./features/terminal/TerminalTabs";
 import { SessionViewToggle } from "./features/terminal/SessionViewToggle";
+import { PairingApprovalDialog } from "./features/remote/PairingApprovalDialog";
 import { RemoteEditCoordinator } from "./features/sftp/RemoteEditCoordinator";
 import { FileEditor } from "./features/editor/FileEditor";
 import { OnboardingTour } from "./components/ui/OnboardingTour";
@@ -426,9 +427,9 @@ function App() {
 
 	useEffect(() => {
 		if (!vaultReady || updateCheckDone.current) return;
-		updateCheckDone.current = true;
 
 		const timer = setTimeout(() => {
+			updateCheckDone.current = true;
 			void checkForUpdate();
 		}, 5000);
 
@@ -611,6 +612,7 @@ function App() {
 
 	return (
 		<>
+			{import.meta.env.DEV && import.meta.env.VITE_EXPERIMENTAL_REMOTE === "1" && <PairingApprovalDialog />}
 			<AppLayout
 				onConnect={handleConnect}
 				onDisconnect={handleDisconnect}

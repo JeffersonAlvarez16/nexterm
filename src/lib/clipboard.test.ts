@@ -70,6 +70,18 @@ describe("copySecret", () => {
     expect(clipboardValue).toBe("");
   });
 
+  it("handles a rejected automatic clear without escaping the timer", async () => {
+    await copySecret("super-secret", { timeoutMs: 10 });
+    writeText.mockRejectedValueOnce(new Error("Clipboard write denied"));
+    await vi.advanceTimersByTimeAsync(10);
+    expect(writeText).toHaveBeenLastCalledWith("");
+    expect(clipboardValue).toBe("super-secret");
+
+    await copySecret("another-secret", { timeoutMs: 10 });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(clipboardValue).toBe("");
+  });
+
   it("honours a custom timeout from opts", async () => {
     await copySecret("super-secret", { timeoutMs: 5000 });
 

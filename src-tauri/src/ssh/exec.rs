@@ -10,15 +10,14 @@
 // - run_on_channel: async fn that drives a real russh channel through exec,
 //   translates ChannelMsg into AccumulatorEvent, enforces timeout and
 //   cancellation, and cleans up the channel on every exit path.
-// - ssh_exec is in commands/exec.rs — it opens the channel under a brief
-//   sessions-lock scope (mirror of tunnel.rs) and then calls run_on_channel.
+// - ssh_exec is in commands/exec.rs — it looks up the session, opens a channel
+//   after dropping the sessions mutex, and then calls run_on_channel.
 //
 // CRITICAL correctness invariants (from SSH spec):
 // 1. ExitStatus arrives BEFORE Eof — do NOT terminate the loop on ExitStatus.
 //    Only Eof / Close / None terminate the accumulation loop.
 // 2. ChannelMsg is #[non_exhaustive] — the match MUST have a wildcard arm.
-// 3. russh::client::Handle is NOT Clone — callers open the channel under a
-//    brief lock and pass it here; we never hold the sessions Mutex ourselves.
+// 3. Channel opening only holds a read lock on the individual SSH handle.
 // 4. stdout ← ChannelMsg::Data; stderr ← ExtendedData { ext: 1 } (SSH_EXTENDED_DATA_STDERR).
 // 5. Output cap: 10 MB per stream. On overflow: set truncated=true, stop
 //    appending that stream, but keep draining until Eof/Close so the channel
@@ -30,6 +29,27 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::AppError;
+use crate::state::{SessionId, SessionState, SharedSessions};
+
+/// Clone the SSH handle under the session map lock; release it before opening the channel.
+pub(crate) async fn open_session_channel(
+    sessions: &SharedSessions,
+    session_id: SessionId,
+) -> Result<(russh::Channel<russh::client::Msg>, CancellationToken), AppError> {
+    let (ssh, cancel) = {
+        let sessions = sessions.lock().await;
+        let session = sessions
+            .get(&session_id)
+            .ok_or(AppError::SessionNotFound(session_id))?;
+        if session.state != SessionState::Connected {
+            return Err(AppError::NotConnected);
+        }
+        let ssh = session.ssh_handle.clone().ok_or(AppError::NotConnected)?;
+        (ssh, session.cancel_token.clone())
+    };
+    let channel = crate::ssh::session::open_ssh_channel(&ssh, &cancel).await?;
+    Ok((channel, cancel))
+}
 
 // ─── Constants ──────────────────────────────────────────
 

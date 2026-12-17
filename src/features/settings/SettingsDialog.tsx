@@ -9,6 +9,7 @@
 
 import { Dialog } from "../../components/ui/Dialog";
 import { Button } from "../../components/ui/Button";
+import { RemoteSettings } from "../remote/RemoteSettings";
 import { useI18n, type Locale } from "../../lib/i18n";
 import { useThemeStore } from "../../stores/themeStore";
 import { usePasswordStore } from "../../stores/passwordStore";
@@ -172,6 +173,8 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
                 })}
           </p>
         </section>
+
+        {open && import.meta.env.DEV && import.meta.env.VITE_EXPERIMENTAL_REMOTE === "1" && <RemoteSettings />}
 
         <div className="dialog-actions">
           <Button type="button" variant="secondary" onClick={onClose}>

@@ -418,6 +418,7 @@ export const es: Record<TranslationKey, string> = {
   // SFTP drag & drop (PR2)
   "sftp.dropToUpload": "Soltá los archivos acá para subir",
   "sftp.uploadError": "Error al subir {name}",
+  "sftp.downloadError": "Error al descargar {name}",
 
   // Context menu
   "ctx.open": "Abrir",
@@ -541,6 +542,28 @@ export const es: Record<TranslationKey, string> = {
   "settings.autoLockCurrent": "Se bloquea tras {minutes} min de inactividad",
   "settings.autoLockUnavailable":
     "Desbloquea el gestor de contraseñas para ver este ajuste.",
+
+  // Experimental remote access
+  "remote.title": "Acceso remoto (experimental)",
+  "remote.toggle": "Habilitar acceso remoto",
+  "remote.hint": "Una vez activado, el acceso remoto sigue habilitado al bloquear la bóveda, suspender la Mac o reiniciar NexTerm.",
+  "remote.unlockHint": "Desbloquea la bóveda SSH para activar el acceso remoto o emparejar un teléfono.",
+  "remote.devicesUnavailable": "NexTerm no puede leer el registro de dispositivos emparejados (remote/devices.json). Es posible que el archivo esté dañado o que no se pueda acceder a él.",
+  "remote.pair": "Emparejar teléfono",
+  "remote.inviteQr": "Código QR de emparejamiento de un solo uso",
+  "remote.approvalTitle": "¿Permitir {name}?",
+  "remote.compareHint": "Si quieres, compara este código con el del teléfono. No necesitas escribirlo.",
+  "remote.pairAllow": "Permitir",
+  "remote.pairAccessHint": "Este teléfono podrá usar la terminal y acceder a los archivos de todas las sesiones conectadas.",
+  "remote.deny": "Rechazar",
+  "remote.devices": "Teléfonos emparejados",
+  "remote.connected": "Conectado",
+  "remote.disconnected": "Desconectado",
+  "remote.revoke": "Revocar",
+  "remote.activeTerminals": "Terminales de teléfono activas",
+  "remote.closeTerminal": "Cerrar terminal",
+  "remote.error": "No se pudo administrar el acceso remoto.",
+  "remote.approvalError": "No se pudo resolver la solicitud de emparejamiento. Verifica que la bóveda SSH esté desbloqueada y que la invitación siga vigente.",
 
   // Vault
   "vault.createMessage":

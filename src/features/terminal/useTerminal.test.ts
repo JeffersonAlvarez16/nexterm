@@ -3,6 +3,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { renderHook, act } from "@testing-library/react";
 import type { ITheme } from "@xterm/xterm";
+import { tauriInvoke } from "../../lib/tauri";
 
 // ── localStorage stub so themeStore (imported dynamically by useTerminal) can work ──
 vi.hoisted(() => {
@@ -36,7 +37,7 @@ vi.mock("@xterm/xterm", () => ({
       dispose: vi.fn(),
       write: vi.fn(),
       writeln: vi.fn(),
-      element: null,
+      element: document.createElement("div"),
       options: {},
       attachCustomKeyEventHandler: vi.fn(),
       hasSelection: vi.fn().mockReturnValue(false),
@@ -99,6 +100,7 @@ vi.mock("../../stores/commandHistoryStore", () => ({
 
 import {
   applyThemeToAllTerminals,
+  applyFontSizeToAllTerminals,
   applyTerminalBehaviorSettings,
   getTerminalBehaviorSettings,
   shouldCopySelection,
@@ -585,6 +587,105 @@ describe("_testProcessOnDataChunk — onData history tap", () => {
     const state2 = _testProcessOnDataChunk(state1, "\x03", "sess-1", "host");
     expect(state2.buffer).toBe("");
     expect(mockAddCommand).not.toHaveBeenCalled();
+  });
+});
+
+function laidOutContainer(width = 800) {
+  const container = document.createElement("div");
+  Object.defineProperties(container, {
+    offsetParent: { value: document.body },
+    offsetWidth: { value: width, configurable: true },
+    offsetHeight: { value: 600 },
+  });
+  return container;
+}
+
+describe("reattachTerminal — observer lifecycle (S23)", () => {
+  it.each(["superseded", "closed", "unmounted"] as const)(
+    "does not resize or observe a %s reattach after waiting for layout",
+    async (invalidation) => {
+      const invoke = vi.mocked(tauriInvoke).mockClear().mockResolvedValueOnce("term-reattach");
+      const observe = vi.fn();
+      vi.stubGlobal("ResizeObserver", class {
+        observe = observe;
+        disconnect = vi.fn();
+      });
+      let resumeLayout!: () => void;
+      const nextFrame = vi.spyOn(window, "requestAnimationFrame").mockImplementationOnce((fn) => {
+        resumeLayout = () => fn(0);
+        return 1;
+      });
+      const original = laidOutContainer();
+      const stale = laidOutContainer(0);
+      const latest = laidOutContainer();
+      document.body.append(original, stale, latest);
+      const { result } = renderHook(() => useTerminal());
+
+      try {
+        const id = await result.current.openTerminal(original, "sess-reattach");
+        const pending = result.current.reattachTerminal(id, stale);
+        expect(nextFrame).toHaveBeenCalledTimes(1);
+        if (invalidation === "superseded") {
+          expect(await result.current.reattachTerminal(id, latest)).toBe(true);
+          expect(latest.childElementCount).toBe(1);
+        } else if (invalidation === "closed") {
+          await result.current.closeTerminal(id, "sess-reattach");
+        } else {
+          stale.remove();
+        }
+
+        Object.defineProperty(stale, "offsetWidth", { value: 800 });
+        resumeLayout();
+        const attached = await pending;
+        expect(observe.mock.calls).toEqual(
+          invalidation === "superseded" ? [[original], [latest]] : [[original]],
+        );
+        expect(attached).toBe(false);
+        expect(invoke.mock.calls.filter(([cmd]) => cmd === "resize_terminal")).toEqual(
+          invalidation === "superseded" ? [[
+            "resize_terminal", { sessionId: "sess-reattach", terminalId: id, cols: 80, rows: 24 },
+          ]] : [],
+        );
+      } finally {
+        await result.current.closeTerminal("term-reattach", "sess-reattach");
+        nextFrame.mockRestore();
+        vi.unstubAllGlobals();
+        original.remove();
+        stale.remove();
+        latest.remove();
+      }
+    },
+  );
+});
+
+describe("terminal resize failures (S24)", () => {
+  it("logs rejected resizes from fitting and zooming", async () => {
+    const invoke = vi.mocked(tauriInvoke);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const container = laidOutContainer();
+    const { result } = renderHook(() => useTerminal());
+
+    try {
+      invoke.mockResolvedValueOnce("term-resize");
+      const id = await result.current.openTerminal(container, "sess-resize");
+      const fitFailure = new Error("focus resize rejected");
+      const zoomFailure = new Error("zoom resize rejected");
+      invoke.mockClear().mockRejectedValueOnce(fitFailure).mockRejectedValueOnce(zoomFailure);
+      result.current.focusTerminal(id);
+      applyFontSizeToAllTerminals(16);
+      await Promise.resolve();
+
+      const resize = [
+        "resize_terminal", { sessionId: "sess-resize", terminalId: id, cols: 80, rows: 24 },
+      ];
+      expect(invoke.mock.calls.filter(([, args]) => args?.terminalId === id)).toEqual([resize, resize]);
+      expect(log).toHaveBeenCalledWith("[terminal] resize_terminal failed:", id, fitFailure);
+      expect(log).toHaveBeenCalledWith("[terminal] resize_terminal failed:", id, zoomFailure);
+      expect(result.current.getTerminal(id)?.options.fontSize).toBe(16);
+    } finally {
+      await result.current.closeTerminal("term-resize", "sess-resize");
+      log.mockRestore();
+    }
   });
 });
 

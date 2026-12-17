@@ -29,14 +29,14 @@ use tauri::State;
 use uuid::Uuid;
 
 use crate::error::AppError;
-use crate::ssh::exec::{run_on_channel, ExecOptions};
+use crate::ssh::exec::{open_session_channel, run_on_channel, ExecOptions};
 use crate::ssh::proxmox::{
     build_delsnapshot_command, build_lifecycle_command, build_listsnapshot_command,
     build_rollback_command, build_snapshot_command, is_pct_unavailable, parse_pct_list,
     parse_pct_listsnapshot, parse_qm_list, validate_snapshot_name, validate_vmid, GuestKind,
     LxcAction, LxcRow, SnapshotRow, VmRow,
 };
-use crate::state::{AppState, SessionId, SessionState};
+use crate::state::{AppState, SessionId};
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
@@ -64,24 +64,7 @@ pub(crate) async fn proxmox_list_lxc_inner(
     state: &AppState,
     session_id: SessionId,
 ) -> Result<ListLxcResult, AppError> {
-    let (channel, cancel_token) = {
-        let sessions_guard = state.sessions.lock().await;
-        let session = sessions_guard
-            .get(&session_id)
-            .ok_or(AppError::SessionNotFound(session_id))?;
-
-        if session.state != SessionState::Connected {
-            return Err(AppError::NotConnected);
-        }
-
-        let ssh_handle = session.ssh_handle.as_ref().ok_or(AppError::NotConnected)?;
-        let cancel_token = session.cancel_token.clone();
-        let channel = ssh_handle
-            .channel_open_session()
-            .await
-            .map_err(AppError::Ssh)?;
-        (channel, cancel_token)
-    }; // lock released
+    let (channel, cancel_token) = open_session_channel(&state.sessions, session_id).await?;
 
     let opts = ExecOptions {
         timeout_secs: PCT_CMD_TIMEOUT_SECS,
@@ -138,24 +121,7 @@ pub(crate) async fn proxmox_list_vms_inner(
     state: &AppState,
     session_id: SessionId,
 ) -> Result<ListVmsResult, AppError> {
-    let (channel, cancel_token) = {
-        let sessions_guard = state.sessions.lock().await;
-        let session = sessions_guard
-            .get(&session_id)
-            .ok_or(AppError::SessionNotFound(session_id))?;
-
-        if session.state != SessionState::Connected {
-            return Err(AppError::NotConnected);
-        }
-
-        let ssh_handle = session.ssh_handle.as_ref().ok_or(AppError::NotConnected)?;
-        let cancel_token = session.cancel_token.clone();
-        let channel = ssh_handle
-            .channel_open_session()
-            .await
-            .map_err(AppError::Ssh)?;
-        (channel, cancel_token)
-    }; // lock released
+    let (channel, cancel_token) = open_session_channel(&state.sessions, session_id).await?;
 
     let opts = ExecOptions {
         timeout_secs: PCT_CMD_TIMEOUT_SECS,
@@ -208,24 +174,7 @@ pub(crate) async fn proxmox_lifecycle_action_inner(
     // Re-validate the VMID at the Rust boundary (defense-in-depth).
     let vmid = validate_vmid(&vmid_str)?;
 
-    let (channel, cancel_token) = {
-        let sessions_guard = state.sessions.lock().await;
-        let session = sessions_guard
-            .get(&session_id)
-            .ok_or(AppError::SessionNotFound(session_id))?;
-
-        if session.state != SessionState::Connected {
-            return Err(AppError::NotConnected);
-        }
-
-        let ssh_handle = session.ssh_handle.as_ref().ok_or(AppError::NotConnected)?;
-        let cancel_token = session.cancel_token.clone();
-        let channel = ssh_handle
-            .channel_open_session()
-            .await
-            .map_err(AppError::Ssh)?;
-        (channel, cancel_token)
-    };
+    let (channel, cancel_token) = open_session_channel(&state.sessions, session_id).await?;
 
     let command = build_lifecycle_command(&action, vmid, &kind);
     tracing::debug!(
@@ -283,24 +232,7 @@ pub(crate) async fn proxmox_list_snapshots_inner(
 ) -> Result<ListSnapshotsResult, AppError> {
     let vmid = validate_vmid(&vmid_str)?;
 
-    let (channel, cancel_token) = {
-        let sessions_guard = state.sessions.lock().await;
-        let session = sessions_guard
-            .get(&session_id)
-            .ok_or(AppError::SessionNotFound(session_id))?;
-
-        if session.state != SessionState::Connected {
-            return Err(AppError::NotConnected);
-        }
-
-        let ssh_handle = session.ssh_handle.as_ref().ok_or(AppError::NotConnected)?;
-        let cancel_token = session.cancel_token.clone();
-        let channel = ssh_handle
-            .channel_open_session()
-            .await
-            .map_err(AppError::Ssh)?;
-        (channel, cancel_token)
-    };
+    let (channel, cancel_token) = open_session_channel(&state.sessions, session_id).await?;
 
     let command = build_listsnapshot_command(vmid, &kind);
     let opts = ExecOptions {
@@ -350,24 +282,7 @@ pub(crate) async fn proxmox_create_snapshot_inner(
     let vmid = validate_vmid(&vmid_str)?;
     let validated_name = validate_snapshot_name(&snapshot_name)?.to_owned();
 
-    let (channel, cancel_token) = {
-        let sessions_guard = state.sessions.lock().await;
-        let session = sessions_guard
-            .get(&session_id)
-            .ok_or(AppError::SessionNotFound(session_id))?;
-
-        if session.state != SessionState::Connected {
-            return Err(AppError::NotConnected);
-        }
-
-        let ssh_handle = session.ssh_handle.as_ref().ok_or(AppError::NotConnected)?;
-        let cancel_token = session.cancel_token.clone();
-        let channel = ssh_handle
-            .channel_open_session()
-            .await
-            .map_err(AppError::Ssh)?;
-        (channel, cancel_token)
-    };
+    let (channel, cancel_token) = open_session_channel(&state.sessions, session_id).await?;
 
     let command = build_snapshot_command(vmid, &validated_name, &kind);
     tracing::debug!(
@@ -420,24 +335,7 @@ pub(crate) async fn proxmox_rollback_snapshot_inner(
     let vmid = validate_vmid(&vmid_str)?;
     let validated_name = validate_snapshot_name(&snapshot_name)?.to_owned();
 
-    let (channel, cancel_token) = {
-        let sessions_guard = state.sessions.lock().await;
-        let session = sessions_guard
-            .get(&session_id)
-            .ok_or(AppError::SessionNotFound(session_id))?;
-
-        if session.state != SessionState::Connected {
-            return Err(AppError::NotConnected);
-        }
-
-        let ssh_handle = session.ssh_handle.as_ref().ok_or(AppError::NotConnected)?;
-        let cancel_token = session.cancel_token.clone();
-        let channel = ssh_handle
-            .channel_open_session()
-            .await
-            .map_err(AppError::Ssh)?;
-        (channel, cancel_token)
-    };
+    let (channel, cancel_token) = open_session_channel(&state.sessions, session_id).await?;
 
     let command = build_rollback_command(vmid, &validated_name, &kind);
     tracing::debug!(
@@ -490,24 +388,7 @@ pub(crate) async fn proxmox_delete_snapshot_inner(
     let vmid = validate_vmid(&vmid_str)?;
     let validated_name = validate_snapshot_name(&snapshot_name)?.to_owned();
 
-    let (channel, cancel_token) = {
-        let sessions_guard = state.sessions.lock().await;
-        let session = sessions_guard
-            .get(&session_id)
-            .ok_or(AppError::SessionNotFound(session_id))?;
-
-        if session.state != SessionState::Connected {
-            return Err(AppError::NotConnected);
-        }
-
-        let ssh_handle = session.ssh_handle.as_ref().ok_or(AppError::NotConnected)?;
-        let cancel_token = session.cancel_token.clone();
-        let channel = ssh_handle
-            .channel_open_session()
-            .await
-            .map_err(AppError::Ssh)?;
-        (channel, cancel_token)
-    };
+    let (channel, cancel_token) = open_session_channel(&state.sessions, session_id).await?;
 
     let command = build_delsnapshot_command(vmid, &validated_name, &kind);
     tracing::debug!(

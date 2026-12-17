@@ -3,7 +3,7 @@
 // Wraps all Tauri SFTP commands. Manages current remote/local path state,
 // navigation, and transfer initiation via Tauri Channels.
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Channel } from "@tauri-apps/api/core";
 import { tauriInvoke } from "../../lib/tauri";
 import { useTransferStore } from "../../stores/transferStore";
@@ -25,6 +25,14 @@ const INITIAL_PANE_STATE: PaneState = {
   history: [],
   historyIndex: -1,
 };
+
+type Pane = "local" | "remote";
+
+interface DirectoryNavigation {
+  generation: number;
+  path: string;
+  pending: boolean;
+}
 
 interface UseSftpOptions {
   initialLocalPane?: WorkspacePaneSnapshot;
@@ -59,33 +67,48 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
   const { addTransfer, updateProgress, completeTransfer, failTransfer } =
     useTransferStore();
 
-  // ─── SFTP Initialization ──────────────────────────────
+  // A distinct identity also rejects callbacks retained from an earlier visit
+  // to the same session (e.g. an old transfer's completion callback).
+  const scope = useMemo(() => ({ sessionId }), [sessionId]);
+  const activeScope = useRef<typeof scope | null>(null);
+  const generation = useRef(0);
+  const directoryRequest = useRef({ local: 0, remote: 0 });
+  const directoryNavigation = useRef<Partial<Record<Pane, DirectoryNavigation>>>({});
+  const visiblePaths = useRef({ local: localPane.path, remote: remotePane.path });
+  useLayoutEffect(() => {
+    visiblePaths.current = { local: localPane.path, remote: remotePane.path };
+  }, [localPane.path, remotePane.path]);
+
+  useLayoutEffect(() => {
+    activeScope.current = scope;
+    return () => {
+      activeScope.current = null;
+      generation.current++;
+      sftpInitializedRef.current = false;
+      initializingRef.current = false;
+    };
+  }, [scope]);
 
   const initSftp = useCallback(async () => {
-    // Use ref to avoid stale closure on sftpInitialized (M2 fix)
-    if (sftpInitializedRef.current || initializingRef.current) return;
+    if (activeScope.current !== scope || sftpInitializedRef.current || initializingRef.current) return;
+    const startedIn = generation.current;
     initializingRef.current = true;
     setInitError(null);
 
     try {
-      // sftp_open returns the remote home directory path (H2 fix)
-      const homePath = await tauriInvoke<string>("sftp_open", { sessionId });
+      const homePath = await tauriInvoke<string>("sftp_open", { sessionId: scope.sessionId });
+      if (generation.current !== startedIn) return;
       sftpInitializedRef.current = true;
       setSftpInitialized(true);
       setRemoteHome(homePath);
     } catch (err) {
-      // On failure, ensure we CAN retry — ref stays false (M2 fix)
-      sftpInitializedRef.current = false;
-      setInitError(String(err));
+      if (generation.current === startedIn) setInitError(String(err));
     } finally {
-      initializingRef.current = false;
+      if (generation.current === startedIn) initializingRef.current = false;
     }
-  }, [sessionId]);
+  }, [scope]);
 
-  /** Reset SFTP state so initSftp can be called again (e.g. after reconnect) */
-  const resetSftp = useCallback(() => {
-    sftpInitializedRef.current = false;
-    initializingRef.current = false;
+  const resetPaneState = useCallback(() => {
     setSftpInitialized(false);
     setInitError(null);
     setRemoteHome(null);
@@ -93,83 +116,81 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
     setLocalPane(toPaneState(options?.initialLocalPane));
   }, [options?.initialLocalPane, options?.initialRemotePane]);
 
-  // Reset SFTP state when the active session changes.
-  //
-  // SftpBrowser is rendered without a `key` prop in App.tsx, so React reuses
-  // the same component instance when the user switches sessions. Without this
-  // effect, refs (`sftpInitializedRef`) and state (`remotePane`) persist from
-  // the previous session — causing the SFTP browser to show stale data from
-  // the wrong session and skip initialization for the new one.
-  const prevSessionIdRef = useRef(sessionId);
-  useEffect(() => {
-    if (prevSessionIdRef.current !== sessionId) {
-      prevSessionIdRef.current = sessionId;
-      // Reset all SFTP state so initSftp re-runs for the new session
-      sftpInitializedRef.current = false;
-      initializingRef.current = false;
-      setSftpInitialized(false);
-      setInitError(null);
-      setRemoteHome(null);
-      setRemotePane(toPaneState(options?.initialRemotePane));
-      setLocalPane(toPaneState(options?.initialLocalPane));
-    }
-  }, [options?.initialLocalPane, options?.initialRemotePane, sessionId]);
+  /** Reset SFTP state so initSftp can be called again (e.g. after reconnect) */
+  const resetSftp = useCallback(() => {
+    if (activeScope.current !== scope) return;
+    generation.current++;
+    sftpInitializedRef.current = false;
+    initializingRef.current = false;
+    resetPaneState();
+  }, [scope, resetPaneState]);
 
-  // ─── Remote Operations ────────────────────────────────
+  // Reset before committing the new session so other hooks never see the old
+  // initialized flag or panes under the new session ID.
+  const [paneScope, setPaneScope] = useState(scope);
+  if (paneScope !== scope) {
+    setPaneScope(scope);
+    resetPaneState();
+  }
 
-  // Flag to suppress history push during back/forward navigation (M4 fix)
-  const navigatingHistoryRef = useRef(false);
+  // ─── Directory Navigation ──────────────────────────────
 
-  const listRemoteDir = useCallback(
-    async (path: string) => {
-      setRemotePane((prev) => ({ ...prev, loading: true, error: null }));
+  const loadDirectory = useCallback(
+    async (
+      pane: Pane,
+      target: string | (() => Promise<string>),
+      position?: number | "refresh",
+    ) => {
+      if (activeScope.current !== scope) return;
+      const startedIn = generation.current;
+      const previous = directoryNavigation.current[pane];
+      const navigation = position === "refresh" ? undefined : {
+        generation: startedIn,
+        path: previous?.generation === startedIn ? previous.path : visiblePaths.current[pane],
+        pending: true,
+      };
+      if (navigation) directoryNavigation.current[pane] = navigation;
+
+      const request = ++directoryRequest.current[pane];
+      const isCurrent = () => generation.current === startedIn && directoryRequest.current[pane] === request;
+      const setPane = pane === "remote" ? setRemotePane : setLocalPane;
+      setPane((prev) => ({ ...prev, loading: true, error: null }));
+
       try {
-        const entries = await tauriInvoke<FileEntry[]>("sftp_list_dir", {
-          sessionId,
-          path,
-        });
-        const skipHistory = navigatingHistoryRef.current;
-        navigatingHistoryRef.current = false;
-        setRemotePane((prev) => {
-          if (skipHistory) {
-            // Navigating via history — don't push a new entry (M4 fix)
-            return {
-              ...prev,
-              path,
-              entries,
-              loading: false,
-              error: null,
-            };
-          }
-          const newHistory = [
-            ...prev.history.slice(0, prev.historyIndex + 1),
-            path,
-          ];
+        const path = typeof target === "string" ? target : await target();
+        if (!isCurrent()) return;
+        const entries = await (pane === "remote"
+          ? tauriInvoke<FileEntry[]>("sftp_list_dir", { sessionId: scope.sessionId, path })
+          : tauriInvoke<FileEntry[]>("list_local_dir", { path }));
+        if (!isCurrent()) return;
+        if (navigation) navigation.path = path;
+        setPane((prev) => {
+          if (position === "refresh") return { ...prev, entries, loading: false, error: null };
+          const history = position === undefined
+            ? [...prev.history.slice(0, prev.historyIndex + 1), path]
+            : prev.history;
           return {
-            path,
-            entries,
-            loading: false,
-            error: null,
-            history: newHistory,
-            historyIndex: newHistory.length - 1,
+            path, entries, loading: false, error: null, history,
+            historyIndex: position ?? history.length - 1,
           };
         });
       } catch (err) {
-        navigatingHistoryRef.current = false;
-        setRemotePane((prev) => ({
-          ...prev,
-          loading: false,
-          error: String(err),
-        }));
+        if (!isCurrent()) return;
+        setPane((prev) => ({ ...prev, loading: false, error: String(err) }));
+      } finally {
+        if (navigation) navigation.pending = false;
       }
     },
-    [sessionId],
+    [scope],
+  );
+
+  const listRemoteDir = useCallback(
+    (path: string) => loadDirectory("remote", path),
+    [loadDirectory],
   );
 
   const navigateRemote = useCallback(
-    (path: string) => {
-      void listRemoteDir(path);
-    },
+    (path: string) => { void listRemoteDir(path); },
     [listRemoteDir],
   );
 
@@ -179,97 +200,28 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
   }, [remotePane.path, listRemoteDir]);
 
   const goRemoteBack = useCallback(() => {
-    if (remotePane.historyIndex > 0) {
-      const prevPath = remotePane.history[remotePane.historyIndex - 1];
-      if (!prevPath) return;
-      // Set flag BEFORE calling listRemoteDir to prevent history push (M4 fix)
-      navigatingHistoryRef.current = true;
-      setRemotePane((prev) => ({
-        ...prev,
-        historyIndex: prev.historyIndex - 1,
-      }));
-      void listRemoteDir(prevPath);
-    }
-  }, [remotePane.historyIndex, remotePane.history, listRemoteDir]);
+    const index = remotePane.historyIndex - 1;
+    const path = remotePane.history[index];
+    if (path) void loadDirectory("remote", path, index);
+  }, [remotePane.historyIndex, remotePane.history, loadDirectory]);
 
   const goRemoteForward = useCallback(() => {
-    if (remotePane.historyIndex < remotePane.history.length - 1) {
-      const nextPath = remotePane.history[remotePane.historyIndex + 1];
-      if (!nextPath) return;
-      navigatingHistoryRef.current = true;
-      setRemotePane((prev) => ({
-        ...prev,
-        historyIndex: prev.historyIndex + 1,
-      }));
-      void listRemoteDir(nextPath);
-    }
-  }, [remotePane.historyIndex, remotePane.history, listRemoteDir]);
+    const index = remotePane.historyIndex + 1;
+    const path = remotePane.history[index];
+    if (path) void loadDirectory("remote", path, index);
+  }, [remotePane.historyIndex, remotePane.history, loadDirectory]);
 
   const goRemoteHome = useCallback(() => {
-    if (remoteHome) {
-      void listRemoteDir(remoteHome);
-    }
+    if (remoteHome) void listRemoteDir(remoteHome);
   }, [remoteHome, listRemoteDir]);
 
-  const refreshRemote = useCallback(() => {
-    if (remotePane.path) {
-      // Refresh shouldn't push a new history entry either
-      navigatingHistoryRef.current = true;
-      void listRemoteDir(remotePane.path);
-    }
-  }, [remotePane.path, listRemoteDir]);
-
-  // ─── Local Operations ─────────────────────────────────
-
-  // Flag to suppress history push during back/forward navigation for local pane
-  const localNavigatingHistoryRef = useRef(false);
-
-  const listLocalDir = useCallback(async (path: string) => {
-    setLocalPane((prev) => ({ ...prev, loading: true, error: null }));
-    try {
-      const entries = await tauriInvoke<FileEntry[]>("list_local_dir", {
-        path,
-      });
-      const skipHistory = localNavigatingHistoryRef.current;
-      localNavigatingHistoryRef.current = false;
-      setLocalPane((prev) => {
-        if (skipHistory) {
-          // Navigating via history — don't push a new entry
-          return {
-            ...prev,
-            path,
-            entries,
-            loading: false,
-            error: null,
-          };
-        }
-        const newHistory = [
-          ...prev.history.slice(0, prev.historyIndex + 1),
-          path,
-        ];
-        return {
-          path,
-          entries,
-          loading: false,
-          error: null,
-          history: newHistory,
-          historyIndex: newHistory.length - 1,
-        };
-      });
-    } catch (err) {
-      localNavigatingHistoryRef.current = false;
-      setLocalPane((prev) => ({
-        ...prev,
-        loading: false,
-        error: String(err),
-      }));
-    }
-  }, []);
+  const listLocalDir = useCallback(
+    (path: string) => loadDirectory("local", path),
+    [loadDirectory],
+  );
 
   const navigateLocal = useCallback(
-    (path: string) => {
-      void listLocalDir(path);
-    },
+    (path: string) => { void listLocalDir(path); },
     [listLocalDir],
   );
 
@@ -279,76 +231,83 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
   }, [localPane.path, listLocalDir]);
 
   const goLocalBack = useCallback(() => {
-    if (localPane.historyIndex > 0) {
-      const prevPath = localPane.history[localPane.historyIndex - 1];
-      if (!prevPath) return;
-      localNavigatingHistoryRef.current = true;
-      setLocalPane((prev) => ({
-        ...prev,
-        historyIndex: prev.historyIndex - 1,
-      }));
-      void listLocalDir(prevPath);
-    }
-  }, [localPane.historyIndex, localPane.history, listLocalDir]);
+    const index = localPane.historyIndex - 1;
+    const path = localPane.history[index];
+    if (path) void loadDirectory("local", path, index);
+  }, [localPane.historyIndex, localPane.history, loadDirectory]);
 
   const goLocalForward = useCallback(() => {
-    if (localPane.historyIndex < localPane.history.length - 1) {
-      const nextPath = localPane.history[localPane.historyIndex + 1];
-      if (!nextPath) return;
-      localNavigatingHistoryRef.current = true;
-      setLocalPane((prev) => ({
-        ...prev,
-        historyIndex: prev.historyIndex + 1,
-      }));
-      void listLocalDir(nextPath);
-    }
-  }, [localPane.historyIndex, localPane.history, listLocalDir]);
+    const index = localPane.historyIndex + 1;
+    const path = localPane.history[index];
+    if (path) void loadDirectory("local", path, index);
+  }, [localPane.historyIndex, localPane.history, loadDirectory]);
 
   const goLocalHome = useCallback(async () => {
-    try {
-      const { homeDir } = await import("@tauri-apps/api/path");
-      const home = await homeDir();
-      void listLocalDir(home);
-    } catch {
-      void listLocalDir("/");
-    }
-  }, [listLocalDir]);
+    await loadDirectory("local", async () => {
+      try {
+        const { homeDir } = await import("@tauri-apps/api/path");
+        return await homeDir();
+      } catch {
+        return "/";
+      }
+    });
+  }, [loadDirectory]);
 
-  const refreshLocal = useCallback(() => {
-    if (localPane.path) {
-      localNavigatingHistoryRef.current = true;
-      void listLocalDir(localPane.path);
-    }
-  }, [localPane.path, listLocalDir]);
+  const refreshPane = useCallback((pane: Pane) => {
+    const navigation = directoryNavigation.current[pane];
+    const current = navigation?.generation === generation.current ? navigation : undefined;
+    if (current?.pending) return;
+    const path = current?.path ?? visiblePaths.current[pane];
+    if (path) void loadDirectory(pane, path, "refresh");
+  }, [loadDirectory]);
+
+  const refreshRemote = useCallback(() => refreshPane("remote"), [refreshPane]);
+  const refreshLocal = useCallback(() => refreshPane("local"), [refreshPane]);
+
+  // Navigation retires callbacks from the old directory, but same-directory
+  // refreshes still compete by request ID: the last mutation must refresh too.
+  const capturePaneRefresh = useCallback((pane: Pane) => {
+    const startedIn = generation.current;
+    const navigation = directoryNavigation.current[pane];
+    if (navigation?.generation === startedIn && navigation.pending) return () => {};
+    return () => {
+      if (generation.current === startedIn && directoryNavigation.current[pane] === navigation) {
+        refreshPane(pane);
+      }
+    };
+  }, [refreshPane]);
 
   // ─── File Operations ──────────────────────────────────
 
   const mkdirRemote = useCallback(
     async (path: string) => {
+      const refresh = capturePaneRefresh("remote");
       await tauriInvoke<void>("sftp_mkdir", { sessionId, path });
-      refreshRemote();
+      refresh();
     },
-    [sessionId, refreshRemote],
+    [sessionId, capturePaneRefresh],
   );
 
   const deleteRemote = useCallback(
     async (path: string, recursive = false) => {
+      const refresh = capturePaneRefresh("remote");
       await tauriInvoke<void>("sftp_delete", { sessionId, path, recursive });
-      refreshRemote();
+      refresh();
     },
-    [sessionId, refreshRemote],
+    [sessionId, capturePaneRefresh],
   );
 
   const renameRemote = useCallback(
     async (oldPath: string, newPath: string) => {
+      const refresh = capturePaneRefresh("remote");
       await tauriInvoke<void>("sftp_rename", {
         sessionId,
         from: oldPath,
         to: newPath,
       });
-      refreshRemote();
+      refresh();
     },
-    [sessionId, refreshRemote],
+    [sessionId, capturePaneRefresh],
   );
 
   const readFile = useCallback(
@@ -454,6 +413,7 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
 
   const uploadFile = useCallback(
     async (localPath: string, remotePath: string) => {
+      const refresh = capturePaneRefresh("remote");
       const channel = new Channel<TransferEvent>();
 
       channel.onmessage = (message) => {
@@ -477,7 +437,7 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
             break;
           case "completed":
             completeTransfer(message.data.transferId);
-            refreshRemote();
+            refresh();
             break;
           case "failed":
             failTransfer(message.data.transferId, message.data.error);
@@ -498,12 +458,13 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
       updateProgress,
       completeTransfer,
       failTransfer,
-      refreshRemote,
+      capturePaneRefresh,
     ],
   );
 
   const downloadFile = useCallback(
     async (remotePath: string, localPath: string) => {
+      const refresh = capturePaneRefresh("local");
       const channel = new Channel<TransferEvent>();
 
       channel.onmessage = (message) => {
@@ -527,7 +488,7 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
             break;
           case "completed":
             completeTransfer(message.data.transferId);
-            refreshLocal();
+            refresh();
             break;
           case "failed":
             failTransfer(message.data.transferId, message.data.error);
@@ -548,12 +509,13 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
       updateProgress,
       completeTransfer,
       failTransfer,
-      refreshLocal,
+      capturePaneRefresh,
     ],
   );
 
   const downloadFolder = useCallback(
     async (remotePath: string, localPath: string, conflictPolicy?: string) => {
+      const refresh = capturePaneRefresh("local");
       const channel = new Channel<TransferEvent>();
 
       channel.onmessage = (message) => {
@@ -577,7 +539,7 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
             break;
           case "completed":
             completeTransfer(message.data.transferId);
-            refreshLocal();
+            refresh();
             break;
           case "failed":
             failTransfer(message.data.transferId, message.data.error);
@@ -599,12 +561,13 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
       updateProgress,
       completeTransfer,
       failTransfer,
-      refreshLocal,
+      capturePaneRefresh,
     ],
   );
 
   const uploadFolder = useCallback(
     async (localPath: string, remotePath: string, conflictPolicy?: string) => {
+      const refresh = capturePaneRefresh("remote");
       const channel = new Channel<TransferEvent>();
 
       channel.onmessage = (message) => {
@@ -628,7 +591,7 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
             break;
           case "completed":
             completeTransfer(message.data.transferId);
-            refreshRemote();
+            refresh();
             break;
           case "failed":
             failTransfer(message.data.transferId, message.data.error);
@@ -650,7 +613,7 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
       updateProgress,
       completeTransfer,
       failTransfer,
-      refreshRemote,
+      capturePaneRefresh,
     ],
   );
 

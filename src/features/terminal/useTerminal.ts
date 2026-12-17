@@ -48,6 +48,7 @@ interface TerminalInstance {
   terminalId: TerminalId;
   sessionId: SessionId;
   resizeObserver: ResizeObserver;
+  reattachGeneration?: number;
   disposed: boolean;
   /** The DOM container the xterm.js instance was last attached to.
    *  Needed for re-attaching when React remounts the TerminalView
@@ -265,12 +266,7 @@ export function applyFontSizeToAllTerminals(fontSize: number): void {
     instance.terminal.options.fontSize = fontSize;
     try {
       instance.fitAddon.fit();
-      void tauriInvoke<void>("resize_terminal", {
-        sessionId: instance.sessionId,
-        terminalId: instance.terminalId,
-        cols: instance.terminal.cols,
-        rows: instance.terminal.rows,
-      });
+      notifyPtySize(instance);
     } catch {
       // Terminal might be disposed or detached from the DOM
     }
@@ -452,15 +448,31 @@ function fitAndNotifyPty(instance: TerminalInstance): void {
   if (!isViableSize(container.offsetWidth, container.offsetHeight)) return;
   try {
     instance.fitAddon.fit();
-    void tauriInvoke<void>("resize_terminal", {
-      sessionId: instance.sessionId,
-      terminalId: instance.terminalId,
-      cols: instance.terminal.cols,
-      rows: instance.terminal.rows,
-    });
+    notifyPtySize(instance);
   } catch {
     // Terminal might be disposed or detached from the DOM
   }
+}
+
+function notifyPtySize({ sessionId, terminalId, terminal }: TerminalInstance): void {
+  void tauriInvoke<void>("resize_terminal", {
+    sessionId,
+    terminalId,
+    cols: terminal.cols,
+    rows: terminal.rows,
+  }).catch((error) => {
+    console.error("[terminal] resize_terminal failed:", terminalId, error);
+  });
+}
+
+export function writeTerminalInput(
+  sessionId: SessionId,
+  terminalId: TerminalId,
+  data: number[],
+): Promise<void> {
+  return tauriInvoke<void>("write_terminal", { sessionId, terminalId, data }).catch((error) => {
+    console.error("[terminal] write_terminal failed:", terminalId, error);
+  });
 }
 
 function isApplePlatform() {
@@ -523,58 +535,57 @@ export function useTerminal() {
         screenReaderMode: true,
       });
 
-      const fitAddon = new FitAddon();
-      term.loadAddon(fitAddon);
-
-      const webLinksAddon = new WebLinksAddon();
-      term.loadAddon(webLinksAddon);
-
-      const searchAddon = new SearchAddon();
-      term.loadAddon(searchAddon);
-
-      // Wait until the container has been laid out (split panes and inactive
-      // tabs can mount at 0x0). Without this guard WebGL initialises at 0x0 and
-      // the fit is computed from the container's *specified* percentage size.
-      const viable = await waitForViableContainer(container);
-
-      // Attach to DOM
-      term.open(container);
-      // Fitting a container that has no layout box produces a ~10x5 geometry that
-      // would be baked into the PTY. Keep xterm's 80x24 default instead and let
-      // the ResizeObserver / activation refit resize both sides once measurable.
-      if (viable) fitAddon.fit();
-
-      const { cols, rows } = term;
-
+      let fitAddon: FitAddon;
+      let searchAddon: SearchAddon;
+      let terminalId: TerminalId;
       let assignedTerminalId: TerminalId | null = null;
+      let onOutput: Channel<TerminalEvent> | undefined;
+      try {
+        fitAddon = new FitAddon();
+        term.loadAddon(fitAddon);
+        term.loadAddon(new WebLinksAddon());
+        searchAddon = new SearchAddon();
+        term.loadAddon(searchAddon);
 
-      // Create Tauri Channel for streaming terminal output
-      const onOutput = new Channel<TerminalEvent>();
-      onOutput.onmessage = (message) => {
-        if (message.event === "output") {
-          // Data arrives as number[] — convert to Uint8Array for xterm
-          const bytes = new Uint8Array(message.data.data);
-          term.write(bytes);
-          if (assignedTerminalId) {
-            _notifyOutputListeners(assignedTerminalId, bytes);
+        // Wait until the container has been laid out (split panes and inactive
+        // tabs can mount at 0x0). Without this guard WebGL initialises at 0x0 and
+        // the fit is computed from the container's *specified* percentage size.
+        const viable = await waitForViableContainer(container);
+
+        term.open(container);
+        // Keep xterm's 80x24 default when there is no usable layout box.
+        if (viable) fitAddon.fit();
+
+        // Create Tauri Channel for streaming terminal output.
+        onOutput = new Channel<TerminalEvent>();
+        onOutput.onmessage = (message) => {
+          if (message.event === "output") {
+            const bytes = new Uint8Array(message.data.data);
+            term.write(bytes);
+            if (assignedTerminalId) {
+              _notifyOutputListeners(assignedTerminalId, bytes);
+            }
+          } else if (message.event === "closed") {
+            term.writeln(
+              `\r\n\x1b[33m[Session closed: ${message.data.reason}]\x1b[0m`,
+            );
+          } else if (message.event === "error") {
+            term.writeln(`\r\n\x1b[31m[Error: ${message.data.message}]\x1b[0m`);
           }
-        } else if (message.event === "closed") {
-          term.writeln(
-            `\r\n\x1b[33m[Session closed: ${message.data.reason}]\x1b[0m`,
-          );
-        } else if (message.event === "error") {
-          term.writeln(`\r\n\x1b[31m[Error: ${message.data.message}]\x1b[0m`);
-        }
-      };
+        };
 
-      // Open PTY on Rust side
-      const terminalId = await tauriInvoke<TerminalId>("open_terminal", {
-        sessionId,
-        cols,
-        rows,
-        onOutput,
-      });
-      assignedTerminalId = terminalId;
+        terminalId = await tauriInvoke<TerminalId>("open_terminal", {
+          sessionId,
+          cols: term.cols,
+          rows: term.rows,
+          onOutput,
+        });
+        assignedTerminalId = terminalId;
+      } catch (error) {
+        if (onOutput) onOutput.onmessage = () => {};
+        term.dispose();
+        throw error;
+      }
 
       // Forward keystrokes to Rust + command-history tap
       term.onData((data) => {
@@ -594,18 +605,14 @@ export function useTerminal() {
           );
         }
 
-        const bytes = new TextEncoder().encode(data);
-        void tauriInvoke<void>("write_terminal", {
-          sessionId,
-          terminalId,
-          data: Array.from(bytes),
-        });
+        const bytes = Array.from(new TextEncoder().encode(data));
+        void writeTerminalInput(sessionId, terminalId, bytes);
 
         // Broadcast fan-out: mirror keystrokes to all other live panes.
         // Reads store at call time (not captured at open time) so toggle changes
         // take effect immediately without reopening the terminal.
         // SAFETY: source is excluded by getBroadcastTargets — no double-write.
-        _broadcastFanOut(sessionId, terminalId, Array.from(bytes));
+        _broadcastFanOut(sessionId, terminalId, bytes);
       });
 
       // Handle binary data (e.g., from paste)
@@ -614,26 +621,25 @@ export function useTerminal() {
         for (let i = 0; i < data.length; i++) {
           bytes[i] = data.charCodeAt(i);
         }
-        void tauriInvoke<void>("write_terminal", {
-          sessionId,
-          terminalId,
-          data: Array.from(bytes),
-        });
+        const payload = Array.from(bytes);
+        void writeTerminalInput(sessionId, terminalId, payload);
 
         // Broadcast fan-out for paste (onBinary) — same logic as onData.
         // Critical: paste MUST get the same fan-out or pasted content is
         // sent to the source pane only. getBroadcastTargets guarantees no
         // double-write to source.
-        _broadcastFanOut(sessionId, terminalId, Array.from(bytes));
+        _broadcastFanOut(sessionId, terminalId, payload);
       });
 
       // Resize handler with debounce
       let resizeTimeout: ReturnType<typeof setTimeout> | null = null;
       const resizeObserver = new ResizeObserver(() => {
+        const inst = terminalInstances.get(terminalId);
+        if (!inst) return;
+        const generation = inst.reattachGeneration;
         if (resizeTimeout) clearTimeout(resizeTimeout);
         resizeTimeout = setTimeout(() => {
-          const inst = terminalInstances.get(terminalId);
-          if (inst) fitAndNotifyPty(inst);
+          if (inst.reattachGeneration === generation) fitAndNotifyPty(inst);
         }, RESIZE_DEBOUNCE_MS);
       });
       resizeObserver.observe(container);
@@ -847,29 +853,26 @@ export function useTerminal() {
       const termElement = instance.terminal.element;
       if (!termElement) return false;
 
-      // Disconnect old ResizeObserver (was watching old container)
+      const generation = (instance.reattachGeneration ?? 0) + 1;
+      instance.reattachGeneration = generation;
       instance.resizeObserver.disconnect();
 
       // Move xterm.js DOM into the new container
       newContainer.appendChild(termElement);
       instance.container = newContainer;
 
-      // Wait for layout before fitting (mirrors the guard in openTerminal).
+      // Only the latest live attachment can resume resizing after layout.
       await waitForViableContainer(newContainer);
+      if (
+        instance.disposed ||
+        instance.reattachGeneration !== generation ||
+        !newContainer.isConnected
+      ) {
+        return false;
+      }
 
-      // Re-fit to the (potentially different-sized) new container
       fitAndNotifyPty(instance);
-
-      // Create a new ResizeObserver on the new container
-      let resizeTimeout: ReturnType<typeof setTimeout> | null = null;
-      const resizeObserver = new ResizeObserver(() => {
-        if (resizeTimeout) clearTimeout(resizeTimeout);
-        resizeTimeout = setTimeout(() => {
-          fitAndNotifyPty(instance);
-        }, RESIZE_DEBOUNCE_MS);
-      });
-      resizeObserver.observe(newContainer);
-      instance.resizeObserver = resizeObserver;
+      instance.resizeObserver.observe(newContainer);
 
       return true;
     },
@@ -1001,8 +1004,7 @@ export function _testGetFindBarOpener(
  * 1. Source pane is never written a second time (excluded by getBroadcastTargets).
  * 2. Pending slots (null or "pending-*" terminalIds) are excluded.
  * 3. Only fires when session is "connected" string state.
- * 4. write_terminal errors are silently ignored (void) — target PTY closing
- *    mid-broadcast is handled gracefully by Rust; the pane shows PTY-closed msg.
+ * 4. A write failure is logged independently for each PTY without blocking fan-out.
  */
 function _broadcastFanOut(
   sessionId: SessionId,
@@ -1021,11 +1023,7 @@ function _broadcastFanOut(
     sessionState,
   );
   for (const targetId of targets) {
-    void tauriInvoke<void>("write_terminal", {
-      sessionId,
-      terminalId: targetId,
-      data: bytes,
-    });
+    void writeTerminalInput(sessionId, targetId, bytes);
   }
 }
 

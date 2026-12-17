@@ -108,6 +108,14 @@ impl ProxyJumpConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Environment {
+    Development,
+    Staging,
+    Production,
+}
+
 // ─── Connection Profile ─────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,6 +152,8 @@ pub struct ConnectionProfile {
     /// field) deserializing without error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<Environment>,
     pub tunnels: Vec<TunnelConfig>,
     #[serde(default)]
     pub display_order: i32,
@@ -199,6 +209,7 @@ impl Default for ConnectionProfile {
             startup_directory: None,
             startup_commands: Vec::new(),
             folder: None,
+            environment: None,
             tunnels: Vec::new(),
             display_order: 0,
             created_at: Utc::now(),
@@ -384,6 +395,38 @@ mod tests {
             }],
             ..ConnectionProfile::default()
         }
+    }
+
+    #[test]
+    fn n4_production_environment_survives_save_and_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let mut json = serde_json::to_value(test_profile("Box", "example.com", "user")).unwrap();
+        json["environment"] = serde_json::json!("production");
+        let profile = serde_json::from_value(json).unwrap();
+        save_profiles_to_disk(&[profile], Some(&path)).unwrap();
+
+        let loaded = load_profiles_from_disk(Some(&path)).unwrap();
+        assert_eq!(
+            serde_json::to_value(&loaded[0]).unwrap()["environment"],
+            "production"
+        );
+    }
+
+    #[test]
+    fn n4_legacy_profile_loads_without_inventing_an_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let mut json = serde_json::to_value(test_profile("Box", "example.com", "user")).unwrap();
+        json.as_object_mut().unwrap().remove("environment");
+        std::fs::write(profiles_file_path(Some(&path)), format!("[{json}]")).unwrap();
+
+        let loaded = load_profiles_from_disk(Some(&path)).unwrap();
+        assert_eq!(loaded[0].name, "Box");
+        assert!(serde_json::to_value(&loaded[0])
+            .unwrap()
+            .get("environment")
+            .is_none());
     }
 
     #[test]

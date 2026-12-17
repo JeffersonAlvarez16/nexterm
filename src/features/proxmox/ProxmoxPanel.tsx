@@ -487,7 +487,7 @@ interface ProxmoxPanelProps {
 
 export function ProxmoxPanel({ sessionId }: ProxmoxPanelProps) {
   const { t } = useI18n();
-  const { refresh } = useProxmox(sessionId);
+  const { refresh, error: listError } = useProxmox(sessionId);
 
   const [actionError, setActionError] = useState<string | null>(null);
   // Expanded snapshot sub-view: tracks (vmid, kind) so LXC 100 and VM 100
@@ -515,7 +515,7 @@ export function ProxmoxPanel({ sessionId }: ProxmoxPanelProps) {
 
   // ── pct not available (LXC side only — show warning, VMs may still work) ──
 
-  if (availability === false && vms.length === 0) {
+  if (!listError && availability === false && vms.length === 0) {
     return (
       <div className="proxmox-panel proxmox-unavailable" role="status">
         {t("proxmox.unavailable")}
@@ -525,7 +525,7 @@ export function ProxmoxPanel({ sessionId }: ProxmoxPanelProps) {
 
   // ── initial loading ──────────────────────────────────────────────────────
 
-  if (availability === undefined && loading) {
+  if (!listError && availability === undefined && loading) {
     return (
       <div className="proxmox-panel proxmox-loading" role="status">
         {t("proxmox.loading")}
@@ -662,6 +662,11 @@ export function ProxmoxPanel({ sessionId }: ProxmoxPanelProps) {
         >
           <RefreshIcon />
         </button>
+        {listError && (
+          <span className="proxmox-action-error" role="alert">
+            {listError}
+          </span>
+        )}
         {actionError && (
           <span className="proxmox-action-error" role="alert">
             {actionError}

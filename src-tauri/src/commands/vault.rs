@@ -3,6 +3,8 @@
 // Handles: vault_status, vault_create, vault_unlock, vault_lock,
 // store_credential, get_credential (internal), has_credential, delete_credential
 
+use std::path::Path;
+
 use serde::Serialize;
 use tauri::{Manager, State};
 use uuid::Uuid;
@@ -48,9 +50,15 @@ fn vault_key(profile_id: &Uuid, user_id: Option<&Uuid>, credential_type: &str) -
     }
 }
 
-/// Build legacy vault key: `{profile_id}:{cred_type}` (pre-multi-user format).
-fn vault_key_legacy(profile_id: &Uuid, credential_type: &str) -> String {
-    format!("{profile_id}:{credential_type}")
+/// Current credential key first; the legacy profile-wide key is the fallback.
+fn credential_keys(
+    profile_id: &Uuid,
+    user_id: Option<&Uuid>,
+    credential_type: &str,
+) -> (String, Option<String>) {
+    let primary = vault_key(profile_id, user_id, credential_type);
+    let legacy = user_id.map(|_| vault_key(profile_id, None, credential_type));
+    (primary, legacy)
 }
 
 // ─── Vault Commands ─────────────────────────────────────
@@ -63,8 +71,8 @@ pub async fn vault_status(
     let data_dir = get_app_data_dir(&app)
         .ok_or_else(|| AppError::VaultError("Cannot determine app data directory".into()))?;
 
-    let exists = Vault::exists(&data_dir);
     let vault_guard = state.vault.lock().await;
+    let exists = Vault::exists(&data_dir);
     let unlocked = vault_guard
         .as_ref()
         .map(|v| v.is_unlocked())
@@ -101,12 +109,19 @@ pub async fn vault_create(
     let data_dir = get_app_data_dir(&app)
         .ok_or_else(|| AppError::VaultError("Cannot determine app data directory".into()))?;
 
-    if Vault::exists(&data_dir) {
+    create_vault_at(&state, &data_dir, &master_password).await
+}
+
+async fn create_vault_at(
+    state: &AppState,
+    data_dir: &Path,
+    master_password: &str,
+) -> Result<(), AppError> {
+    let mut vault_guard = state.vault.lock().await;
+    if Vault::exists(data_dir) {
         return Err(AppError::VaultError("Vault already exists".into()));
     }
-
-    let vault = Vault::create(&data_dir, &master_password)?;
-    let mut vault_guard = state.vault.lock().await;
+    let vault = Vault::create(data_dir, master_password)?;
     *vault_guard = Some(vault);
     // Creating leaves the vault unlocked — start the idle clock fresh.
     state.auto_lock.record_activity();
@@ -123,8 +138,26 @@ pub async fn vault_unlock(
     let data_dir = get_app_data_dir(&app)
         .ok_or_else(|| AppError::VaultError("Cannot determine app data directory".into()))?;
 
-    let vault = Vault::unlock(&data_dir, &master_password)?;
+    unlock_vault_at(&state, &data_dir, &master_password).await
+}
+
+pub(crate) async fn unlock_vault_at(
+    state: &AppState,
+    data_dir: &Path,
+    master_password: &str,
+) -> Result<(), AppError> {
     let mut vault_guard = state.vault.lock().await;
+    let vault = Vault::unlock(data_dir, master_password)?;
+    #[cfg(all(desktop, unix))]
+    let vault = {
+        let mut vault = vault;
+        if let Err(error) = state.remote.migrate(&mut vault).await {
+            // Do not make SSH credentials unavailable when the Keychain is
+            // inaccessible. Keep the source and retry on the next unlock.
+            tracing::warn!(%error, "Remote device migration did not finish");
+        }
+        vault
+    };
     *vault_guard = Some(vault);
     // Unlocking is activity — start the idle clock fresh so the vault doesn't
     // immediately auto-lock against a stale `last_activity`.
@@ -135,12 +168,16 @@ pub async fn vault_unlock(
 
 #[tauri::command]
 pub async fn vault_lock(state: State<'_, AppState>) -> Result<(), AppError> {
+    lock_vault_at(&state).await;
+    Ok(())
+}
+
+pub(crate) async fn lock_vault_at(state: &AppState) {
     let mut vault_guard = state.vault.lock().await;
     if let Some(ref mut vault) = *vault_guard {
         vault.lock();
     }
     *vault_guard = None;
-    Ok(())
 }
 
 #[tauri::command]
@@ -150,6 +187,14 @@ pub async fn vault_reset(
 ) -> Result<(), AppError> {
     let data_dir = get_app_data_dir(&app)
         .ok_or_else(|| AppError::VaultError("Cannot determine app data directory".into()))?;
+
+    reset_vault_at(&state, &data_dir).await
+}
+
+pub(crate) async fn reset_vault_at(state: &AppState, data_dir: &Path) -> Result<(), AppError> {
+    let mut vault_guard = state.vault.lock().await;
+    #[cfg(all(desktop, unix))]
+    state.remote.reset(data_dir).await?;
 
     // 1. Delete the vault file from disk (if it exists)
     let vault_path = data_dir.join("vault.json");
@@ -164,7 +209,6 @@ pub async fn vault_reset(
     }
 
     // 2. Clear the vault from AppState (lock + drop)
-    let mut vault_guard = state.vault.lock().await;
     if let Some(ref mut vault) = *vault_guard {
         vault.lock(); // zeroize derived key from memory
     }
@@ -199,11 +243,20 @@ pub async fn has_credential(
     user_id: Option<Uuid>,
     credential_type: String,
 ) -> Result<bool, AppError> {
+    has_credential_for(&state, &profile_id, user_id.as_ref(), &credential_type).await
+}
+
+async fn has_credential_for(
+    state: &AppState,
+    profile_id: &Uuid,
+    user_id: Option<&Uuid>,
+    credential_type: &str,
+) -> Result<bool, AppError> {
     let vault_guard = state.vault.lock().await;
     let vault = vault_guard.as_ref().ok_or(AppError::VaultLocked)?;
 
-    let key = vault_key(&profile_id, user_id.as_ref(), &credential_type);
-    let exists = vault.has(&key);
+    let (primary, legacy) = credential_keys(profile_id, user_id, credential_type);
+    let exists = vault.has(&primary) || legacy.is_some_and(|key| vault.has(&key));
     state.auto_lock.record_activity();
     Ok(exists)
 }
@@ -215,11 +268,24 @@ pub async fn delete_credential(
     user_id: Option<Uuid>,
     credential_type: String,
 ) -> Result<(), AppError> {
+    delete_credential_for(&state, &profile_id, user_id.as_ref(), &credential_type).await
+}
+
+async fn delete_credential_for(
+    state: &AppState,
+    profile_id: &Uuid,
+    user_id: Option<&Uuid>,
+    credential_type: &str,
+) -> Result<(), AppError> {
     let mut vault_guard = state.vault.lock().await;
     let vault = vault_guard.as_mut().ok_or(AppError::VaultLocked)?;
 
-    let key = vault_key(&profile_id, user_id.as_ref(), &credential_type);
-    let result = vault.delete(&key);
+    let (primary, legacy) = credential_keys(profile_id, user_id, credential_type);
+    // Remove both so deleting a current credential cannot reveal a legacy one.
+    let result = match legacy {
+        Some(legacy) => vault.delete_keys([primary.as_str(), legacy.as_str()]),
+        None => vault.delete(&primary),
+    };
     state.auto_lock.record_activity();
     result
 }
@@ -229,35 +295,18 @@ pub async fn delete_credential(
 ///
 /// Tries the new key format `{profile_id}:{user_id}:{cred_type}` first.
 /// Falls back to legacy `{profile_id}:{cred_type}` if the new key is not found.
-/// On legacy hit, auto-migrates by writing the credential under the new key
-/// (old key is kept for rollback safety).
+/// Reads either key without changing the vault.
 pub fn get_credential_from_vault(
     vault: &Vault,
     profile_id: &Uuid,
     user_id: Option<&Uuid>,
     credential_type: &str,
 ) -> Result<Option<Zeroizing<String>>, AppError> {
-    let key = vault_key(profile_id, user_id, credential_type);
-
-    // Try new-format key first
-    if let Some(value) = vault.get(&key)? {
-        return Ok(Some(value));
+    let (primary, legacy) = credential_keys(profile_id, user_id, credential_type);
+    match (vault.get(&primary)?, legacy) {
+        (None, Some(legacy)) => vault.get(&legacy),
+        (found, _) => Ok(found),
     }
-
-    // Fall back to legacy key (only if user_id was provided — otherwise we already tried the legacy format)
-    if user_id.is_some() {
-        let legacy = vault_key_legacy(profile_id, credential_type);
-        if let Some(value) = vault.get(&legacy)? {
-            // Auto-migrate: write under new key (best-effort, don't fail if vault is read-only)
-            // NOTE: We can't mutate vault here since we only have &Vault.
-            // Migration will happen lazily on next store_credential call or
-            // can be triggered explicitly. For now, just return the legacy value.
-            tracing::info!("Found legacy vault key '{legacy}', should be migrated to '{key}'");
-            return Ok(Some(value));
-        }
-    }
-
-    Ok(None)
 }
 
 /// Retrieve a stored credential for SSH auth resolution, recording vault
@@ -284,24 +333,169 @@ pub fn get_credential_for_auth(
     Ok(found)
 }
 
-/// Delete all credentials for a given profile from the vault.
-pub async fn delete_profile_credentials(
-    state: &AppState,
-    profile_id: &Uuid,
-) -> Result<(), AppError> {
-    let mut vault_guard = state.vault.lock().await;
-    if let Some(ref mut vault) = *vault_guard {
-        let prefix = format!("{profile_id}:");
-        vault.delete_by_prefix(&prefix)?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::state::AutoLockState;
     use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn audit_create_waits_for_vault_lock_before_touching_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::default();
+        let guard = state.vault.lock().await;
+        let mut create = Box::pin(create_vault_at(&state, dir.path(), "password"));
+
+        assert!(std::future::Future::poll(
+            create.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop())
+        )
+        .is_pending());
+        assert!(
+            !Vault::exists(dir.path()),
+            "create wrote before taking the mutex"
+        );
+
+        drop(guard);
+        create.await.unwrap();
+        assert!(Vault::exists(dir.path()));
+        assert!(state.vault.lock().await.as_ref().unwrap().is_unlocked());
+    }
+
+    #[tokio::test]
+    async fn audit_unlock_waits_for_vault_lock_before_reading_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::default();
+        let guard = state.vault.lock().await;
+        let mut unlock = Box::pin(unlock_vault_at(&state, dir.path(), "password"));
+
+        assert!(
+            std::future::Future::poll(
+                unlock.as_mut(),
+                &mut std::task::Context::from_waker(std::task::Waker::noop())
+            )
+            .is_pending(),
+            "unlock read the missing file before taking the mutex"
+        );
+        assert!(!Vault::exists(dir.path()));
+
+        drop(guard);
+        assert!(
+            matches!(unlock.await, Err(AppError::VaultError(ref msg)) if msg.starts_with("Failed to read vault file: "))
+        );
+        assert!(state.vault.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn audit_reset_waits_for_vault_lock_before_removing_disk_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::default();
+        create_vault_at(&state, dir.path(), "password")
+            .await
+            .unwrap();
+        let guard = state.vault.lock().await;
+        let mut reset = Box::pin(reset_vault_at(&state, dir.path()));
+
+        assert!(std::future::Future::poll(
+            reset.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop())
+        )
+        .is_pending());
+        assert!(
+            Vault::exists(dir.path()),
+            "reset removed the file before taking the mutex"
+        );
+        assert!(guard.as_ref().unwrap().is_unlocked());
+
+        drop(guard);
+        reset.await.unwrap();
+        assert!(!Vault::exists(dir.path()));
+        assert!(state.vault.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn audit_has_finds_legacy_only_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::default();
+        let profile = Uuid::new_v4();
+        let user = Uuid::new_v4();
+        let mut vault = Vault::create(dir.path(), "password").unwrap();
+        vault
+            .store(&vault_key(&profile, None, "password"), "legacy")
+            .unwrap();
+        assert!(
+            get_credential_from_vault(&vault, &profile, Some(&user), "password")
+                .unwrap()
+                .is_some()
+        );
+        *state.vault.lock().await = Some(vault);
+
+        assert!(
+            has_credential_for(&state, &profile, Some(&user), "password")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !has_credential_for(&state, &profile, Some(&user), "passphrase")
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_delete_removes_legacy_fallback_without_touching_other_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::default();
+        let profile = Uuid::new_v4();
+        let user = Uuid::new_v4();
+        let other_user = Uuid::new_v4();
+        let mut vault = Vault::create(dir.path(), "password").unwrap();
+        vault
+            .store(&vault_key(&profile, None, "password"), "legacy")
+            .unwrap();
+        vault
+            .store(&vault_key(&profile, Some(&user), "password"), "current")
+            .unwrap();
+        vault
+            .store(&vault_key(&profile, Some(&other_user), "password"), "other")
+            .unwrap();
+        assert_eq!(
+            get_credential_from_vault(&vault, &profile, Some(&user), "password")
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("current")
+        );
+        *state.vault.lock().await = Some(vault);
+
+        delete_credential_for(&state, &profile, Some(&user), "password")
+            .await
+            .unwrap();
+        let guard = state.vault.lock().await;
+        let vault = guard.as_ref().unwrap();
+        assert!(
+            get_credential_from_vault(vault, &profile, Some(&user), "password")
+                .unwrap()
+                .is_none()
+        );
+        assert!(get_credential_from_vault(vault, &profile, None, "password")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            get_credential_from_vault(vault, &profile, Some(&other_user), "password")
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("other")
+        );
+
+        let reopened = Vault::unlock(dir.path(), "password").unwrap();
+        assert!(
+            get_credential_from_vault(&reopened, &profile, Some(&user), "password")
+                .unwrap()
+                .is_none()
+        );
+    }
 
     /// A credential READ for auth (a vault hit) must reset the idle timer so an
     /// actively-connecting, read-only user is not auto-locked mid-use.
@@ -376,7 +570,7 @@ mod tests {
         let profile_id = Uuid::new_v4();
         let user_id = Uuid::new_v4();
         // Store under the LEGACY key format (no user_id segment).
-        let legacy = vault_key_legacy(&profile_id, "password");
+        let legacy = vault_key(&profile_id, None, "password");
         vault.store(&legacy, "s3cr3t").unwrap();
 
         let auto_lock = AutoLockState::default();

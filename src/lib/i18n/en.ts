@@ -407,6 +407,7 @@ export const en = {
   // SFTP drag & drop (PR2)
   "sftp.dropToUpload": "Drop files here to upload",
   "sftp.uploadError": "Failed to upload {name}",
+  "sftp.downloadError": "Failed to download {name}",
 
   // Context menu
   "ctx.open": "Open",
@@ -526,6 +527,28 @@ export const en = {
   "settings.autoLockCurrent": "Locks after {minutes} min of inactivity",
   "settings.autoLockUnavailable":
     "Unlock the password manager to see this setting.",
+
+  // Experimental remote access
+  "remote.title": "Remote access (experimental)",
+  "remote.toggle": "Enable remote access",
+  "remote.hint": "Once enabled, remote access stays enabled when the vault locks, the Mac sleeps, or NexTerm restarts.",
+  "remote.unlockHint": "Unlock the SSH vault to enable remote access or pair a phone.",
+  "remote.devicesUnavailable": "NexTerm cannot read the paired-device registry (remote/devices.json). The file may be damaged or inaccessible.",
+  "remote.pair": "Pair phone",
+  "remote.inviteQr": "One-use pairing QR code",
+  "remote.approvalTitle": "Allow {name}?",
+  "remote.compareHint": "You can compare this code with the one on your phone. No typing is needed.",
+  "remote.pairAllow": "Allow",
+  "remote.pairAccessHint": "This phone will have terminal and file access to all connected sessions.",
+  "remote.deny": "Deny",
+  "remote.devices": "Paired phones",
+  "remote.connected": "Connected",
+  "remote.disconnected": "Disconnected",
+  "remote.revoke": "Revoke",
+  "remote.activeTerminals": "Active phone terminals",
+  "remote.closeTerminal": "Close terminal",
+  "remote.error": "Could not manage remote access.",
+  "remote.approvalError": "Could not decide the pairing request. Check that the SSH vault is unlocked and the invitation is still valid.",
 
   // Vault
   "vault.createMessage": "Create a master password to secure your credentials",

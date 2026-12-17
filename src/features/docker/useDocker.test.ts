@@ -102,6 +102,61 @@ describe("useDocker", () => {
     );
   });
 
+  it("recovers polling when a closed panel's IPC never settles", async () => {
+    vi.useFakeTimers();
+    let finishRetired!: (value: ReturnType<typeof makeListResult>) => void;
+    const retired = new Promise<ReturnType<typeof makeListResult>>((resolve) => {
+      finishRetired = resolve;
+    });
+    mockTauriInvoke.mockReturnValueOnce(retired);
+    const sessionId = "hung-docker";
+    const first = renderHook(() => useDocker(sessionId));
+    first.unmount();
+    const second = renderHook(() => useDocker(sessionId));
+    try {
+      act(() => { void second.result.current.refresh(); });
+      await act(async () => vi.advanceTimersByTimeAsync(10_000));
+      expect(mockTauriInvoke).toHaveBeenCalledTimes(1);
+      await act(async () => vi.advanceTimersByTimeAsync(590_000));
+      expect(mockTauriInvoke.mock.calls.length).toBeGreaterThan(2);
+      expect(useDockerStore.getState().containers.get(sessionId)).toEqual(makeListResult().containers);
+      expect(useDockerStore.getState().loading.get(sessionId)).toBe(false);
+      expect(second.result.current.error).toBeNull();
+
+      await act(async () => finishRetired({ containers: [], dockerUnavailable: true }));
+      expect(useDockerStore.getState().containers.get(sessionId)).toEqual(makeListResult().containers);
+      expect(useDockerStore.getState().availability.get(sessionId)).toBe(true);
+    } finally {
+      second.unmount();
+      await act(async () => finishRetired(makeListResult()));
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports a timed-out active poll and ignores its late reply after recovery", async () => {
+    vi.useFakeTimers();
+    let finishExpired!: (value: ReturnType<typeof makeListResult>) => void;
+    const { result, unmount } = renderHook(() => useDocker(SESSION_ID));
+    try {
+      await act(async () => vi.advanceTimersByTimeAsync(1));
+      mockTauriInvoke.mockReturnValueOnce(new Promise((resolve) => { finishExpired = resolve; }));
+      act(() => { void result.current.refresh(); });
+      await act(async () => vi.advanceTimersByTimeAsync(30_000));
+      expect(result.current.error).toBe("Docker container list request timed out");
+      expect(useDockerStore.getState().loading.get(SESSION_ID)).toBe(false);
+
+      await act(async () => vi.advanceTimersByTimeAsync(10_000));
+      expect(result.current.error).toBeNull();
+      await act(async () => finishExpired({ containers: [], dockerUnavailable: true }));
+      expect(useDockerStore.getState().containers.get(SESSION_ID)).toEqual(makeListResult().containers);
+      expect(useDockerStore.getState().availability.get(SESSION_ID)).toBe(true);
+      expect(result.current.error).toBeNull();
+    } finally {
+      unmount();
+      vi.useRealTimers();
+    }
+  });
+
   it("refresh re-fetches containers", async () => {
     const { result } = renderHook(() => useDocker(SESSION_ID));
     await act(async () => {});

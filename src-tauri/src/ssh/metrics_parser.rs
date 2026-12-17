@@ -337,30 +337,28 @@ pub fn parse_ps(output: &str) -> Vec<ProcessRow> {
     }
 
     for line in lines {
-        let line = line.trim();
-        if line.is_empty() {
+        // Consume the four fixed columns, keeping the command name intact.
+        let mut name = line.trim();
+        let mut next_field = || {
+            let (field, rest) = name.split_once(char::is_whitespace)?;
+            name = rest.trim_start();
+            Some(field)
+        };
+        let (Some(pid), Some(user), Some(cpu_pct), Some(mem_pct)) =
+            (next_field(), next_field(), next_field(), next_field())
+        else {
             continue;
-        }
-        let parts: Vec<&str> = line.splitn(5, char::is_whitespace).collect();
-        // Collect non-empty after split
-        let fields: Vec<&str> = parts.iter().flat_map(|s| s.split_whitespace()).collect();
-        if fields.len() < 5 {
-            continue;
-        }
-        let pid = match fields[0].parse::<u32>() {
+        };
+        let pid = match pid.parse::<u32>() {
             Ok(p) if p > 0 => p,
             _ => continue,
         };
-        let user = fields[1].to_string();
-        let cpu_pct = fields[2].parse::<f32>().unwrap_or(0.0);
-        let mem_pct = fields[3].parse::<f32>().unwrap_or(0.0);
-        let name = fields[4].to_string();
         result.push(ProcessRow {
             pid,
-            user,
-            cpu_pct,
-            mem_pct,
-            name,
+            user: user.to_string(),
+            cpu_pct: cpu_pct.parse::<f32>().unwrap_or(0.0),
+            mem_pct: mem_pct.parse::<f32>().unwrap_or(0.0),
+            name: name.to_string(),
         });
     }
     result
@@ -751,13 +749,35 @@ mod tests {
     }
 
     #[test]
-    fn parse_ps_handles_process_with_spaces_in_name() {
-        // In practice ps with 'comm' truncates at 15 chars and has no spaces,
-        // but we confirm the 5th token is used as the name regardless.
-        let input = "  PID USER %CPU %MEM COMMAND\n   42 root  5.0  1.0 kworker/0:1H\n";
+    fn parse_ps_preserves_aligned_rows_and_spaces_in_names() {
+        let input = concat!(
+            "    PID USER     %CPU %MEM COMMAND\n",
+            "      1 root      0.0  0.1 systemd\n",
+            "   1342 postgres  2.5  1.2 db  worker\n",
+            "  21034 www-data  1.0  0.3 nginx\n",
+        );
         let procs = parse_ps(input);
-        assert_eq!(procs.len(), 1);
-        assert_eq!(procs[0].name, "kworker/0:1H");
+        assert_eq!(procs.len(), 3);
+        let rows: Vec<_> = procs
+            .iter()
+            .map(|row| {
+                (
+                    row.pid,
+                    row.user.as_str(),
+                    row.cpu_pct,
+                    row.mem_pct,
+                    row.name.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (1, "root", 0.0, 0.1, "systemd"),
+                (1342, "postgres", 2.5, 1.2, "db  worker"),
+                (21034, "www-data", 1.0, 0.3, "nginx"),
+            ]
+        );
     }
 
     // ── WU1: parse_combined ─────────────────────────────────────────────────

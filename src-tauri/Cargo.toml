@@ -4,6 +4,19 @@ version = "0.5.0"
 description = "NexTerm — Cross-platform SSH client with terminal, SFTP, and tunneling"
 authors = ["Jefferson Alvarez"]
 edition = "2021"
+default-run = "nexterm"
+
+[[bin]]
+name = "nexterm"
+path = "src/main.rs"
+
+[[bin]]
+name = "nexterm-remote-bridge"
+path = "src/bin/nexterm-remote-bridge.rs"
+
+[[test]]
+name = "remote_bridge"
+path = "src/remote/bridge_process.rs"
 
 [lib]
 name = "nexterm_lib"
@@ -59,6 +72,7 @@ sha2 = "0.10"
 base64 = "0.22"
 # HMAC-SHA1 for matching OpenSSH hashed known_hosts entries (|1|salt|hash)
 hmac = "0.12"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 sha1 = "0.10"
 
 # Shell path expansion (~/ to home dir)
@@ -80,6 +94,9 @@ tempfile = "3"
 # already-present `windows` crate instead (see [target.'cfg(windows)']).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "=3.7.0"
 
 [target."cfg(not(any(target_os = \"android\", target_os = \"ios\")))".dependencies]
 tauri-plugin-updater = "2"

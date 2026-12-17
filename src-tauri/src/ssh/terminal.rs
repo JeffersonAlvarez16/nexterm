@@ -13,8 +13,11 @@ use tauri::ipc::Channel;
 use tokio::sync::mpsc;
 
 use crate::error::AppError;
-use crate::ssh::handler::SshClientHandler;
-use crate::state::{TerminalChannelHandle, TerminalCommand, TerminalEvent, TerminalId};
+use crate::ssh::session::{open_ssh_channel, ssh_request, SSH_REQUEST_TIMEOUT};
+use crate::state::{
+    SharedSshHandle, TerminalChannelHandle, TerminalCommand, TerminalEvent, TerminalId,
+};
+use tokio_util::sync::CancellationToken;
 
 /// Default terminal type for PTY requests
 const TERM_TYPE: &str = "xterm-256color";
@@ -63,7 +66,8 @@ const COMMAND_CHANNEL_SIZE: usize = 256;
 /// 4. Spawns a background task that owns the channel and processes both
 ///    SSH output and incoming commands (write/resize/close)
 pub async fn open_pty(
-    ssh_handle: &russh::client::Handle<SshClientHandler>,
+    ssh_handle: &SharedSshHandle,
+    cancel: &CancellationToken,
     cols: u32,
     rows: u32,
     on_output: Channel<TerminalEvent>,
@@ -71,25 +75,23 @@ pub async fn open_pty(
     let terminal_id = uuid::Uuid::new_v4();
 
     // Open a session channel
-    let channel = ssh_handle
-        .channel_open_session()
-        .await
-        .map_err(AppError::Ssh)?;
+    let channel = open_ssh_channel(ssh_handle, cancel).await?;
     let channel_id = channel.id();
 
     // Request PTY
-    channel
-        .request_pty(
-            true, // interactive editors need PTY negotiation to succeed explicitly
-            TERM_TYPE, cols, rows, 0, // pixel width (0 = let server decide)
-            0, // pixel height
-            PTY_MODES,
-        )
-        .await
-        .map_err(AppError::Ssh)?;
-
-    // Start shell
-    channel.request_shell(true).await.map_err(AppError::Ssh)?;
+    ssh_request(cancel, SSH_REQUEST_TIMEOUT, async {
+        channel
+            .request_pty(
+                true, // interactive editors need PTY negotiation to succeed explicitly
+                TERM_TYPE, cols, rows, 0, // pixel width (0 = let server decide)
+                0, // pixel height
+                PTY_MODES,
+            )
+            .await
+            .map_err(AppError::Ssh)?;
+        channel.request_shell(true).await.map_err(AppError::Ssh)
+    })
+    .await?;
 
     // Create the command channel
     let (command_tx, command_rx) = mpsc::channel::<TerminalCommand>(COMMAND_CHANNEL_SIZE);
@@ -107,6 +109,47 @@ pub async fn open_pty(
     };
 
     Ok(handle)
+}
+
+/// Negotiate a PTY before requesting a shell on a phone channel.
+#[cfg(all(desktop, unix))]
+pub(crate) async fn request_phone_pty(
+    channel: &mut russh::Channel<russh::client::Msg>,
+    cols: u32,
+    rows: u32,
+) -> Result<(), AppError> {
+    channel
+        .request_pty(true, TERM_TYPE, cols, rows, 0, 0, PTY_MODES)
+        .await?;
+    wait_for_request_reply(channel).await
+}
+
+#[cfg(all(desktop, unix))]
+pub(crate) async fn request_phone_shell(
+    channel: &mut russh::Channel<russh::client::Msg>,
+) -> Result<(), AppError> {
+    channel.request_shell(true).await?;
+    wait_for_request_reply(channel).await
+}
+
+#[cfg(all(desktop, unix))]
+async fn wait_for_request_reply(
+    channel: &mut russh::Channel<russh::client::Msg>,
+) -> Result<(), AppError> {
+    use russh::ChannelMsg;
+    loop {
+        let reason = match channel.wait().await {
+            Some(ChannelMsg::Success) => return Ok(()),
+            Some(ChannelMsg::Failure) => "SSH server rejected the channel request",
+            Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
+                "SSH channel ended before replying to the request"
+            }
+            // russh delivers asynchronous flow-control notifications on the same stream.
+            Some(ChannelMsg::WindowAdjusted { .. } | ChannelMsg::XonXoff { .. }) => continue,
+            Some(_) => "Unexpected SSH channel message before the request reply",
+        };
+        return Err(AppError::Other(reason.into()));
+    }
 }
 
 // ─── Terminal Task (reader + command processor) ─────────

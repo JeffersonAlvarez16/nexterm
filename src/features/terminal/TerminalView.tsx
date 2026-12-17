@@ -18,6 +18,7 @@ import {
   findNextInTerminal,
   findPrevInTerminal,
   getTerminalBehaviorSettings,
+  writeTerminalInput,
 } from "./useTerminal";
 import type { SearchResults } from "./useTerminal";
 import { FindBar } from "./FindBar";
@@ -29,7 +30,6 @@ import {
   shouldWarnProductionPaste,
   isDangerousProductionCommand,
 } from "./pasteSafety";
-import { tauriInvoke } from "../../lib/tauri";
 import "../../styles/terminal.css";
 import "@xterm/xterm/css/xterm.css";
 
@@ -87,7 +87,7 @@ export function TerminalView({
 }: TerminalViewProps) {
   const { t } = useI18n();
   const containerRef = useRef<HTMLDivElement>(null);
-  const { openTerminal, focusTerminal, reattachTerminal } = useTerminal();
+  const { openTerminal, closeTerminal, focusTerminal, reattachTerminal } = useTerminal();
 
   // a11y: announce connection-state changes to assistive technology.
   // Subscribe to this session's state so the polite live region updates as the
@@ -107,6 +107,7 @@ export function TerminalView({
       : t("terminal.status.error");
   const initializedRef = useRef(false);
   const attachedRef = useRef(false);
+  const [openError, setOpenError] = useState<string | null>(null);
 
   // Track the terminalId we registered the opener for (to unregister on unmount)
   const registeredTerminalIdRef = useRef<TerminalId | null>(null);
@@ -154,20 +155,35 @@ export function TerminalView({
     return (isRealTerminal ? terminalId : null) ?? registeredTerminalIdRef.current;
   }, [isRealTerminal, terminalId]);
 
-  // Open terminal on mount if no real terminalId yet (pending tab or null)
-  useEffect(() => {
-    if (isRealTerminal || initializedRef.current || !containerRef.current) return;
+  const initializeTerminal = useCallback(() => {
+    const container = containerRef.current;
+    if (isRealTerminal || initializedRef.current || !container) return;
     initializedRef.current = true;
+    setOpenError(null);
 
-    void openTerminal(containerRef.current, sessionId).then((id) => {
-      attachedRef.current = true;
-      registerOpener(id);
-      onTerminalOpened(id);
-      if (active) {
-        focusTerminal(id);
-      }
-    });
-  }, [sessionId, isRealTerminal, openTerminal, onTerminalOpened, registerOpener, active, focusTerminal]);
+    void openTerminal(container, sessionId).then(
+      (id) => {
+        if (containerRef.current !== container) {
+          void closeTerminal(id, sessionId);
+          return;
+        }
+        attachedRef.current = true;
+        registerOpener(id);
+        onTerminalOpened(id);
+        if (active) focusTerminal(id);
+      },
+      (error: unknown) => {
+        if (containerRef.current !== container) return;
+        initializedRef.current = false;
+        setOpenError(error instanceof Error ? error.message : String(error));
+      },
+    );
+  }, [sessionId, isRealTerminal, openTerminal, closeTerminal, onTerminalOpened, registerOpener, active, focusTerminal]);
+
+  // Open terminal on mount if no real terminalId yet (pending tab or null).
+  useEffect(() => {
+    initializeTerminal();
+  }, [initializeTerminal]);
 
   // Re-attach existing xterm.js instance to new container on remount.
   //
@@ -180,7 +196,7 @@ export function TerminalView({
     if (!isRealTerminal || !terminalId || attachedRef.current || !containerRef.current) return;
     const container = containerRef.current;
     void reattachTerminal(terminalId, container).then((didReattach) => {
-      if (didReattach) {
+      if (didReattach && containerRef.current === container) {
         attachedRef.current = true;
         // Re-register find-bar opener and search results callback after reattach
         registerOpener(terminalId);
@@ -256,12 +272,7 @@ export function TerminalView({
     async (text: string) => {
       const id = getActiveId();
       if (!id || !text) return;
-      const bytes = new TextEncoder().encode(text);
-      await tauriInvoke<void>("write_terminal", {
-        sessionId,
-        terminalId: id,
-        data: Array.from(bytes),
-      });
+      await writeTerminalInput(sessionId, id, Array.from(new TextEncoder().encode(text)));
     },
     [getActiveId, sessionId],
   );
@@ -325,6 +336,14 @@ export function TerminalView({
         role="application"
         aria-label={t("terminal.ariaLabel")}
       />
+      {!isRealTerminal && openError !== null && (
+        <div style={{ position: "relative" }}>
+          <p role="alert">{t("terminal.status.error")}: {openError}</p>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={initializeTerminal}>
+            {t("sftp.retry")}
+          </button>
+        </div>
+      )}
       {/* a11y: polite live region announcing connection-state changes.
           Visually hidden (.sr-only) — only assistive technology consumes it. */}
       <div className="sr-only" role="status" aria-live="polite">
