@@ -15,13 +15,16 @@ export default defineConfig(async () => ({
   },
 
   build: {
-    // xterm 6.0.0 ships pre-minified ESM; re-minifying it with esbuild at an
-    // es2020 target (Vite's default "modules") lowers `||=` and turns a local
-    // into an undeclared identifier inside InputHandler.requestMode, so DECRQM
-    // queries (sent by vim at startup) throw and the terminal stops rendering.
-    // See xtermjs/xterm.js#5800 and evanw/esbuild#4508. WKWebView on supported
-    // macOS and WebView2 both run ES2022.
-    target: "es2022",
+    // xterm 6.0.0 ships pre-minified ESM. Re-minifying it with esbuild below
+    // es2021 (Vite's default "modules" includes es2020) lowers `||=` and turns a
+    // local into an undeclared identifier inside InputHandler.requestMode, so
+    // DECRQM queries (sent by vim at startup) throw and the terminal stops
+    // rendering. See xtermjs/xterm.js#5800 and evanw/esbuild#4508.
+    // Keep Safari 14 as the floor (WKWebView on older supported macOS) and
+    // never add an engine that lacks `||=` (e.g. firefox78), or the bug returns.
+    target: ["es2021", "safari14"],
+    // CSS keeps the previous browser list so -webkit- prefixes survive.
+    cssTarget: ["es2020", "edge88", "firefox78", "chrome87", "safari14"],
   },
 
   // Vite options tailored for Tauri development
