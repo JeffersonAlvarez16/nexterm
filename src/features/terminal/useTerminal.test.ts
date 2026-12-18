@@ -7,6 +7,7 @@ import { tauriInvoke } from "../../lib/tauri";
 import { Channel } from "@tauri-apps/api/core";
 import { Terminal } from "@xterm/xterm";
 import { useSessionStore } from "../../stores/sessionStore";
+import { RESIZE_DEBOUNCE_MS } from "../../lib/constants";
 import type { TerminalEvent } from "../../lib/types";
 
 // ── localStorage stub so themeStore (imported dynamically by useTerminal) can work ──
@@ -38,6 +39,8 @@ vi.mock("@xterm/xterm", () => ({
       onData: vi.fn().mockReturnValue({ dispose: vi.fn() }),
       onBinary: vi.fn().mockReturnValue({ dispose: vi.fn() }),
       focus: vi.fn(),
+      resize: vi.fn(),
+      refresh: vi.fn(),
       dispose: vi.fn(),
       write: vi.fn(),
       writeln: vi.fn(),
@@ -805,6 +808,7 @@ describe("terminal resize failures (S24)", () => {
 // onContextLoss registered, and addon pushed to disposables; (b) when
 // WebglAddon constructor throws (no-WebGL env), openTerminal does NOT crash.
 
+import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { useTerminal } from "./useTerminal";
 
@@ -831,7 +835,7 @@ describe("WebglAddon integration — openTerminal", () => {
   let container: HTMLDivElement;
 
   beforeEach(() => {
-    container = document.createElement("div");
+    container = laidOutContainer();
     // Reset mock constructor state — use function syntax for constructor compatibility
     MockWebglAddon.mockClear();
     MockWebglAddon.mockImplementation(function MockWebglAddon() {
@@ -850,20 +854,73 @@ describe("WebglAddon integration — openTerminal", () => {
     expect(MockWebglAddon).toHaveBeenCalledTimes(1);
 
     // The constructed instance must have been passed to term.loadAddon()
-    const { Terminal } = await import("@xterm/xterm");
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const termInstance = vi
-      .mocked(Terminal)
-      .mock.results.find((r) => r.type === "return")?.value as any;
-    expect(termInstance).toBeDefined();
-    expect(termInstance.loadAddon).toHaveBeenCalledWith(
-      expect.objectContaining({
-        onContextLoss: expect.any(Function),
-        dispose: expect.any(Function),
-      }),
-    );
-
     expect(typeof terminalId).toBe("string");
+    const term = result.current.getTerminal(terminalId!);
+    expect(term?.loadAddon).toHaveBeenCalledWith(MockWebglAddon.mock.results[0]?.value);
+    expect(vi.mocked(term!.open).mock.invocationCallOrder[0]).toBeLessThan(
+      MockWebglAddon.mock.invocationCallOrder[0]!,
+    );
+  });
+
+  it("defers WebGL until a hidden terminal can fit, and repaints without waiting for output", async () => {
+    const sessionId = "sess-webgl-hidden";
+    const terminalId = "term-webgl-hidden";
+    const invoke = vi.mocked(tauriInvoke).mockClear().mockResolvedValueOnce(terminalId);
+    const hiddenContainer = document.createElement("div");
+    let measureWidth = 0;
+    Object.defineProperties(hiddenContainer, {
+      offsetParent: { get: () => measureWidth ? document.body : null },
+      offsetWidth: { get: () => measureWidth },
+      offsetHeight: { get: () => measureWidth ? 600 : 0 },
+    });
+    document.body.append(hiddenContainer);
+    const { result } = renderHook(() => useTerminal());
+    let resized!: () => void;
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(notify: () => void) { resized = notify; }
+      observe() {}
+      disconnect() {}
+    });
+    vi.useFakeTimers();
+
+    try {
+      await result.current.openTerminal(hiddenContainer, sessionId);
+      expect(MockWebglAddon).not.toHaveBeenCalled();
+      expect(invoke.mock.calls).toEqual([["open_terminal", expect.objectContaining({
+        sessionId, cols: 80, rows: 24,
+      })]]);
+      const term = result.current.getTerminal(terminalId)!;
+      const fit = vi.mocked(FitAddon).mock.results.slice(-1)[0]!.value as FitAddon;
+      const channel = invoke.mock.calls[0]![1]?.onOutput as Channel<TerminalEvent>;
+      channel.onmessage({ event: "output", data: { data: [120] } });
+      expect(term.write).toHaveBeenCalledExactlyOnceWith(Uint8Array.of(120));
+      expect(fit.fit).not.toHaveBeenCalled();
+      expect(term.refresh).not.toHaveBeenCalled();
+
+      measureWidth = 800;
+      resized();
+      await vi.advanceTimersByTimeAsync(RESIZE_DEBOUNCE_MS);
+      expect(term.resize).toHaveBeenCalledExactlyOnceWith(80, 24);
+      expect(fit.fit).toHaveBeenCalledTimes(1);
+      expect(MockWebglAddon).toHaveBeenCalledTimes(1);
+      expect(term.refresh).toHaveBeenCalledExactlyOnceWith(0, 23);
+      expect(invoke).toHaveBeenLastCalledWith("resize_terminal", { sessionId, terminalId, cols: 80, rows: 24 });
+
+      measureWidth = 0;
+      resized();
+      measureWidth = 800;
+      resized();
+      await vi.advanceTimersByTimeAsync(RESIZE_DEBOUNCE_MS);
+      expect(MockWebglAddon).toHaveBeenCalledTimes(1);
+      expect(fit.fit).toHaveBeenCalledTimes(2);
+      expect(term.refresh).toHaveBeenCalledTimes(2);
+      expect(term.write).toHaveBeenCalledTimes(1);
+    } finally {
+      await result.current.closeTerminal(terminalId, sessionId);
+      hiddenContainer.remove();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("registers onContextLoss handler on the WebglAddon instance", async () => {

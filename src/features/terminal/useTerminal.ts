@@ -49,6 +49,8 @@ interface TerminalInstance {
   sessionId: SessionId;
   resizeObserver: ResizeObserver;
   reattachGeneration?: number;
+  needsVisibleRefresh: boolean;
+  webglPending: boolean;
   disposed: boolean;
   /** The DOM container the xterm.js instance was last attached to.
    *  Needed for re-attaching when React remounts the TerminalView
@@ -400,6 +402,10 @@ export function isViableSize(width: number, height: number): boolean {
   return width >= MIN_VIABLE_CONTAINER_PX && height >= MIN_VIABLE_CONTAINER_PX;
 }
 
+function hasViableContainer(container: HTMLElement): boolean {
+  return isViableSize(container.offsetWidth, container.offsetHeight);
+}
+
 function nextFrame(): Promise<void> {
   return new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 }
@@ -444,13 +450,38 @@ function waitForViableContainer(container: HTMLElement): Promise<boolean> {
  */
 function fitAndNotifyPty(instance: TerminalInstance): void {
   if (instance.disposed) return;
-  const { container } = instance;
-  if (!isViableSize(container.offsetWidth, container.offsetHeight)) return;
+  const { terminal, container } = instance;
+  if (!hasViableContainer(container)) {
+    instance.needsVisibleRefresh = true;
+    return;
+  }
   try {
+    // A same-size resize lets xterm measure cells missed while hidden, even
+    // before its IntersectionObserver runs. FitAddon needs those metrics.
+    if (instance.needsVisibleRefresh) terminal.resize(terminal.cols, terminal.rows);
     instance.fitAddon.fit();
+    loadWebglIfPending(instance);
     notifyPtySize(instance);
+    if (instance.needsVisibleRefresh) {
+      terminal.refresh(0, terminal.rows - 1);
+      instance.needsVisibleRefresh = false;
+    }
   } catch {
     // Terminal might be disposed or detached from the DOM
+  }
+}
+
+/** Called once, after term.open(), when the terminal has a usable layout. */
+function loadWebglIfPending(instance: TerminalInstance): void {
+  if (!instance.webglPending) return;
+  instance.webglPending = false;
+  try {
+    const addon = new WebglAddon();
+    addon.onContextLoss(() => addon.dispose());
+    instance.terminal.loadAddon(addon);
+    instance.disposables.push(addon);
+  } catch {
+    // WebGL2 unavailable (headless, blocked GPU): keep xterm's DOM renderer.
   }
 }
 
@@ -630,6 +661,7 @@ export function useTerminal() {
       let assignedTerminalId: TerminalId | null = null;
       let onOutput: Channel<TerminalEvent> | undefined;
       let diagnostics: ReturnType<typeof createTerminalDiagnostics> | undefined;
+      let fittedOnOpen = false;
       try {
         fitAddon = new FitAddon();
         term.loadAddon(fitAddon);
@@ -640,11 +672,12 @@ export function useTerminal() {
         // Wait until the container has been laid out (split panes and inactive
         // tabs can mount at 0x0). Without this guard WebGL initialises at 0x0 and
         // the fit is computed from the container's *specified* percentage size.
-        const viable = await waitForViableContainer(container);
+        await waitForViableContainer(container);
 
         term.open(container);
         // Keep xterm's 80x24 default when there is no usable layout box.
-        if (viable) fitAddon.fit();
+        fittedOnOpen = hasViableContainer(container);
+        if (fittedOnOpen) fitAddon.fit();
 
         // Injected by Tauri at startup only when diagnostics were requested.
         if ((window as Window & { __NEXTERM_TERMINAL_DIAG__?: boolean }).__NEXTERM_TERMINAL_DIAG__ === true) {
@@ -738,7 +771,14 @@ export function useTerminal() {
         if (!inst) return;
         const generation = inst.reattachGeneration;
         if (resizeTimeout) clearTimeout(resizeTimeout);
+        if (!hasViableContainer(inst.container)) {
+          // Remember the hidden state even if the view returns before the debounce.
+          inst.needsVisibleRefresh = true;
+          resizeTimeout = null;
+          return;
+        }
         resizeTimeout = setTimeout(() => {
+          resizeTimeout = null;
           if (inst.reattachGeneration === generation) fitAndNotifyPty(inst);
         }, RESIZE_DEBOUNCE_MS);
       });
@@ -856,23 +896,7 @@ export function useTerminal() {
       // Capture phase so we intercept before xterm's own paste handler runs.
       term.element?.addEventListener("paste", handlePaste, true);
 
-      // Load WebGL renderer for GPU-accelerated rendering.
-      // Must come AFTER term.open() — WebglAddon requires a rendered canvas.
-      // Falls back silently to xterm's default DOM renderer when WebGL2 is
-      // unavailable (headless/jsdom, blocked GPU, context lost immediately).
-      try {
-        const webglAddon = new WebglAddon();
-        // If the GPU context is lost at runtime, dispose the addon so xterm
-        // reverts to its DOM renderer automatically.
-        webglAddon.onContextLoss(() => webglAddon.dispose());
-        term.loadAddon(webglAddon);
-        // WebglAddon implements IDisposable directly — include in lifecycle cleanup.
-        disposables.push(webglAddon);
-      } catch {
-        // WebGL2 unavailable (e.g. headless/jsdom, blocked GPU) — xterm keeps
-        // its default DOM renderer. No action needed.
-      }
-
+      const viableNow = hasViableContainer(container);
       const instance: TerminalInstance = {
         terminal: term,
         fitAddon,
@@ -880,6 +904,8 @@ export function useTerminal() {
         terminalId,
         sessionId,
         resizeObserver,
+        needsVisibleRefresh: !fittedOnOpen || !viableNow,
+        webglPending: true,
         disposed: false,
         container,
         callbackOnOpenFindBar: null,
@@ -889,6 +915,10 @@ export function useTerminal() {
         lineBuffer: makeLineBufferState(),
       };
       terminalInstances.set(terminalId, instance);
+      if (viableNow) {
+        if (fittedOnOpen) loadWebglIfPending(instance);
+        else fitAndNotifyPty(instance);
+      }
 
       // Focus the terminal
       term.focus();
