@@ -1,12 +1,14 @@
 // lib.rs — Module declarations and re-exports for NexTerm
 //
 // The crate is organized into domain modules:
+// - agent: Backend policy for agent requests
 // - error: Unified error type (AppError)
 // - state: Application state, session handles, shared types
 // - profile: Connection profile types and persistence
 // - ssh: SSH protocol operations (session, handler, terminal, sftp, tunnel, keys, known_hosts)
 // - commands: Tauri IPC command handlers
 
+pub mod agent;
 pub mod commands;
 pub mod crypto;
 pub mod error;
@@ -310,6 +312,8 @@ pub fn run() {
             );
             #[cfg(all(desktop, unix))]
             commands::remote::restore_at_startup(app.handle().clone());
+            #[cfg(all(desktop, target_os = "macos"))]
+            commands::agent::restore_at_startup(app.handle().clone());
 
             // Lock-on-blur for the password reveal grant. When the main window
             // loses focus, invalidate the fresh reveal grant immediately so a
@@ -360,6 +364,22 @@ pub fn run() {
             commands::remote::remote_pair_decide,
             commands::remote::remote_revoke,
             commands::remote::remote_terminal_close,
+            #[cfg(all(desktop, target_os = "macos"))]
+            commands::agent::agent_create,
+            #[cfg(all(desktop, target_os = "macos"))]
+            commands::agent::agent_update,
+            #[cfg(all(desktop, target_os = "macos"))]
+            commands::agent::agent_revoke,
+            #[cfg(all(desktop, target_os = "macos"))]
+            commands::agent::agent_list,
+            #[cfg(all(desktop, target_os = "macos"))]
+            commands::agent::agent_audit_recent,
+            #[cfg(all(desktop, target_os = "macos"))]
+            commands::agent::agents_kill_switch,
+            #[cfg(all(desktop, target_os = "macos"))]
+            commands::agent::agent_access_enabled,
+            #[cfg(all(desktop, target_os = "macos"))]
+            commands::agent::agent_approval_respond,
             // Profile CRUD
             commands::profile::save_profile,
             commands::profile::load_profiles,
@@ -476,6 +496,10 @@ pub fn run() {
                 use tauri::Manager;
                 let state = _app.state::<AppState>();
                 tauri::async_runtime::block_on(state.remote.shutdown());
+                #[cfg(target_os = "macos")]
+                if let Some(agents) = state.agents.get() {
+                    tauri::async_runtime::block_on(agents.shutdown());
+                }
             }
         });
 }

@@ -329,13 +329,20 @@ impl From<&ConnectionProfile> for ExportedProfile {
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportResult {
+    count: u32,
+    permissions_warning: bool,
+}
+
 #[tauri::command]
 pub async fn export_profiles(
     state: State<'_, AppState>,
     export_path: String,
     include_credentials: bool,
     export_password: Option<String>,
-) -> Result<u32, AppError> {
+) -> Result<ExportResult, AppError> {
     let profiles = state.profiles.lock().await;
 
     if profiles.is_empty() {
@@ -385,27 +392,32 @@ pub async fn export_profiles(
 
     let json = serde_json::to_string_pretty(&envelope)?;
 
-    if include_credentials {
-        // Encrypt and write as .nexterm file
+    let bytes = if include_credentials {
         let password = export_password.unwrap();
-        let encrypted = encrypt_export_data(json.as_bytes(), &password)?;
-        std::fs::write(&export_path, &encrypted)
-            .map_err(|e| AppError::ProfileError(format!("Failed to write export file: {e}")))?;
+        encrypt_export_data(json.as_bytes(), &password)?
     } else {
-        // Write as plain JSON
-        std::fs::write(&export_path, &json)
-            .map_err(|e| AppError::ProfileError(format!("Failed to write export file: {e}")))?;
-    }
+        json.into_bytes()
+    };
+    write_profile_export(
+        Path::new(&export_path),
+        &bytes,
+        count,
+        crate::fs_secure::best_effort_harden,
+    )
+}
 
-    // Best-effort hardening of the user-chosen destination. The path may live
-    // on FAT32, a network share, or a cloud-sync folder where ACL operations
-    // can fail; in those cases we log a warning but do NOT fail the export.
-    // TODO(ux): surface a localized warning to the frontend when this returns
-    // false, so users on unsupported filesystems know to move the export to a
-    // local NTFS/APFS/ext4 location for owner-only protection.
-    let _hardened = crate::fs_secure::best_effort_harden(std::path::Path::new(&export_path));
-
-    Ok(count)
+fn write_profile_export(
+    path: &Path,
+    bytes: &[u8],
+    count: u32,
+    harden: impl FnOnce(&Path) -> bool,
+) -> Result<ExportResult, AppError> {
+    std::fs::write(path, bytes)
+        .map_err(|e| AppError::ProfileError(format!("Failed to write export file: {e}")))?;
+    Ok(ExportResult {
+        count,
+        permissions_warning: !harden(path),
+    })
 }
 
 #[tauri::command]
@@ -766,6 +778,26 @@ fn try_decrypt_export(
 mod tests {
     use super::*;
     use argon2::Argon2;
+
+    #[test]
+    fn export_write_reports_permission_warning_without_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.json");
+        let bytes = b"{}";
+        for hardened in [false, true] {
+            let export = write_profile_export(&path, bytes, 2, |written| {
+                assert_eq!(written, path);
+                assert_eq!(std::fs::read(written).unwrap(), bytes);
+                hardened
+            })
+            .unwrap();
+            assert_eq!(
+                serde_json::to_value(export).unwrap(),
+                serde_json::json!({"count": 2, "permissionsWarning": !hardened})
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
 
     fn test_profile(name: &str) -> ConnectionProfile {
         ConnectionProfile {

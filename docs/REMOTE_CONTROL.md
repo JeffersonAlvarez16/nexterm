@@ -253,8 +253,10 @@ Treat target output and filenames as untrusted
 - Stream bytes directly between the target's SFTP handle and the phone. NexTerm never
   stages data locally. An upload opens an exclusively created temporary sibling on the
   target and publishes after the exact declared size, acknowledged writes, `fsync` when
-  advertised, successful close, and a final policy check. The upload owns an SFTP subsystem
-  on the existing SSH connection; it does not close or change desktop SFTP transfers.
+  advertised, successful close, and a final policy check. Before publication, `lstat` must
+  identify a regular file of the written size and match the metadata captured by `fstat`
+  on the open upload handle after writing. The upload owns an SFTP subsystem on the
+  existing SSH connection; it does not close or change desktop SFTP transfers.
 - No overwrite by default: an existing destination (including a dangling symlink) yields
   `EXISTS`. On a server advertising `hardlink@openssh.com` v1, atomically create the target
   link then remove the temporary name. If not advertised, check the destination with
@@ -263,10 +265,34 @@ Treat target output and filenames as untrusted
   operation that fails is not silently retried using the fallback.
 - The phone must explicitly send `overwrite:true` to replace a file. Confirm the
   destination and require biometrics in the launcher. With `posix-rename@openssh.com` v1,
-  replace by atomic rename;
-  without it, remove the existing regular file then rename. The fallback is not atomic:
-  the old file can be lost even if the rename fails. Neither path provides revision-conditional
-  replacement; another writer may change the destination between checks and publication.
+  replace by atomic rename. Without it, choose a unique sibling backup name and verify it
+  is absent just before renaming the existing regular file aside. If publication is canceled
+  before dispatch or is definitively rejected, try to restore the verified backup only if
+  the destination is absent and the server is expected to implement no-replace plain
+  `SSH_FXP_RENAME`. OpenSSH normally uses link + unlink for regular files, so a destination
+  created during restoration blocks the rename. NexTerm treats the presence of
+  `hardlink@openssh.com` or `posix-rename@openssh.com` as an OpenSSH compatibility heuristic,
+  not proof of a third-party server's filesystem behavior. Otherwise leave the backup in
+  place and report `OUTCOME_UNKNOWN` with its path. Never restore after an unconfirmed
+  publication.
+  Before deleting a backup, confirm that the destination matches the staged file and that
+  the backup is still a regular file matching the original's pre-swap size, modification
+  time and permissions. If any of these comparisons fails, preserve the recovery entries
+  and report `OUTCOME_UNKNOWN` with `backupPath` when available. A backup unlink failure
+  without an observed mismatch gives a cleanup warning, not a rollback.
+  Desktop file and folder uploads use the same publication rules and create replacements
+  with owner-only permissions rather than copying the old file's ACL. Desktop lazily
+  negotiates and reuses one upload channel per shared SFTP session, caching an unavailable
+  result until the session is reopened. Small new files do not wait for this probe. An
+  unavailable result refuses only replacements; upload to a different name or reconnect to
+  retry negotiation. With the folder overwrite policy, the transfer continues past each
+  refusal and lists the refused paths in the final transfer error; the skip policy leaves
+  existing files untouched as before.
+  These checks are not atomic with rename or unlink: SFTP v3 lacks a stable file ID and
+  conditional rename/unlink. A concurrent writer could recreate the same attributes or
+  replace a path between a check and the next operation. The fallback can also leave the
+  destination temporarily absent, or absent until manual recovery. Avoid concurrent writes
+  to the same destination or its parent directory when using the fallback.
 - Report acknowledged bytes separately from successful publication. Cancel/link loss closes
   only the transfer's resources and discards staged data where possible. A cancel racing
   commit reports its actual outcome; if unknown, report `OUTCOME_UNKNOWN` and re-stat before
@@ -594,13 +620,17 @@ work and removes access to all sessions.
   send more data or controls while awaiting `closed`.
 - `closed` with no `code` and matching `finalSequence` and `bytes` means published (both
   zero for an empty file). `warning:"TEMP_CLEANUP_FAILED"` on that success means the target
-  was published but the temporary name may remain. Before open, use the regular request
+  was published but a temporary or backup name may remain. Before open, use the regular request
   error shape; after open, `closed` carries the applicable code instead of success fields.
   `EXISTS` means an existing destination blocked a no-overwrite upload, `CANCELED` means
-  no commit completed, and `DESTINATION_REMOVED` means non-atomic overwrite removed the
-  old file but did not publish the new one. `OUTCOME_UNKNOWN` means a mutating request had
-  no conclusive result. If the phone loses the link without the final outcome, it must
-  treat the upload as unknown, refresh destination state, and never replay automatically.
+  no commit completed. The legacy `DESTINATION_REMOVED` code retains its meaning: an
+  older desktop removed the old file but did not publish the new one. `OUTCOME_UNKNOWN`
+  means publication or recovery could not be confirmed. Its optional `backupPath` string
+  names the sibling recovery path on the target; the phone should display it when present
+  and re-stat both paths before retrying. The backup may be absent or may no longer identify
+  the original file; verify it before attempting recovery. Older clients may ignore this field and still
+  treat the upload as uncertain. If the phone loses the link without the final outcome, it
+  must treat the upload as unknown, refresh destination state, and never replay automatically.
   Other applicable errors include `SFTP_FAILED`, `NOT_A_FILE`, and the N2/N4 codes.
 
 Exact example frames (hex prefix and kind, then UTF-8 without a newline, or inline hex data):
@@ -616,6 +646,7 @@ Exact example frames (hex prefix and kind, then UTF-8 without a newline, or inli
 00 00 00 39 01 | {"error":{"code":"EXISTS"},"rid":"u1","type":"response"}
 00 00 00 2e 01 | {"channel":1,"code":"EXISTS","type":"closed"}
 00 00 00 37 01 | {"channel":1,"code":"OUTCOME_UNKNOWN","type":"closed"}
+00 00 00 63 01 | {"backupPath":"/tmp/.nexterm-backup-example","channel":1,"code":"OUTCOME_UNKNOWN","type":"closed"}
 00 00 00 3b 01 | {"channel":1,"code":"DESTINATION_REMOVED","type":"closed"}
 ```
 

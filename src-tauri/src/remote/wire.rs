@@ -29,6 +29,8 @@ pub(super) enum Code {
     NotAFile,
     Exists,
     OutcomeUnknown,
+    // Retained for the v1 wire contract; staged overwrites no longer unlink the destination.
+    #[allow(dead_code)]
     DestinationRemoved,
     Unsupported,
     Backpressure,

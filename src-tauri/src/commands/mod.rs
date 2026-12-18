@@ -3,6 +3,8 @@
 // Each submodule exposes #[tauri::command] functions that are
 // registered in main.rs via generate_handler![].
 
+#[cfg(all(desktop, target_os = "macos"))]
+pub(crate) mod agent;
 pub mod connection;
 pub mod docker;
 pub mod edit_hash;

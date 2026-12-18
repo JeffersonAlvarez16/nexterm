@@ -19,6 +19,11 @@ function translate(key: TranslationKey): string {
   return navigator.language?.split("-")[0] === "es" ? es[key] : en[key];
 }
 
+export interface ExportResult {
+  count: number;
+  permissionsWarning: boolean;
+}
+
 export interface ImportResult {
   imported: number;
   skipped: number;
@@ -43,7 +48,7 @@ interface ProfileStoreState {
     exportPath: string,
     includeCredentials: boolean,
     exportPassword?: string,
-  ) => Promise<number>;
+  ) => Promise<ExportResult>;
   importProfiles: (
     importPath: string,
     importPassword?: string,
@@ -150,7 +155,7 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
   ) => {
     set({ error: null });
     try {
-      return await tauriInvoke<number>("export_profiles", {
+      return await tauriInvoke<ExportResult>("export_profiles", {
         exportPath,
         includeCredentials,
         exportPassword: exportPassword ?? null,

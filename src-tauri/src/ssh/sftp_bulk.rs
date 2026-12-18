@@ -10,13 +10,14 @@ use russh_sftp::client::{error::Error, rawsession::Limits, RawSftpSession};
 use russh_sftp::extensions;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::AppError;
 use crate::ssh::session::{ssh_request, SSH_REQUEST_TIMEOUT};
 use crate::state::SharedSshHandle;
 
-use super::open_sftp_stream;
+use super::{open_sftp_stream, overwrite};
 
 const WINDOW: usize = 16;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -30,7 +31,9 @@ pub(super) struct BulkSession {
     write_len: usize,
     write_packet_budget: u64,
     parallel_files: usize,
+    upload_slots: Semaphore,
     fsync: bool,
+    rename: overwrite::RenameCapabilities,
 }
 
 fn sftp_error(operation: &str) -> impl FnOnce(Error) -> AppError + '_ {
@@ -49,8 +52,8 @@ async fn drain_requests(mut pending: impl Stream + Unpin) -> Result<(), AppError
 
 impl BulkSession {
     /// Use a transfer-scoped subsystem; browsing and other consumers keep the
-    /// shared high-level session. Servers that disallow another channel keep
-    /// using that original session, rather than failing the transfer.
+    /// shared high-level session. Servers that disallow another channel can
+    /// still use sequential transfers on the original session.
     pub(super) async fn try_open(
         ssh: &SharedSshHandle,
         cancel: &CancellationToken,
@@ -69,7 +72,7 @@ impl BulkSession {
         }
     }
 
-    async fn initialize(
+    pub(super) async fn initialize(
         stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     ) -> Result<Self, AppError> {
         let mut session = RawSftpSession::new(stream);
@@ -113,23 +116,57 @@ impl BulkSession {
             write_len,
             write_packet_budget,
             parallel_files,
+            upload_slots: Semaphore::new(parallel_files),
             fsync: version
                 .extensions
                 .get(extensions::FSYNC)
                 .is_some_and(|value| value == "1"),
+            rename: overwrite::RenameCapabilities::from(&version),
         })
+    }
+
+    pub(super) fn rename_capabilities(&self) -> overwrite::RenameCapabilities {
+        self.rename
+    }
+
+    pub(super) async fn reserve_upload(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<SemaphorePermit<'_>, AppError> {
+        super::cancellable(cancel, async {
+            self.upload_slots
+                .acquire()
+                .await
+                .map_err(|_| AppError::NotConnected)
+        })
+        .await
+    }
+
+    pub(super) fn raw(&self) -> &RawSftpSession {
+        &self.session
+    }
+
+    pub(super) async fn fstat(&self, handle: &str) -> Result<FileAttributes, Error> {
+        Ok(self.session.fstat(handle).await?.attrs)
     }
 
     pub(super) fn parallel_files(&self) -> usize {
         self.parallel_files
     }
 
+    #[cfg(test)]
     pub(super) async fn open(&self, path: &str, flags: OpenFlags) -> Result<String, Error> {
-        Ok(self
-            .session
-            .open(path, flags, FileAttributes::empty())
-            .await?
-            .handle)
+        self.open_with_attrs(path, flags, FileAttributes::empty())
+            .await
+    }
+
+    pub(super) async fn open_with_attrs(
+        &self,
+        path: &str,
+        flags: OpenFlags,
+        attrs: FileAttributes,
+    ) -> Result<String, Error> {
+        Ok(self.session.open(path, flags, attrs).await?.handle)
     }
 
     pub(super) async fn finish(&self, handle: String, writing: bool) -> Result<(), Error> {
@@ -256,7 +293,7 @@ impl BulkSession {
         mut local: tokio::fs::File,
         cancel: &CancellationToken,
         progress: impl Fn(u64),
-    ) -> Result<(), AppError> {
+    ) -> Result<u64, AppError> {
         let len = (self.write_len as u64)
             .min(self.write_packet_budget.saturating_sub(handle.len() as u64))
             .max(1) as usize;
@@ -285,7 +322,7 @@ impl BulkSession {
                     }
                 }
             }
-            Ok(())
+            Ok(offset)
         }
         .await;
         stop.cancel();

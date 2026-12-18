@@ -1,0 +1,98 @@
+/* Local AI agent access: use the app's theme tokens for every surface. */
+.agent-settings { margin-top: 4px; }
+.agent-stack { display: grid; gap: 12px; min-width: 0; }
+.agent-list { list-style: none; padding: 0; margin: 0; }
+.agent-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.agent-actions-between { justify-content: space-between; }
+.agent-identity { gap: 5px; overflow-wrap: anywhere; }
+.agent-identity .agent-badge { justify-self: start; }
+
+.agent-access-card,
+.agent-group,
+.agent-snippet,
+.agent-audit-drawer {
+  background: var(--bg-primary);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px;
+  min-width: 0;
+}
+
+.agent-access-card > p { margin-top: 8px; }
+.agent-access-card > .agent-actions + .agent-actions { margin-top: 8px; }
+.agent-switch { display: inline-flex; gap: 8px; align-items: center; font-weight: 600; }
+.agent-switch input { accent-color: var(--accent); inline-size: 16px; block-size: 16px; }
+.agent-group { display: grid; gap: 8px; }
+.agent-group legend { padding-inline: 4px; font-weight: 600; }
+.agent-group > .btn { justify-self: start; }
+.agent-host { flex-wrap: wrap; min-height: 26px; overflow-wrap: anywhere; }
+.agent-rule { display: grid; grid-template-columns: minmax(84px, 110px) minmax(0, 1fr) auto; gap: 6px; align-items: center; }
+
+.agent-badge {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent-subtle);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+}
+.agent-badge-protected { background: var(--warning-subtle); color: var(--warning); }
+.agent-notice {
+  display: grid;
+  gap: 8px;
+  border: 1px solid var(--warning-wash);
+  border-radius: var(--radius-md);
+  background: var(--warning-subtle);
+  padding: 10px 12px;
+}
+
+.agent-code {
+  background: var(--bg-primary);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  color: var(--text-primary);
+  margin: 0;
+  padding: 10px 12px;
+  font-family: var(--font-mono);
+  font-variant-ligatures: none;
+  white-space: pre-wrap;
+  white-space: break-spaces;
+  overflow-wrap: anywhere;
+  overflow: auto;
+}
+
+/* Preserve logical code-point order even when printable RTL characters occur. */
+.agent-target { direction: ltr; unicode-bidi: isolate-override; font-variant-ligatures: none; }
+.agent-approval { width: min(560px, calc(100vw - 32px)); }
+.agent-approval .dialog-header { border-bottom: 1px solid var(--accent-subtle); padding-bottom: 12px; }
+.agent-approval-meta { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 12px; margin: 0; }
+.agent-approval-meta dt { color: var(--text-secondary); }
+.agent-approval-meta dd { margin: 0; overflow-wrap: anywhere; }
+.agent-approval pre { max-height: 32vh; }
+.agent-timer { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.agent-snippet summary { cursor: pointer; }
+.agent-snippet[open] summary { margin-bottom: 8px; }
+
+.agent-filter { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 8px; }
+.agent-audit-layout { display: flex; flex-wrap: wrap; gap: 10px; }
+.agent-table-scroll {
+  flex: 1 1 410px;
+  min-width: 0;
+  max-height: min(55vh, 480px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  overflow: auto;
+}
+.agent-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12px; }
+.agent-table th, .agent-table td { padding: 8px; text-align: start; border-bottom: 1px solid var(--border); }
+.agent-table th { position: sticky; top: 0; background: var(--bg-secondary); white-space: nowrap; }
+.agent-table td { max-width: 240px; overflow-wrap: anywhere; }
+.agent-table td:first-child { white-space: nowrap; }
+.agent-table code { display: block; min-width: 125px; white-space: pre-wrap; }
+.agent-audit-drawer { flex: 1 1 265px; align-self: start; background: var(--bg-secondary); box-shadow: var(--shadow-xl); }
+.agent-audit-drawer pre { max-height: 34vh; }
+
+.agent-code:focus-visible,
+.agent-table-scroll:focus-visible,
+.agent-audit-drawer:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }

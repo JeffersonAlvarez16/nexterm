@@ -528,6 +528,7 @@ export function Sidebar({
 				setPasswordConfirm={transfer.setExportPasswordConfirm}
 				error={transfer.exportError}
 				setError={transfer.setExportError}
+				permissionWarningCount={transfer.exportPermissionWarningCount}
 				loading={transfer.exportLoading}
 				onClose={() => {
 					if (!transfer.exportLoading) transfer.closeExportDialog();

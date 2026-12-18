@@ -69,9 +69,16 @@ impl Packet {
     }
 
     fn closed(id: u32, code: Option<Code>) -> Self {
+        Self::closed_with_recovery(id, code, None)
+    }
+
+    fn closed_with_recovery(id: u32, code: Option<Code>, backup_path: Option<String>) -> Self {
         let mut value = json!({"type":"closed","channel":id});
         if let Some(code) = code {
             value["code"] = json!(code);
+        }
+        if let Some(path) = backup_path {
+            value["backupPath"] = json!(path);
         }
         Self(wire::control(value), Effect::Closed(id))
     }
@@ -825,19 +832,20 @@ impl Application {
             }
             upload::Event::End(result) => {
                 let mut upload = self.uploads.remove(&id).unwrap();
-                let result = result.map_err(|code| {
-                    if code == Code::Canceled {
-                        upload.stopped.unwrap_or(code)
-                    } else {
-                        code
+                let result = result.map_err(|mut failure| {
+                    if failure.code == Code::Canceled {
+                        failure.code = upload.stopped.unwrap_or(failure.code);
                     }
+                    failure
                 });
                 if let Some(rid) = upload.pending.take().filter(|_| writer.discard_open(id)) {
                     writer.discard_grants(|channel| channel == id);
                     channels.close(id)?;
                     return writer.respond(Packet::response(
                         rid,
-                        Err(result.err().unwrap_or(Code::SftpFailed)),
+                        Err(result
+                            .err()
+                            .map_or(Code::SftpFailed, |failure| failure.code)),
                     ));
                 }
                 channels.desktop_close(id)?;
@@ -845,7 +853,9 @@ impl Application {
                     Ok(value) => {
                         Packet::transferred(id, value.sequence, value.bytes, value.cleanup_warning)
                     }
-                    Err(code) => Packet::closed(id, Some(code)),
+                    Err(failure) => {
+                        Packet::closed_with_recovery(id, Some(failure.code), failure.backup_path)
+                    }
                 })
             }
         }
