@@ -13,9 +13,9 @@ type View =
   | { kind: "list" | "audit" }
   | { kind: "edit"; agent?: AgentMetadata }
   | { kind: "revoke"; agent: AgentMetadata }
-  | { kind: "credential"; credential: string };
+  | { kind: "credential"; credential: string; offerEnable: boolean };
 
-export function AgentsSettings() {
+export function AgentsSettings({ onAccessChanged }: { onAccessChanged?: () => void } = {}) {
   const { t } = useI18n();
   const profiles = useProfileStore((state) => state.profiles);
   const [registry, setRegistry] = useState<AgentRegistry>();
@@ -67,6 +67,16 @@ export function AgentsSettings() {
     }
   }
 
+  function setAccessEnabled(enabled: boolean) {
+    void change(async () => {
+      try {
+        await tauriInvoke("agent_access_enabled", { enabled });
+      } finally {
+        onAccessChanged?.();
+      }
+    });
+  }
+
   async function setKill(on: boolean) {
     if (killBusy) return;
     setKillBusy(true);
@@ -76,6 +86,7 @@ export function AgentsSettings() {
     } catch {
       setActionError("kill");
     } finally {
+      onAccessChanged?.();
       await refresh();
       setKillBusy(false);
     }
@@ -90,9 +101,10 @@ export function AgentsSettings() {
         setView({ kind: "list" });
       } else {
         const { name, hosts, allowlist } = grant;
+        const offerEnable = registry?.agents.length === 0 && registry.enabled === false && !registry.kill_switch;
         const { credential } = await tauriInvoke<{ agent_id: string; credential: string }>("agent_create", { name, hosts, allowlist });
-        // The reveal view is the only frontend state that owns this value.
-        if (active.current) setView({ kind: "credential", credential });
+        // The one-time credential view is the only frontend state that owns this value.
+        if (active.current) setView({ kind: "credential", credential, offerEnable });
       }
     });
   }
@@ -106,6 +118,15 @@ export function AgentsSettings() {
 
   const blocked = registry?.kill_switch === true;
   const effectiveEnabled = registry?.enabled === true && !blocked;
+  const offerInCredential = view.kind === "credential" && view.offerEnable;
+  const accessNotice = registry?.enabled === false && !blocked && (
+    <div className="agent-notice agent-access-off">
+      <p role="status">{t("agents.accessOff")}</p>
+      <Button type="button" size="sm" disabled={busy || killBusy} onClick={() => setAccessEnabled(true)}>
+        {t("agents.enableAccess")}
+      </Button>
+    </div>
+  );
   const back = () => setView({ kind: "list" });
 
   return (
@@ -114,10 +135,7 @@ export function AgentsSettings() {
         <div className="agent-actions agent-actions-between">
           <label className="agent-switch">
             <input type="checkbox" role="switch" checked={effectiveEnabled} disabled={!registry || blocked || busy || killBusy}
-              onChange={(event) => {
-                const enabled = event.target.checked;
-                void change(async () => { await tauriInvoke("agent_access_enabled", { enabled }); });
-              }} />
+              onChange={(event) => setAccessEnabled(event.target.checked)} />
             {t("agents.title")}
           </label>
           <Button type="button" variant="danger" disabled={killBusy} onClick={() => void setKill(true)}>
@@ -133,6 +151,7 @@ export function AgentsSettings() {
         </div>}
       </section>
 
+      {!offerInCredential && accessNotice}
       {failed && <div role="alert" className="agent-notice">
         {t("agents.loadError")}{" "}
         <Button type="button" size="sm" variant="secondary" onClick={() => void refresh()}>{t("agents.refresh")}</Button>
@@ -172,7 +191,8 @@ export function AgentsSettings() {
 
       {view.kind === "edit" && <AgentEditor agent={view.agent} profiles={profiles} busy={busy} onSave={save} onCancel={back} />}
 
-      {view.kind === "credential" && <AgentCredential credential={view.credential} onClose={back} />}
+      {view.kind === "credential" && <AgentCredential credential={view.credential} onClose={back}
+        accessNotice={offerInCredential && accessNotice} />}
 
       {view.kind === "revoke" && <section className="agent-stack">
         <h3 className="settings-heading">{t("agents.revoke")} <bdi>{visibleText(view.agent.name)}</bdi></h3>

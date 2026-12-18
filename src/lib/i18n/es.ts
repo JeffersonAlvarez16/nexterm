@@ -525,6 +525,10 @@ export const es: Record<TranslationKey, string> = {
   // Settings dialog
   // Local AI agent access
   "agents.title": "Acceso de agentes",
+  "agents.navigation": "Agentes",
+  "agents.accessOn": "Acceso de agentes activado",
+  "agents.accessOff": "El acceso de agentes está desactivado — los agentes no pueden conectarse",
+  "agents.enableAccess": "Activar",
   "agents.backSettings": "Volver a Ajustes",
   "agents.approval": "Aprobación de agente",
   "agents.agent": "Agente",
@@ -579,8 +583,10 @@ export const es: Record<TranslationKey, string> = {
   "agents.create": "Crear",
   "agents.save": "Guardar",
   "agents.credential": "Credencial de agente",
-  "agents.credentialOnce": "Esta credencial solo se muestra una vez. Guárdala antes de cerrar. No la pongas en la configuración del cliente, variables de entorno, argumentos, registros ni chats.",
+  "agents.credentialOnce": "Esta credencial solo está disponible ahora. Puedes copiarla sin mostrarla; guárdala antes de cerrar. No la pongas en la configuración del cliente, variables de entorno, argumentos, registros ni chats.",
   "agents.copyCredential": "Copiar credencial",
+  "agents.showCredential": "Mostrar",
+  "agents.hideCredential": "Ocultar",
   "agents.closeCredential": "Cerrar credencial",
   "agents.copied": "Copiada. La aplicación intentará limpiar el portapapeles automáticamente.",
   "agents.copyError": "No se pudo copiar la credencial.",

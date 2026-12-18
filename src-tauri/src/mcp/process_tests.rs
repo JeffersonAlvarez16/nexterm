@@ -294,6 +294,68 @@ fn tools_list_schema_and_argument_errors() {
     client.finish();
 }
 
+#[test]
+fn unknown_and_ungranted_hosts_are_distinct_from_bad_arguments() {
+    let fs = Fixture::new();
+    let listener = fs.listen();
+    let mut client = fs.start();
+    client.initialize("2025-11-25");
+    let peer = thread::spawn(move || {
+        let mut stream = authenticate(&listener, true);
+        let rid = expect_request(&mut stream, json!({"op":"list_hosts"}));
+        respond(
+            &mut stream,
+            rid,
+            json!({"hosts":[{"alias":HOST,"profile_name":"Staging","protected":false}]}),
+        );
+        // Only a previously discovered alias may reach the authoritative backend.
+        let rid = expect_request(
+            &mut stream,
+            json!({"op":"read_file","alias":HOST,"path":"log"}),
+        );
+        frame(
+            &mut stream,
+            json!({"type":"response","rid":rid,"error":"HOST_NOT_GRANTED"}),
+        );
+        assert_eq!(stream.read(&mut [0u8]).unwrap(), 0);
+    });
+    client.send(call(2, "list_hosts", json!({})));
+    assert_eq!(client.recv()["result"]["isError"], false);
+    let unknown = "Unknown or ungranted host: call list_hosts to see available hosts";
+    let invalid = "Invalid tool arguments";
+    let cases = [
+        ("read_file", json!({"host":"staging","path":"log"}), unknown),
+        (
+            "list_dir",
+            json!({"host":"10000000-0000-4000-8000-000000000000","path":"."}),
+            unknown,
+        ),
+        ("read_file", json!({"host":HOST,"path":"log"}), unknown),
+        ("read_file", json!({"host":"staging","path":false}), invalid),
+        (
+            "run_command",
+            json!({"host":"staging","command":"pwd","timeout_secs":0}),
+            invalid,
+        ),
+        ("list_dir", json!({"host":42,"path":"."}), invalid),
+        ("read_file", json!({"path":"log"}), invalid),
+    ];
+    let replies: Vec<_> = cases
+        .into_iter()
+        .enumerate()
+        .map(|(index, (name, args, message))| {
+            let id = 3 + index as u32;
+            client.send(call(id, name, args));
+            (client.recv(), tool(id, message, true))
+        })
+        .collect();
+    client.finish();
+    peer.join().unwrap();
+    for (reply, expected) in replies {
+        assert_eq!(reply, expected);
+    }
+}
+
 fn rejected_file(fs: &Fixture, path: &Path, expected: &str) {
     let Output {
         status,
@@ -606,7 +668,11 @@ fn reconnects_once_without_replaying_a_command_or_reusing_a_stale_host() {
     client.send(call(4, "list_dir", json!({"host":HOST,"path":"."})));
     assert_eq!(
         client.recv(),
-        tool(4, "Host alias is not current. Call list_hosts again", true)
+        tool(
+            4,
+            "Unknown or ungranted host: call list_hosts to see available hosts",
+            true
+        )
     );
     client.send(call(5, "list_hosts", json!({})));
     assert_eq!(client.recv(), tool(5, "{\"hosts\":[]}", false));

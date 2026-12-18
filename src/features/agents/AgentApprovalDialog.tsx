@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "../../components/ui/Button";
 import { useI18n } from "../../lib/i18n";
 import { tauriInvoke } from "../../lib/tauri";
@@ -53,12 +53,13 @@ export function AgentApprovalDialog({ onPendingChange }: { onPendingChange?: (pe
   }, [waiting]);
 
   const request = queue[0];
+  const requestId = request?.request_id;
+  const consume = useCallback(() => setQueue((previous) => {
+    const time = Date.now();
+    return previous.filter((item) => item.request_id !== requestId && item.deadline > time);
+  }), [requestId]);
   return request ? (
-    <ApprovalPrompt key={request.request_id} request={request} now={now} count={queue.length}
-      consume={() => setQueue((previous) => {
-        const time = Date.now();
-        return previous.filter((item) => item.request_id !== request.request_id && item.deadline > time);
-      })} />
+    <ApprovalPrompt key={request.request_id} request={request} now={now} count={queue.length} consume={consume} />
   ) : null;
 }
 
@@ -93,7 +94,7 @@ function ApprovalPrompt({ request, now, count, consume }: {
     return () => { observer.disconnect(); if (dialog.open) dialog.close(); };
   }, []);
 
-  async function decide(approve: boolean) {
+  const decide = useCallback(async (approve: boolean) => {
     if (responding.current) return;
     if (Date.now() >= request.deadline) {
       consume();
@@ -111,17 +112,26 @@ function ApprovalPrompt({ request, now, count, consume }: {
     } finally {
       consume();
     }
-  }
+  }, [consume, request.deadline, request.request_id, t]);
+
+  useLayoutEffect(() => {
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || !dialogRef.current?.open) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (!event.repeat) void decide(false);
+    };
+    // WKWebView can deliver Escape outside the dialog. Deny before the event
+    // reaches a background control, while keeping native cancel as a fallback.
+    window.addEventListener("keydown", onEscape, true);
+    return () => window.removeEventListener("keydown", onEscape, true);
+  }, [decide]);
 
   return (
     <dialog ref={dialogRef} className="dialog agent-approval" aria-labelledby={title} aria-describedby={hint}
       onCancel={(event) => { event.preventDefault(); void decide(false); }}
       onKeyDown={(event) => {
-        if (event.key === "Escape") {
-          event.preventDefault();
-          event.stopPropagation();
-          if (!event.repeat) void decide(false);
-        } else if (event.key === "Tab") {
+        if (event.key === "Tab") {
           const focusable = event.currentTarget.querySelectorAll<HTMLElement>("pre, button:not(:disabled)");
           const elements = [...focusable];
           const current = elements.indexOf(document.activeElement as HTMLElement);

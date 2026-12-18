@@ -278,10 +278,10 @@ fn handle(mut msg: Value, legacy: &mut Legacy) -> Action {
             if !args.is_object() {
                 return Action::Reply(RpcError::Params.reply(id));
             }
-            if let Some(op) = tool.operation(args) {
-                return Action::Call(Call { id, current, op });
+            match tool.operation(args) {
+                Ok(op) => return Action::Call(Call { id, current, op }),
+                Err(message) => tool_result(id, Err(message.into()), current),
             }
-            tool_result(id, Err("Invalid tool arguments".into()), current)
         }
         _ => RpcError::Method.reply(id),
     };

@@ -3,6 +3,7 @@
 // Condensed vertical strip shown when the sidebar is collapsed: expand toggle,
 // profile actions, live-session shortcuts, and the passwords entry.
 
+import type { ReactNode } from "react";
 import type { SessionEntry } from "../../../stores/sessionStore";
 import type { ConnectionProfile } from "../../../lib/types";
 import {
@@ -27,6 +28,7 @@ interface SidebarRailProps {
 	onExportClick: () => void;
 	onConnect: (id: string) => void;
 	onSelectSession: (id: string) => void;
+	agentsAction?: ReactNode;
 	t: Translate;
 }
 
@@ -43,6 +45,7 @@ export function SidebarRail({
 	onExportClick,
 	onConnect,
 	onSelectSession,
+	agentsAction,
 	t,
 }: SidebarRailProps) {
 	const activeRailProfiles = profiles
@@ -128,6 +131,7 @@ export function SidebarRail({
 			</div>
 
 			<div className="sidebar-rail-footer">
+				{agentsAction}
 				<button
 					className={`sidebar-rail-btn${passwordsViewOpen ? " sidebar-rail-btn-active" : ""}`}
 					onClick={() => setPasswordsViewOpen(!passwordsViewOpen)}

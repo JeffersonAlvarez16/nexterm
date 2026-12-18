@@ -102,6 +102,34 @@ it("opens in the modal top layer, traps focus, defaults to Deny and sends one de
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 });
 
+it("captures Escape dispatched on the body, denies only the current request, and focuses the next", async () => {
+  render(<AgentApprovalDialog />, { wrapper: I18nProvider });
+  send("one");
+  send("two", { target: "/second" });
+  expect(screen.getByRole("button", { name: "Deny" })).toHaveFocus();
+  const bubble = vi.fn();
+  document.body.addEventListener("keydown", bubble);
+  try {
+    const escape = { key: "Escape" };
+    await act(async () => {
+      expect(fireEvent.keyDown(document.body, escape)).toBe(false);
+      fireEvent.keyDown(document.body, { ...escape, repeat: true });
+    });
+    expect(bubble).not.toHaveBeenCalled();
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("agent_approval_respond", { requestId: "one", approve: false });
+    expect(screen.getByText("/second")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Deny" })).toHaveFocus();
+    await act(async () => { fireEvent.keyDown(window, escape); });
+    expect(invoke).toHaveBeenLastCalledWith("agent_approval_respond", { requestId: "two", approve: false });
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(fireEvent.keyDown(document.body, escape)).toBe(true);
+    expect(bubble).toHaveBeenCalledOnce();
+  } finally {
+    document.body.removeEventListener("keydown", bubble);
+  }
+});
+
 it("gives approval priority over a later app modal without resetting its default action", async () => {
   const { container } = render(<><dialog aria-label="Other dialog" /><AgentApprovalDialog /></>, { wrapper: I18nProvider });
   send("one");

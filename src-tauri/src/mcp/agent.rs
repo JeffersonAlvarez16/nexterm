@@ -33,7 +33,8 @@ const MAX_REQUEST: usize = 16 * 1024;
 const MAX_RESPONSE: usize = 7 * 1024 * 1024;
 const MISSING: &str = "Agent access is disabled in NexTerm, or NexTerm is not running";
 const AUTH_FAILED: &str = "NexTerm agent authentication failed";
-const STALE: &str = "Host alias is not current. Call list_hosts again";
+pub(super) const UNKNOWN_HOST: &str =
+    "Unknown or ungranted host: call list_hosts to see available hosts";
 
 #[derive(Clone)]
 pub(super) enum Credential {
@@ -246,7 +247,7 @@ impl Agent {
         mut op: Operation,
     ) -> Result<String, String> {
         if op.host.is_some_and(|host| !self.hosts.contains(&host)) {
-            return Err(STALE.into());
+            return Err(UNKNOWN_HOST.into());
         }
         let rid = Uuid::new_v4().to_string();
         op.request["type"] = json!("request");
@@ -337,6 +338,7 @@ impl Agent {
 fn agent_error(code: &str) -> String {
     // Never reflect arbitrary error strings or serializer diagnostics into MCP.
     match code {
+        "HOST_NOT_GRANTED" => UNKNOWN_HOST.into(),
         "APPROVAL_DENIED"
         | "APPROVAL_EXPIRED"
         | "APPROVAL_MISMATCH"
@@ -347,7 +349,6 @@ fn agent_error(code: &str) -> String {
         | "CANCELED"
         | "DIRECTORY_TOO_LARGE"
         | "FILE_TOO_LARGE"
-        | "HOST_NOT_GRANTED"
         | "INTERNAL_ERROR"
         | "INVALID_REQUEST"
         | "NOT_A_FILE"

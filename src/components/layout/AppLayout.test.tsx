@@ -63,6 +63,11 @@ vi.mock("./StatusBar", () => ({
   StatusBar: () => <footer className="statusbar" data-testid="status-bar" />,
 }));
 
+vi.mock("../../features/settings/SettingsDialog", () => ({ SettingsDialog: () => null }));
+vi.mock("../../lib/tauri", () => ({
+  tauriInvoke: vi.fn().mockRejectedValue(new Error("Desktop IPC unavailable in this test")),
+}));
+
 import {
   AppLayout,
   SIDEBAR_WIDTH_DEFAULT,

@@ -25,16 +25,19 @@ import {
 interface SettingsDialogProps {
   open: boolean;
   onClose: () => void;
+  startInAgents?: boolean;
+  onAgentAccessChanged?: () => void;
 }
 
 const LOCALES: readonly Locale[] = ["en", "es"] as const;
 
-export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
+export function SettingsDialog({ open, onClose, startInAgents = false, onAgentAccessChanged }: SettingsDialogProps) {
   const { t, locale, setLocale } = useI18n();
-  const [showAgents, setShowAgents] = useState(false);
+  const [sectionOverride, setSectionOverride] = useState<boolean>();
+  const showAgents = open && (sectionOverride ?? startInAgents);
 
   useEffect(() => {
-    if (!open) setShowAgents(false);
+    if (!open) setSectionOverride(undefined);
   }, [open]);
 
   const themeId = useThemeStore((s) => s.themeId);
@@ -62,14 +65,14 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
     >
       {showAgents ? (
         <>
-          <Button type="button" variant="secondary" size="sm" onClick={() => setShowAgents(false)}>
+          <Button type="button" variant="secondary" size="sm" onClick={() => setSectionOverride(false)}>
             {t("agents.backSettings")}
           </Button>
-          <AgentsSettings />
+          <AgentsSettings onAccessChanged={onAgentAccessChanged} />
         </>
       ) : <div className="settings-dialog">
         <section className="settings-section">
-          <Button type="button" variant="secondary" onClick={() => setShowAgents(true)}>
+          <Button type="button" variant="secondary" onClick={() => setSectionOverride(true)}>
             {t("agents.title")}
           </Button>
         </section>

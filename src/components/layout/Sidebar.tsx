@@ -3,7 +3,7 @@
 // Orchestrator only: owns sidebar-wide state (search, expansion, keyboard focus,
 // delete confirmation) and delegates rendering to ./sidebar/*.
 
-import { useEffect, useMemo, useState, useCallback, useRef } from "react";
+import { useEffect, useMemo, useState, useCallback, useRef, type ReactNode } from "react";
 import type { DragEndEvent } from "@dnd-kit/core";
 import { useProfileStore } from "../../stores/profileStore";
 import { useSessionStore, type SessionEntry } from "../../stores/sessionStore";
@@ -43,6 +43,7 @@ interface SidebarProps {
 	onClearError: () => void;
 	collapsed: boolean;
 	onToggleCollapsed: () => void;
+	agentsAction?: ReactNode;
 }
 
 // ─── Component ────────────────────────────────────────────
@@ -57,6 +58,7 @@ export function Sidebar({
 	onClearError,
 	collapsed,
 	onToggleCollapsed,
+	agentsAction,
 }: SidebarProps) {
 	const { t } = useI18n();
 	const {
@@ -357,6 +359,7 @@ export function Sidebar({
 					onExportClick={handleExportClick}
 					onConnect={onConnect}
 					onSelectSession={handleSelectSession}
+					agentsAction={agentsAction}
 					t={t}
 				/>
 			) : (
@@ -449,6 +452,7 @@ export function Sidebar({
 					</div>
 
 					<div className="sidebar-footer">
+						{agentsAction}
 						<button
 							type="button"
 							className={`sidebar-footer-btn${passwordsViewOpen ? " sidebar-footer-btn-active" : ""}`}

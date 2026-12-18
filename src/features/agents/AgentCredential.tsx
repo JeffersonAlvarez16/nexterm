@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Button } from "../../components/ui/Button";
 import { copySecret } from "../../lib/clipboard";
 import { useI18n, type TranslationKey } from "../../lib/i18n";
@@ -38,9 +38,31 @@ tool_timeout_sec = 780`],
 }`],
 ];
 
-export function AgentCredential({ credential, onClose }: { credential: string; onClose: () => void }) {
+const CREDENTIAL_MASK = "nxa1.••••••••";
+const REVEAL_DURATION_MS = 10_000;
+
+export function AgentCredential({ credential, onClose, accessNotice }: {
+  credential: string;
+  onClose: () => void;
+  accessNotice?: ReactNode;
+}) {
   const { t } = useI18n();
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const [revealed, setRevealed] = useState(false);
+
+  useEffect(() => {
+    if (!revealed) return;
+    const hide = () => setRevealed(false);
+    const onVisibilityChange = () => { if (document.hidden) hide(); };
+    const timer = window.setTimeout(hide, REVEAL_DURATION_MS);
+    window.addEventListener("blur", hide);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("blur", hide);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [revealed]);
 
   async function copy() {
     try {
@@ -53,16 +75,24 @@ export function AgentCredential({ credential, onClose }: { credential: string; o
   }
 
   return (
-    <section className="agent-stack" aria-label={t("agents.credential")}>
+    <section className="agent-stack" aria-label={t("agents.credential")} onBlur={(event) => {
+      if (!event.currentTarget.contains(event.relatedTarget)) setRevealed(false);
+    }}>
       <h3 className="settings-heading">{t("agents.credential")}</h3>
       <p className="agent-notice">{t("agents.credentialOnce")}</p>
-      <pre className="agent-code">{credential}</pre>
+      <pre className="agent-code">{revealed ? credential : CREDENTIAL_MASK}</pre>
       <div className="agent-actions">
         <Button type="button" onClick={() => void copy()}>{t("agents.copyCredential")}</Button>
+        <Button type="button" variant="secondary" onClick={(event) => {
+          // WebKit does not necessarily focus a button when clicked.
+          event.currentTarget.focus({ preventScroll: true });
+          setRevealed(!revealed);
+        }}>{t(revealed ? "agents.hideCredential" : "agents.showCredential")}</Button>
         <Button type="button" variant="secondary" onClick={onClose}>{t("agents.closeCredential")}</Button>
       </div>
       {copyState === "copied" && <p role="status">{t("agents.copied")}</p>}
       {copyState === "failed" && <p role="alert">{t("agents.copyError")}</p>}
+      {accessNotice}
       <p className="settings-hint">{t("agents.credentialFile")}</p>
       <pre className="agent-code">{saveCredential}</pre>
       <p className="settings-hint">{t("agents.clearClipboard")} <code>pbcopy &lt;/dev/null</code></p>

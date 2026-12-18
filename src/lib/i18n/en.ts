@@ -512,6 +512,10 @@ export const en = {
   // Settings dialog
   // Local AI agent access
   "agents.title": "Agent access",
+  "agents.navigation": "Agents",
+  "agents.accessOn": "Agent access enabled",
+  "agents.accessOff": "Agent access is disabled — agents cannot connect.",
+  "agents.enableAccess": "Enable",
   "agents.backSettings": "Back to Settings",
   "agents.approval": "Agent approval",
   "agents.agent": "Agent",
@@ -566,8 +570,10 @@ export const en = {
   "agents.create": "Create",
   "agents.save": "Save",
   "agents.credential": "Agent credential",
-  "agents.credentialOnce": "This credential is shown only once. Store it before closing. Never put it in client configuration, environment variables, arguments, logs, or chat.",
+  "agents.credentialOnce": "This credential is only available now. Copy it without revealing it, and store it before closing. Never put it in client configuration, environment variables, arguments, logs, or chat.",
   "agents.copyCredential": "Copy credential",
+  "agents.showCredential": "Show",
+  "agents.hideCredential": "Hide",
   "agents.closeCredential": "Close credential",
   "agents.copied": "Copied. The app will attempt to clear the clipboard automatically.",
   "agents.copyError": "Could not copy the credential.",
