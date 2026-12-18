@@ -170,11 +170,9 @@ function ConnectionSummary({ session }: { session: SessionEntry }) {
         aria-label={`${detailsLabel}: ${session.profileName}, ${target}, ${statusLabel}`}
         title={`${session.profileName}\n${target}\n${statusLabel}`}
       >
-        <span className="terminal-connection-heading">
-          <span className="terminal-connection-dot" data-status={status} aria-hidden="true" />
-          <span className="terminal-connection-profile">{session.profileName}</span>
-          <span className="terminal-connection-status">{statusLabel}</span>
-        </span>
+        <span className="terminal-connection-dot" data-status={status} aria-hidden="true" />
+        <span className="terminal-connection-profile">{session.profileName}</span>
+        <span className="terminal-connection-separator" aria-hidden="true">·</span>
         <span className="terminal-connection-target">{target}</span>
       </button>
       {open && (
@@ -763,71 +761,71 @@ export function TerminalTabs({
             );
           })}
         </div>
-        <div className="terminal-tabbar-actions">
-          <button
-            type="button"
-            className="terminal-toolbar-icon terminal-tab-new"
-            onClick={() => void handleNewTab()}
-            title={t("terminal.newTab")}
-            aria-label={t("terminal.newTab")}
-          >
-            <ToolbarIcon kind="add" />
-          </button>
-          <button
-            type="button"
-            className="terminal-toolbar-icon terminal-tab-split"
-            onClick={() => void handleSplit()}
-            title={t("terminal.splitHorizontal")}
-            disabled={paneCount >= MAX_PANE_COUNT}
-            aria-label={t("terminal.splitHorizontal")}
-          >
-            <ToolbarIcon kind="split-horizontal" />
-          </button>
-          {paneCount >= 2 && (
-            <button
-              type="button"
-              className="terminal-toolbar-icon terminal-tab-split-direction"
-              onClick={handleDirectionToggle}
-              title={
-                paneLayout?.direction === "horizontal"
-                  ? t("terminal.splitVertical")
-                  : t("terminal.splitHorizontal")
-              }
-              aria-label={
-                paneLayout?.direction === "horizontal"
-                  ? t("terminal.splitVertical")
-                  : t("terminal.splitHorizontal")
-              }
-            >
-              <ToolbarIcon kind={paneLayout?.direction === "horizontal" ? "split-vertical" : "split-horizontal"} />
-            </button>
-          )}
-          {paneCount >= 2 && (
-            <button
-              type="button"
-              className="terminal-tab-broadcast"
-              onClick={() => toggleBroadcast(sessionId)}
-              aria-pressed={paneLayout?.broadcastEnabled ?? false}
-              title={
-                paneLayout?.broadcastEnabled
-                  ? t("terminal.broadcastAriaOn")
-                  : t("terminal.broadcastAriaOff")
-              }
-              aria-label={
-                paneLayout?.broadcastEnabled
-                  ? t("terminal.broadcastAriaOn")
-                  : t("terminal.broadcastAriaOff")
-              }
-            >
-              {paneLayout?.broadcastEnabled
-                ? t("terminal.broadcastToggleOn")
-                : t("terminal.broadcastToggleOff")}
-            </button>
-          )}
-        </div>
-
-        {/* Connection info + secondary actions, right-aligned in the same bar */}
+        {/* Right-aligned terminal actions and connection controls. */}
         <div className="terminal-tabbar-info">
+          <div className="terminal-tabbar-actions">
+            <button
+              type="button"
+              className="terminal-toolbar-icon terminal-tab-new"
+              onClick={() => void handleNewTab()}
+              title={t("terminal.newTab")}
+              aria-label={t("terminal.newTab")}
+            >
+              <ToolbarIcon kind="add" />
+            </button>
+            <button
+              type="button"
+              className="terminal-toolbar-icon terminal-tab-split"
+              onClick={() => void handleSplit()}
+              title={t("terminal.splitHorizontal")}
+              disabled={paneCount >= MAX_PANE_COUNT}
+              aria-label={t("terminal.splitHorizontal")}
+            >
+              <ToolbarIcon kind="split-horizontal" />
+            </button>
+            {paneCount >= 2 && (
+              <button
+                type="button"
+                className="terminal-toolbar-icon terminal-tab-split-direction"
+                onClick={handleDirectionToggle}
+                title={
+                  paneLayout?.direction === "horizontal"
+                    ? t("terminal.splitVertical")
+                    : t("terminal.splitHorizontal")
+                }
+                aria-label={
+                  paneLayout?.direction === "horizontal"
+                    ? t("terminal.splitVertical")
+                    : t("terminal.splitHorizontal")
+                }
+              >
+                <ToolbarIcon kind={paneLayout?.direction === "horizontal" ? "split-vertical" : "split-horizontal"} />
+              </button>
+            )}
+            {paneCount >= 2 && (
+              <button
+                type="button"
+                className="terminal-tab-broadcast"
+                onClick={() => toggleBroadcast(sessionId)}
+                aria-pressed={paneLayout?.broadcastEnabled ?? false}
+                title={
+                  paneLayout?.broadcastEnabled
+                    ? t("terminal.broadcastAriaOn")
+                    : t("terminal.broadcastAriaOff")
+                }
+                aria-label={
+                  paneLayout?.broadcastEnabled
+                    ? t("terminal.broadcastAriaOn")
+                    : t("terminal.broadcastAriaOff")
+                }
+              >
+                {paneLayout?.broadcastEnabled
+                  ? t("terminal.broadcastToggleOn")
+                  : t("terminal.broadcastToggleOff")}
+              </button>
+            )}
+          </div>
+          <span className="terminal-tabbar-divider" aria-hidden="true" />
           {environment && (
             <span
               className={`terminal-env-badge terminal-env-badge-${environment} ${

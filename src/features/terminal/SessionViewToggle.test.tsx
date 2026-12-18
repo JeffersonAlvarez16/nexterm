@@ -1,87 +1,76 @@
-// SessionViewToggle.test.tsx — the persistent Terminal | Files switch
-//
-// The toggle MUST be visible (and functional) in BOTH views — that is the whole
-// point of extracting it out of the display:none'd terminal area.
-
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
-
-// ── i18n mock ─────────────────────────────────────────────────────────────────
-vi.mock("../../lib/i18n", () => ({
-  useI18n: () => ({
-    t: (k: string) => {
-      const labels: Record<string, string> = {
-        "view.terminal": "Terminal",
-        "view.files": "Files",
-      };
-      return labels[k] ?? k;
-    },
-  }),
-}));
-
-// ── workspaceStore mock ───────────────────────────────────────────────────────
-const mockSetMainView = vi.fn();
-
-vi.mock("../../stores/workspaceStore", () => ({
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  useWorkspaceStore: vi.fn((selector?: (s: any) => any) => {
-    const state = { setMainView: mockSetMainView };
-    return typeof selector === "function" ? selector(state) : state;
-  }),
-}));
-
+// The view switch stays reachable across all three workspace views.
+import { beforeEach, describe, expect, it } from "vitest";
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { I18nProvider } from "../../lib/i18n";
+import { buildWorkspaceKey, useWorkspaceStore, type MainView } from "../../stores/workspaceStore";
 import { SessionViewToggle } from "./SessionViewToggle";
 
+const profileId = "profile-1";
+const userId = "user-1";
+const workspaceKey = buildWorkspaceKey(profileId, userId);
+
+function ViewSwitch() {
+  const mainView = useWorkspaceStore((s) => s.workspaces[workspaceKey]?.mainView ?? "terminal");
+  return <SessionViewToggle workspaceKey={workspaceKey} mainView={mainView} />;
+}
+
 beforeEach(() => {
-  vi.clearAllMocks();
+  localStorage.setItem("locale", "en");
+  useWorkspaceStore.getState().getOrCreateWorkspace(profileId, userId);
+  useWorkspaceStore.getState().setMainView(workspaceKey, "terminal");
 });
 
 describe("SessionViewToggle", () => {
-  it("renders both Terminal and Files buttons in terminal view", () => {
-    render(<SessionViewToggle workspaceKey="profile-1:user-1" mainView="terminal" />);
-    expect(screen.getByRole("button", { name: "Terminal" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Files" })).toBeInTheDocument();
+  it.each<[MainView, string]>([
+    ["terminal", "Terminal"],
+    ["files", "Files"],
+    ["editor", "Editor"],
+  ])("shows one selected, tabbable segment in the %s view", (mainView, selected) => {
+    useWorkspaceStore.getState().setMainView(workspaceKey, mainView);
+    render(<I18nProvider><ViewSwitch /></I18nProvider>);
+    const group = screen.getByRole("radiogroup", { name: "Session view" });
+    expect(within(group).getAllByRole("radio")).toHaveLength(3);
+    for (const label of ["Terminal", "Files", "Editor"]) {
+      const segment = within(group).getByRole("radio", { name: label, checked: label === selected });
+      expect(segment).toHaveTextContent(label);
+      expect(segment).toHaveAttribute("title", label);
+      expect(segment).toHaveAttribute("tabindex", label === selected ? "0" : "-1");
+    }
   });
 
-  it("renders both Terminal and Files buttons in files view (toggle stays visible)", () => {
-    render(<SessionViewToggle workspaceKey="profile-1:user-1" mainView="files" />);
-    expect(screen.getByRole("button", { name: "Terminal" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Files" })).toBeInTheDocument();
+  it("preserves click-to-switch with localized visible labels", async () => {
+    const user = userEvent.setup();
+    localStorage.setItem("locale", "es");
+    render(<I18nProvider><ViewSwitch /></I18nProvider>);
+    const files = screen.getByRole("radio", { name: "Archivos", checked: false });
+    expect(files).toHaveTextContent("Archivos");
+    await user.click(files);
+    expect(files).toBeChecked();
+    await user.click(screen.getByRole("radio", { name: "Terminal", checked: false }));
+    expect(screen.getByRole("radio", { name: "Terminal", checked: true })).toBeVisible();
   });
 
-  it("marks Terminal button aria-pressed=true when mainView is terminal", () => {
-    render(<SessionViewToggle workspaceKey="profile-1:user-1" mainView="terminal" />);
-    expect(screen.getByRole("button", { name: "Terminal" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
+  it("moves focus and selection together with wrapping arrow navigation", async () => {
+    const user = userEvent.setup();
+    render(
+      <I18nProvider>
+        <ViewSwitch />
+        <button>Next control</button>
+      </I18nProvider>,
     );
-    expect(screen.getByRole("button", { name: "Files" })).toHaveAttribute(
-      "aria-pressed",
-      "false",
-    );
-  });
-
-  it("marks Files button aria-pressed=true when mainView is files", () => {
-    render(<SessionViewToggle workspaceKey="profile-1:user-1" mainView="files" />);
-    expect(screen.getByRole("button", { name: "Files" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
-    expect(screen.getByRole("button", { name: "Terminal" })).toHaveAttribute(
-      "aria-pressed",
-      "false",
-    );
-  });
-
-  it("clicking Files calls setMainView(key, 'files')", () => {
-    render(<SessionViewToggle workspaceKey="profile-1:user-1" mainView="terminal" />);
-    fireEvent.click(screen.getByRole("button", { name: "Files" }));
-    expect(mockSetMainView).toHaveBeenCalledWith("profile-1:user-1", "files");
-  });
-
-  it("clicking Terminal FROM files view calls setMainView(key, 'terminal') — the fix", () => {
-    render(<SessionViewToggle workspaceKey="profile-1:user-1" mainView="files" />);
-    fireEvent.click(screen.getByRole("button", { name: "Terminal" }));
-    expect(mockSetMainView).toHaveBeenCalledWith("profile-1:user-1", "terminal");
+    await user.tab();
+    expect(screen.getByRole("radio", { name: "Terminal", checked: true })).toHaveFocus();
+    for (const [key, name] of [
+      ["ArrowLeft", "Editor"],
+      ["ArrowRight", "Terminal"],
+      ["ArrowDown", "Files"],
+      ["ArrowUp", "Terminal"],
+    ]) {
+      await user.keyboard(`{${key}}`);
+      expect(screen.getByRole("radio", { name, checked: true })).toHaveFocus();
+    }
+    await user.tab();
+    expect(screen.getByRole("button", { name: "Next control" })).toHaveFocus();
   });
 });

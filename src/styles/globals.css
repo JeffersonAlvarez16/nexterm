@@ -2311,47 +2311,59 @@ body {
 
 .session-view-toggle {
 	display: flex;
-	align-items: center;
+	align-items: stretch;
 	gap: 2px;
+	height: 28px;
+	padding: 2px;
+	border: 1px solid;
+	border-color: var(--hairline);
+	border-radius: 8px;
+	background-color: var(--bg-panel);
 }
 
-.terminal-toolbar-icon,
 .session-view-toggle-btn {
-	display: grid;
-	place-items: center;
-	width: 28px;
-	height: 28px;
-	padding: 0;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 6px;
+	padding: 0 8px;
 	border: 0;
-	border-radius: var(--radius-md);
+	border-radius: var(--radius-sm);
 	background: transparent;
-	color: var(--text-muted);
+	color: var(--text-secondary);
+	font: var(--fw-medium) 12px/1 var(--font-sans);
+	white-space: nowrap;
 	cursor: pointer;
 	transition:
 		color var(--transition-fast),
 		background-color var(--transition-fast);
 }
 
-.terminal-toolbar-icon:not(:disabled):hover,
 .session-view-toggle-btn:hover {
 	color: var(--text-primary);
 	background-color: var(--bg-raised);
 }
 
-.terminal-toolbar-icon:focus-visible,
 .session-view-toggle-btn:focus-visible {
 	outline: 2px solid var(--focus-ring);
 	outline-offset: -2px;
 }
 
-.session-view-toggle-btn-active {
-	background-color: var(--accent-wash);
-	color: var(--accent);
+.session-view-toggle-btn[aria-checked="true"] {
+	background-color: var(--bg-raised-2);
+	color: var(--text-primary);
+	box-shadow: inset 0 0 0 1px var(--hairline-strong), var(--shadow-sm);
 }
 
-.session-view-toggle-btn-active:hover {
-	background-color: var(--accent-wash);
-	color: var(--accent-strong);
+@media (max-width: 1100px) {
+	.session-view-toggle-label {
+		display: none;
+	}
+
+	.session-view-toggle-btn {
+		width: 28px;
+		padding: 0;
+	}
 }
 
 /* ── Editor area — full-width FileEditor in the main content area ── */
@@ -2884,10 +2896,11 @@ body {
 
 .terminal-tabbar {
 	display: flex;
-	align-items: stretch;
+	align-items: center;
+	gap: 8px;
 	height: var(--tabbar-height);
 	min-height: var(--tabbar-height);
-	padding-left: 4px;
+	padding-inline: 4px;
 	background-color: var(--bg-panel);
 	border-bottom: 1px solid var(--hairline);
 	flex-shrink: 0;
@@ -2895,11 +2908,7 @@ body {
 
 /* View switch (terminal / files / editor) — leftmost zone of the unified bar. */
 .terminal-tabbar-viewswitch {
-	display: flex;
-	align-items: center;
-	padding: 0 6px 0 2px;
 	flex-shrink: 0;
-	border-right: 1px solid var(--border-subtle);
 }
 
 /* Overflow menu anchored to the right of the info zone. */
@@ -2946,22 +2955,14 @@ body {
 	color: var(--text-primary);
 }
 
-/* Action cluster (new / split / broadcast) — separated from the
-   tab list by a hairline so the bar reads as distinct zones. */
-.terminal-tabbar-actions {
-	display: flex;
-	align-items: center;
-	gap: 2px;
-	padding: 0 4px 0 5px;
-	flex-shrink: 0;
-	border-left: 1px solid var(--border-subtle);
-}
-
 .terminal-tabbar-scroll {
 	display: flex;
+	align-items: center;
+	gap: 8px;
 	overflow-x: auto;
-	flex: 1;
+	flex: 1 1 120px;
 	min-width: 0;
+	padding-block: 2px;
 }
 
 .terminal-tabbar-scroll::-webkit-scrollbar {
@@ -2971,11 +2972,14 @@ body {
 .terminal-tab {
 	display: flex;
 	align-items: center;
+	flex: 0 0 auto;
 	gap: 6px;
-	padding: 0 10px;
-	font-size: var(--fs-meta);
+	height: 28px;
+	padding-inline: 10px;
+	border-radius: 6px;
+	font-size: 12.5px;
 	font-weight: var(--fw-medium);
-	color: var(--text-muted);
+	color: var(--text-secondary);
 	cursor: pointer;
 	white-space: nowrap;
 	user-select: none;
@@ -2985,22 +2989,22 @@ body {
 	position: relative;
 }
 
-/* Active affordance: 2px accent bar along the top edge of the tab. */
-.terminal-tab::before {
+.terminal-tab::after {
 	content: "";
 	position: absolute;
-	top: 0;
-	left: 0;
-	right: 0;
+	bottom: 0;
+	inset-inline: 10px;
 	height: 2px;
+	border-radius: 2px;
 	background-color: var(--accent);
 	opacity: 0;
+	pointer-events: none;
 	transition: opacity var(--transition-fast);
 }
 
-.terminal-tab:hover {
-	background-color: var(--bg-raised);
-	color: var(--text-secondary);
+.terminal-tab:not(.terminal-tab-active):hover {
+	background-color: var(--bg-panel);
+	color: var(--text-primary);
 }
 
 .terminal-tab:focus-visible {
@@ -3010,10 +3014,10 @@ body {
 
 .terminal-tab-active {
 	color: var(--text-primary);
-	background-color: var(--bg-raised-2);
+	background-color: var(--bg-raised);
 }
 
-.terminal-tab-active::before {
+.terminal-tab-active::after {
 	opacity: 1;
 }
 
@@ -3050,7 +3054,7 @@ body {
 .terminal-tab-close {
 	background: none;
 	border: none;
-	color: var(--text-tertiary);
+	color: var(--text-secondary);
 	font-size: 15px;
 	cursor: pointer;
 	padding: 0;
@@ -3062,23 +3066,21 @@ body {
 	line-height: 1;
 	border-radius: 50%;
 	opacity: 0;
+	pointer-events: none;
 	transition:
 		opacity var(--transition-fast),
 		color var(--transition-fast),
 		background-color var(--transition-fast);
 }
 
-/* Close affordance stays hidden until the tab is hovered or holds focus, so a
-   keyboard user can still reach it. */
+.terminal-tab-active .terminal-tab-close,
 .terminal-tab:hover .terminal-tab-close,
 .terminal-tab:focus-within .terminal-tab-close {
-	opacity: 0.6;
+	opacity: 1;
 	pointer-events: auto;
 }
 
 .terminal-tab-close:focus-visible {
-	opacity: 1;
-	pointer-events: auto;
 	outline: 2px solid var(--focus-ring);
 	outline-offset: -2px;
 }
@@ -3091,8 +3093,44 @@ body {
 
 /* ─── Terminal Tab Bar Action Cluster ──────────────── */
 
-.terminal-toolbar-icon {
+.terminal-tabbar-actions {
+	display: flex;
+	align-items: center;
+	gap: 8px;
 	flex-shrink: 0;
+}
+
+.terminal-toolbar-icon {
+	display: grid;
+	place-items: center;
+	flex-shrink: 0;
+	width: 28px;
+	height: 28px;
+	padding: 0;
+	border: 0;
+	border-radius: 6px;
+	background: transparent;
+	color: var(--text-secondary);
+	cursor: pointer;
+	transition:
+		color var(--transition-fast),
+		background-color var(--transition-fast);
+}
+
+.terminal-toolbar-icon:not(:disabled):hover {
+	color: var(--text-primary);
+	background-color: var(--bg-raised);
+}
+
+.terminal-toolbar-icon:not(:disabled):active,
+.terminal-toolbar-icon[aria-expanded="true"] {
+	color: var(--text-primary);
+	background-color: var(--bg-raised-2);
+}
+
+.terminal-toolbar-icon:focus-visible {
+	outline: 2px solid var(--focus-ring);
+	outline-offset: -2px;
 }
 
 .terminal-tab-split:disabled {
@@ -3101,22 +3139,24 @@ body {
 	pointer-events: none;
 }
 
-/* ─── Terminal Info Bar ──────────────────────────── */
-
-/* Connection info zone — right-aligned inside the unified chrome bar. */
+/* Action, status and overflow cluster on the right of the unified bar. */
 .terminal-tabbar-info {
 	display: flex;
 	align-items: center;
-	gap: 6px;
-	padding: 0 4px;
-	margin-left: auto;
-	min-width: min-content;
+	gap: 8px;
+	min-width: 0;
 	font-size: var(--fs-meta);
 	color: var(--text-muted);
 	font-family: var(--font-mono);
 	letter-spacing: -0.2px;
 	user-select: none;
-	border-left: 1px solid var(--border-subtle);
+}
+
+.terminal-tabbar-divider {
+	flex-shrink: 0;
+	width: 1px;
+	height: 16px;
+	background-color: var(--hairline);
 }
 
 /* Terminal environment tags (Production, Staging, Development) */
@@ -3157,38 +3197,37 @@ body {
 
 .terminal-connection {
 	position: relative;
-	min-width: min-content;
+	min-width: 32px;
 }
 
 .terminal-connection-pill {
 	display: flex;
-	flex-direction: column;
+	flex-direction: row;
+	align-items: center;
+	gap: 6px;
 	width: 100%;
-	padding: 2px 9px;
-	border: 0;
-	border-radius: var(--radius-md);
-	background-color: var(--bg-raised);
+	height: 28px;
+	padding: 0 9px;
+	border: 1px solid var(--hairline);
+	border-radius: 999px;
+	background-color: var(--bg-panel);
 	color: var(--text-primary);
-	font: 12px/14px var(--font-sans);
+	font: 12px/1 var(--font-sans);
 	text-align: left;
+	white-space: nowrap;
+	overflow: hidden;
 	cursor: pointer;
 	transition: background-color var(--transition-fast);
 }
 
 .terminal-connection-pill:hover,
 .terminal-connection-pill[aria-expanded="true"] {
-	background-color: var(--accent-wash);
+	background-color: var(--bg-raised);
 }
 
 .terminal-connection-pill:focus-visible {
 	outline: 2px solid var(--focus-ring);
 	outline-offset: 1px;
-}
-
-.terminal-connection-heading {
-	display: flex;
-	align-items: center;
-	gap: 6px;
 }
 
 .terminal-connection-dot {
@@ -3217,14 +3256,14 @@ body {
 	font-weight: var(--fw-semibold);
 }
 
-.terminal-connection-status {
+.terminal-connection-separator {
 	flex-shrink: 0;
-	color: var(--text-secondary);
-	white-space: nowrap;
+	color: var(--text-muted);
 }
 
 .terminal-connection-target {
-	padding-inline-start: 13px;
+	/* The profile yields first; clip only if the endpoint itself cannot fit. */
+	flex-shrink: 0;
 	color: var(--text-secondary);
 	font-family: var(--font-mono);
 	white-space: nowrap;

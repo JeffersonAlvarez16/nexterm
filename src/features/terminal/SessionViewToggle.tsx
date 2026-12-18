@@ -1,4 +1,5 @@
-// Persistent icon switch in the unified chrome, outside the hidden terminal area.
+// Persistent view switch in the unified chrome, outside the hidden terminal area.
+import { useRef, type KeyboardEvent } from "react";
 import { useWorkspaceStore, type MainView } from "../../stores/workspaceStore";
 import { useI18n } from "../../lib/i18n";
 
@@ -7,27 +8,49 @@ interface SessionViewToggleProps {
 	mainView: MainView;
 }
 
+const VIEWS = ["terminal", "files", "editor"] as const satisfies readonly MainView[];
+
 export function SessionViewToggle({
 	workspaceKey,
 	mainView,
 }: SessionViewToggleProps) {
 	const { t } = useI18n();
 	const setMainView = useWorkspaceStore((s) => s.setMainView);
+	const segments = useRef<(HTMLButtonElement | null)[]>([]);
+
+	function handleArrow(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+		const { key } = event;
+		const step = key === "ArrowRight" || key === "ArrowDown" ? 1
+			: key === "ArrowLeft" || key === "ArrowUp" ? -1 : 0;
+		if (!step) return;
+
+		const next = (index + step + VIEWS.length) % VIEWS.length;
+		const view = VIEWS[next];
+		if (view === undefined) return;
+		event.preventDefault();
+		setMainView(workspaceKey, view);
+		segments.current[next]?.focus();
+	}
+
 	return (
 		<div
 			className="session-view-toggle"
-			role="group"
+			role="radiogroup"
 			aria-label={t("view.label")}
 		>
-			{(["terminal", "files", "editor"] as const).map((view) => (
+			{VIEWS.map((view, index) => (
 				<button
 					key={view}
+					ref={(el) => { segments.current[index] = el; }}
 					type="button"
-					className={`session-view-toggle-btn${mainView === view ? " session-view-toggle-btn-active" : ""}`}
-					aria-pressed={mainView === view}
+					className="session-view-toggle-btn"
+					role="radio"
+					aria-checked={mainView === view}
+					tabIndex={mainView === view ? 0 : -1}
 					aria-label={t(`view.${view}`)}
 					title={t(`view.${view}`)}
 					onClick={() => setMainView(workspaceKey, view)}
+					onKeyDown={(event) => handleArrow(event, index)}
 				>
 					<svg
 						width="16"
@@ -51,6 +74,7 @@ export function SessionViewToggle({
 							</>
 						)}
 					</svg>
+					<span className="session-view-toggle-label">{t(`view.${view}`)}</span>
 				</button>
 			))}
 		</div>

@@ -169,8 +169,6 @@
      When collapsed, the traffic lights extend farther than that column. */
   inset: 0 var(--shell-drag-tail) auto
     max(var(--shell-traffic-inset), calc(var(--sidebar-width) + 2 * var(--shell-gap)));
-  align-items: center;
-  gap: 6px;
   height: var(--shell-header-height);
   padding: 0;
   background: transparent;
@@ -178,41 +176,14 @@
   pointer-events: none;
 }
 
-/* Tauri needs the drag region itself to receive clicks in the gaps, including
-   the unused width in the tab strip. Re-enable hit testing on actual controls. */
-.shell-main-panel .terminal-tabbar :is(button:not(:disabled), [role="tab"], [role="menu"], [role="dialog"], .terminal-env-badge) {
+/* Leave the gaps and unused tab-strip width draggable. Close buttons manage
+   their own hit testing so a hidden control can't be clicked. */
+.shell-main-panel .terminal-tabbar :is(button:not(:disabled, .terminal-tab-close), [role="tab"], [role="menu"], [role="dialog"], .terminal-env-badge) {
   pointer-events: auto;
 }
 
-.shell-main-panel :is(.terminal-tabbar-viewswitch, .terminal-tabbar-actions, .terminal-tabbar-info) {
-  border: 0;
-}
-
-.shell-main-panel .terminal-tabbar-viewswitch {
-  padding-left: 0;
-}
-
-.shell-main-panel .terminal-tabbar-scroll {
-  align-items: center;
-  gap: 4px;
-  padding-block: 2px;
-}
-
-.shell-main-panel .terminal-tab {
+.shell-main-panel .terminal-tabbar :is(.terminal-tab-broadcast, .terminal-env-badge, .active-tunnel-badge-btn, .terminal-rec-badge) {
   height: 28px;
-  border-radius: var(--radius-md);
-  font-size: var(--fs-body);
-}
-
-.shell-main-panel .terminal-tab-active {
-  background: var(--accent-wash);
-}
-
-.shell-main-panel .terminal-tab::before {
-  inset: 6px auto 6px 0;
-  width: 2px;
-  height: auto;
-  border-radius: 1px;
 }
 
 .shell-main-panel :is(.terminal-views, .session-files-area, .session-editor-area, .passwords-view, .lp-welcome) {
