@@ -52,7 +52,9 @@ NexTerm must be running on the same Mac as the MCP client, with agent access ena
 
 ### Install and store the credential
 
-`nexterm-mcp` ships as a native Cargo binary in the macOS Tauri app bundle, alongside the main executable and `nexterm-remote-bridge`, under `Contents/MacOS`. It is not a separately staged `bundle.externalBin` sidecar. Release packaging should verify that `Contents/MacOS/nexterm-mcp` is present and signed, just like the bridge. For source testing outside the app bundle, build `cargo build --manifest-path src-tauri/Cargo.toml --bin nexterm-mcp` and point your client to the resulting `src-tauri/target/debug/nexterm-mcp`. The MCP executable does not start or host the NexTerm UI.
+Tauri bundles the native Cargo binary at `/Applications/NexTerm.app/Contents/MacOS/nexterm-mcp`, alongside the main executable and `nexterm-remote-bridge`. No `bundle.externalBin` or separate install is needed. The macOS release workflow checks that the bundled MCP executable contains both Apple Silicon and Intel slices and has a Developer ID Application signature.
+
+Agent access is supported only on macOS. Linux and Windows retain Tauri's default Cargo binary packaging, but NexTerm does not expose the agent listener there; `nexterm-mcp.exe` is an unsupported-platform stub on Windows. For source testing on macOS, build `cargo build --manifest-path src-tauri/Cargo.toml --bin nexterm-mcp` and point your client to `src-tauri/target/debug/nexterm-mcp`. The MCP executable does not start or host the NexTerm UI.
 
 Replace `<name>` in the examples before running them. On macOS, copy the one-time enrollment credential from NexTerm to the local clipboard, then save it to a new owner-only file without typing the secret into a command or printing it:
 

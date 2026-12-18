@@ -197,3 +197,15 @@ jobs:
           releaseDraft: true
           prerelease: false
           args: --target ${{ matrix.target }}
+
+      # Tauri bundles the Cargo binaries natively (no externalBin staging).
+      # Verify the MCP path used by the setup snippets on the signed draft build.
+      - name: Verify bundled macOS MCP executable
+        if: matrix.platform == 'macos-latest'
+        shell: bash
+        run: |
+          MCP="src-tauri/target/${{ matrix.target }}/release/bundle/macos/NexTerm.app/Contents/MacOS/nexterm-mcp"
+          test -x "$MCP"
+          lipo -verify_arch arm64 x86_64 "$MCP"
+          codesign --verify --strict --verbose=2 \
+            -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$MCP"
