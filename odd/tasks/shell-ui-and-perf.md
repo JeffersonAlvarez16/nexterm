@@ -22,9 +22,9 @@ Branch `feat/shell-ui-and-perf`. Two independent fronts: (A) a visual redesign o
 - T2 — S2, S4, S5 — worker (redesign) — commit: 04a7d55 (focused vitest 222/222; full suite, build and visual check in T3)
 - T4 — S1, S6 — worker: large remote dir listing slow/hangs, `//` paths, persistent timing logs — commit: a44a5cb (worker: cargo test 656 ok, pnpm test 1397 ok, tsc ok; synthetic 75,123-entry stream test); independent verify: APPROVED after fixes cdd532a, f2fa48d (347/347 offline; limitations L10, L12); real-server timing pending on user
 - T5 — S5, S6b — worker+parent: session view height, file pane scroll, row cap (<200), header gaps to drag region — commit: 6056b07 (tsc ok; AppLayout tests read CSS from disk, 12/12; full suite in T3); visual check on real app pending
-- T6 — S5, S7 — worker (UI polish): soft active highlight, cleaner sidebar — pending
-- T7 — S8, S9 — worker (sftp): entry counter + Home/End, compact listing payload — pending
-- T8 — S10 — parent: merge fix/audit-2026-12 first, then PR to main — pending
+- T6 — S5, S7 — worker (UI polish): soft active highlight, cleaner sidebar — commit: 26b7290 (vitest 498 ok, tsc ok); visual check pending
+- T7 — S8, S9 — worker (sftp): entry counter + Home/End, compact listing payload — commit: 32500ed (75k synthetic JSON 17,625,611 -> 3,300,611 bytes; pnpm test ok, cargo test 657 ok); real-app check pending
+- T8 — S10 — parent: PR #2 (fix/audit-2026-12) merged as 3b085a6 after CI fix f6691e9 (pnpm 11.5.2 / Node 22; verify approved; CI green). PR #3 (this branch) open; style fix 3afc434; CI green (run 50188781039). Merge of #3 pending user visual check.
 - T3 — S1–S6 — parent: tsc ok, pnpm test 1391/1391, cargo test 649 ok (645 lib + 4 bridge), release .app built (updater signing skipped: no TAURI_SIGNING_PRIVATE_KEY); visual check on real app and real-server speed test pending on user
 
 ## Log
