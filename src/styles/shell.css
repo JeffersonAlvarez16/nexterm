@@ -81,7 +81,6 @@
 
 .app-layout-sidebar-collapsed {
   --sidebar-collapsed-width: 54px;
-  grid-template-columns: var(--sidebar-collapsed-width) minmax(0, 1fr);
 }
 
 .app-layout > .sidebar {
@@ -166,11 +165,14 @@
 .shell-main-panel .terminal-tabbar {
   position: absolute;
   z-index: 25;
-  inset: 0 var(--shell-drag-tail) auto var(--shell-traffic-inset);
+  /* The second grid column starts after the outer inset, sidebar, and gap.
+     When collapsed, the traffic lights extend farther than that column. */
+  inset: 0 var(--shell-drag-tail) auto
+    max(var(--shell-traffic-inset), calc(var(--sidebar-width) + 2 * var(--shell-gap)));
   align-items: center;
   gap: 6px;
   height: var(--shell-header-height);
-  padding: 0 0 0 var(--shell-gap);
+  padding: 0;
   background: transparent;
   border: 0;
   pointer-events: none;
@@ -186,6 +188,10 @@
   border: 0;
 }
 
+.shell-main-panel .terminal-tabbar-viewswitch {
+  padding-left: 0;
+}
+
 .shell-main-panel .terminal-tabbar-scroll {
   align-items: center;
   gap: 4px;
@@ -193,9 +199,9 @@
 }
 
 .shell-main-panel .terminal-tab {
-  height: 27px;
+  height: 28px;
   border-radius: var(--radius-md);
-  font-size: var(--fs-small);
+  font-size: var(--fs-body);
 }
 
 .shell-main-panel .terminal-tab-active {
@@ -576,7 +582,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .app-layout,
   .shell-workspace .side-panel-content {
     transition: none;
   }

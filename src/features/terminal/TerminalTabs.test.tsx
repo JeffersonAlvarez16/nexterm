@@ -5,6 +5,8 @@
 //
 // Fix: all hooks run unconditionally; early return moves to just before JSX.
 
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, act, fireEvent } from "@testing-library/react";
 import { useSessionStore } from "../../stores/sessionStore";
@@ -166,6 +168,7 @@ function makeProfile(
 // ─── Import TerminalTabs AFTER mocks ─────────────────────────────────────────
 // eslint-disable-next-line import/first
 import { TerminalTabs } from "./TerminalTabs";
+import { SessionViewToggle } from "./SessionViewToggle";
 
 // ─── Store reset helper ───────────────────────────────────────────────────────
 function resetStore() {
@@ -203,6 +206,54 @@ describe("TerminalTabs — Rules-of-Hooks fix", () => {
 
     // TerminalView rendered for the tab
     expect(screen.getAllByTestId("terminal-view").length).toBeGreaterThan(0);
+  });
+
+  it("keeps the three view controls and the selected tab legible when the viewport is hidden", async () => {
+    const session = makeSession("sid-1");
+    useSessionStore.setState({ sessions: new Map([[session.id, session]]) });
+    const globalsCss = readFileSync(resolve(process.cwd(), "src/styles/globals.css"), "utf8");
+    const shellCss = readFileSync(resolve(process.cwd(), "src/styles/shell.css"), "utf8");
+    const style = document.createElement("style");
+    style.textContent = `${globalsCss}\n${shellCss}`;
+    document.head.append(style);
+    try {
+      await act(async () => {
+        render(
+          <div className="shell-main-panel">
+            <TerminalTabs
+              sessionId={session.id}
+              viewsHidden
+              viewSwitch={<SessionViewToggle workspaceKey="profile-1:user-1" mainView="files" />}
+            />
+          </div>,
+        );
+      });
+
+      for (const view of ["terminal", "files", "editor"]) {
+        const label = `view.${view}`;
+        const button = screen.getByRole("button", { name: label, pressed: view === "files" });
+        const icon = button.querySelector("svg");
+        expect(button).toHaveAttribute("title", label);
+        expect(getComputedStyle(button).width).toBe("28px");
+        expect(getComputedStyle(button).height).toBe("28px");
+        expect(icon).toHaveAttribute("width", "16");
+        expect(icon).toHaveAttribute("height", "16");
+        expect(icon).toHaveAttribute("stroke-width", "1.75");
+        expect(icon).toHaveAttribute("aria-hidden", "true");
+      }
+      const tab = screen.getByRole("tab", { name: "Terminal 1", selected: true });
+      expect(tab).toHaveTextContent("Terminal 1");
+      expect(getComputedStyle(tab).height).toBe("28px");
+      expect(screen.getByRole("button", { name: "terminal.moreActions" })).toBeVisible();
+      expect(screen.getByTestId("terminal-view")).not.toBeVisible();
+      expect(globalsCss).toMatch(/\.session-view-toggle-btn-active\s*\{\s*background-color: var\(--accent-wash\);\s*color: var\(--accent\);\s*\}/);
+      expect(shellCss).toMatch(/\.shell-main-panel \.terminal-tab-active\s*\{[^}]*background: var\(--accent-wash\)/);
+      for (const control of ["session-view-toggle-btn", "terminal-tab"]) {
+        expect(globalsCss).toMatch(new RegExp(`\\.${control}:focus-visible\\s*\\{\\s*outline: 2px solid var\\(--focus-ring\\)`));
+      }
+    } finally {
+      style.remove();
+    }
   });
 
   it("returns null without throwing when session is deleted (hooks-violation fix)", () => {

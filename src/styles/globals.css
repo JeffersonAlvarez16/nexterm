@@ -723,20 +723,19 @@ body {
 	grid-template-rows: 1fr var(--statusbar-height);
 	height: 100%;
 	width: 100%;
-	transition: grid-template-columns var(--transition-slow);
 }
 
 .app-layout-sidebar-collapsed {
-	grid-template-columns: var(--sidebar-collapsed-width) 1fr;
+	--sidebar-width: var(--sidebar-collapsed-width);
 }
 
 /* Draggable handle on the right edge of the left sidebar (mirrors the
-   side-panel resizer). Absolutely positioned at the sidebar/content border;
-   its `left` is driven inline from the persisted sidebar width. */
+   side-panel resizer). Shares the sidebar track width with the grid. */
 .sidebar-resize-handle {
 	position: absolute;
 	top: 0;
 	bottom: var(--statusbar-height);
+	left: var(--sidebar-width);
 	width: 8px;
 	transform: translateX(-4px);
 	cursor: col-resize;
@@ -2313,33 +2312,23 @@ body {
 .session-view-toggle {
 	display: flex;
 	align-items: center;
+	gap: 2px;
 }
 
 .session-view-toggle-btn {
-	display: flex;
-	align-items: center;
-	padding: 2px 12px;
-	height: 22px;
-	border: 1px solid var(--hairline);
-	background: none;
+	display: grid;
+	place-items: center;
+	width: 28px;
+	height: 28px;
+	padding: 0;
+	border: 0;
+	border-radius: var(--radius-md);
+	background: transparent;
 	color: var(--text-muted);
-	font-size: var(--fs-meta);
-	font-weight: var(--fw-medium);
 	cursor: pointer;
 	transition:
 		color var(--transition-fast),
 		background-color var(--transition-fast);
-	white-space: nowrap;
-	line-height: 1;
-}
-
-.session-view-toggle-btn:first-child {
-	border-radius: var(--radius-sm) 0 0 var(--radius-sm);
-	border-right-width: 0;
-}
-
-.session-view-toggle-btn:last-child {
-	border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
 }
 
 .session-view-toggle-btn:hover {
@@ -2355,7 +2344,6 @@ body {
 .session-view-toggle-btn-active {
 	background-color: var(--accent-wash);
 	color: var(--accent);
-	border-color: var(--accent);
 }
 
 .session-view-toggle-btn-active:hover {

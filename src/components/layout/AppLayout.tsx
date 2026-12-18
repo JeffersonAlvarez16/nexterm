@@ -5,6 +5,7 @@ import {
   useEffect,
   useRef,
   useState,
+  type CSSProperties,
   type ReactNode,
 } from "react";
 import { Sidebar } from "./Sidebar";
@@ -124,15 +125,11 @@ export function AppLayout({
   return (
     <div
       className={`app-layout ${sidebarCollapsed ? "app-layout-sidebar-collapsed" : ""}`}
-      // Collapsed defers to the CSS var; expanded drives the first column from
-      // the persisted px width. Transition is suppressed mid-drag for snappiness.
+      // One track width drives the grid, resize handle, and session toolbar.
       style={
         sidebarCollapsed
           ? undefined
-          : {
-              gridTemplateColumns: `${sidebarWidth}px 1fr`,
-              ...(resizing ? { transition: "none" } : null),
-            }
+          : ({ "--sidebar-width": `${sidebarWidth}px` } as CSSProperties)
       }
     >
       <div className="shell-drag-region" data-tauri-drag-region aria-hidden="true" />
@@ -157,7 +154,6 @@ export function AppLayout({
           aria-valuemin={SIDEBAR_WIDTH_MIN}
           aria-valuemax={SIDEBAR_WIDTH_MAX}
           tabIndex={0}
-          style={{ left: `${sidebarWidth}px` }}
           onPointerDown={handleResizePointerDown}
           onPointerMove={handleResizePointerMove}
           onPointerUp={endResize}

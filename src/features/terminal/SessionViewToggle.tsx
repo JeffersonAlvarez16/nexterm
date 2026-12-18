@@ -30,12 +30,12 @@ export function SessionViewToggle({
 					onClick={() => setMainView(workspaceKey, view)}
 				>
 					<svg
-						width="14"
-						height="14"
+						width="16"
+						height="16"
 						viewBox="0 0 24 24"
 						fill="none"
 						stroke="currentColor"
-						strokeWidth="1.5"
+						strokeWidth="1.75"
 						strokeLinecap="round"
 						strokeLinejoin="round"
 						aria-hidden="true"
