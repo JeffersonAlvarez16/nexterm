@@ -20,7 +20,7 @@ pub mod ssh;
 pub mod state;
 pub mod vault;
 
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use passwords::PasswordStore;
@@ -142,6 +142,18 @@ fn spawn_auto_lock_task(
 }
 
 pub(crate) const SFTP_LISTING_LOG_TARGET: &str = "nexterm_sftp_listing";
+pub(crate) const TERMINAL_DIAG_LOG_TARGET: &str = "nexterm_terminal_diag";
+static TERMINAL_DIAG_ENABLED: OnceLock<bool> = OnceLock::new();
+
+pub(crate) fn terminal_diag_enabled() -> bool {
+    TERMINAL_DIAG_ENABLED.get().copied().unwrap_or(false)
+}
+
+#[cfg(test)]
+#[test]
+fn terminal_diagnostics_are_disabled_by_default() {
+    assert!(!terminal_diag_enabled());
+}
 
 #[cfg(any(target_os = "macos", test))]
 fn open_daily_listing_log(
@@ -206,6 +218,7 @@ fn init_tracing() {
             eprintln!("Could not initialize persistent SFTP listing diagnostics");
             return None;
         }
+        let terminal_diag = terminal_diag_enabled();
         Some(
             tracing_subscriber::fmt::layer()
                 .with_ansi(false)
@@ -215,10 +228,11 @@ fn init_tracing() {
                         Err(_) => Box::new(std::io::sink()),
                     }
                 })
-                // Allow only the dedicated, path-free listing diagnostics on disk;
-                // existing app/dependency traces may carry command arguments.
-                .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
+                // Persist only the dedicated, path-free diagnostics. Other app and
+                // dependency traces can contain command arguments.
+                .with_filter(tracing_subscriber::filter::filter_fn(move |meta| {
                     meta.target() == SFTP_LISTING_LOG_TARGET
+                        || (terminal_diag && meta.target() == TERMINAL_DIAG_LOG_TARGET)
                 })),
         )
     }));
@@ -227,6 +241,8 @@ fn init_tracing() {
 
 /// Initialize and run the Tauri application
 pub fn run() {
+    let terminal_diag = *TERMINAL_DIAG_ENABLED
+        .get_or_init(|| matches!(std::env::var("NEXTERM_TERMINAL_DIAG").as_deref(), Ok("1")));
     init_tracing();
 
     let app_state = AppState::default();
@@ -260,6 +276,16 @@ pub fn run() {
                 let _ = window.set_focus();
             }
         }));
+    }
+
+    // Signal opt-in before frontend code starts, without a diagnostic IPC call
+    // on the default path or a change to the existing open_terminal response.
+    if terminal_diag {
+        builder = builder.plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("terminal-diag")
+                .js_init_script("window.__NEXTERM_TERMINAL_DIAG__ = true;".to_string())
+                .build(),
+        );
     }
 
     builder
@@ -385,6 +411,7 @@ pub fn run() {
             commands::terminal::write_terminal,
             commands::terminal::resize_terminal,
             commands::terminal::close_terminal,
+            commands::terminal::terminal_diag_log,
             // SFTP
             commands::sftp::sftp_open,
             commands::sftp::sftp_close,

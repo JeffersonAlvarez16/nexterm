@@ -493,6 +493,95 @@ function runZoomAction(action: "zoom-in" | "zoom-out" | "zoom-reset"): void {
   );
 }
 
+const DIAG_REPORT_INTERVAL_MS = 250;
+
+function emptyDiagnosticReport() {
+  return {
+    inputEvents: 0, inputBytes: 0, inputMaxBytes: 0,
+    channelEvents: 0, channelBytes: 0, channelMaxBytes: 0,
+    writes: 0, writeBytes: 0, writeMaxBytes: 0,
+    writeCompletions: 0, writeLatencyUs: 0, writeMaxLatencyUs: 0,
+    focusedKeydowns: 0, unfocusedKeydowns: 0,
+  };
+}
+
+function createTerminalDiagnostics(term: Terminal, sessionId: SessionId) {
+  let report = emptyDiagnosticReport();
+  let terminalId: TerminalId | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let disposed = false;
+  let pending = false;
+
+  const flush = () => {
+    clearTimeout(timer);
+    timer = undefined;
+    if (!terminalId || !pending) return;
+    // The command accepts only numeric metrics and the terminal UUID.
+    void tauriInvoke<void>("terminal_diag_log", { terminalId, report }).catch(() => {});
+    report = emptyDiagnosticReport();
+    pending = false;
+  };
+  const schedule = () => {
+    pending = true;
+    if (terminalId && timer === undefined) {
+      timer = setTimeout(flush, DIAG_REPORT_INTERVAL_MS);
+    }
+  };
+  // Observe focus loss even when xterm itself does not receive a keydown.
+  // Attribute unfocused keydowns only to the selected, attached terminal.
+  const onKeydown = () => {
+    if (!term.element?.isConnected) return;
+    if (term.textarea && document.activeElement === term.textarea) {
+      report.focusedKeydowns++;
+    } else {
+      const { activeSessionId, sessions } = useSessionStore.getState();
+      if (activeSessionId !== sessionId || sessions.get(sessionId)?.activeTerminalId !== terminalId) return;
+      report.unfocusedKeydowns++;
+    }
+    schedule();
+  };
+
+  return {
+    start(id: TerminalId) {
+      terminalId = id;
+      document.addEventListener("keydown", onKeydown, true);
+      if (pending) schedule();
+    },
+    input(length: number) {
+      report.inputEvents++;
+      report.inputBytes += length;
+      report.inputMaxBytes = Math.max(report.inputMaxBytes, length);
+      schedule();
+    },
+    received(length: number) {
+      report.channelEvents++;
+      report.channelBytes += length;
+      report.channelMaxBytes = Math.max(report.channelMaxBytes, length);
+      schedule();
+    },
+    write(bytes: Uint8Array) {
+      report.writes++;
+      report.writeBytes += bytes.length;
+      report.writeMaxBytes = Math.max(report.writeMaxBytes, bytes.length);
+      schedule();
+      const start = performance.now();
+      term.write(bytes, () => {
+        if (disposed) return;
+        const elapsedUs = Math.round((performance.now() - start) * 1000);
+        report.writeCompletions++;
+        report.writeLatencyUs += elapsedUs;
+        report.writeMaxLatencyUs = Math.max(report.writeMaxLatencyUs, elapsedUs);
+        schedule();
+      });
+    },
+    dispose() {
+      disposed = true;
+      document.removeEventListener("keydown", onKeydown, true);
+      flush();
+    },
+  };
+}
+
 export function useTerminal() {
   const openTerminal = useCallback(
     async (
@@ -540,6 +629,7 @@ export function useTerminal() {
       let terminalId: TerminalId;
       let assignedTerminalId: TerminalId | null = null;
       let onOutput: Channel<TerminalEvent> | undefined;
+      let diagnostics: ReturnType<typeof createTerminalDiagnostics> | undefined;
       try {
         fitAddon = new FitAddon();
         term.loadAddon(fitAddon);
@@ -556,12 +646,19 @@ export function useTerminal() {
         // Keep xterm's 80x24 default when there is no usable layout box.
         if (viable) fitAddon.fit();
 
+        // Injected by Tauri at startup only when diagnostics were requested.
+        if ((window as Window & { __NEXTERM_TERMINAL_DIAG__?: boolean }).__NEXTERM_TERMINAL_DIAG__ === true) {
+          diagnostics = createTerminalDiagnostics(term, sessionId);
+        }
+
         // Create Tauri Channel for streaming terminal output.
         onOutput = new Channel<TerminalEvent>();
         onOutput.onmessage = (message) => {
+          diagnostics?.received(message.event === "output" ? message.data.data.length : 0);
           if (message.event === "output") {
             const bytes = new Uint8Array(message.data.data);
-            term.write(bytes);
+            if (diagnostics) diagnostics.write(bytes);
+            else term.write(bytes);
             if (assignedTerminalId) {
               _notifyOutputListeners(assignedTerminalId, bytes);
             }
@@ -581,8 +678,10 @@ export function useTerminal() {
           onOutput,
         });
         assignedTerminalId = terminalId;
+        diagnostics?.start(terminalId);
       } catch (error) {
         if (onOutput) onOutput.onmessage = () => {};
+        diagnostics?.dispose();
         term.dispose();
         throw error;
       }
@@ -606,6 +705,7 @@ export function useTerminal() {
         }
 
         const bytes = Array.from(new TextEncoder().encode(data));
+        diagnostics?.input(bytes.length);
         void writeTerminalInput(sessionId, terminalId, bytes);
 
         // Broadcast fan-out: mirror keystrokes to all other live panes.
@@ -687,6 +787,12 @@ export function useTerminal() {
 
       // Collect disposables so they are cleaned up when the terminal is closed.
       const disposables: IDisposable[] = [];
+      if (diagnostics) {
+        disposables.push({ dispose: () => {
+          if (onOutput) onOutput.onmessage = () => {};
+          diagnostics.dispose();
+        } });
+      }
 
       // Subscribe to search results — fires when onDidChangeResults is triggered.
       // Requires decorations to be set in search options (guaranteed by buildSearchOptions).

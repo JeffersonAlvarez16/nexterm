@@ -1,6 +1,6 @@
 // commands/terminal.rs — Terminal Tauri commands
 //
-// Handles: open_terminal, write_terminal, resize_terminal, close_terminal
+// Handles: open_terminal, write_terminal, resize_terminal, close_terminal, terminal_diag_log
 //
 // Terminal output is streamed from Rust to frontend via Tauri Channel<TerminalEvent>.
 // Terminal input is sent from frontend to Rust via invoke('write_terminal').
@@ -147,6 +147,51 @@ pub async fn close_terminal(
     tracing::info!("Closed terminal {terminal_id} on session {session_id}");
 
     Ok(())
+}
+
+/// Only numeric observations cross IPC; never accept arbitrary diagnostic text.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalDiagReport {
+    input_events: u64,
+    input_bytes: u64,
+    input_max_bytes: u64,
+    channel_events: u64,
+    channel_bytes: u64,
+    channel_max_bytes: u64,
+    writes: u64,
+    write_bytes: u64,
+    write_max_bytes: u64,
+    write_completions: u64,
+    write_latency_us: u64,
+    write_max_latency_us: u64,
+    focused_keydowns: u64,
+    unfocused_keydowns: u64,
+}
+
+#[tauri::command]
+pub fn terminal_diag_log(terminal_id: TerminalId, report: TerminalDiagReport) {
+    if crate::terminal_diag_enabled() {
+        tracing::info!(
+            target: crate::TERMINAL_DIAG_LOG_TARGET,
+            %terminal_id,
+            event = "frontend",
+            input_events = report.input_events,
+            input_bytes = report.input_bytes,
+            input_max_bytes = report.input_max_bytes,
+            channel_events = report.channel_events,
+            channel_bytes = report.channel_bytes,
+            channel_max_bytes = report.channel_max_bytes,
+            writes = report.writes,
+            write_bytes = report.write_bytes,
+            write_max_bytes = report.write_max_bytes,
+            write_completions = report.write_completions,
+            write_latency_us = report.write_latency_us,
+            write_max_latency_us = report.write_max_latency_us,
+            focused_keydowns = report.focused_keydowns,
+            unfocused_keydowns = report.unfocused_keydowns,
+        );
+    }
 }
 
 #[cfg(test)]
