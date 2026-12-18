@@ -43,7 +43,79 @@ Representative errors include `INVALID_REQUEST`, `HOST_NOT_GRANTED`, `PROTECTED_
 | `agents_kill_switch` | `on` | None |
 | `agent_approval_respond` | `requestId`, `approve` | None; unknown, used or expired IDs fail |
 
-`hosts` is an array of profile UUIDs, not hostnames or client-provided protection flags. An allowlist rule is `{"kind":"exact","pattern":"git status"}` or `{"kind":"prefix","pattern":"git status *"}`. Prefix rules validate syntax, not the executable's behavior. Prefer exact rules. The UI and stdio MCP client are separate work.
+`hosts` is an array of profile UUIDs, not hostnames or client-provided protection flags. An allowlist rule is `{"kind":"exact","pattern":"git status"}` or `{"kind":"prefix","pattern":"git status *"}`. Prefix rules validate syntax, not the executable's behavior. Prefer exact rules.
+
+## Setup for agents
+
+NexTerm must be running on the same Mac as the MCP client, with agent access enabled, a separate identity enrolled for that client, and live SSH sessions for its explicitly granted profiles. Enable access and grant the minimum set of hosts and exact command rules in NexTerm. Approve requests on the desktop only after checking the agent, host and exact command or path. An approval applies to one request, not future calls. Protected and unclassified hosts prohibit commands and require approval for each read.
+
+### Install and store the credential
+
+`nexterm-mcp` ships as a native Cargo binary in the macOS Tauri app bundle, alongside the main executable and `nexterm-remote-bridge`, under `Contents/MacOS`. It is not a separately staged `bundle.externalBin` sidecar. Release packaging should verify that `Contents/MacOS/nexterm-mcp` is present and signed, just like the bridge. For source testing outside the app bundle, build `cargo build --manifest-path src-tauri/Cargo.toml --bin nexterm-mcp` and point your client to the resulting `src-tauri/target/debug/nexterm-mcp`. The MCP executable does not start or host the NexTerm UI.
+
+Replace `<name>` in the examples before running them. On macOS, copy the one-time enrollment credential from NexTerm to the local clipboard, then save it to a new owner-only file without typing the secret into a command or printing it:
+
+```sh
+(
+  umask 077
+  mkdir -p "$HOME/.config/nexterm/agents" &&
+  chmod 700 "$HOME/.config/nexterm/agents" &&
+  set -C &&
+  pbpaste > "$HOME/.config/nexterm/agents/<name>.cred"
+)
+```
+
+The new file has mode `0600`; this command refuses to overwrite an existing file. Clear the clipboard after saving it (`pbcopy </dev/null`), and avoid clipboard history or sync while handling the credential. If using an existing credential file, make sure it is owned by your user, has mode `0600`, and has no ACL granting access to other users. The MCP process rejects files owned by a different user, files with any group/other permission bits, symlinks and non-regular files.
+
+Pass `--credential-file <path>` or set `NEXTERM_AGENT_CREDENTIAL_FILE` to the **path**, never the credential. On macOS, `--keychain <agent_id>` is an alternative to a credential file; it looks up the enrolled key in the login session's Keychain. macOS may require permission for the binary to read the item. Neither the credential nor SSH passwords or keys belong in MCP config, environment variables, arguments, logs or chat.
+
+### Claude Code
+
+```sh
+claude mcp add nexterm -- /Applications/NexTerm.app/Contents/MacOS/nexterm-mcp --credential-file ~/.config/nexterm/agents/<name>.cred
+```
+
+### Codex (`~/.codex/config.toml`)
+
+```toml
+[mcp_servers.nexterm]
+command = "/Applications/NexTerm.app/Contents/MacOS/nexterm-mcp"
+args = ["--credential-file", "~/.config/nexterm/agents/<name>.cred"]
+tool_timeout_sec = 780
+```
+
+### Gentle Shell / pi (`~/.pi/agent/mcp.json`)
+
+Merge this entry into your user-level MCP configuration, then run `pi mcp list` or reload the session:
+
+```json
+{
+  "mcpServers": {
+    "nexterm": {
+      "command": "/Applications/NexTerm.app/Contents/MacOS/nexterm-mcp",
+      "args": ["--credential-file", "~/.config/nexterm/agents/<name>.cred"],
+      "timeout": 780
+    }
+  }
+}
+```
+
+### Other MCP clients (generic stdio JSON)
+
+```json
+{
+  "mcpServers": {
+    "nexterm": {
+      "command": "/Applications/NexTerm.app/Contents/MacOS/nexterm-mcp",
+      "args": ["--credential-file", "~/.config/nexterm/agents/<name>.cred"]
+    }
+  }
+}
+```
+
+The server supports MCP `2026-07-28` discovery and per-request versioning, plus `initialize` negotiation for older clients. If a client times out before you can approve a request, increase its tool timeout. Approval can take up to 120 seconds, plus the operation's own time budget (up to 600 seconds for a command). Claude Code's `MCP_TOOL_TIMEOUT` is in milliseconds (for example `780000`). The server bounds requests and output and runs one target call at a time per MCP process.
+
+Call `list_hosts` first and pass its current `alias` as `host` to `run_command`, `list_dir` or `read_file`. A missing socket reports `Agent access is disabled in NexTerm, or NexTerm is not running`. By default the socket is `~/Library/Application Support/com.jeffersonalvarez.nexterm/remote/agent.sock`; use `--socket <absolute-path>` to override it. After reconnecting, call `list_hosts` again; aliases cannot be carried across sockets. A disconnected command is never replayed automatically. Check the result on the host or in the audit log before deciding whether to repeat it.
 
 ## Security limits
 
