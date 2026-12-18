@@ -144,14 +144,22 @@ fn spawn_auto_lock_task(
 pub(crate) const SFTP_LISTING_LOG_TARGET: &str = "nexterm_sftp_listing";
 
 #[cfg(any(target_os = "macos", test))]
-fn open_daily_listing_log(dir: &std::path::Path, date: chrono::NaiveDate) -> std::io::Result<std::fs::File> {
+fn open_daily_listing_log(
+    dir: &std::path::Path,
+    date: chrono::NaiveDate,
+) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    options.append(true).create(true).open(dir.join(format!("sftp-{date}.log")))
+    options
+        .append(true)
+        .create(true)
+        .open(dir.join(format!("sftp-{date}.log")))
 }
 
 #[cfg(test)]
@@ -161,11 +169,26 @@ fn listing_log_appends_and_rolls_daily() {
     let dir = tempfile::tempdir().unwrap();
     let day = chrono::NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
     let next = day.succ_opt().unwrap();
-    open_daily_listing_log(dir.path(), day).unwrap().write_all(b"read\n").unwrap();
-    open_daily_listing_log(dir.path(), day).unwrap().write_all(b"serialized\n").unwrap();
-    open_daily_listing_log(dir.path(), next).unwrap().write_all(b"read\n").unwrap();
-    assert_eq!(std::fs::read(dir.path().join("sftp-2025-01-01.log")).unwrap(), b"read\nserialized\n");
-    assert_eq!(std::fs::read(dir.path().join("sftp-2025-01-02.log")).unwrap(), b"read\n");
+    open_daily_listing_log(dir.path(), day)
+        .unwrap()
+        .write_all(b"read\n")
+        .unwrap();
+    open_daily_listing_log(dir.path(), day)
+        .unwrap()
+        .write_all(b"serialized\n")
+        .unwrap();
+    open_daily_listing_log(dir.path(), next)
+        .unwrap()
+        .write_all(b"read\n")
+        .unwrap();
+    assert_eq!(
+        std::fs::read(dir.path().join("sftp-2025-01-01.log")).unwrap(),
+        b"read\nserialized\n"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("sftp-2025-01-02.log")).unwrap(),
+        b"read\n"
+    );
 }
 
 fn init_tracing() {
@@ -183,19 +206,21 @@ fn init_tracing() {
             eprintln!("Could not initialize persistent SFTP listing diagnostics");
             return None;
         }
-        Some(tracing_subscriber::fmt::layer()
-            .with_ansi(false)
-            .with_writer(move || -> Box<dyn std::io::Write> {
-                match open_daily_listing_log(&dir, chrono::Utc::now().date_naive()) {
-                    Ok(file) => Box::new(file),
-                    Err(_) => Box::new(std::io::sink()),
-                }
-            })
-            // Allow only the dedicated, path-free listing diagnostics on disk;
-            // existing app/dependency traces may carry command arguments.
-            .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
-                meta.target() == SFTP_LISTING_LOG_TARGET
-            })))
+        Some(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(move || -> Box<dyn std::io::Write> {
+                    match open_daily_listing_log(&dir, chrono::Utc::now().date_naive()) {
+                        Ok(file) => Box::new(file),
+                        Err(_) => Box::new(std::io::sink()),
+                    }
+                })
+                // Allow only the dedicated, path-free listing diagnostics on disk;
+                // existing app/dependency traces may carry command arguments.
+                .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
+                    meta.target() == SFTP_LISTING_LOG_TARGET
+                })),
+        )
     }));
     subscriber.init();
 }

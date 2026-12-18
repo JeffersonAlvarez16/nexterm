@@ -77,7 +77,12 @@ impl OutputBatcher {
         send(std::mem::take(&mut self.pending))
     }
 
-    fn push(&mut self, now: tokio::time::Instant, mut bytes: &[u8], mut send: impl FnMut(Vec<u8>) -> bool) -> bool {
+    fn push(
+        &mut self,
+        now: tokio::time::Instant,
+        mut bytes: &[u8],
+        mut send: impl FnMut(Vec<u8>) -> bool,
+    ) -> bool {
         if self.deadline().is_some_and(|deadline| now >= deadline) && !self.flush(now, &mut send) {
             return false;
         }
@@ -92,94 +97,6 @@ impl OutputBatcher {
             }
         }
         !immediate || self.flush(now, &mut send)
-    }
-}
-
-#[cfg(test)]
-mod output_tests {
-    use super::*;
-    use tokio::time::Instant;
-
-    #[test]
-    fn output_starts_immediately_then_combines_a_burst_at_the_deadline() {
-        let mut batch = OutputBatcher::default();
-        let start = Instant::now();
-        let mut events = Vec::new();
-        let mut send = |bytes| { events.push(bytes); true };
-        batch.push(start, b"echo", &mut send);
-        batch.push(start, b"one ", &mut send);
-        batch.push(start, b"two", &mut send);
-        batch.push(start + OUTPUT_INTERVAL, b"!", &mut send);
-        assert_eq!(events, [b"echo".to_vec(), b"one two".to_vec()]);
-    }
-
-    #[test]
-    fn interactive_echo_and_close_flush_pending_bytes_in_order() {
-        let mut batch = OutputBatcher::default();
-        let start = Instant::now();
-        let mut events = Vec::new();
-        let mut send = |bytes| { events.push(bytes); true };
-        batch.push(start, b"prompt", &mut send);
-        batch.push(start, b"pending ", &mut send);
-        assert_eq!(batch.deadline(), Some(start + OUTPUT_INTERVAL));
-        batch.interactive = true;
-        batch.push(start, b"typed", &mut send);
-        assert_eq!(batch.deadline(), None);
-        batch.push(start, b"tail", &mut send);
-        batch.flush(start, &mut send);
-        assert_eq!(events, [b"prompt".to_vec(), b"pending typed".to_vec(), b"tail".to_vec()]);
-    }
-
-    #[tokio::test]
-    async fn session_disconnect_flushes_buffered_terminal_output() {
-        use russh::keys::ssh_encoding::Decode;
-        use crate::state::{SessionHandle, SessionState};
-
-        let id = uuid::Uuid::new_v4();
-        let mut session = SessionHandle {
-            id, profile: Default::default(), user_id: uuid::Uuid::nil(), username: String::new(),
-            state: SessionState::Connected, ssh_handle: None, bastion_handle: None,
-            terminals: Default::default(), sftp: None, tunnels: Default::default(),
-            keepalive_task: None, monitoring_task: None, cancel_token: CancellationToken::new(),
-            remote_forward_registry: None,
-        };
-        let (command_tx, mut commands) = mpsc::channel(1);
-        let (ready_tx, ready) = tokio::sync::oneshot::channel();
-        let (output_tx, mut output) = mpsc::unbounded_channel();
-        let reader_task = tokio::spawn(async move {
-            let now = Instant::now();
-            let mut batch = OutputBatcher::default();
-            let mut send = |bytes| output_tx.send(bytes).is_ok();
-            batch.push(now, b"first", &mut send);
-            batch.push(now, b"tail", &mut send);
-            ready_tx.send(()).unwrap();
-            assert!(matches!(commands.recv().await, Some(TerminalCommand::Close)));
-            batch.flush(Instant::now(), &mut send);
-        });
-        session.terminals.insert(id, TerminalChannelHandle {
-            id, channel_id: russh::ChannelId::decode(&mut &[0; 4][..]).unwrap(), command_tx,
-            reader_task: Some(reader_task), cols: 80, rows: 24,
-        });
-        ready.await.unwrap();
-        assert_eq!(output.try_recv().unwrap(), b"first");
-        assert!(output.try_recv().is_err());
-        crate::ssh::session::disconnect(&mut session).await.unwrap();
-        assert_eq!(output.try_recv().expect("disconnect lost the pending batch"), b"tail");
-        assert!(session.terminals.is_empty());
-        assert_eq!(session.state, SessionState::Disconnected);
-    }
-
-    #[test]
-    fn terminal_output_is_capped_without_changing_byte_order() {
-        let mut batch = OutputBatcher::default();
-        let start = Instant::now();
-        let mut events = Vec::new();
-        let mut send = |bytes| { events.push(bytes); true };
-        let bytes = vec![42; OUTPUT_CAP * 2];
-        batch.push(start, &bytes, &mut send);
-        assert_eq!(events.len(), 2);
-        assert!(events.iter().all(|event| event.len() == OUTPUT_CAP));
-        assert_eq!(events.concat(), bytes);
     }
 }
 
@@ -454,4 +371,132 @@ pub async fn close_terminal(command_tx: &mpsc::Sender<TerminalCommand>) -> Resul
     // Use try_send for close — if the channel is full or closed, that's fine
     let _ = command_tx.try_send(TerminalCommand::Close);
     Ok(())
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+    use tokio::time::Instant;
+
+    #[test]
+    fn output_starts_immediately_then_combines_a_burst_at_the_deadline() {
+        let mut batch = OutputBatcher::default();
+        let start = Instant::now();
+        let mut events = Vec::new();
+        let mut send = |bytes| {
+            events.push(bytes);
+            true
+        };
+        batch.push(start, b"echo", &mut send);
+        batch.push(start, b"one ", &mut send);
+        batch.push(start, b"two", &mut send);
+        batch.push(start + OUTPUT_INTERVAL, b"!", &mut send);
+        assert_eq!(events, [b"echo".to_vec(), b"one two".to_vec()]);
+    }
+
+    #[test]
+    fn interactive_echo_and_close_flush_pending_bytes_in_order() {
+        let mut batch = OutputBatcher::default();
+        let start = Instant::now();
+        let mut events = Vec::new();
+        let mut send = |bytes| {
+            events.push(bytes);
+            true
+        };
+        batch.push(start, b"prompt", &mut send);
+        batch.push(start, b"pending ", &mut send);
+        assert_eq!(batch.deadline(), Some(start + OUTPUT_INTERVAL));
+        batch.interactive = true;
+        batch.push(start, b"typed", &mut send);
+        assert_eq!(batch.deadline(), None);
+        batch.push(start, b"tail", &mut send);
+        batch.flush(start, &mut send);
+        assert_eq!(
+            events,
+            [
+                b"prompt".to_vec(),
+                b"pending typed".to_vec(),
+                b"tail".to_vec()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn session_disconnect_flushes_buffered_terminal_output() {
+        use crate::state::{SessionHandle, SessionState};
+        use russh::keys::ssh_encoding::Decode;
+
+        let id = uuid::Uuid::new_v4();
+        let mut session = SessionHandle {
+            id,
+            profile: Default::default(),
+            user_id: uuid::Uuid::nil(),
+            username: String::new(),
+            state: SessionState::Connected,
+            ssh_handle: None,
+            bastion_handle: None,
+            terminals: Default::default(),
+            sftp: None,
+            tunnels: Default::default(),
+            keepalive_task: None,
+            monitoring_task: None,
+            cancel_token: CancellationToken::new(),
+            remote_forward_registry: None,
+        };
+        let (command_tx, mut commands) = mpsc::channel(1);
+        let (ready_tx, ready) = tokio::sync::oneshot::channel();
+        let (output_tx, mut output) = mpsc::unbounded_channel();
+        let reader_task = tokio::spawn(async move {
+            let now = Instant::now();
+            let mut batch = OutputBatcher::default();
+            let mut send = |bytes| output_tx.send(bytes).is_ok();
+            batch.push(now, b"first", &mut send);
+            batch.push(now, b"tail", &mut send);
+            ready_tx.send(()).unwrap();
+            assert!(matches!(
+                commands.recv().await,
+                Some(TerminalCommand::Close)
+            ));
+            batch.flush(Instant::now(), &mut send);
+        });
+        session.terminals.insert(
+            id,
+            TerminalChannelHandle {
+                id,
+                channel_id: russh::ChannelId::decode(&mut &[0; 4][..]).unwrap(),
+                command_tx,
+                reader_task: Some(reader_task),
+                cols: 80,
+                rows: 24,
+            },
+        );
+        ready.await.unwrap();
+        assert_eq!(output.try_recv().unwrap(), b"first");
+        assert!(output.try_recv().is_err());
+        crate::ssh::session::disconnect(&mut session).await.unwrap();
+        assert_eq!(
+            output
+                .try_recv()
+                .expect("disconnect lost the pending batch"),
+            b"tail"
+        );
+        assert!(session.terminals.is_empty());
+        assert_eq!(session.state, SessionState::Disconnected);
+    }
+
+    #[test]
+    fn terminal_output_is_capped_without_changing_byte_order() {
+        let mut batch = OutputBatcher::default();
+        let start = Instant::now();
+        let mut events = Vec::new();
+        let mut send = |bytes| {
+            events.push(bytes);
+            true
+        };
+        let bytes = vec![42; OUTPUT_CAP * 2];
+        batch.push(start, &bytes, &mut send);
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|event| event.len() == OUTPUT_CAP));
+        assert_eq!(events.concat(), bytes);
+    }
 }

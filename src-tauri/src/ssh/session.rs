@@ -1227,17 +1227,27 @@ pub async fn disconnect(handle: &mut SessionHandle) -> Result<(), AppError> {
     // Let each reader flush its pending IPC output before closing SSH. All
     // grace periods run concurrently, so many terminals cannot extend shutdown.
     const TERMINAL_DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
-    let readers = handle.terminals.drain().filter_map(|(id, terminal)| {
-        let _ = terminal.command_tx.try_send(crate::state::TerminalCommand::Close);
-        drop(terminal.command_tx);
-        terminal.reader_task.map(|task| (id, task))
-    }).collect::<Vec<_>>();
+    let readers = handle
+        .terminals
+        .drain()
+        .filter_map(|(id, terminal)| {
+            let _ = terminal
+                .command_tx
+                .try_send(crate::state::TerminalCommand::Close);
+            drop(terminal.command_tx);
+            terminal.reader_task.map(|task| (id, task))
+        })
+        .collect::<Vec<_>>();
     futures_util::future::join_all(readers.into_iter().map(|(id, mut task)| async move {
-        if tokio::time::timeout(TERMINAL_DRAIN_TIMEOUT, &mut task).await.is_err() {
+        if tokio::time::timeout(TERMINAL_DRAIN_TIMEOUT, &mut task)
+            .await
+            .is_err()
+        {
             tracing::debug!("Terminal {id} did not drain before SSH disconnect");
             task.abort();
         }
-    })).await;
+    }))
+    .await;
 
     // Close SFTP session if open
     if let Some(sftp) = handle.sftp.take() {

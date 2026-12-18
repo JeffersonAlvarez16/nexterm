@@ -291,7 +291,11 @@ async fn unregister_transfer(
     completion: TransferCompletion,
     result: Result<TransferId, AppError>,
 ) -> Result<TransferId, AppError> {
-    if let Some(sftp) = state.sessions.lock().await.get_mut(&session_id)
+    if let Some(sftp) = state
+        .sessions
+        .lock()
+        .await
+        .get_mut(&session_id)
         .and_then(|session| session.sftp.as_mut())
         .filter(|sftp| Arc::ptr_eq(&sftp.session, sftp_session))
     {
@@ -416,7 +420,13 @@ impl From<FileEntry> for CompactListingEntry {
             (FileType::Other, _) => Some(5),
             (FileType::Symlink, _) => Some(6),
         };
-        Self(entry.name, entry.size, entry.modified, entry.permissions, kind)
+        Self(
+            entry.name,
+            entry.size,
+            entry.modified,
+            entry.permissions,
+            kind,
+        )
     }
 }
 
@@ -450,7 +460,8 @@ impl ListingOutput {
         let json = serde_json::to_string(&event)?;
         self.serialize += start.elapsed();
         self.bytes += json.len();
-        self.channel.send(Response::new(json))
+        self.channel
+            .send(Response::new(json))
             .map_err(|_| AppError::Sftp("Could not send directory listing to the browser".into()))
     }
 
@@ -462,9 +473,13 @@ impl ListingOutput {
         self.entries += entries.len();
         // Bound messages queued in Tauri and the webview. A final checkpoint
         // also guarantees that IPC completion cannot overtake the final batch.
-        let checkpoint = (finish || self.batches % LISTING_BATCH_WINDOW == 0).then_some(self.batches);
+        let checkpoint =
+            (finish || self.batches.is_multiple_of(LISTING_BATCH_WINDOW)).then_some(self.batches);
         let entries = entries.into_iter().map(CompactListingEntry::from).collect();
-        self.send(ListingEvent::Batch { entries, checkpoint })?;
+        self.send(ListingEvent::Batch {
+            entries,
+            checkpoint,
+        })?;
         if self.entries != 0 && self.first_batch.is_none() {
             self.first_batch = Some(self.started.elapsed());
         }
@@ -503,7 +518,9 @@ pub async fn sftp_list_dir(
     let key = (session_id, request_id);
     let (ssh, cancel, ack) = {
         let sessions = state.sessions.lock().await;
-        let session = sessions.get(&session_id).ok_or(AppError::SessionNotFound(session_id))?;
+        let session = sessions
+            .get(&session_id)
+            .ok_or(AppError::SessionNotFound(session_id))?;
         if session.state != crate::state::SessionState::Connected {
             return Err(AppError::NotConnected);
         }
@@ -513,10 +530,15 @@ pub async fn sftp_list_dir(
         let mut active = LISTINGS.lock().unwrap();
         match active.entry(key) {
             std::collections::btree_map::Entry::Vacant(slot) => {
-                slot.insert(ListingControl { cancel: cancel.clone(), ack: ack_tx });
+                slot.insert(ListingControl {
+                    cancel: cancel.clone(),
+                    ack: ack_tx,
+                });
             }
             std::collections::btree_map::Entry::Occupied(_) => {
-                return Err(AppError::Sftp("Directory listing request is already active".into()));
+                return Err(AppError::Sftp(
+                    "Directory listing request is already active".into(),
+                ));
             }
         }
         (ssh, cancel, ack_rx)
@@ -524,8 +546,16 @@ pub async fn sftp_list_dir(
     let _registration = ListingRegistration(key);
     let started = Instant::now();
     let mut output = ListingOutput {
-        channel: on_entries, cancel: cancel.clone(), ack, started, first_batch: None,
-        batches: 0, bytes: 0, entries: 0, serialize: Duration::ZERO, wait: Duration::ZERO,
+        channel: on_entries,
+        cancel: cancel.clone(),
+        ack,
+        started,
+        first_batch: None,
+        batches: 0,
+        bytes: 0,
+        entries: 0,
+        serialize: Duration::ZERO,
+        wait: Duration::ZERO,
     };
 
     output.send(ListingEvent::Ready)?;
@@ -551,7 +581,8 @@ pub async fn sftp_list_dir(
             }
         }
         output.batch(Vec::new(), true).await
-    }.await;
+    }
+    .await;
     tracing::info!(target: crate::SFTP_LISTING_LOG_TARGET, %request_id, successful = result.is_ok(),
         cancelled = cancel.is_cancelled(), entries = output.entries, batches = output.batches,
         json_bytes = output.bytes, serialize_ms = output.serialize.as_millis() as u64,
@@ -918,7 +949,8 @@ async fn sftp_download_folder_inner(
     .await
     .inspect_err(|error| sftp::report_download_failure(error, transfer_id, &on_progress))?;
 
-    let prepared = plan_id.and_then(|id| take_download_plan(id, &sftp_session, &remote_path, &local));
+    let prepared =
+        plan_id.and_then(|id| take_download_plan(id, &sftp_session, &remote_path, &local));
     let result = sftp::download_dir(
         &sftp_session,
         &ssh,
@@ -1020,16 +1052,28 @@ async fn cancel_transfer_inner(
             .sftp
             .as_ref()
             .ok_or_else(|| AppError::Sftp("SFTP session not available".into()))?;
-        let transfer = sftp_handle.active_transfers.get(&transfer_id)
+        let transfer = sftp_handle
+            .active_transfers
+            .get(&transfer_id)
             .ok_or_else(|| AppError::Sftp(format!("Transfer not found: {transfer_id}")))?;
-        let outcome = TRANSFER_OUTCOMES.lock().unwrap().get(&transfer_id).cloned()
+        let outcome = TRANSFER_OUTCOMES
+            .lock()
+            .unwrap()
+            .get(&transfer_id)
+            .cloned()
             .ok_or_else(|| AppError::Sftp("SFTP transfer cleanup could not be confirmed".into()))?;
         transfer.cancel_token.cancel();
         outcome
     };
-    let status = outcome.wait_for(Option::is_some).await
+    let status = outcome
+        .wait_for(Option::is_some)
+        .await
         .map_err(|_| AppError::Sftp("SFTP transfer cleanup could not be confirmed".into()))?;
-    status.as_ref().expect("watch predicate checked").clone().map_err(AppError::Sftp)?;
+    status
+        .as_ref()
+        .expect("watch predicate checked")
+        .clone()
+        .map_err(AppError::Sftp)?;
     tracing::info!("Cancelled transfer {transfer_id}");
     Ok(())
 }
@@ -1483,15 +1527,24 @@ fn expire_download_plans(plans: &mut VecDeque<PreparedDownload>) {
 }
 
 fn remember_download_plan(plan: PreparedDownload) {
-    if plan.plan.approximate_size() > MAX_PLAN_BYTES { return; }
+    if plan.plan.approximate_size() > MAX_PLAN_BYTES {
+        return;
+    }
     let mut plans = DOWNLOAD_PLANS.lock().unwrap();
     expire_download_plans(&mut plans);
     plans.retain(|existing| existing.id != plan.id || !existing.session.ptr_eq(&plan.session));
-    if plans.len() == MAX_PLANS { plans.pop_front(); }
+    if plans.len() == MAX_PLANS {
+        plans.pop_front();
+    }
     plans.push_back(plan);
 }
 
-fn take_download_plan(id: Uuid, session: &Arc<SftpSession>, remote: &str, local: &Path) -> Option<sftp::DownloadPlan> {
+fn take_download_plan(
+    id: Uuid,
+    session: &Arc<SftpSession>,
+    remote: &str,
+    local: &Path,
+) -> Option<sftp::DownloadPlan> {
     let mut plans = DOWNLOAD_PLANS.lock().unwrap();
     expire_download_plans(&mut plans);
     let owner = Arc::downgrade(session);
@@ -1522,8 +1575,12 @@ pub async fn sftp_check_conflicts(
     let (conflicts, plan) = sftp::check_conflicts(&sftp_session, &remote_path, &local).await?;
     if let Some(id) = plan_id {
         remember_download_plan(PreparedDownload {
-            id, session: Arc::downgrade(&sftp_session), remote: remote_path,
-            local, prepared_at: Instant::now(), plan,
+            id,
+            session: Arc::downgrade(&sftp_session),
+            remote: remote_path,
+            local,
+            prepared_at: Instant::now(),
+            plan,
         });
     }
     Ok(conflicts)
@@ -1544,21 +1601,38 @@ mod tests {
         let messages = Arc::new(Mutex::new(Vec::new()));
         let captured = messages.clone();
         let channel = Channel::new(move |body| {
-            let InvokeResponseBody::Json(body) = body else { panic!("expected JSON event"); };
+            let InvokeResponseBody::Json(body) = body else {
+                panic!("expected JSON event");
+            };
             captured.lock().unwrap().push(body);
             Ok(())
         });
         let mut output = ListingOutput {
-            channel, cancel, ack, started: Instant::now(), first_batch: None,
-            batches: 0, bytes: 0, entries: 0, serialize: Duration::ZERO, wait: Duration::ZERO,
+            channel,
+            cancel,
+            ack,
+            started: Instant::now(),
+            first_batch: None,
+            batches: 0,
+            bytes: 0,
+            entries: 0,
+            serialize: Duration::ZERO,
+            wait: Duration::ZERO,
         };
         let make_file = |i| {
             let name = format!("FACTURA{i:05}.xml");
             FileEntry {
                 path: format!("/home/example/BUZZSRI/errores/{name}"),
-                name, file_type: FileType::File, size: 8192 + i, permissions: 0o100644,
-                permissions_str: "-rw-r--r--".into(), modified: Some(1_700_000_000 + i as i64),
-                accessed: Some(1_700_000_000), owner: Some(1000), group: Some(1000), link_target: None,
+                name,
+                file_type: FileType::File,
+                size: 8192 + i,
+                permissions: 0o100644,
+                permissions_str: "-rw-r--r--".into(),
+                modified: Some(1_700_000_000 + i as i64),
+                accessed: Some(1_700_000_000),
+                owner: Some(1000),
+                group: Some(1000),
+                link_target: None,
             }
         };
         const TOTAL: usize = 75_000;
@@ -1566,7 +1640,8 @@ mod tests {
         let mut before = r#"{"type":"ready"}"#.len();
         for (i, start) in (0..TOTAL).step_by(listing::BATCH_SIZE).enumerate() {
             let entries: Vec<_> = (start..(start + listing::BATCH_SIZE).min(TOTAL))
-                .map(|index| make_file(index as u64)).collect();
+                .map(|index| make_file(index as u64))
+                .collect();
             let mut legacy = json!({ "type": "batch", "entries": &entries });
             if (i + 1) % LISTING_BATCH_WINDOW as usize == 0 {
                 legacy["checkpoint"] = json!(i + 1);
@@ -1575,18 +1650,29 @@ mod tests {
             output.batch(entries, false).await.unwrap();
         }
         let final_checkpoint = output.batches + 1;
-        before += json!({ "type": "batch", "entries": [], "checkpoint": final_checkpoint }).to_string().len();
+        before += json!({ "type": "batch", "entries": [], "checkpoint": final_checkpoint })
+            .to_string()
+            .len();
         output.batch(Vec::new(), true).await.unwrap();
         let messages = messages.lock().unwrap();
         let after: usize = messages.iter().map(String::len).sum();
-        assert!(after * 3 <= before, "listing JSON bytes (old -> compact): {before} -> {after}");
+        assert!(
+            after * 3 <= before,
+            "listing JSON bytes (old -> compact): {before} -> {after}"
+        );
         assert_eq!((before, after), (17_625_611, 3_300_611));
         assert_eq!(output.bytes, after);
         assert_eq!(output.entries, TOTAL);
         let first: Value = serde_json::from_str(&messages[1]).unwrap();
-        assert_eq!(first["entries"][0], json!(["FACTURA00000.xml", 8192, 1_700_000_000, 0o100644]));
+        assert_eq!(
+            first["entries"][0],
+            json!(["FACTURA00000.xml", 8192, 1_700_000_000, 0o100644])
+        );
         let final_event: Value = serde_json::from_str(messages.last().unwrap()).unwrap();
-        assert_eq!(final_event, json!({ "type": "batch", "entries": [], "checkpoint": final_checkpoint }));
+        assert_eq!(
+            final_event,
+            json!({ "type": "batch", "entries": [], "checkpoint": final_checkpoint })
+        );
         drop(ack_tx);
     }
 
@@ -1603,11 +1689,22 @@ mod tests {
             (FileType::Symlink, None, 6),
         ] {
             let row = CompactListingEntry::from(FileEntry {
-                name: "é\".txt".into(), path: "/parent/é\".txt".into(), file_type, size: 7,
-                permissions: 0o755, permissions_str: "unused".into(), modified: None,
-                accessed: None, owner: None, group: None, link_target: link_target.map(str::to_owned),
+                name: "é\".txt".into(),
+                path: "/parent/é\".txt".into(),
+                file_type,
+                size: 7,
+                permissions: 0o755,
+                permissions_str: "unused".into(),
+                modified: None,
+                accessed: None,
+                owner: None,
+                group: None,
+                link_target: link_target.map(str::to_owned),
             });
-            assert_eq!(serde_json::to_value(row).unwrap(), json!(["é\".txt", 7, null, 0o755, kind]));
+            assert_eq!(
+                serde_json::to_value(row).unwrap(),
+                json!(["é\".txt", 7, null, 0o755, kind])
+            );
         }
     }
 
@@ -1618,8 +1715,16 @@ mod tests {
         let cancel = CancellationToken::new();
         let channel = Channel::new(|_| Ok(()));
         let mut output = ListingOutput {
-            channel, cancel: cancel.clone(), ack, started: Instant::now(), first_batch: None,
-            batches: 0, bytes: 0, entries: 0, serialize: Duration::ZERO, wait: Duration::ZERO,
+            channel,
+            cancel: cancel.clone(),
+            ack,
+            started: Instant::now(),
+            first_batch: None,
+            batches: 0,
+            bytes: 0,
+            entries: 0,
+            serialize: Duration::ZERO,
+            wait: Duration::ZERO,
         };
 
         for _ in 1..LISTING_BATCH_WINDOW {
@@ -1674,13 +1779,15 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_ipc_acknowledges_only_after_transfer_cleanup() {
-        use russh_sftp::{protocol::StatusCode, server};
         use super::*;
+        use russh_sftp::{protocol::StatusCode, server};
 
         struct Peer;
         impl server::Handler for Peer {
             type Error = StatusCode;
-            fn unimplemented(&self) -> Self::Error { StatusCode::OpUnsupported }
+            fn unimplemented(&self) -> Self::Error {
+                StatusCode::OpUnsupported
+            }
         }
         let (client, peer) = tokio::io::duplex(1024);
         server::run(peer, Peer).await;
@@ -1692,10 +1799,18 @@ mod tests {
         let mut session = make_disconnected_session(session_id);
         session.sftp = Some(crate::state::SftpSessionHandle {
             session: sftp.clone(),
-            active_transfers: [(transfer_id, TransferState {
-                id: transfer_id, direction: TransferDirection::Upload, file_name: "file".into(),
-                total_bytes: 42, bytes_transferred: 0, cancel_token: token.clone(),
-            })].into(),
+            active_transfers: [(
+                transfer_id,
+                TransferState {
+                    id: transfer_id,
+                    direction: TransferDirection::Upload,
+                    file_name: "file".into(),
+                    total_bytes: 42,
+                    bytes_transferred: 0,
+                    cancel_token: token.clone(),
+                },
+            )]
+            .into(),
         });
         state.sessions.lock().await.insert(session_id, session);
         let completion = TransferCompletion::track(transfer_id);
@@ -1706,11 +1821,26 @@ mod tests {
             _ = std::future::ready(()) => {}
         }
         assert!(token.is_cancelled());
-        assert!(state.sessions.try_lock().is_ok(), "cancel held the sessions lock while waiting");
-        let result = unregister_transfer(&state, session_id, &sftp, completion, Err(AppError::TransferCancelled)).await;
+        assert!(
+            state.sessions.try_lock().is_ok(),
+            "cancel held the sessions lock while waiting"
+        );
+        let result = unregister_transfer(
+            &state,
+            session_id,
+            &sftp,
+            completion,
+            Err(AppError::TransferCancelled),
+        )
+        .await;
         assert!(matches!(result, Err(AppError::TransferCancelled)));
         cancel.await.unwrap();
-        assert!(state.sessions.lock().await[&session_id].sftp.as_ref().unwrap().active_transfers.is_empty());
+        assert!(state.sessions.lock().await[&session_id]
+            .sftp
+            .as_ref()
+            .unwrap()
+            .active_transfers
+            .is_empty());
     }
 
     #[tokio::test]

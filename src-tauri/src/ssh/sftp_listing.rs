@@ -72,7 +72,9 @@ where
     F: Future<Output = Result<SshChannel, AppError>> + Send + 'static,
 {
     let permit = slot.try_acquire_owned().map_err(|error| match error {
-        TryAcquireError::NoPermits => AppError::Sftp("Dedicated SFTP listing channel is busy".into()),
+        TryAcquireError::NoPermits => {
+            AppError::Sftp("Dedicated SFTP listing channel is busy".into())
+        }
         TryAcquireError::Closed => AppError::NotConnected,
     })?;
     let (send, receive) = oneshot::channel();
@@ -110,20 +112,30 @@ pub(crate) async fn open(
             // Keep this read lock to close late confirmations; if the peer
             // never replies, it can remain held until the transport closes.
             ssh.channel_open_session().await.map_err(AppError::Ssh)
-        }).await?;
-        opened.channel.as_ref().unwrap().request_subsystem(true, "sftp").await
+        })
+        .await?;
+        opened
+            .channel
+            .as_ref()
+            .unwrap()
+            .request_subsystem(true, "sftp")
+            .await
             .map_err(|err| AppError::Sftp(format!("Failed to request SFTP subsystem: {err}")))?;
         let stream = opened.channel.take().unwrap().into_stream();
         drop(opened);
         initialize(stream).await
-    }).await
+    })
+    .await
 }
 
 pub(super) async fn initialize(
     transport: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 ) -> Result<RawSftpSession, AppError> {
     let session = RawSftpSession::new(transport);
-    session.init().await.map_err(|err| AppError::Sftp(format!("Failed to initialize SFTP listing: {err}")))?;
+    session
+        .init()
+        .await
+        .map_err(|err| AppError::Sftp(format!("Failed to initialize SFTP listing: {err}")))?;
     session.set_timeout(30).await;
     Ok(session)
 }
@@ -147,7 +159,10 @@ impl Timing {
 }
 
 pub(crate) trait BatchSink: Send {
-    fn send_batch(&mut self, entries: Vec<FileEntry>) -> impl Future<Output = Result<(), AppError>> + Send;
+    fn send_batch(
+        &mut self,
+        entries: Vec<FileEntry>,
+    ) -> impl Future<Output = Result<(), AppError>> + Send;
 }
 
 #[derive(Clone, Copy)]
@@ -174,7 +189,9 @@ async fn emit_batch(
 ) -> Result<(), AppError> {
     let start = Instant::now();
     {
-        let links: Vec<_> = entries.iter().enumerate()
+        let links: Vec<_> = entries
+            .iter()
+            .enumerate()
             .filter(|(_, entry)| entry.file_type == FileType::Symlink)
             .map(|(index, entry)| (index, entry.path.clone()))
             .collect();
@@ -188,7 +205,8 @@ async fn emit_batch(
                 Err(_) => "broken",
             };
             Some((index, target))
-        })).buffer_unordered(STAT_WINDOW);
+        }))
+        .buffer_unordered(STAT_WINDOW);
         futures_util::pin_mut!(results);
         while let Some(result) = results.next().await {
             if let Some((index, target)) = result {
@@ -259,7 +277,11 @@ async fn read_raw(
         match reply {
             Some(Ok(page)) => {
                 timing.reads += 1;
-                for file in page.files.into_iter().filter(|file| is_entry(&file.filename)) {
+                for file in page
+                    .files
+                    .into_iter()
+                    .filter(|file| is_entry(&file.filename))
+                {
                     let entry_path = remote_join(path, &file.filename);
                     let file_type = match file.attrs.file_type() {
                         RemoteFileType::Dir => FileType::Directory,
@@ -271,7 +293,8 @@ async fn read_raw(
                     // READDIR type is a POSIX mode field, not independent bits.
                     // Match the high-level listing for special files as well.
                     if entry.file_type != file_type {
-                        entry.permissions_str = format_unix_permissions(entry.permissions, &file_type);
+                        entry.permissions_str =
+                            format_unix_permissions(entry.permissions, &file_type);
                         entry.file_type = file_type;
                     }
                     batch.push(entry);
@@ -323,9 +346,11 @@ pub(crate) async fn stream_shared(
         tokio::spawn(async move { session.read_dir(path).await })
     };
     let listing = cancellable(cancel, async {
-        read.await.map_err(|_| AppError::Sftp("SFTP directory read stopped".into()))?
+        read.await
+            .map_err(|_| AppError::Sftp("SFTP directory read stopped".into()))?
             .map_err(|err| list_error(&path, err))
-    }).await;
+    })
+    .await;
     timing.readdir = start.elapsed();
     let result = async {
         let mut entries = listing?.map(|entry| dir_entry_to_file_entry(&entry, &path));
@@ -340,7 +365,8 @@ pub(crate) async fn stream_shared(
             emit_batch(batch, lookup, sink, &mut timing, cancel).await?;
         }
         Ok(())
-    }.await;
+    }
+    .await;
     timing.report(request_id, "shared", result.is_ok());
     result
 }
