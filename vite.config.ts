@@ -14,6 +14,16 @@ export default defineConfig(async () => ({
     setupFiles: ["./src/test/setup.ts"],
   },
 
+  build: {
+    // xterm 6.0.0 ships pre-minified ESM; re-minifying it with esbuild at an
+    // es2020 target (Vite's default "modules") lowers `||=` and turns a local
+    // into an undeclared identifier inside InputHandler.requestMode, so DECRQM
+    // queries (sent by vim at startup) throw and the terminal stops rendering.
+    // See xtermjs/xterm.js#5800 and evanw/esbuild#4508. WKWebView on supported
+    // macOS and WebView2 both run ES2022.
+    target: "es2022",
+  },
+
   // Vite options tailored for Tauri development
   clearScreen: false,
   server: {
