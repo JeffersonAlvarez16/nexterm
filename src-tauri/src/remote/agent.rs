@@ -19,7 +19,11 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::{agent::audit::AuditLog, profile::ConnectionProfile, state::SharedSessions};
+use crate::{
+    agent::audit::{AuditLog, AuditRecord},
+    profile::ConnectionProfile,
+    state::SharedSessions,
+};
 
 use super::{
     bind_socket,
@@ -100,6 +104,20 @@ struct State {
     leases: HashMap<Uuid, Arc<Lease>>,
 }
 
+impl State {
+    fn identity(&self, id: Uuid) -> Option<(&Agent, &Arc<Lease>)> {
+        if !self.registry.enabled || self.registry.kill_switch {
+            return None;
+        }
+        let agent = self
+            .registry
+            .agents
+            .iter()
+            .find(|a| a.id == id && a.enabled)?;
+        Some((agent, self.leases.get(&id)?))
+    }
+}
+
 struct Listener {
     stop: CancellationToken,
     _file: SocketFile,
@@ -116,6 +134,8 @@ pub(crate) struct ApprovalView {
     request_id: Uuid,
     agent_name: String,
     host: String,
+    profile_id: Uuid,
+    protected: bool,
     operation: &'static str,
     target: String,
     expires_at: chrono::DateTime<Utc>,
@@ -359,16 +379,36 @@ impl Service {
 
     fn identity(&self, id: Uuid) -> Option<(Agent, Arc<Lease>)> {
         let state = self.state.lock().unwrap();
-        if !state.registry.enabled || state.registry.kill_switch {
-            return None;
+        let (agent, lease) = state.identity(id)?;
+        Some((agent.clone(), lease.clone()))
+    }
+
+    fn with_live_agent<T>(
+        &self,
+        id: Uuid,
+        expected: &Lease,
+        use_agent: impl FnOnce(&Agent) -> T,
+    ) -> Result<T, &'static str> {
+        let state = self.state.lock().unwrap();
+        let (agent, lease) = state.identity(id).ok_or("UNAUTHENTICATED")?;
+        if !std::ptr::eq(expected, lease.as_ref()) || lease.stop.is_cancelled() {
+            return Err("UNAUTHENTICATED");
         }
-        let agent = state
-            .registry
-            .agents
-            .iter()
-            .find(|a| a.id == id && a.enabled)?
-            .clone();
-        Some((agent, state.leases.get(&id)?.clone()))
+        Ok(use_agent(agent))
+    }
+
+    pub(crate) async fn audit_recent(
+        &self,
+        limit: usize,
+        agent_id: Option<Uuid>,
+    ) -> io::Result<Vec<AuditRecord>> {
+        let log = self.audit.clone();
+        spawn_blocking(move || {
+            let id = agent_id.map(|id| id.to_string());
+            log.read_recent(limit, id.as_deref())
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     pub(crate) fn respond(&self, id: Uuid, approve: bool) -> io::Result<()> {

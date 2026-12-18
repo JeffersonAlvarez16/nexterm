@@ -373,6 +373,8 @@ pub fn run() {
             #[cfg(all(desktop, target_os = "macos"))]
             commands::agent::agent_list,
             #[cfg(all(desktop, target_os = "macos"))]
+            commands::agent::agent_audit_recent,
+            #[cfg(all(desktop, target_os = "macos"))]
             commands::agent::agents_kill_switch,
             #[cfg(all(desktop, target_os = "macos"))]
             commands::agent::agent_access_enabled,

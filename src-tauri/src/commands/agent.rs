@@ -7,6 +7,7 @@ use tauri::{AppHandle, Emitter, EventTarget, Manager, State, Window};
 use uuid::Uuid;
 
 use crate::{
+    agent::audit::AuditRecord,
     error::AppError,
     remote::agent::{Enrollment, Registry, Rule, Service},
     state::AppState,
@@ -122,6 +123,21 @@ pub(crate) async fn agent_list(
 ) -> Result<Registry, AppError> {
     local(&window)?;
     Ok(service(&app, &state).await?.list())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn agent_audit_recent(
+    app: AppHandle,
+    window: Window,
+    state: State<'_, AppState>,
+    limit: usize,
+    agent_id: Option<Uuid>,
+) -> Result<Vec<AuditRecord>, AppError> {
+    local(&window)?;
+    Ok(service(&app, &state)
+        .await?
+        .audit_recent(limit, agent_id)
+        .await?)
 }
 
 #[tauri::command]

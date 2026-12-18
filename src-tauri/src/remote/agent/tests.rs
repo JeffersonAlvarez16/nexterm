@@ -3,7 +3,12 @@ use std::os::unix::fs::PermissionsExt;
 use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha2::Sha256;
-use tokio::{io::AsyncReadExt, net::UnixStream, sync::mpsc, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+    sync::mpsc,
+    time::timeout,
+};
 
 use super::{registry::Keys, *};
 use crate::{
@@ -200,6 +205,208 @@ async fn agent_access_listens_only_when_enabled_on_a_separate_socket() {
 }
 
 #[tokio::test]
+async fn agent_disable_closes_links_and_preserves_metadata() {
+    let desktop = Desktop::new();
+    let enrollment = desktop
+        .create(vec![Uuid::new_v4()], vec![Rule::Exact("status".into())])
+        .await;
+    let original = serde_json::to_value(desktop.service.list()).unwrap();
+    desktop.service.set_enabled(true).await.unwrap();
+    let mut first = desktop.connect(&enrollment).await;
+    let mut second = desktop.connect(&enrollment).await;
+
+    desktop.service.set_enabled(false).await.unwrap();
+    eof(&mut first).await;
+    eof(&mut second).await;
+    assert!(UnixStream::connect(desktop.path()).await.is_err());
+    let listed = serde_json::to_value(desktop.service.list()).unwrap();
+    assert_eq!(listed, original);
+    assert!(!listed.to_string().contains(&enrollment.credential));
+    let restored =
+        Service::new(&desktop.data, &desktop.app, desktop.keys.clone(), |_| false).unwrap();
+    assert_eq!(serde_json::to_value(restored.list()).unwrap(), listed);
+    restored.restore().await.unwrap();
+    assert!(UnixStream::connect(desktop.path()).await.is_err());
+
+    desktop.service.set_enabled(true).await.unwrap();
+    let mut link = desktop.connect(&enrollment).await;
+    send(
+        &mut link,
+        json!({"type":"request","op":"list_hosts","rid":"restored"}),
+    )
+    .await;
+    assert_eq!(
+        recv(&mut link).await,
+        json!({"type":"response","rid":"restored","result":{"hosts":[]}})
+    );
+    assert_eq!(desktop.service.list().agents.len(), 1);
+}
+
+#[tokio::test]
+async fn agent_requests_revalidate_registry_without_lease_cancellation() {
+    for change in ["remove", "disable_agent", "disable_access", "kill"] {
+        let desktop = Desktop::new();
+        let enrollment = desktop.create(vec![], vec![]).await;
+        desktop.service.set_enabled(true).await.unwrap();
+        let mut link = desktop.connect(&enrollment).await;
+        // Inject stale leases without exercising the independent cancellation path.
+        {
+            let mut state = desktop.service.state.lock().unwrap();
+            match change {
+                "remove" => state.registry.agents.clear(),
+                "disable_agent" => state.registry.agents[0].enabled = false,
+                "disable_access" => state.registry.enabled = false,
+                "kill" => state.registry.kill_switch = true,
+                _ => unreachable!(),
+            }
+        }
+        let before = serde_json::to_value(desktop.service.list()).unwrap();
+        send(
+            &mut link,
+            json!({"type":"request","op":"list_hosts","rid":change}),
+        )
+        .await;
+        assert_eq!(
+            recv(&mut link).await,
+            json!({"type":"response","rid":change,"error":"UNAUTHENTICATED"}),
+            "{change}"
+        );
+        let rows = desktop.service.audit.read_recent(10, None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].decision, crate::agent::audit::Decision::Denied);
+        assert_eq!(
+            rows[0].result.as_ref().unwrap().outcome.as_deref(),
+            Some("UNAUTHENTICATED")
+        );
+        assert_eq!(
+            serde_json::to_value(desktop.service.list()).unwrap(),
+            before
+        );
+    }
+}
+
+#[tokio::test]
+async fn agent_audits_protocol_rejections_without_logging_wire_fields() {
+    let desktop = Desktop::new();
+    let enrollment = desktop.create(vec![], vec![]).await;
+    let other = desktop.create(vec![], vec![]).await;
+    desktop.service.set_enabled(true).await.unwrap();
+    let mut link = desktop.connect(&enrollment).await;
+    let before = serde_json::to_value(desktop.service.list()).unwrap();
+    let wire_secret = "opaque-wire-marker";
+
+    send(
+        &mut link,
+        json!({"type":"request","op":wire_secret,"rid":"unknown","command":wire_secret}),
+    )
+    .await;
+    assert_eq!(
+        recv(&mut link).await,
+        json!({"type":"response","rid":"unknown","error":"INVALID_REQUEST"})
+    );
+    send(
+        &mut link,
+        json!({"type":"request","op":"run_command","rid":"invalid","alias":Uuid::new_v4(),
+               "command":wire_secret,"timeout_secs":0}),
+    )
+    .await;
+    assert_eq!(
+        recv(&mut link).await,
+        json!({"type":"response","rid":"invalid","error":"INVALID_REQUEST"})
+    );
+    let body = format!("{{\"op\":\"{wire_secret}\"");
+    link.write_u32((1 + body.len()) as u32).await.unwrap();
+    link.write_u8(1).await.unwrap();
+    link.write_all(body.as_bytes()).await.unwrap();
+    eof(&mut link).await;
+
+    let mut missing_rid = desktop.connect(&enrollment).await;
+    send(
+        &mut missing_rid,
+        json!({"type":"request","op":"list_hosts","rid":""}),
+    )
+    .await;
+    eof(&mut missing_rid).await;
+
+    let mut oversized = desktop.connect(&enrollment).await;
+    oversized.write_u32(16 * 1024 + 2).await.unwrap();
+    eof(&mut oversized).await;
+    let mut pre_auth_oversized = UnixStream::connect(desktop.path()).await.unwrap();
+    pre_auth_oversized.write_u32(16 * 1024 + 2).await.unwrap();
+    assert_eq!(
+        recv(&mut pre_auth_oversized).await,
+        json!({"type":"error","error":"UNAUTHENTICATED"})
+    );
+    eof(&mut pre_auth_oversized).await;
+
+    let (mut wrong, failure) = desktop.auth(&other, [0; 32]).await;
+    assert_eq!(failure, json!({"type":"error","error":"UNAUTHENTICATED"}));
+    eof(&mut wrong).await;
+
+    let rows = desktop.service.audit.read_recent(20, None).unwrap();
+    assert_eq!(rows.len(), 7);
+    for (index, (kind, outcome)) in [
+        ("auth_failure", "UNAUTHENTICATED"),
+        ("oversized_frame", "UNAUTHENTICATED"),
+        ("oversized_frame", "INVALID_REQUEST"),
+        ("malformed_request", "INVALID_REQUEST"),
+        ("malformed_request", "INVALID_REQUEST"),
+        ("malformed_request", "INVALID_REQUEST"),
+        ("unknown_operation", "INVALID_REQUEST"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let row = serde_json::to_value(&rows[index]).unwrap();
+        assert_eq!(row["request_kind"], kind);
+        assert_eq!(row["decision"], "rejected");
+        assert_eq!(row["approver"], "none");
+        assert_eq!(row["result"]["outcome"], outcome);
+        assert_eq!(row["result"]["stdout_bytes"], 0);
+        assert_eq!(row["result"]["stderr_bytes"], 0);
+        for field in [
+            "profile_id",
+            "host_label",
+            "command_or_path",
+            "output_excerpt",
+        ] {
+            assert!(row[field].is_null(), "{field}: {row}");
+        }
+        if index < 2 {
+            assert_eq!(row["agent_id"], "");
+            assert_eq!(row["agent_name"], "");
+        } else {
+            assert_eq!(row["agent_id"], enrollment.agent_id.to_string());
+            assert_eq!(row["agent_name"], "Tester");
+        }
+        assert!(!row.to_string().contains(wire_secret));
+    }
+    assert_eq!(
+        serde_json::to_value(desktop.service.list()).unwrap(),
+        before
+    );
+    let recent = desktop
+        .service
+        .audit_recent(2, Some(enrollment.agent_id))
+        .await
+        .unwrap();
+    assert_eq!(recent, rows[2..4]);
+    assert!(desktop
+        .service
+        .audit_recent(0, None)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(desktop
+        .service
+        .audit_recent(20, Some(other.agent_id))
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(desktop.service.audit_recent(20, None).await.unwrap(), rows);
+}
+
+#[tokio::test]
 async fn agent_wrong_key_disabled_revoked_and_killed_links() {
     let desktop = Desktop::new();
     let enrollment = desktop.create(vec![], vec![]).await;
@@ -270,6 +477,9 @@ async fn agent_grants_live_protection_approval_masking_and_timeout() {
     send(&mut link, run("ok", "show password=fixture")).await;
     let event = desktop.approvals.recv().await.unwrap();
     assert_eq!(event.target, "show password=fixture");
+    let view = serde_json::to_value(&event).unwrap();
+    assert_eq!(view["profile_id"], profile.to_string());
+    assert_eq!(view["protected"], false);
     assert_eq!(
         (
             event.agent_name.as_str(),
@@ -356,6 +566,9 @@ async fn agent_grants_live_protection_approval_masking_and_timeout() {
     )
     .await;
     let read = desktop.approvals.recv().await.unwrap();
+    let view = serde_json::to_value(&read).unwrap();
+    assert_eq!(view["profile_id"], profile.to_string());
+    assert_eq!(view["protected"], true);
     assert_eq!(
         (read.operation, read.target.as_str()),
         ("read_file", "/exact//path")

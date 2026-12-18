@@ -438,6 +438,7 @@ pub enum Decision {
     Allowed,
     Approved,
     Denied,
+    Rejected,
     NeedsApproval,
     Expired,
 }

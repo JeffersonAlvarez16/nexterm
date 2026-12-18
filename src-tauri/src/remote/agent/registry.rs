@@ -129,7 +129,13 @@ pub(super) struct Keychain;
 #[cfg(target_os = "macos")]
 impl Keys for Keychain {
     fn put(&self, id: Uuid, key: &Key) -> io::Result<()> {
-        security_framework::passwords::set_generic_password(SERVICE, &id.to_string(), &key.0)
+        use security_framework::passwords::{set_generic_password_options, PasswordOptions};
+
+        // Keep legacy login-Keychain compatibility with nexterm-mcp. Data Protection
+        // and synchronizable attributes are deliberately not set on this query.
+        let mut options = PasswordOptions::new_generic_password(SERVICE, &id.to_string());
+        options.set_label("NexTerm agent access key");
+        set_generic_password_options(&key.0, options)
             .map_err(|_| io::Error::other("Could not store agent key in Keychain"))
     }
 

@@ -70,7 +70,7 @@ impl Request {
         }
     }
 
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         if let Some((_, text)) = self.target() {
             if text.is_empty() || text.len() > 4096 || text.contains('\0') {
                 return false;
@@ -177,6 +177,25 @@ fn binding(agent: Uuid, profile: Uuid, op: &str, text: &str) -> [u8; 32] {
     hash.finalize().into()
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Rejection {
+    Malformed,
+    UnknownOperation,
+    OversizedFrame,
+    Authentication,
+}
+
+impl Rejection {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Malformed => "malformed_request",
+            Self::UnknownOperation => "unknown_operation",
+            Self::OversizedFrame => "oversized_frame",
+            Self::Authentication => "auth_failure",
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Record {
     start: Instant,
@@ -191,16 +210,22 @@ struct Record {
 }
 
 impl Record {
-    fn new(request: Option<&Request>) -> Self {
+    fn new(request: &Result<Request, Rejection>) -> Self {
+        let (op, input, decision) = match request {
+            Ok(request) => (
+                request.name(),
+                request.target().map(|(_, text)| text.into()),
+                AuditDecision::Denied,
+            ),
+            Err(reason) => (reason.name(), None, AuditDecision::Rejected),
+        };
         Self {
             start: Instant::now(),
-            op: request.map_or("invalid_request", Request::name),
-            input: request
-                .and_then(Request::target)
-                .map(|(_, text)| text.into()),
+            op,
+            input,
             profile: None,
             host: None,
-            decision: AuditDecision::Denied,
+            decision,
             approver: Approver::None,
             output: None,
             result: AuditResult {
@@ -218,29 +243,39 @@ impl Record {
 }
 
 impl Service {
-    pub(super) async fn invalid(&self, agent: &Agent) {
+    pub(super) async fn reject(
+        &self,
+        agent: Option<&Agent>,
+        reason: Rejection,
+        outcome: &'static str,
+    ) {
         let _ = self
-            .finish(agent, Record::new(None), Err("INVALID_REQUEST"))
+            .persist(agent, Record::new(&Err(reason)), outcome)
             .await;
     }
 
     async fn finish(&self, agent: &Agent, record: Record, reply: Reply) -> Reply {
-        self.persist(agent, record, reply.as_ref().err().copied().unwrap_or("OK"))
-            .await?;
+        self.persist(
+            Some(agent),
+            record,
+            reply.as_ref().err().copied().unwrap_or("OK"),
+        )
+        .await?;
         reply
     }
 
     async fn persist(
         &self,
-        agent: &Agent,
+        agent: Option<&Agent>,
         mut record: Record,
         outcome: &'static str,
     ) -> Result<(), &'static str> {
         record.result.outcome = Some(outcome.into());
         record.result.duration_ms = record.start.elapsed().as_millis() as u64;
         let log = self.audit.clone();
-        let id = agent.id.to_string();
-        let name = agent.name.clone();
+        let (id, name) = agent
+            .map(|agent| (agent.id.to_string(), agent.name.clone()))
+            .unwrap_or_default();
         let saved = tokio::task::spawn_blocking(move || {
             log.append(AuditEvent {
                 agent_id: &id,
@@ -268,22 +303,26 @@ impl Service {
         agent: &Agent,
         lease: &Lease,
         aliases: &mut Aliases,
-        request: Option<Request>,
+        request: Result<Request, Rejection>,
         stop: &CancellationToken,
     ) -> Reply {
-        let mut record = Record::new(request.as_ref());
+        let mut record = Record::new(&request);
+        let live = match self.with_live_agent(agent.id, lease, Clone::clone) {
+            Ok(live) => live,
+            Err(error) => return self.finish(agent, record, Err(error)).await,
+        };
         let result = match lease.admit() {
             Ok(_permit) if !stop.is_cancelled() && !lease.stop.is_cancelled() => match request {
-                Some(request) if request.valid() => {
-                    self.authorize(agent, lease, aliases, request, stop, &mut record)
+                Ok(request) => {
+                    self.authorize(&live, lease, aliases, request, stop, &mut record)
                         .await
                 }
-                _ => Err("INVALID_REQUEST"),
+                Err(_) => Err("INVALID_REQUEST"),
             },
             Ok(_) => Err("CANCELED"),
             Err(error) => Err(error),
         };
-        self.finish(agent, record, result).await
+        self.finish(&live, record, result).await
     }
 
     fn live_host(
@@ -320,7 +359,7 @@ impl Service {
         })
     }
 
-    async fn hosts(&self, agent: &Agent, aliases: &mut Aliases) -> Reply {
+    async fn hosts(&self, agent: &Agent, lease: &Lease, aliases: &mut Aliases) -> Reply {
         let profiles = self.profiles.lock().await;
         let sessions = self.sessions.lock().await;
         let mut hosts = Vec::new();
@@ -343,6 +382,7 @@ impl Service {
             issued.insert(alias, session.id);
             hosts.push(json!({"alias":alias, "profile_name":mask_secrets(&host.label), "protected":host.protected()}));
         }
+        self.with_live_agent(agent.id, lease, |_| ())?;
         aliases.0 = issued;
         Ok(json!({"hosts":hosts}))
     }
@@ -381,6 +421,8 @@ impl Service {
             request_id: id,
             agent_name: agent.name.clone(),
             host: host.label.clone(),
+            profile_id: host.profile,
+            protected: host.protected(),
             operation: op,
             target: text.into(),
             expires_at: Utc::now() + chrono::Duration::seconds(self.approval_ttl.as_secs() as i64),
@@ -421,10 +463,11 @@ impl Service {
         let Some((alias, text)) = request.target() else {
             check(decide(&policy, &AgentRequest::ListHosts))?;
             record.decision = AuditDecision::Allowed;
-            return self.hosts(agent, aliases).await;
+            return self.hosts(agent, lease, aliases).await;
         };
         let local = *aliases.0.get(&alias).ok_or("HOST_NOT_GRANTED")?;
         let host = self.resolve(local).await?;
+        self.with_live_agent(agent.id, lease, |_| ())?;
         let profile_id = host.profile.to_string();
         record.profile = Some(profile_id.clone());
         record.host = Some(host.label.clone());
@@ -460,7 +503,7 @@ impl Service {
         let recheck = Recheck {
             service: self,
             stop,
-            identity_stop: &lease.stop,
+            lease,
             local,
             host: &host,
             agent: agent.id,
@@ -470,7 +513,7 @@ impl Service {
         };
         // Never issue an SSH operation without a durable audit intent. Its final
         // result is logged under the same ID before replying to the client.
-        self.persist(agent, record.clone(), "STARTED").await?;
+        self.persist(Some(agent), record.clone(), "STARTED").await?;
         recheck.validate().await?;
         let operation_stop = stop.child_token();
         let operation = perform(&host.target, &request, &operation_stop, &recheck, record);
@@ -488,7 +531,7 @@ impl Service {
 struct Recheck<'a> {
     service: &'a Service,
     stop: &'a CancellationToken,
-    identity_stop: &'a CancellationToken,
+    lease: &'a Lease,
     local: Uuid,
     host: &'a Host,
     agent: Uuid,
@@ -508,8 +551,16 @@ impl Recheck<'_> {
     {
         let profiles = self.service.profiles.clone().lock_owned().await;
         let sessions = self.service.sessions.lock().await;
-        if self.stop.is_cancelled() || self.identity_stop.is_cancelled() {
+        if self.stop.is_cancelled() || self.lease.stop.is_cancelled() {
             return Err("CANCELED");
+        }
+        let granted = self
+            .service
+            .with_live_agent(self.agent, self.lease, |agent| {
+                agent.hosts.contains(&self.host.profile)
+            })?;
+        if !granted {
+            return Err("HOST_NOT_GRANTED");
         }
         let current = sessions
             .get(&self.local)
