@@ -1,12 +1,14 @@
 // lib.rs — Module declarations and re-exports for NexTerm
 //
 // The crate is organized into domain modules:
+// - agent: Backend policy for agent requests
 // - error: Unified error type (AppError)
 // - state: Application state, session handles, shared types
 // - profile: Connection profile types and persistence
 // - ssh: SSH protocol operations (session, handler, terminal, sftp, tunnel, keys, known_hosts)
 // - commands: Tauri IPC command handlers
 
+pub mod agent;
 pub mod commands;
 pub mod crypto;
 pub mod error;
