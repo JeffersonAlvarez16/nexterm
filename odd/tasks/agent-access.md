@@ -1,0 +1,33 @@
+# Secure AI agent access to NexTerm SSH sessions
+
+Branch `feat/agent-access` (from main f229019). AI coding agents (Claude Code, Codex, Gentle Shell/pi, any MCP client) use NexTerm's SSH sessions through a local MCP server; SSH keys and passwords never leave NexTerm, and NexTerm enforces every permission.
+
+## Specs
+
+- S1 (user, verbatim): "quiero una integracion para que un agente de AI como codex, claude o cualquiera puesa usar con permisos y todas las seguridades para no darles a los agentes las llaves ssh"
+- S2 (user choice — capabilities v1): "Ver sesiones conectadas", "Ejecutar comandos (run_command)", "Leer archivos y listar carpetas". No write/upload/download in v1.
+- S3 (user choice — approvals): "Según reglas: allowlist de comandos sin aprobación, el resto con aprobación".
+- S4 (user choice — production): "Solo lectura y siempre con aprobación". Interpretation: on protected/production sessions only read operations (list dir, read file) are possible, each requiring desktop approval; run_command is denied there in v1.
+- S5 (user choice — hosts): "Solo los que yo elija por agente (lista explícita)". Deny by default.
+- S6 (user choice — agents): "Claude Code, Codex, Gentle Shell / pi, Otros MCP" → standard stdio MCP server plus setup snippets for each.
+- S7 (user choice — audit): "Registrar comando completo + resultado (con secretos enmascarados)".
+- S8 (user choice — extra fixes): "Cancelar listado de respaldo SFTP", "Liberar canal retenido sin respuesta", "Sobrescritura SFTP segura sin posix-rename", "Validar @cert-authority", "Aviso de permisos en exportación".
+- S9 (agreed design): architecture `agent → nexterm-mcp (stdio) → local control socket (0600, peer UID, challenge/response with a per-agent key, revocable) → NexTerm policy engine (+ desktop approval + audit) → existing SSH session`. Authorization is enforced in the NexTerm backend, never trusted to the MCP wrapper. Agent credentials are per agent, revocable, never printed in MCP responses, args or env of the agent. Global kill switch and per-agent revoke cancel in-flight work. Agent access is off by default and must be explicitly enabled by the user. Command execution uses the existing non-interactive exec path (`src-tauri/src/ssh/exec.rs`: timeout, output cap) — never a PTY. Approvals show agent, host, exact command/path, are one-shot, expire, and are bound to the exact request (no change between approval and execution). Output returned to agents and stored in audit has known secret patterns masked.
+- S10 (agreed limits, documented to the user): not giving SSH keys does not stop an agent from reading secrets the SSH user can read; least-privilege SSH users on servers are recommended. Malware running as the same macOS user is out of scope (same as phone remote control).
+
+## Tasks
+
+- T1 — S2–S5, S9 — worker: agent policy engine (pure Rust module: per-agent host allowlist, capabilities, command allowlist with safe matching, production read-only, deny-by-default) + tests — pending
+- T2 — S7, S9 — worker: audit log (append-only 0600 JSONL, secret masking, retention) + tests — pending
+- T3 — S8 — worker: the five extra fixes — pending
+- T4 — S1, S9 — worker: agent identities and credentials (enroll, store, challenge/response over the control socket, revoke, kill switch, enable toggle incl. release builds) — pending
+- T5 — S2–S4, S9 — worker: agent operations over the protocol (list_hosts, run_command via exec.rs, list_dir, read_file with size caps) wired to policy, approvals and audit — pending
+- T6 — S3, S4, S9 — worker: desktop approval UI + agents settings panel (create/revoke agents, hosts, allowlist, kill switch, audit viewer) — pending
+- T7 — S6, S9 — worker: `nexterm-mcp` stdio MCP binary + setup docs/snippets for Claude Code, Codex, pi, generic MCP — pending
+- T8 — all — parent: integration, full suites, independent security verification, real-app test, PR — pending
+
+## Log
+
+- L1 (user, verbatim): "revisa que mas podemos mejorar y aparte quiero una integracion para que un agente de AI como codex, claude o cualquiera puesa usar con permisos y todas las seguridades para no darles a los agentes las llaves ssh"
+- L2 (user form answers): capabilities=[list_hosts, run_command, read_files]; approval=policy; production=readonly_approval; hosts=explicit; agents=[claude, codex, pi, other]; audit=full; other_fixes=[sftp_fallback_cancel, channel_open_lock, safe_overwrite, cert_authority, export_perms_warning]; notes=—.
+- L3 (explorer evidence): remote control stack reusable (socket 0600 + peer UID, HMAC challenge/response per device, revoke, framing/credit) — docs/REMOTE_CONTROL.md:19,101,153-170; src-tauri/src/remote/endpoint.rs:22,33. Gaps: all paired devices get all scopes on all sessions (remote/policy.rs:130); no exec API; no per-operation desktop approval; no command audit; listener gated to debug/experimental (remote/mod.rs:39). Existing exec with timeout/output cap: src-tauri/src/ssh/exec.rs:56-92.
