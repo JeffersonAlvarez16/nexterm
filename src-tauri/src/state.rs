@@ -32,7 +32,19 @@ pub type TransferId = Uuid;
 pub type SshHandle = russh::client::Handle<crate::ssh::handler::SshClientHandler>;
 pub type SharedSshHandle = Arc<SessionSsh>;
 
-type SftpOpening = Arc<tokio::sync::OnceCell<Arc<russh_sftp::client::SftpSession>>>;
+#[derive(Default)]
+pub(crate) struct SftpOpening {
+    session: tokio::sync::OnceCell<Arc<russh_sftp::client::SftpSession>>,
+    pub(crate) upload: crate::ssh::sftp::UploadChannelCache,
+}
+
+impl std::ops::Deref for SftpOpening {
+    type Target = tokio::sync::OnceCell<Arc<russh_sftp::client::SftpSession>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.session
+    }
+}
 
 pub struct SessionSsh {
     handle: RwLock<SshHandle>,
@@ -40,7 +52,7 @@ pub struct SessionSsh {
     /// for registry publication or for a remote-forward cancellation.
     pub(crate) remote_forward: Mutex<()>,
     /// Only accessed during session-map bookkeeping, never during SFTP I/O.
-    pub(crate) sftp_open: StdMutex<Option<SftpOpening>>,
+    pub(crate) sftp_open: StdMutex<Option<Arc<SftpOpening>>>,
 }
 
 impl SessionSsh {
@@ -50,6 +62,22 @@ impl SessionSsh {
             remote_forward: Mutex::new(()),
             sftp_open: StdMutex::new(None),
         }
+    }
+
+    pub(crate) fn sftp_opening(
+        &self,
+        session: &russh_sftp::client::SftpSession,
+    ) -> Option<Arc<SftpOpening>> {
+        // Match the existing shared-session reservation. Close/reopen must
+        // not allow a stale transfer to select the new session's upload cache.
+        let slot = self.sftp_open.lock().unwrap();
+        slot.as_ref()
+            .filter(|opening| {
+                opening
+                    .get()
+                    .is_some_and(|sftp| std::ptr::eq(sftp.as_ref(), session))
+            })
+            .cloned()
     }
 }
 

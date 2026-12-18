@@ -10,6 +10,7 @@ use russh_sftp::client::{error::Error, rawsession::Limits, RawSftpSession};
 use russh_sftp::extensions;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::AppError;
@@ -30,8 +31,9 @@ pub(super) struct BulkSession {
     write_len: usize,
     write_packet_budget: u64,
     parallel_files: usize,
+    upload_slots: Semaphore,
     fsync: bool,
-    posix_rename: bool,
+    rename: overwrite::RenameCapabilities,
 }
 
 fn sftp_error(operation: &str) -> impl FnOnce(Error) -> AppError + '_ {
@@ -50,8 +52,8 @@ async fn drain_requests(mut pending: impl Stream + Unpin) -> Result<(), AppError
 
 impl BulkSession {
     /// Use a transfer-scoped subsystem; browsing and other consumers keep the
-    /// shared high-level session. Servers that disallow another channel keep
-    /// using that original session, except when an overwrite needs extension negotiation.
+    /// shared high-level session. Servers that disallow another channel can
+    /// still use sequential transfers on the original session.
     pub(super) async fn try_open(
         ssh: &SharedSshHandle,
         cancel: &CancellationToken,
@@ -114,16 +116,30 @@ impl BulkSession {
             write_len,
             write_packet_budget,
             parallel_files,
+            upload_slots: Semaphore::new(parallel_files),
             fsync: version
                 .extensions
                 .get(extensions::FSYNC)
                 .is_some_and(|value| value == "1"),
-            posix_rename: overwrite::supports_posix_rename(&version),
+            rename: overwrite::RenameCapabilities::from(&version),
         })
     }
 
-    pub(super) fn supports_posix_rename(&self) -> bool {
-        self.posix_rename
+    pub(super) fn rename_capabilities(&self) -> overwrite::RenameCapabilities {
+        self.rename
+    }
+
+    pub(super) async fn reserve_upload(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<SemaphorePermit<'_>, AppError> {
+        super::cancellable(cancel, async {
+            self.upload_slots
+                .acquire()
+                .await
+                .map_err(|_| AppError::NotConnected)
+        })
+        .await
     }
 
     pub(super) fn raw(&self) -> &RawSftpSession {

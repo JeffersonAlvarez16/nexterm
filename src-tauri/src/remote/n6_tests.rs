@@ -22,6 +22,8 @@ struct Disk {
     backup_pause: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     replace_temp: bool,
     replace_backup: bool,
+    no_replace: bool,
+    occupy_on_restore: bool,
 }
 
 fn attrs(id: u32, size: usize, modified: u32, permissions: u32) -> Attrs {
@@ -61,6 +63,8 @@ impl Handler for Server {
             reply
                 .extensions
                 .extend([(HARDLINK.into(), "1".into()), (POSIX.into(), "1".into())]);
+        } else if self.disk.lock().unwrap().no_replace {
+            reply.extensions.insert(HARDLINK.into(), "1".into());
         }
         Ok(reply)
     }
@@ -177,7 +181,10 @@ impl Handler for Server {
         assert_eq!(to, PATH);
         if disk.backup.as_ref().is_some_and(|(path, _)| *path == from) {
             disk.actions.push("restore");
-            if disk.fail_at.contains(&"restore") {
+            if disk.occupy_on_restore {
+                disk.target = Some(vec![7]);
+            }
+            if disk.fail_at.contains(&"restore") || (disk.no_replace && disk.target.is_some()) {
                 return Err(StatusCode::PermissionDenied);
             }
             disk.target = Some(disk.backup.take().unwrap().1);
@@ -510,6 +517,7 @@ async fn n6_fallback_overwrite_preserves_original_and_reports_recovery_path() {
         *disk.lock().unwrap() = Disk {
             target: Some(vec![9]),
             fail_at,
+            no_replace: true,
             ..Disk::default()
         };
         let rid = format!("replace-{case}");
@@ -539,6 +547,35 @@ async fn n6_fallback_overwrite_preserves_original_and_reports_recovery_path() {
 }
 
 #[tokio::test]
+async fn n6_fallback_keeps_backup_without_guaranteed_no_replace_restore() {
+    let (_desktop, _, _, mut phone, disk, _) = setup(None, false).await;
+    let a = alias(&mut phone).await;
+    *disk.lock().unwrap() = Disk {
+        target: Some(vec![9]),
+        fail_at: &["rename"],
+        occupy_on_restore: true,
+        ..Disk::default()
+    };
+    upload(&mut phone, "replace", &a, 4, true).await;
+    let id = opened(&mut phone, "replace", 4).await;
+    chunk(&mut phone, id, 1, DATA, 4).await;
+    let reply = read_control(&mut phone).await;
+    let disk = disk.lock().unwrap();
+    assert_eq!(
+        reply,
+        json!({"type":"closed","channel":id,"code":"OUTCOME_UNKNOWN","backupPath":disk.backup_path})
+    );
+    let (path, contents) = disk.backup.as_ref().unwrap();
+    assert_eq!(Some(path), disk.backup_path.as_ref());
+    assert_eq!(contents, &[9]);
+    assert!(disk.target.is_none() && disk.staged.is_none());
+    assert_eq!(
+        disk.actions,
+        ["open", "write", "close", "backup", "rename", "cleanup"]
+    );
+}
+
+#[tokio::test]
 async fn n6_cancel_fallback_overwrite_keeps_original() {
     let (_desktop, _, _, mut phone, disk, _) = setup(None, false).await;
     let a = alias(&mut phone).await;
@@ -546,6 +583,7 @@ async fn n6_cancel_fallback_overwrite_keeps_original() {
     *disk.lock().unwrap() = Disk {
         target: Some(vec![9]),
         backup_pause: Some((Arc::clone(&moved), Arc::clone(&release))),
+        no_replace: true,
         ..Disk::default()
     };
     upload(&mut phone, "replace", &a, 4, true).await;

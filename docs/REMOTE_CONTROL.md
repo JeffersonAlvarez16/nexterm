@@ -268,15 +268,26 @@ Treat target output and filenames as untrusted
   replace by atomic rename. Without it, choose a unique sibling backup name and verify it
   is absent just before renaming the existing regular file aside. If publication is canceled
   before dispatch or is definitively rejected, try to restore the verified backup only if
-  the destination is absent. Do not attempt restoration after an unconfirmed publication.
+  the destination is absent and the server is expected to implement no-replace plain
+  `SSH_FXP_RENAME`. OpenSSH normally uses link + unlink for regular files, so a destination
+  created during restoration blocks the rename. NexTerm treats the presence of
+  `hardlink@openssh.com` or `posix-rename@openssh.com` as an OpenSSH compatibility heuristic,
+  not proof of a third-party server's filesystem behavior. Otherwise leave the backup in
+  place and report `OUTCOME_UNKNOWN` with its path. Never restore after an unconfirmed
+  publication.
   Before deleting a backup, confirm that the destination matches the staged file and that
   the backup is still a regular file matching the original's pre-swap size, modification
   time and permissions. If any of these comparisons fails, preserve the recovery entries
   and report `OUTCOME_UNKNOWN` with `backupPath` when available. A backup unlink failure
   without an observed mismatch gives a cleanup warning, not a rollback.
   Desktop file and folder uploads use the same publication rules and create replacements
-  with owner-only permissions rather than copying the old file's ACL. Desktop refuses to
-  overwrite if it cannot negotiate rename capabilities on a transfer channel.
+  with owner-only permissions rather than copying the old file's ACL. Desktop lazily
+  negotiates and reuses one upload channel per shared SFTP session, caching an unavailable
+  result until the session is reopened. Small new files do not wait for this probe. An
+  unavailable result refuses only replacements; upload to a different name or reconnect to
+  retry negotiation. With the folder overwrite policy, the transfer continues past each
+  refusal and lists the refused paths in the final transfer error; the skip policy leaves
+  existing files untouched as before.
   These checks are not atomic with rename or unlink: SFTP v3 lacks a stable file ID and
   conditional rename/unlink. A concurrent writer could recreate the same attributes or
   replace a path between a check and the next operation. The fallback can also leave the

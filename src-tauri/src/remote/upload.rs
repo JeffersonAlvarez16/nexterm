@@ -339,7 +339,8 @@ impl Worker {
             .ok_or_else(|| UploadFailure::identity_unknown(None))?;
         let (from, to) = (self.temporary.as_str(), self.params.path.as_str());
         let hardlink = !self.params.overwrite && has(version, HARDLINK);
-        let atomic = self.params.overwrite && overwrite::supports_posix_rename(version);
+        let rename = overwrite::RenameCapabilities::from(version);
+        let atomic = self.params.overwrite && rename.posix;
         let mut published = Published {
             bytes: self.params.size,
             sequence,
@@ -349,7 +350,10 @@ impl Worker {
             let original = overwrite::FileStamp::from_attrs(&attrs).ok_or(Code::SftpFailed)?;
             // A cancel or revocation during the backup rename still permits
             // recovery, but must stop publication before it is dispatched.
-            return match overwrite::replace(sftp, from, stamp, to, original, || self.active()).await
+            return match overwrite::replace(sftp, from, stamp, to, original, rename, || {
+                self.active()
+            })
+            .await
             {
                 Ok(cleanup_failed) => {
                     published.cleanup_warning = cleanup_failed;

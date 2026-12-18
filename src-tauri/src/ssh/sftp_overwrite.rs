@@ -8,11 +8,27 @@ use uuid::Uuid;
 
 const POSIX_RENAME: &str = "posix-rename@openssh.com";
 
-pub(crate) fn supports_posix_rename(version: &Version) -> bool {
-    version
-        .extensions
-        .get(POSIX_RENAME)
-        .is_some_and(|v| v == "1")
+#[derive(Clone, Copy)]
+pub(crate) struct RenameCapabilities {
+    pub posix: bool,
+    restore_no_replace: bool,
+}
+
+impl From<&Version> for RenameCapabilities {
+    fn from(version: &Version) -> Self {
+        Self {
+            posix: version
+                .extensions
+                .get(POSIX_RENAME)
+                .is_some_and(|v| v == "1"),
+            // For regular files OpenSSH's plain RENAME uses link + unlink,
+            // so an existing destination makes restoration fail. These
+            // extension names are a heuristic for OpenSSH-style behavior,
+            // not a guarantee about arbitrary compatible implementations.
+            restore_no_replace: version.extensions.contains_key("hardlink@openssh.com")
+                || version.extensions.contains_key(POSIX_RENAME),
+        }
+    }
 }
 
 pub(crate) async fn posix_rename(sftp: &RawSftpSession, from: &str, to: &str) -> Result<(), Error> {
@@ -146,6 +162,7 @@ pub(crate) async fn replace<E>(
     stage_stamp: FileStamp,
     destination: &str,
     original: FileStamp,
+    rename: RenameCapabilities,
     check: impl Fn() -> Result<(), E>,
 ) -> Result<bool, SwapError<E>> {
     let backup = sibling(destination, "backup");
@@ -202,13 +219,16 @@ pub(crate) async fn replace<E>(
         }
     };
 
-    // Restoration is cleanup, not a newly authorized write. Use plain v3
-    // RENAME, not a replacement extension; also check for an occupied target
-    // for servers that do not implement the v3 no-replacement rule.
+    // Restoration is cleanup, not a newly authorized write. An absent LSTAT
+    // cannot authorize a replacing RENAME: a writer could create the target
+    // before the server executes it. Preserve the backup on unknown servers.
     if !original.matches(sftp, &backup).await {
         return Err(changed("recovery backup"));
     }
-    if absent(sftp, destination).await && sftp.rename(&backup, destination).await.is_ok() {
+    if rename.restore_no_replace
+        && absent(sftp, destination).await
+        && sftp.rename(&backup, destination).await.is_ok()
+    {
         Err(failure)
     } else {
         Err(SwapError::Uncertain { backup })

@@ -15,6 +15,8 @@ struct Server {
     fail_publish: bool,
     fail_restore: bool,
     occupy_on_rejected_publish: bool,
+    occupy_on_restore: bool,
+    no_replace: bool,
     posix: bool,
     replace_stage: bool,
     replace_backup: bool,
@@ -28,6 +30,8 @@ impl Server {
             fail_publish: false,
             fail_restore: false,
             occupy_on_rejected_publish: false,
+            occupy_on_restore: false,
+            no_replace: false,
             posix: false,
             replace_stage: false,
             replace_backup: false,
@@ -62,6 +66,11 @@ impl Handler for Server {
             reply
                 .extensions
                 .insert("posix-rename@openssh.com".into(), "1".into());
+        }
+        if self.no_replace {
+            reply
+                .extensions
+                .insert("hardlink@openssh.com".into(), "1".into());
         }
         Ok(reply)
     }
@@ -112,6 +121,23 @@ impl Handler for Server {
         Ok(attrs(id, file.len(), 1, 0o100600))
     }
 
+    async fn mkdir(
+        &mut self,
+        _: u32,
+        path: String,
+        _: FileAttributes,
+    ) -> Result<Status, StatusCode> {
+        assert_eq!(path, "/target");
+        Err(StatusCode::Failure)
+    }
+
+    async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+        if path == "/target" {
+            return Ok(attrs(id, 0, 1, 0o40755));
+        }
+        self.lstat(id, path).await
+    }
+
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
         let disk = self.disk.lock().unwrap();
         let file = disk.files.get(&path).ok_or(StatusCode::NoSuchFile)?;
@@ -137,7 +163,10 @@ impl Handler for Server {
         if action == "publish" && reject && self.occupy_on_rejected_publish {
             disk.files.insert(to.clone(), b"concurrent".to_vec());
         }
-        if reject || disk.files.contains_key(&to) {
+        if action == "restore" && self.occupy_on_restore {
+            disk.files.insert(to.clone(), b"concurrent".to_vec());
+        }
+        if reject || ((action != "restore" || self.no_replace) && disk.files.contains_key(&to)) {
             return Err(StatusCode::PermissionDenied);
         }
         let data = disk.files.remove(&from).ok_or(StatusCode::NoSuchFile)?;
@@ -242,8 +271,10 @@ async fn exercise_upload(
         tokio::fs::File::open(&path).await.unwrap(),
         &progress,
         &cancel,
+        false,
     )
-    .await;
+    .await
+    .and_then(|outcome| outcome.into_result(DESTINATION));
     (disk, result)
 }
 
@@ -288,7 +319,7 @@ async fn desktop_sequential_upload_creates_but_does_not_overwrite_without_negoti
             assert!(result
                 .unwrap_err()
                 .to_string()
-                .contains("could not negotiate SFTP rename capabilities"));
+                .contains("upload to a different name or reconnect to retry negotiation"));
         } else {
             assert_eq!(disk.actions, ["open", "write", "close", "publish"]);
             assert_eq!(disk.files[DESTINATION], b"new");
@@ -298,8 +329,169 @@ async fn desktop_sequential_upload_creates_but_does_not_overwrite_without_negoti
 }
 
 #[tokio::test]
+async fn small_new_upload_does_not_probe_and_overwrites_reuse_negotiation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("upload");
+    tokio::fs::write(&path, b"new").await.unwrap();
+    let disk = Arc::new(Mutex::new(Disk::default()));
+    disk.lock()
+        .unwrap()
+        .files
+        .insert(DESTINATION.into(), b"old".to_vec());
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    russh_sftp::server::run(server, Server::new(disk.clone())).await;
+    let sftp = SftpSession::new(client).await.unwrap();
+    let channel = Channel::new(|_| Ok(()));
+    let progress = Progress::new(&channel, uuid::Uuid::nil(), 9);
+    let cancel = CancellationToken::new();
+    let cache = UploadChannelCache::default();
+    let probes = std::cell::Cell::new(0);
+    let backend = UploadBackend {
+        cache: &cache,
+        open: |_: CancellationToken| async {
+            probes.set(probes.get() + 1);
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let mut handler = Server::new(disk.clone());
+            handler.posix = true;
+            russh_sftp::server::run(server, handler).await;
+            BulkSession::initialize(client).await.map(Some)
+        },
+    };
+    let fresh = "/target/fresh";
+    for (target, count) in [(fresh, 0), (DESTINATION, 1), (DESTINATION, 1)] {
+        let local = tokio::fs::File::open(&path).await.unwrap();
+        backend
+            .upload(&sftp, target, local, 3, &progress, &cancel)
+            .await
+            .unwrap()
+            .into_result(target)
+            .unwrap();
+        assert_eq!(probes.get(), count);
+    }
+    let disk = disk.lock().unwrap();
+    assert_eq!(
+        disk.files,
+        HashMap::from([
+            (fresh.into(), b"new".to_vec()),
+            (DESTINATION.into(), b"new".to_vec())
+        ])
+    );
+    assert_eq!(
+        disk.actions,
+        [
+            "open",
+            "write",
+            "close",
+            "publish",
+            "open",
+            "write",
+            "close",
+            "posix-rename",
+            "open",
+            "write",
+            "close",
+            "posix-rename"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn folder_unavailable_rename_only_refuses_existing_files() {
+    for policy in [ConflictPolicy::Overwrite, ConflictPolicy::Skip] {
+        let directory = tempfile::tempdir().unwrap();
+        for name in ["other-report", "report", "fresh"] {
+            tokio::fs::write(directory.path().join(name), b"new")
+                .await
+                .unwrap();
+        }
+        let disk = Arc::new(Mutex::new(Disk::default()));
+        let other = "/target/other-report";
+        disk.lock()
+            .unwrap()
+            .files
+            .extend([DESTINATION, other].map(|path| (path.into(), b"old".to_vec())));
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        russh_sftp::server::run(server, Server::new(disk.clone())).await;
+        let sftp = SftpSession::new(client).await.unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let channel = Channel::new({
+            let events = events.clone();
+            move |body| {
+                let tauri::ipc::InvokeResponseBody::Json(body) = body else {
+                    panic!("expected JSON")
+                };
+                events
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_str::<serde_json::Value>(&body).unwrap());
+                Ok(())
+            }
+        });
+        let id = uuid::Uuid::nil();
+        let probes = std::cell::Cell::new(0);
+        let cache = UploadChannelCache::default();
+        let backend = UploadBackend {
+            cache: &cache,
+            open: |_: CancellationToken| async {
+                probes.set(probes.get() + 1);
+                Ok(None)
+            },
+        };
+        let result = upload_dir_using(
+            &sftp,
+            &backend,
+            directory.path(),
+            "/target",
+            id,
+            channel,
+            CancellationToken::new(),
+            policy,
+        )
+        .await;
+        let disk = disk.lock().unwrap();
+        assert_eq!(disk.files.len(), 3);
+        assert_eq!(disk.files[DESTINATION], b"old");
+        assert_eq!(disk.files[other], b"old");
+        assert_eq!(disk.files["/target/fresh"], b"new");
+        let events = events.lock().unwrap();
+        if policy == ConflictPolicy::Overwrite {
+            assert_eq!(probes.get(), 1);
+            let error = result.unwrap_err().to_string();
+            assert_eq!(error, "SFTP error: Cannot safely overwrite: /target/other-report, /target/report. SFTP rename capabilities are unavailable; upload to a different name or reconnect to retry negotiation");
+            assert_eq!(disk.actions, ["open", "write", "close", "publish"]);
+            assert_eq!(
+                events.last().unwrap(),
+                &serde_json::json!({"event":"failed","data":{"transferId":id,"error":error}})
+            );
+        } else {
+            assert_eq!(probes.get(), 0);
+            assert_eq!(result.unwrap(), id);
+            assert_eq!(disk.actions, ["open", "write", "close"]);
+            assert_eq!(
+                events.last().unwrap(),
+                &serde_json::json!({"event":"completed","data":{"transferId":id}})
+            );
+        }
+        let progress = events
+            .iter()
+            .rfind(|event| event["event"] == "progress")
+            .unwrap();
+        assert_eq!(progress["data"]["totalBytes"], 9);
+        assert_eq!(
+            progress["data"]["bytesTransferred"],
+            if policy == ConflictPolicy::Overwrite {
+                3
+            } else {
+                9
+            }
+        );
+    }
+}
+
+#[tokio::test]
 async fn desktop_cancel_during_fallback_swap_restores_original() {
     let (disk, result) = exercise(|server, cancel| {
+        server.no_replace = true;
         server.cancel_after_backup = Some(cancel.clone());
     })
     .await;
@@ -381,6 +573,7 @@ async fn desktop_fallback_does_not_restore_over_a_concurrently_created_destinati
     let (disk, result) = exercise(|server, _| {
         server.fail_publish = true;
         server.occupy_on_rejected_publish = true;
+        server.no_replace = true;
     })
     .await;
     let message = result.unwrap_err().to_string();
@@ -408,11 +601,78 @@ async fn desktop_fallback_does_not_restore_over_a_concurrently_created_destinati
 }
 
 #[tokio::test]
+async fn fallback_keeps_backup_without_guaranteed_no_replace_restore() {
+    let (disk, result) = exercise(|server, _| {
+        server.fail_publish = true;
+        server.occupy_on_restore = true;
+    })
+    .await;
+    let disk = disk.lock().unwrap();
+    assert_eq!(
+        disk.actions,
+        [
+            "open",
+            "write",
+            "close",
+            "backup",
+            "publish",
+            "remove stage"
+        ]
+    );
+    let (path, contents) = disk.files.iter().next().unwrap();
+    assert_eq!(disk.files.len(), 1);
+    assert_eq!(contents, b"old");
+    assert!(path.starts_with("/target/.nexterm-backup-"));
+    assert!(
+        matches!(result, Err(AppError::Sftp(message)) if message == format!(
+            "Upload outcome uncertain for '{DESTINATION}'; check the recovery backup '{path}' before retrying"
+        ))
+    );
+}
+
+#[tokio::test]
+async fn openssh_like_restore_rejects_target_created_during_rename() {
+    let (disk, result) = exercise(|server, _| {
+        server.fail_publish = true;
+        server.no_replace = true;
+        server.occupy_on_restore = true;
+    })
+    .await;
+    let disk = disk.lock().unwrap();
+    assert_eq!(
+        disk.actions,
+        [
+            "open",
+            "write",
+            "close",
+            "backup",
+            "publish",
+            "restore",
+            "remove stage"
+        ]
+    );
+    assert_eq!(disk.files[DESTINATION], b"concurrent");
+    assert_eq!(disk.files.len(), 2);
+    let (path, contents) = disk
+        .files
+        .iter()
+        .find(|(path, _)| path.starts_with("/target/.nexterm-backup-"))
+        .unwrap();
+    assert_eq!(contents, b"old");
+    assert!(
+        matches!(result, Err(AppError::Sftp(message)) if message == format!(
+            "Upload outcome uncertain for '{DESTINATION}'; check the recovery backup '{path}' before retrying"
+        ))
+    );
+}
+
+#[tokio::test]
 async fn desktop_overwrite_stages_before_publish_and_preserves_backup_on_failed_restore() {
     for (fail_publish, fail_restore) in [(false, false), (true, false), (true, true)] {
         let (disk, result) = exercise(|server, _| {
             server.fail_publish = fail_publish;
             server.fail_restore = fail_restore;
+            server.no_replace = true;
         })
         .await;
         let disk = disk.lock().unwrap();
