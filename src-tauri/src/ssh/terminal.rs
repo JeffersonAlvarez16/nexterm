@@ -376,6 +376,7 @@ pub async fn close_terminal(command_tx: &mpsc::Sender<TerminalCommand>) -> Resul
 #[cfg(test)]
 mod output_tests {
     use super::*;
+    use std::{sync::Arc, time::Duration};
     use tokio::time::Instant;
 
     #[test]
@@ -419,6 +420,166 @@ mod output_tests {
                 b"tail".to_vec()
             ]
         );
+    }
+
+    struct TerminalPeer(mpsc::Sender<russh::Channel<russh::server::Msg>>);
+
+    impl russh::server::Handler for TerminalPeer {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _: &str) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            channel: russh::Channel<russh::server::Msg>,
+            _: &mut russh::server::Session,
+        ) -> Result<bool, Self::Error> {
+            self.0.send(channel).await.unwrap();
+            Ok(true)
+        }
+    }
+
+    struct TerminalTestClient(russh::keys::PublicKey);
+
+    impl russh::client::Handler for TerminalTestClient {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            key: &russh::keys::PublicKey,
+        ) -> Result<bool, Self::Error> {
+            Ok(key == &self.0)
+        }
+    }
+
+    struct TerminalTest {
+        server: russh::server::RunningSession<TerminalPeer>,
+        _client: russh::client::Handle<TerminalTestClient>,
+        peer: russh::Channel<russh::server::Msg>,
+        commands: mpsc::Sender<TerminalCommand>,
+        output: mpsc::UnboundedReceiver<serde_json::Value>,
+        reader: tokio::task::JoinHandle<()>,
+    }
+
+    impl TerminalTest {
+        async fn open() -> Self {
+            use russh::{client, keys, server};
+
+            let key =
+                keys::PrivateKey::random(&mut rand::rngs::OsRng, keys::Algorithm::Ed25519).unwrap();
+            let client = TerminalTestClient(key.public_key().clone());
+            let config = Arc::new(server::Config {
+                keys: vec![key],
+                ..Default::default()
+            });
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (peer_tx, mut peer_rx) = mpsc::channel(1);
+            let (server, client) = tokio::join!(
+                server::run_stream(config, server_io, TerminalPeer(peer_tx)),
+                client::connect_stream(Arc::default(), client_io, client),
+            );
+            let mut client = client.unwrap();
+            assert!(client.authenticate_none("test").await.unwrap().success());
+            let channel = client.channel_open_session().await.unwrap();
+            let peer = peer_rx.recv().await.unwrap();
+            let (commands, command_rx) = mpsc::channel(COMMAND_CHANNEL_SIZE);
+            let (output_tx, output) = mpsc::unbounded_channel();
+            let on_output = Channel::new(move |body: tauri::ipc::InvokeResponseBody| {
+                output_tx.send(body.deserialize().unwrap()).unwrap();
+                Ok(())
+            });
+            let reader = spawn_terminal_task(uuid::Uuid::new_v4(), channel, command_rx, on_output);
+            Self {
+                server: server.unwrap(),
+                _client: client,
+                peer,
+                commands,
+                output,
+                reader,
+            }
+        }
+
+        async fn read_output(&mut self, len: usize) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            while bytes.len() < len {
+                let message = self.output.recv().await.expect("terminal output ended");
+                assert_eq!(message["event"], "output", "{message}");
+                let batch = serde_json::from_value::<Vec<u8>>(message["data"]["data"].clone())
+                    .expect("output bytes");
+                assert!(!batch.is_empty() && batch.len() <= OUTPUT_CAP);
+                bytes.extend(batch);
+            }
+            bytes
+        }
+
+        async fn close(self) {
+            close_terminal(&self.commands).await.unwrap();
+            self.reader.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn large_redraw_and_small_output_flush_without_more_data() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut terminal = TerminalTest::open().await;
+            let mut redraw = b"\x1b[?1049h".to_vec();
+            redraw.resize(OUTPUT_CAP + 1, b'~');
+            let echo = b"\r\n-- INSERT --";
+            let server = terminal.server.handle();
+            // Write directly into the server session so its first SSH message
+            // fills the cap. Channel::data would split into 8 KiB copy buffers.
+            server
+                .data(terminal.peer.id(), russh::CryptoVec::from_slice(&redraw))
+                .await
+                .unwrap();
+            server
+                .data(terminal.peer.id(), russh::CryptoVec::from_slice(echo))
+                .await
+                .unwrap();
+            // Start the deadline check after observing the first full batch, not
+            // at send time (which would include the encrypted transport and IPC).
+            assert_eq!(terminal.read_output(OUTPUT_CAP).await, redraw[..OUTPUT_CAP]);
+            let tail =
+                tokio::time::timeout(OUTPUT_INTERVAL * 2, terminal.read_output(1 + echo.len()))
+                    .await
+                    .expect("small redraw never flushed without more SSH data");
+            assert_eq!(tail, [b"~", echo.as_slice()].concat());
+            assert!(terminal.output.try_recv().is_err());
+            terminal.close().await;
+        })
+        .await
+        .expect("in-memory terminal scenario timed out");
+    }
+
+    #[tokio::test]
+    async fn input_is_forwarded_after_large_alternate_screen_redraw() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut terminal = TerminalTest::open().await;
+            let mut redraw = b"\x1b[?1049h".to_vec();
+            redraw.resize(OUTPUT_CAP + 1, b'~');
+            terminal.peer.data(redraw.as_slice()).await.unwrap();
+            assert_eq!(terminal.read_output(redraw.len()).await, redraw);
+            let input = b"ihola mundo";
+            for byte in input {
+                write_data(&terminal.commands, std::slice::from_ref(byte))
+                    .await
+                    .unwrap();
+            }
+            let mut received = Vec::new();
+            while received.len() < input.len() {
+                match terminal.peer.wait().await {
+                    Some(russh::ChannelMsg::Data { data }) => received.extend_from_slice(&data),
+                    Some(russh::ChannelMsg::WindowAdjusted { .. }) => {}
+                    other => panic!("expected terminal input, got {other:?}"),
+                }
+            }
+            assert_eq!(received, input);
+            terminal.close().await;
+        })
+        .await
+        .expect("in-memory terminal scenario timed out");
     }
 
     #[tokio::test]
