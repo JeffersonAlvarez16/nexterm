@@ -168,14 +168,21 @@ async fn recv(stream: &mut UnixStream) -> Value {
     .unwrap()
     .unwrap()
 }
+/// The peer closed the link. Linux reports ECONNRESET instead of a clean EOF
+/// when the server closes while unread client bytes are still queued, so both
+/// outcomes mean "closed".
 async fn eof(stream: &mut UnixStream) {
-    assert_eq!(
-        timeout(Duration::from_secs(3), stream.read(&mut [0]))
-            .await
-            .unwrap()
-            .unwrap(),
-        0
-    );
+    match timeout(Duration::from_secs(3), stream.read(&mut [0]))
+        .await
+        .expect("link was not closed in time")
+    {
+        Ok(read) => assert_eq!(read, 0, "expected EOF"),
+        Err(error) => assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionReset,
+            "unexpected error while waiting for EOF: {error}"
+        ),
+    }
 }
 
 #[tokio::test]
