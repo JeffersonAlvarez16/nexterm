@@ -16,6 +16,9 @@ struct Disk {
     race: bool,
     lose_result: bool,
     deny_cleanup: bool,
+    backup: Option<(String, Vec<u8>)>,
+    backup_path: Option<String>,
+    fail_at: &'static [&'static str],
 }
 
 struct Server {
@@ -102,6 +105,9 @@ impl Handler for Server {
         assert_eq!(handle, "file");
         let mut disk = self.disk.lock().unwrap();
         disk.actions.push("close");
+        if disk.fail_at.contains(&"close") {
+            return Err(StatusCode::PermissionDenied);
+        }
         if disk.race && !self.extensions {
             disk.target = Some(vec![9]);
         }
@@ -110,12 +116,33 @@ impl Handler for Server {
 
     async fn rename(&mut self, _: u32, from: String, to: String) -> Result<Status, StatusCode> {
         assert!(!self.extensions);
-        assert_eq!(to, PATH);
         let mut disk = self.disk.lock().unwrap();
+        if from == PATH {
+            assert_eq!(to.rsplit_once('/').unwrap().0, "/other/../target");
+            disk.actions.push("backup");
+            if disk.fail_at.contains(&"backup") {
+                return Err(StatusCode::PermissionDenied);
+            }
+            disk.backup_path = Some(to.clone());
+            disk.backup = Some((to, disk.target.take().unwrap()));
+            return Err(StatusCode::Ok);
+        }
+        assert_eq!(to, PATH);
+        if disk.backup.as_ref().is_some_and(|(path, _)| *path == from) {
+            disk.actions.push("restore");
+            if disk.fail_at.contains(&"restore") {
+                return Err(StatusCode::PermissionDenied);
+            }
+            disk.target = Some(disk.backup.take().unwrap().1);
+            return Err(StatusCode::Ok);
+        }
+        disk.actions.push("rename");
+        if disk.fail_at.contains(&"rename") {
+            return Err(StatusCode::PermissionDenied);
+        }
         let (stage, data) = disk.staged.take().unwrap();
         assert_eq!(stage, from);
         assert!(disk.target.replace(data).is_none());
-        disk.actions.push("rename");
         Err(if disk.lose_result {
             StatusCode::ConnectionLost
         } else {
@@ -171,6 +198,12 @@ impl Handler for Server {
             assert!(!self.extensions);
             assert!(disk.target.take().is_some());
             disk.actions.push("remove target");
+        } else if disk.backup.as_ref().is_some_and(|(name, _)| *name == path) {
+            disk.actions.push("remove backup");
+            if disk.fail_at.contains(&"remove backup") {
+                return Err(StatusCode::PermissionDenied);
+            }
+            disk.backup.take();
         } else {
             if disk.staged.is_none() {
                 return Err(StatusCode::NoSuchFile);
@@ -363,7 +396,7 @@ async fn n9_overwrite_requires_explicit_true_but_no_desktop_interaction() {
             if extensions {
                 &["posix-rename"][..]
             } else {
-                &["remove target", "rename"][..]
+                &["backup", "rename", "remove backup"][..]
             }
         );
 
@@ -387,6 +420,71 @@ async fn n9_overwrite_requires_explicit_true_but_no_desktop_interaction() {
             assert!(snapshot.staged.is_none());
             assert_eq!(snapshot.actions, taken);
         }
+    }
+}
+
+#[tokio::test]
+async fn n6_fallback_overwrite_preserves_original_and_reports_recovery_path() {
+    let (_desktop, _, _, mut phone, disk, _) = setup(None, false).await;
+    let a = alias(&mut phone).await;
+    for (case, (fail_at, tail, target, keeps_backup)) in [
+        (&["close"][..], &["cleanup"][..], Some(&[9][..]), false),
+        (
+            &["backup"][..],
+            &["backup", "cleanup"][..],
+            Some(&[9][..]),
+            false,
+        ),
+        (
+            &["rename"][..],
+            &["backup", "rename", "restore", "cleanup"][..],
+            Some(&[9][..]),
+            false,
+        ),
+        (
+            &["rename", "restore"][..],
+            &["backup", "rename", "restore", "cleanup"][..],
+            None,
+            true,
+        ),
+        (
+            &["remove backup"][..],
+            &["backup", "rename", "remove backup"][..],
+            Some(DATA),
+            true,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        *disk.lock().unwrap() = Disk {
+            target: Some(vec![9]),
+            fail_at,
+            ..Disk::default()
+        };
+        let rid = format!("replace-{case}");
+        upload(&mut phone, &rid, &a, 4, true).await;
+        let id = opened(&mut phone, &rid, 4).await;
+        chunk(&mut phone, id, 1, DATA, 4).await;
+        let reply = read_control(&mut phone).await;
+        let disk = disk.lock().unwrap();
+        assert_eq!(disk.target.as_deref(), target, "{fail_at:?}");
+        assert!(disk.staged.is_none(), "{fail_at:?}");
+        assert_eq!(disk.actions[..3], ["open", "write", "close"]);
+        assert_eq!(&disk.actions[3..], tail, "{fail_at:?}");
+        assert_eq!(disk.backup.is_some(), keeps_backup, "{fail_at:?}");
+        if let Some((name, contents)) = &disk.backup {
+            assert_eq!(Some(name), disk.backup_path.as_ref());
+            assert_eq!(contents, &[9]);
+        }
+        let expected = if fail_at.contains(&"restore") {
+            json!({"type":"closed","channel":id,"code":"OUTCOME_UNKNOWN","backupPath":disk.backup_path})
+        } else if fail_at.contains(&"remove backup") {
+            json!({"type":"closed","channel":id,"bytes":4,"finalSequence":1,"warning":"TEMP_CLEANUP_FAILED"})
+        } else {
+            json!({"type":"closed","channel":id,"code":"SFTP_FAILED"})
+        };
+        assert_eq!(reply, expected, "{fail_at:?}");
     }
 }
 

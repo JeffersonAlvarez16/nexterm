@@ -124,12 +124,19 @@ impl BulkSession {
         self.parallel_files
     }
 
+    #[cfg(test)]
     pub(super) async fn open(&self, path: &str, flags: OpenFlags) -> Result<String, Error> {
-        Ok(self
-            .session
-            .open(path, flags, FileAttributes::empty())
-            .await?
-            .handle)
+        self.open_with_attrs(path, flags, FileAttributes::empty())
+            .await
+    }
+
+    pub(super) async fn open_with_attrs(
+        &self,
+        path: &str,
+        flags: OpenFlags,
+        attrs: FileAttributes,
+    ) -> Result<String, Error> {
+        Ok(self.session.open(path, flags, attrs).await?.handle)
     }
 
     pub(super) async fn finish(&self, handle: String, writing: bool) -> Result<(), Error> {

@@ -263,10 +263,15 @@ Treat target output and filenames as untrusted
   operation that fails is not silently retried using the fallback.
 - The phone must explicitly send `overwrite:true` to replace a file. Confirm the
   destination and require biometrics in the launcher. With `posix-rename@openssh.com` v1,
-  replace by atomic rename;
-  without it, remove the existing regular file then rename. The fallback is not atomic:
-  the old file can be lost even if the rename fails. Neither path provides revision-conditional
-  replacement; another writer may change the destination between checks and publication.
+  replace by atomic rename. Without it, rename the existing regular file to a unique sibling
+  backup, then rename the staged file to the destination. If publication is definitively
+  rejected, try to restore the backup without replacing an occupied destination. If restoration
+  fails or a rename is unconfirmed, preserve the backup and report its recovery path when
+  available. After confirmed publication, remove the backup; cleanup failure does not undo
+  publication. Desktop file and folder overwrite use the same backup swap and create
+  replacements with owner-only permissions rather than copying the old file's ACL.
+  The fallback is not atomic: the destination can be temporarily absent or remain absent if
+  restoration fails. Neither path provides revision-conditional replacement.
 - Report acknowledged bytes separately from successful publication. Cancel/link loss closes
   only the transfer's resources and discards staged data where possible. A cancel racing
   commit reports its actual outcome; if unknown, report `OUTCOME_UNKNOWN` and re-stat before
@@ -594,13 +599,17 @@ work and removes access to all sessions.
   send more data or controls while awaiting `closed`.
 - `closed` with no `code` and matching `finalSequence` and `bytes` means published (both
   zero for an empty file). `warning:"TEMP_CLEANUP_FAILED"` on that success means the target
-  was published but the temporary name may remain. Before open, use the regular request
+  was published but a temporary or backup name may remain. Before open, use the regular request
   error shape; after open, `closed` carries the applicable code instead of success fields.
   `EXISTS` means an existing destination blocked a no-overwrite upload, `CANCELED` means
-  no commit completed, and `DESTINATION_REMOVED` means non-atomic overwrite removed the
-  old file but did not publish the new one. `OUTCOME_UNKNOWN` means a mutating request had
-  no conclusive result. If the phone loses the link without the final outcome, it must
-  treat the upload as unknown, refresh destination state, and never replay automatically.
+  no commit completed. The legacy `DESTINATION_REMOVED` code retains its meaning: an
+  older desktop removed the old file but did not publish the new one. `OUTCOME_UNKNOWN`
+  means publication or recovery could not be confirmed. Its optional `backupPath` string
+  names the sibling recovery path on the target; the phone should display it when present
+  and re-stat both paths before retrying. An unconfirmed rename may not have created the
+  backup, or it may have finished restoring it. Older clients may ignore this field and still
+  treat the upload as uncertain. If the phone loses the link without the final outcome, it
+  must treat the upload as unknown, refresh destination state, and never replay automatically.
   Other applicable errors include `SFTP_FAILED`, `NOT_A_FILE`, and the N2/N4 codes.
 
 Exact example frames (hex prefix and kind, then UTF-8 without a newline, or inline hex data):
@@ -616,6 +625,7 @@ Exact example frames (hex prefix and kind, then UTF-8 without a newline, or inli
 00 00 00 39 01 | {"error":{"code":"EXISTS"},"rid":"u1","type":"response"}
 00 00 00 2e 01 | {"channel":1,"code":"EXISTS","type":"closed"}
 00 00 00 37 01 | {"channel":1,"code":"OUTCOME_UNKNOWN","type":"closed"}
+00 00 00 63 01 | {"backupPath":"/tmp/.nexterm-backup-example","channel":1,"code":"OUTCOME_UNKNOWN","type":"closed"}
 00 00 00 3b 01 | {"channel":1,"code":"DESTINATION_REMOVED","type":"closed"}
 ```
 
