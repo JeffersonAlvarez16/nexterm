@@ -31,7 +31,11 @@ pub(super) fn check_peer(stream: &UnixStream, expected_uid: libc::uid_t) -> io::
 }
 
 pub(super) fn socket_path(data: &Path) -> io::Result<PathBuf> {
-    let path = data.join("remote/control.sock");
+    socket_path_named(data, "control.sock")
+}
+
+pub(super) fn socket_path_named(data: &Path, filename: &str) -> io::Result<PathBuf> {
+    let path = data.join("remote").join(filename);
     if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

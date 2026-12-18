@@ -405,10 +405,21 @@ fn mask_tokens(input: &str) -> String {
         } else {
             None
         };
+        let agent_credential = if word == b"nxa1" && bytes.get(end) == Some(&b'.') {
+            let id_end = take(bytes, end + 1, is_key_byte);
+            let id = &input[end + 1..id_end];
+            (id.len() == 36
+                && uuid::Uuid::parse_str(id).is_ok()
+                && bytes.get(id_end) == Some(&b'.'))
+            .then(|| take(bytes, id_end + 1, is_key_byte))
+        } else {
+            None
+        };
         let redaction = if vendor || aws {
             Redaction::new(i, end)
         } else {
-            jwt.and_then(|end| Redaction::new(i, end))
+            jwt.or(agent_credential)
+                .and_then(|end| Redaction::new(i, end))
         };
         if let Some(redaction) = redaction {
             redaction.write(input, &mut output, &mut copied);
@@ -441,6 +452,10 @@ pub enum Approver {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct AuditResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<uuid::Uuid>,
     pub exit_code: Option<i32>,
     pub duration_ms: u64,
     pub stdout_bytes: u64,
@@ -802,6 +817,7 @@ mod tests {
             ("ghp_FakeToken123 gho_FakeToken456 github_pat_FakeToken789 glpat-Another123", "*** *** *** ***"),
             ("xoxa-111-abc xoxb-222-def xoxp-333-ghi xoxr-444-jkl", "*** *** *** ***"),
             ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.dummy_signature", "***"),
+            ("nxa1.00000000-0000-0000-0000-000000000000.fixture-key", "***"),
             ("v1.2.3 www.example.test", "v1.2.3 www.example.test"),
             ("certificate\n-----BEGIN CERTIFICATE-----\nPUBLIC\n-----END CERTIFICATE-----", "certificate\n-----BEGIN CERTIFICATE-----\nPUBLIC\n-----END CERTIFICATE-----"),
             ("prefix\n-----BEGIN OPENSSH PRIVATE KEY-----\nkey material\n-----END OPENSSH PRIVATE KEY-----\nsuffix", "prefix\n***\nsuffix"),
@@ -836,6 +852,8 @@ mod tests {
             decision: Decision::Allowed,
             approver: Approver::AutoRule,
             result: Some(AuditResult {
+                outcome: None,
+                request_id: None,
                 exit_code: Some(0),
                 duration_ms: 12,
                 stdout_bytes: 6,

@@ -312,6 +312,8 @@ pub fn run() {
             );
             #[cfg(all(desktop, unix))]
             commands::remote::restore_at_startup(app.handle().clone());
+            #[cfg(all(desktop, target_os = "macos"))]
+            commands::agent::restore_at_startup(app.handle().clone());
 
             // Lock-on-blur for the password reveal grant. When the main window
             // loses focus, invalidate the fresh reveal grant immediately so a
@@ -362,6 +364,20 @@ pub fn run() {
             commands::remote::remote_pair_decide,
             commands::remote::remote_revoke,
             commands::remote::remote_terminal_close,
+            #[cfg(all(desktop, target_os = "macos"))]
+            commands::agent::agent_create,
+            #[cfg(all(desktop, target_os = "macos"))]
+            commands::agent::agent_update,
+            #[cfg(all(desktop, target_os = "macos"))]
+            commands::agent::agent_revoke,
+            #[cfg(all(desktop, target_os = "macos"))]
+            commands::agent::agent_list,
+            #[cfg(all(desktop, target_os = "macos"))]
+            commands::agent::agents_kill_switch,
+            #[cfg(all(desktop, target_os = "macos"))]
+            commands::agent::agent_access_enabled,
+            #[cfg(all(desktop, target_os = "macos"))]
+            commands::agent::agent_approval_respond,
             // Profile CRUD
             commands::profile::save_profile,
             commands::profile::load_profiles,
@@ -478,6 +494,10 @@ pub fn run() {
                 use tauri::Manager;
                 let state = _app.state::<AppState>();
                 tauri::async_runtime::block_on(state.remote.shutdown());
+                #[cfg(target_os = "macos")]
+                if let Some(agents) = state.agents.get() {
+                    tauri::async_runtime::block_on(agents.shutdown());
+                }
             }
         });
 }

@@ -258,8 +258,6 @@ pub async fn run_on_channel(
     opts: ExecOptions,
     cancel_token: Option<CancellationToken>,
 ) -> Result<ExecOutput, AppError> {
-    use russh::ChannelMsg;
-
     let command_bytes: Vec<u8> = command.into();
 
     // Send the exec request.
@@ -268,8 +266,69 @@ pub async fn run_on_channel(
         .await
         .map_err(AppError::Ssh)?;
 
-    let mut acc = ExecAccumulator::new(opts.output_cap_bytes);
-    let timeout_dur = Duration::from_secs(opts.timeout_secs);
+    let result = collect_output(
+        &mut channel,
+        opts.output_cap_bytes,
+        Duration::from_secs(opts.timeout_secs),
+        cancel_token,
+    )
+    .await;
+    if result.is_err() {
+        let _ = channel.close().await;
+    }
+    result
+}
+
+/// Agent channels have neither a PTY nor forwarding. Bound the exec send and
+/// collection by the same deadline, including time already spent opening it.
+#[cfg(all(desktop, unix, any(target_os = "macos", test)))]
+pub(crate) async fn run_agent_on_channel(
+    mut channel: russh::Channel<russh::client::Msg>,
+    command: &str,
+    cap: usize,
+    deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
+    profile_fence: tokio::sync::OwnedMutexGuard<Vec<crate::profile::ConnectionProfile>>,
+) -> Result<ExecOutput, AppError> {
+    // Order exec publication against profile changes, but never hold this lock
+    // waiting for remote output or for a congested sender indefinitely.
+    let enqueue_deadline = deadline.min(tokio::time::Instant::now() + Duration::from_secs(1));
+    let start = if tokio::time::Instant::now() >= deadline {
+        Err(AppError::ExecTimeout)
+    } else {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(AppError::ExecCancelled),
+            result = tokio::time::timeout_at(enqueue_deadline, channel.exec(true, command.as_bytes())) => {
+                result.map_err(|_| AppError::ExecTimeout).and_then(|result| result.map_err(AppError::Ssh))
+            }
+        }
+    };
+    drop(profile_fence);
+    let result = match start {
+        Ok(()) => {
+            collect_output(
+                &mut channel,
+                cap,
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+                Some(cancel.clone()),
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(1), channel.close()).await;
+    result
+}
+
+async fn collect_output(
+    channel: &mut russh::Channel<russh::client::Msg>,
+    cap: usize,
+    timeout_dur: Duration,
+    cancel_token: Option<CancellationToken>,
+) -> Result<ExecOutput, AppError> {
+    use russh::ChannelMsg;
+    let mut acc = ExecAccumulator::new(cap);
 
     // Wrap the accumulation loop in a timeout.
     let loop_result = tokio::time::timeout(timeout_dur, async {
@@ -342,16 +401,8 @@ pub async fn run_on_channel(
 
     match loop_result {
         Ok(Ok(accumulator)) => Ok(accumulator.finish()),
-        Ok(Err(e)) => {
-            // Cancelled — close channel best-effort.
-            let _ = channel.close().await;
-            Err(e)
-        }
-        Err(_timeout) => {
-            // Timeout — close channel best-effort.
-            let _ = channel.close().await;
-            Err(AppError::ExecTimeout)
-        }
+        Ok(Err(e)) => Err(e),
+        Err(_timeout) => Err(AppError::ExecTimeout),
     }
 }
 
