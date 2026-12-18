@@ -25,6 +25,9 @@ Branch `feat/shell-ui-and-perf`. Two independent fronts: (A) a visual redesign o
 - T6 — S5, S7 — worker (UI polish): soft active highlight, cleaner sidebar — commit: 26b7290 (vitest 498 ok, tsc ok); visual check pending
 - T7 — S8, S9 — worker (sftp): entry counter + Home/End, compact listing payload — commit: 32500ed (75k synthetic JSON 17,625,611 -> 3,300,611 bytes; pnpm test ok, cargo test 657 ok); real-app check pending
 - T8 — S10 — parent: PR #2 (fix/audit-2026-12) merged as 3b085a6 after CI fix f6691e9 (pnpm 11.5.2 / Node 22; verify approved; CI green). PR #3 (this branch) open; style fix 3afc434; CI green (run 50188781039). Merge of #3 pending user visual check.
+- T9 — S5 — header toolbar aligned with main panel, 16px icons — commit: d342d60; real-app check OK
+- T10 — S5 — connection pill + popover — commit: 2c8f7fb; real-app check OK
+- T11 — S6e — vim froze the terminal — root cause xtermjs/xterm.js#5800 (esbuild re-minifying xterm 6.0.0 at es2020 breaks InputHandler.requestMode; DECRQM throws). Fix: build.target [es2021, safari14] + original cssTarget (c754182, 1149af0); also WebGL deferred until sized + refit on reveal (b0f0f3d); opt-in diagnostics NEXTERM_TERMINAL_DIAG (2a7fdd8). Real server: vi insert + :q! OK. Verify approved (pre-existing bug, also on main/0.5.0). Suites: pnpm 1436 ok, cargo 660 ok, clippy/fmt ok; dist keeps 29 -webkit-user-select.
 - T3 — S1–S6 — parent: tsc ok, pnpm test 1391/1391, cargo test 649 ok (645 lib + 4 bridge), release .app built (updater signing skipped: no TAURI_SIGNING_PRIVATE_KEY); visual check on real app and real-server speed test pending on user
 
 ## Log
