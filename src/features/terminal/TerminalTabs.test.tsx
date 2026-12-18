@@ -8,11 +8,13 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, act, fireEvent } from "@testing-library/react";
+import { render, screen, act, fireEvent, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { useSessionStore } from "../../stores/sessionStore";
 import { useProfileStore } from "../../stores/profileStore";
 import { useToastStore } from "../../stores/toastStore";
 import { useTunnelStore } from "../../stores/tunnelStore";
+import { buildWorkspaceKey, useWorkspaceStore } from "../../stores/workspaceStore";
 import type { SessionEntry } from "../../stores/sessionStore";
 
 // ─── Mocks ───────────────────────────────────────────────────────────────────
@@ -87,7 +89,11 @@ vi.mock("./TerminalView", () => ({
 
 // Mock i18n
 vi.mock("../../lib/i18n", () => ({
-  useI18n: () => ({ t: (k: string) => k }),
+  useI18n: () => ({
+    locale: "en",
+    t: (key: string, params?: Record<string, string | number>) =>
+      params ? `${key}: ${Object.values(params).join(", ")}` : key,
+  }),
 }));
 
 // Spy on useTerminal helpers while keeping the rest of the hook real
@@ -244,11 +250,29 @@ describe("TerminalTabs — Rules-of-Hooks fix", () => {
       const tab = screen.getByRole("tab", { name: "Terminal 1", selected: true });
       expect(tab).toHaveTextContent("Terminal 1");
       expect(getComputedStyle(tab).height).toBe("28px");
-      expect(screen.getByRole("button", { name: "terminal.moreActions" })).toBeVisible();
+      for (const label of ["terminal.newTab", "terminal.splitHorizontal", "terminal.moreActions"]) {
+        const control = screen.getByRole("button", { name: label });
+        const icon = control.querySelector("svg");
+        expect(control).toBeVisible();
+        expect(control).toHaveAttribute("title", label);
+        expect(getComputedStyle(control).width).toBe("28px");
+        expect(getComputedStyle(control).height).toBe("28px");
+        expect(icon).toHaveAttribute("width", "16");
+        expect(icon).toHaveAttribute("height", "16");
+        expect(icon).toHaveAttribute("aria-hidden", "true");
+      }
+      expect(getComputedStyle(screen.getByText("Test Server")).textOverflow).toBe("ellipsis");
+      expect(getComputedStyle(screen.getByText("admin@192.168.1.1:22")).textOverflow).not.toBe("ellipsis");
+      expect(getComputedStyle(screen.getByText("admin@192.168.1.1:22")).whiteSpace).toBe("nowrap");
+      const summary = screen.getByRole("button", { name: /^terminal\.connectionDetails/ });
+      expect(getComputedStyle(summary).pointerEvents).toBe("auto");
+      expect(getComputedStyle(summary.closest(".terminal-tabbar")!).pointerEvents).toBe("none");
+      fireEvent.click(summary);
+      expect(getComputedStyle(screen.getByRole("dialog")).pointerEvents).toBe("auto");
       expect(screen.getByTestId("terminal-view")).not.toBeVisible();
       expect(globalsCss).toMatch(/\.session-view-toggle-btn-active\s*\{\s*background-color: var\(--accent-wash\);\s*color: var\(--accent\);\s*\}/);
       expect(shellCss).toMatch(/\.shell-main-panel \.terminal-tab-active\s*\{[^}]*background: var\(--accent-wash\)/);
-      for (const control of ["session-view-toggle-btn", "terminal-tab"]) {
+      for (const control of ["session-view-toggle-btn", "terminal-tab", "terminal-connection-pill"]) {
         expect(globalsCss).toMatch(new RegExp(`\\.${control}:focus-visible\\s*\\{\\s*outline: 2px solid var\\(--focus-ring\\)`));
       }
     } finally {
@@ -360,49 +384,128 @@ describe("TerminalTabs — inline tab rename", () => {
 
 describe("TerminalTabs — info bar", () => {
   const sessionId = "281ddd80-1111-2222-3333-444444444444";
+  const profileName = "Certification — East Coast workspace";
+  const target = "admin@192.168.1.1:22";
+  const connectedAt = Date.UTC(2026, 0, 2, 12);
 
   beforeEach(() => {
     resetStore();
     vi.clearAllMocks();
-    useSessionStore.setState({
-      sessions: new Map([[sessionId, makeSession(sessionId)]]),
-      activeSessionId: sessionId,
-    });
-    render(<TerminalTabs sessionId={sessionId} />);
+    useSessionStore.getState().addSession({ ...makeSession(sessionId), profileName, connectedAt });
+    const workspaceKey = buildWorkspaceKey("profile-1", "user-1");
+    useWorkspaceStore.getState().setMainView(workspaceKey, "terminal");
+    function Chrome() {
+      const mainView = useWorkspaceStore((s) => s.workspaces[workspaceKey]?.mainView ?? "terminal");
+      return <TerminalTabs sessionId={sessionId} viewSwitch={
+        <SessionViewToggle workspaceKey={workspaceKey} mainView={mainView} />
+      } />;
+    }
+    render(<Chrome />);
   });
 
   afterEach(() => {
+    useSessionStore.getState().removeSession(sessionId);
     resetStore();
   });
 
-  const chip = () =>
-    document.querySelector<HTMLButtonElement>(".terminal-infobar-chip")!;
+  const pill = () => screen.getByRole("button", { name: /^terminal\.connectionDetails/ });
+  const details = () => screen.getByRole("dialog", { name: "terminal.connectionDetails" });
 
-  it("copies user@host to the clipboard when the host chip is clicked", () => {
-    act(() => {
-      fireEvent.click(chip());
-    });
-    expect(navigator.clipboard.writeText).toHaveBeenCalledWith(
-      "admin@192.168.1.1:22",
-    );
-  });
-
-  it("shows the copied label and reverts it after the feedback delay", () => {
+  it("shows the profile, full target and textual status; connection time lives in the details", () => {
     vi.useFakeTimers();
+    vi.setSystemTime(connectedAt + 29_000);
     try {
-      act(() => {
-        fireEvent.click(chip());
-      });
-      expect(chip().textContent).toContain("terminal.copied");
+      const trigger = pill();
+      expect(trigger).toHaveAccessibleName(`terminal.connectionDetails: ${profileName}, ${target}, session.connected`);
+      expect(trigger).toHaveAttribute("title", `${profileName}\n${target}\nsession.connected`);
+      expect(within(trigger).getByText(profileName)).toBeVisible();
+      expect(within(trigger).getByText(target)).toBeVisible();
+      expect(within(trigger).getByText("session.connected")).toBeVisible();
+      expect(trigger).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByText(/^\d+\s*[smh](?:\s*\d+\s*m)?$/)).not.toBeInTheDocument();
 
-      act(() => {
-        vi.advanceTimersByTime(1500);
-      });
-      expect(chip().textContent).toContain("admin@192.168.1.1:22");
-      expect(chip().textContent).not.toContain("terminal.copied");
+      fireEvent.click(trigger);
+      const dialog = details();
+      expect(trigger).toHaveAttribute("aria-expanded", "true");
+      expect(trigger).toHaveAttribute("aria-controls", dialog.id);
+      expect(dialog).toHaveFocus();
+      for (const [label, value] of [
+        ["terminal.connectionProfile", profileName],
+        ["connection.username", "admin"],
+        ["connection.host", "192.168.1.1"],
+        ["connection.port", "22"],
+      ] as const) {
+        expect(within(dialog).getByText(label).nextElementSibling).toHaveTextContent(value);
+      }
+      expect(within(dialog).getByText("terminal.connectionSince").nextElementSibling?.querySelector("time"))
+        .toHaveAttribute("datetime", new Date(connectedAt).toISOString());
+      expect(within(dialog).getByText(/^terminal\.connectionElapsed: 29\s*s$/)).toBeVisible();
+      act(() => vi.advanceTimersByTime(1000));
+      expect(within(dialog).getByText(/^terminal\.connectionElapsed: 30\s*s$/)).toBeVisible();
+      expect(navigator.clipboard.writeText).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it.each([
+    ["connected", "session.connected"],
+    ["connecting", "session.connecting"],
+    ["authenticating", "session.connecting"],
+    ["disconnected", "session.disconnected"],
+    [{ error: { message: "Transport closed" } }, "session.disconnected"],
+  ] as const)("shows the correct status for %j", (state, label) => {
+    act(() => useSessionStore.getState().updateSessionState(sessionId, state));
+    expect(within(pill()).getByText(label)).toBeVisible();
+    expect(pill()).toHaveAccessibleName(`terminal.connectionDetails: ${profileName}, ${target}, ${label}`);
+    fireEvent.click(pill());
+    expect(within(details()).queryByRole("button", { name: "terminal.connectionOpenFiles" }) !== null)
+      .toBe(state === "connected");
+  });
+
+  it("copies the same SSH target only from the quick action and keeps the pill readable", async () => {
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(pill());
+      const dialog = details();
+      await act(async () => {
+        fireEvent.click(within(dialog).getByRole("button", { name: "terminal.copyHost" }));
+      });
+      expect(navigator.clipboard.writeText).toHaveBeenCalledExactlyOnceWith(target);
+      expect(within(dialog).getByRole("status")).toHaveTextContent("terminal.copied");
+      expect(within(pill()).getByText(target)).toBeVisible();
+      act(() => vi.advanceTimersByTime(1500));
+      expect(within(dialog).getByRole("status")).toBeEmptyDOMElement();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("opens the workspace's Files view through the quick action", () => {
+    expect(screen.getByRole("button", { name: "view.terminal", pressed: true })).toBeVisible();
+    fireEvent.click(pill());
+    fireEvent.click(within(details()).getByRole("button", { name: "terminal.connectionOpenFiles" }));
+    expect(screen.getByRole("button", { name: "view.files", pressed: true })).toBeVisible();
+    expect(pill()).toHaveAttribute("aria-expanded", "false");
+    expect(pill()).toHaveFocus();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("dismisses details on Escape and on an outside click", async () => {
+    const user = userEvent.setup();
+    const trigger = pill();
+    trigger.focus();
+    await user.keyboard("{Enter}");
+    expect(details()).toHaveFocus();
+    await user.tab();
+    expect(within(details()).getByRole("button", { name: "terminal.copyHost" })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+    await user.keyboard("{Space}");
+    await user.click(screen.getByRole("tab", { name: "Terminal 1" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
   });
 
   it("clears the active terminal from the overflow menu", () => {
@@ -435,7 +538,7 @@ describe("TerminalTabs — info bar", () => {
 
   it("keeps the session id out of the visible text", () => {
     expect(screen.queryByText(/281ddd80/)).toBeNull();
-    expect(chip().getAttribute("title")).toContain(sessionId);
+    expect(pill()).not.toHaveAttribute("title", expect.stringContaining(sessionId));
   });
 });
 
