@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { save, open } from "@tauri-apps/plugin-dialog";
 import type { Translate } from "./sidebarLogic";
+import type { ExportResult } from "../../../stores/profileStore";
 
 interface ProfileTransferDeps {
 	profileCount: number;
@@ -13,7 +14,7 @@ interface ProfileTransferDeps {
 		path: string,
 		includePasswords: boolean,
 		password?: string,
-	) => Promise<number>;
+	) => Promise<ExportResult>;
 	importProfiles: (
 		path: string,
 		password?: string,
@@ -40,6 +41,8 @@ export function useProfileTransfer({
 	const [exportPasswordConfirm, setExportPasswordConfirm] = useState("");
 	const [exportError, setExportError] = useState<string | null>(null);
 	const [exportLoading, setExportLoading] = useState(false);
+	const [exportPermissionWarningCount, setExportPermissionWarningCount] =
+		useState<number | null>(null);
 
 	// Import password dialog state
 	const [importPasswordDialog, setImportPasswordDialog] = useState<
@@ -55,6 +58,7 @@ export function useProfileTransfer({
 		setExportPassword("");
 		setExportPasswordConfirm("");
 		setExportError(null);
+		setExportPermissionWarningCount(null);
 	}, []);
 
 	const closeImportPasswordDialog = useCallback(() => {
@@ -80,6 +84,7 @@ export function useProfileTransfer({
 		setExportPassword("");
 		setExportPasswordConfirm("");
 		setExportError(null);
+		setExportPermissionWarningCount(null);
 		setExportLoading(false);
 		setExportDialog(true);
 	}, [profileCount, t]);
@@ -112,11 +117,17 @@ export function useProfileTransfer({
 				setExportLoading(false);
 				return;
 			}
-			const count = await exportProfiles(
+			const { count, permissionsWarning } = await exportProfiles(
 				path,
 				exportIncludePasswords,
 				exportIncludePasswords ? exportPassword : undefined,
 			);
+			if (permissionsWarning) {
+				setExportPassword("");
+				setExportPasswordConfirm("");
+				setExportPermissionWarningCount(count);
+				return;
+			}
 			closeExportDialog();
 			setBanner({
 				type: "success",
@@ -211,6 +222,7 @@ export function useProfileTransfer({
 		exportError,
 		setExportError,
 		exportLoading,
+		exportPermissionWarningCount,
 		closeExportDialog,
 		handleExportClick,
 		handleExportConfirm,

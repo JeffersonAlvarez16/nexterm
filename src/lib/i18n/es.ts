@@ -46,6 +46,8 @@ export const es: Record<TranslationKey, string> = {
   "sidebar.exportDialog.passwordRequired":
     "La contraseña de exportación es requerida",
   "sidebar.exportDialog.passwordMismatch": "Las contraseñas no coinciden",
+  "sidebar.exportDialog.permissionsWarning":
+    "El archivo se guardó, pero NexTerm no pudo limitar el acceso a su propietario. Muévelo a una ubicación a la que solo tú tengas acceso.",
   "sidebar.importPassword.title": "Exportación Encriptada",
   "sidebar.importPassword.message":
     "Esta exportación está encriptada. Ingresá la contraseña de exportación para importar.",

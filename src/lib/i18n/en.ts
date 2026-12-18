@@ -41,6 +41,8 @@ export const en = {
     "This password will be needed to import on another device",
   "sidebar.exportDialog.passwordRequired": "Export password is required",
   "sidebar.exportDialog.passwordMismatch": "Passwords don't match",
+  "sidebar.exportDialog.permissionsWarning":
+    "The file was saved, but NexTerm could not restrict access to its owner. Move it to a location only you can access.",
   "sidebar.importPassword.title": "Encrypted Export",
   "sidebar.importPassword.message":
     "This export is encrypted. Enter the export password to import.",

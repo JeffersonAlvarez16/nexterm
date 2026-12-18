@@ -5,7 +5,8 @@
 // flag. Sessions whose transport died stay listed so they remain reachable.
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, within } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { save } from "@tauri-apps/plugin-dialog";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
@@ -16,19 +17,20 @@ const sidebarStyles = ["globals.css", "shell.css"].map((file) =>
 // ── i18n mock ─────────────────────────────────────────────────────────────────
 vi.mock("../../lib/i18n", () => ({
   useI18n: () => ({
-    t: (k: string, params?: { username?: string }) => {
+    t: (k: string, params?: { username?: string; count?: number }) => {
       const labels: Record<string, string> = {
         "sidebar.passwords": "Passwords",
         "session.connected": "Connected",
         "session.disconnected": "Disconnected",
         "session.error": "Error",
       };
+      if (k === "sidebar.exportSuccess") return `Exported ${params?.count} profiles`;
       return k === "sidebar.connectAs" ? `Connect as ${params?.username}` : labels[k] ?? k;
     },
   }),
 }));
 
-// ── Tauri dialog plugin (export/import) — not exercised here ─────────────────────
+// ── Tauri dialog plugin (export/import) ────────────────────────────────────────
 vi.mock("@tauri-apps/plugin-dialog", () => ({
   save: vi.fn(),
   open: vi.fn(),
@@ -36,6 +38,7 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
 
 // ── profileStore mock ───────────────────────────────────────────────────────────
 const mockLoadProfiles = vi.fn();
+const mockExportProfiles = vi.fn();
 let _profiles: ConnectionProfile[] = [];
 vi.mock("../../stores/profileStore", () => ({
   useProfileStore: vi.fn(() => ({
@@ -44,7 +47,7 @@ vi.mock("../../stores/profileStore", () => ({
     loadProfiles: mockLoadProfiles,
     deleteProfile: vi.fn(),
     reorderProfiles: vi.fn(),
-    exportProfiles: vi.fn(),
+    exportProfiles: mockExportProfiles,
     importProfiles: vi.fn(),
   })),
 }));
@@ -177,6 +180,45 @@ beforeEach(() => {
     sidebarGroupOrder: [],
     setSidebarGroupOrder: mockSetSidebarGroupOrder,
   };
+});
+
+describe("Sidebar profile export", () => {
+  beforeEach(() => {
+    HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+    HTMLDialogElement.prototype.close = function () { this.open = false; };
+  });
+
+  function startExport() {
+    _profiles = [profile];
+    vi.mocked(save).mockResolvedValue("/export.json");
+    renderSidebar();
+    fireEvent.click(screen.getByRole("button", { name: "sidebar.moreActions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "sidebar.export" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "sidebar.export" }));
+  }
+
+  it("shows a permissions warning in the export dialog after a successful save", async () => {
+    mockExportProfiles.mockResolvedValue({ count: 1, permissionsWarning: true });
+    startExport();
+
+    const warning = await screen.findByText("sidebar.exportDialog.permissionsWarning");
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByRole("status")).toContainElement(warning);
+    expect(within(dialog).getByText("Exported 1 profiles")).toBeVisible();
+    expect(within(dialog).queryByRole("button", { name: "sidebar.export" })).toBeNull();
+    expect(mockExportProfiles).toHaveBeenCalledExactlyOnceWith("/export.json", false, undefined);
+    fireEvent.click(within(dialog).getByRole("button", { name: "general.close" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("still closes the dialog and shows the success banner after a hardened export", async () => {
+    mockExportProfiles.mockResolvedValue({ count: 1, permissionsWarning: false });
+    startExport();
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.getByText(/Exported 1 profiles$/)).toBeVisible();
+    expect(screen.queryByText("sidebar.exportDialog.permissionsWarning")).toBeNull();
+  });
 });
 
 describe("Sidebar — passwords section entry (expanded)", () => {
