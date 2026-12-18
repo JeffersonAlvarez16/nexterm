@@ -16,7 +16,7 @@ use crate::error::AppError;
 use crate::ssh::session::{ssh_request, SSH_REQUEST_TIMEOUT};
 use crate::state::SharedSshHandle;
 
-use super::open_sftp_stream;
+use super::{open_sftp_stream, overwrite};
 
 const WINDOW: usize = 16;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -31,6 +31,7 @@ pub(super) struct BulkSession {
     write_packet_budget: u64,
     parallel_files: usize,
     fsync: bool,
+    posix_rename: bool,
 }
 
 fn sftp_error(operation: &str) -> impl FnOnce(Error) -> AppError + '_ {
@@ -50,7 +51,7 @@ async fn drain_requests(mut pending: impl Stream + Unpin) -> Result<(), AppError
 impl BulkSession {
     /// Use a transfer-scoped subsystem; browsing and other consumers keep the
     /// shared high-level session. Servers that disallow another channel keep
-    /// using that original session, rather than failing the transfer.
+    /// using that original session, except when an overwrite needs extension negotiation.
     pub(super) async fn try_open(
         ssh: &SharedSshHandle,
         cancel: &CancellationToken,
@@ -69,7 +70,7 @@ impl BulkSession {
         }
     }
 
-    async fn initialize(
+    pub(super) async fn initialize(
         stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     ) -> Result<Self, AppError> {
         let mut session = RawSftpSession::new(stream);
@@ -117,7 +118,20 @@ impl BulkSession {
                 .extensions
                 .get(extensions::FSYNC)
                 .is_some_and(|value| value == "1"),
+            posix_rename: overwrite::supports_posix_rename(&version),
         })
+    }
+
+    pub(super) fn supports_posix_rename(&self) -> bool {
+        self.posix_rename
+    }
+
+    pub(super) fn raw(&self) -> &RawSftpSession {
+        &self.session
+    }
+
+    pub(super) async fn fstat(&self, handle: &str) -> Result<FileAttributes, Error> {
+        Ok(self.session.fstat(handle).await?.attrs)
     }
 
     pub(super) fn parallel_files(&self) -> usize {
@@ -263,7 +277,7 @@ impl BulkSession {
         mut local: tokio::fs::File,
         cancel: &CancellationToken,
         progress: impl Fn(u64),
-    ) -> Result<(), AppError> {
+    ) -> Result<u64, AppError> {
         let len = (self.write_len as u64)
             .min(self.write_packet_budget.saturating_sub(handle.len() as u64))
             .max(1) as usize;
@@ -292,7 +306,7 @@ impl BulkSession {
                     }
                 }
             }
-            Ok(())
+            Ok(offset)
         }
         .await;
         stop.cancel();

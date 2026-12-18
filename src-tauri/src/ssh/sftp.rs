@@ -42,7 +42,10 @@ pub(crate) mod overwrite;
 mod overwrite_tests;
 
 use bulk::BulkSession;
-use russh_sftp::client::{fs::File as SftpFile, SftpSession};
+use overwrite::Files;
+use russh_sftp::client::{
+    error::Error as SftpError, fs::File as SftpFile, RawSftpSession, SftpSession,
+};
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
 
 const TRANSFER_CHUNK_SIZE: usize = 64 * 1024;
@@ -768,7 +771,7 @@ impl<'a> TransferFile<'a> {
         mut local: tokio::fs::File,
         progress: &Progress<'_>,
         cancel: &CancellationToken,
-    ) -> Result<(), AppError> {
+    ) -> Result<u64, AppError> {
         match self {
             Self::Pipeline(session, handle) => {
                 session
@@ -777,13 +780,14 @@ impl<'a> TransferFile<'a> {
             }
             Self::Sequential(remote) => {
                 let mut buf = vec![0; TRANSFER_CHUNK_SIZE];
+                let mut bytes = 0;
                 loop {
                     let n = cancellable(cancel, async {
                         local.read(&mut buf).await.map_err(AppError::Io)
                     })
                     .await?;
                     if n == 0 {
-                        return Ok(());
+                        return Ok(bytes);
                     }
                     let mut chunk = &buf[..n];
                     while !chunk.is_empty() {
@@ -795,12 +799,23 @@ impl<'a> TransferFile<'a> {
                         if written == 0 {
                             return Err(AppError::Io(io::ErrorKind::WriteZero.into()));
                         }
+                        bytes += written as u64;
                         progress.add(written as u64);
                         chunk = &chunk[written..];
                     }
                 }
             }
         }
+    }
+
+    async fn stamp(&self) -> Option<overwrite::FileStamp> {
+        // Snapshot the handle, not its possibly reassigned pathname. This is
+        // deliberately before CLOSE; LSTAT will verify the pathname after it.
+        let attrs = match self {
+            Self::Sequential(remote) => remote.metadata().await,
+            Self::Pipeline(session, handle) => session.fstat(handle).await,
+        };
+        overwrite::FileStamp::from_attrs(&attrs.ok()?)
     }
 
     async fn finish_after(
@@ -855,8 +870,36 @@ async fn upload_open_file(
     progress: &Progress<'_>,
     cancel: &CancellationToken,
 ) -> Result<(), AppError> {
-    let result = remote.upload(local, progress, cancel).await;
+    let result = remote.upload(local, progress, cancel).await.map(drop);
     remote.finish_after(result, true, cancel).await
+}
+
+enum UploadPaths<'a> {
+    Shared(&'a SftpSession),
+    Raw(&'a RawSftpSession),
+}
+
+impl Files for UploadPaths<'_> {
+    async fn rename(&self, from: &str, to: &str) -> Result<(), SftpError> {
+        match self {
+            Self::Shared(sftp) => Files::rename(*sftp, from, to).await,
+            Self::Raw(sftp) => Files::rename(*sftp, from, to).await,
+        }
+    }
+
+    async fn remove(&self, path: &str) -> Result<(), SftpError> {
+        match self {
+            Self::Shared(sftp) => Files::remove(*sftp, path).await,
+            Self::Raw(sftp) => Files::remove(*sftp, path).await,
+        }
+    }
+
+    async fn lstat(&self, path: &str) -> Result<FileAttributes, SftpError> {
+        match self {
+            Self::Shared(sftp) => Files::lstat(*sftp, path).await,
+            Self::Raw(sftp) => Files::lstat(*sftp, path).await,
+        }
+    }
 }
 
 async fn upload_to_destination(
@@ -867,20 +910,31 @@ async fn upload_to_destination(
     progress: &Progress<'_>,
     cancel: &CancellationToken,
 ) -> Result<(), AppError> {
+    // Inspect and mutate names on the same subsystem that opened the stage.
+    let paths = bulk.map_or(UploadPaths::Shared(sftp), |bulk| {
+        UploadPaths::Raw(bulk.raw())
+    });
     let destination = || async {
-        match sftp.symlink_metadata(remote_path).await {
-            Ok(attrs) if attrs.file_type().is_file() => Ok(true),
+        match paths.lstat(remote_path).await {
+            Ok(attrs) if attrs.file_type().is_file() => Ok(Some(attrs)),
             Ok(_) => Err(AppError::Sftp(format!(
                 "Upload destination '{remote_path}' is not a regular file"
             ))),
-            Err(error) if is_no_such_file(&error) => Ok(false),
+            Err(error) if is_no_such_file(&error) => Ok(None),
             Err(error) => Err(AppError::Sftp(format!(
                 "Failed to inspect upload destination '{remote_path}': {error}"
             ))),
         }
     };
     check_transfer_cancelled(cancel)?;
-    let existed = destination().await?;
+    let existed = destination().await?.is_some();
+    if existed && bulk.is_none() {
+        // The high-level session hides VERSION extensions. Failure to open
+        // the transfer channel is not proof that POSIX RENAME is absent.
+        return Err(AppError::Sftp(format!(
+            "Cannot safely overwrite '{remote_path}': could not negotiate SFTP rename capabilities"
+        )));
+    }
     let stage = overwrite::sibling(remote_path, "upload");
     let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
     let attrs = FileAttributes {
@@ -888,21 +942,68 @@ async fn upload_to_destination(
         permissions: existed.then_some(0o600),
         ..FileAttributes::empty()
     };
-    let remote = TransferFile::open_with_attrs(sftp, bulk, &stage, flags, attrs, cancel).await?;
+    let mut remote =
+        TransferFile::open_with_attrs(sftp, bulk, &stage, flags, attrs, cancel).await?;
+    let written = remote.upload(local, progress, cancel).await;
+    let stamp = remote.stamp().await;
+    let mut keep_stage = false;
     let result = async {
-        upload_open_file(remote, local, progress, cancel).await?;
-        let exists = destination().await?;
+        let bytes = written.as_ref().copied().unwrap_or_default();
+        remote.finish_after(written.map(drop), true, cancel).await?;
+        let original = destination().await?;
         check_transfer_cancelled(cancel)?;
-        if !exists {
-            return rename(sftp, &stage, remote_path).await;
-        }
-        if !existed {
+        if original.is_some() && !existed {
             return Err(AppError::Sftp(format!(
                 "Upload destination '{remote_path}' appeared during transfer"
             )));
         }
-        match overwrite::replace(sftp, &stage, remote_path, || check_transfer_cancelled(cancel))
-            .await
+        let Some(stamp) = stamp.filter(|stamp| stamp.has_size(bytes)) else {
+            keep_stage = true;
+            return Err(AppError::Sftp(format!(
+                "Could not verify the temporary file '{stage}' for upload to '{remote_path}'"
+            )));
+        };
+        let atomic = bulk.filter(|bulk| bulk.supports_posix_rename());
+        if original.is_none() || atomic.is_some() {
+            if !stamp.matches(&paths, &stage).await {
+                keep_stage = true;
+                return Err(AppError::Sftp(format!(
+                    "Upload outcome uncertain for '{remote_path}': temporary file '{stage}' changed or could not be verified"
+                )));
+            }
+            check_transfer_cancelled(cancel)?;
+            if let Some(bulk) = atomic.filter(|_| original.is_some()) {
+                return overwrite::posix_rename(bulk.raw(), &stage, remote_path)
+                    .await
+                    .map_err(|error| {
+                        if overwrite::uncertain(&error) {
+                            keep_stage = true;
+                            AppError::Sftp(format!(
+                                "Upload outcome uncertain for '{remote_path}': {error}"
+                            ))
+                        } else {
+                            AppError::Sftp(format!(
+                                "Failed to replace remote file '{remote_path}': {error}"
+                            ))
+                        }
+                    });
+            }
+            return paths.rename(&stage, remote_path).await.map_err(|error| {
+                AppError::Sftp(format!("Failed to rename '{stage}' to '{remote_path}': {error}"))
+            });
+        }
+        let original = original
+            .as_ref()
+            .and_then(overwrite::FileStamp::from_attrs)
+            .ok_or_else(|| {
+                AppError::Sftp(format!(
+                    "Could not verify the original file '{remote_path}' before replacement"
+                ))
+            })?;
+        match overwrite::replace(&paths, &stage, stamp, remote_path, original, || {
+            check_transfer_cancelled(cancel)
+        })
+        .await
         {
             Ok(cleanup_failed) => {
                 if cleanup_failed {
@@ -917,15 +1018,16 @@ async fn upload_to_destination(
             Err(overwrite::SwapError::Uncertain { backup }) => Err(AppError::Sftp(format!(
                 "Upload outcome uncertain for '{remote_path}'; check the recovery backup '{backup}' before retrying"
             ))),
+            Err(overwrite::SwapError::Changed { backup, entry }) => {
+                keep_stage = true;
+                Err(AppError::Sftp(format!(
+                    "Upload outcome uncertain for '{remote_path}': {entry} changed or could not be verified; check the recovery backup '{backup}' before retrying"
+                )))
+            }
         }
     }
     .await;
-    if result.is_err()
-        && sftp
-            .remove_file(&stage)
-            .await
-            .is_err_and(|error| !is_no_such_file(&error))
-    {
+    if result.is_err() && !keep_stage && overwrite::cleanup_stage(&paths, &stage, stamp).await {
         tracing::warn!("SFTP upload temporary-file cleanup failed");
     }
     result
@@ -990,11 +1092,8 @@ pub async fn upload(
     });
     let progress = Progress::new(&on_progress, transfer_id, total_bytes);
     let result = async {
-        let bulk = if total_bytes > TRANSFER_CHUNK_SIZE as u64 {
-            BulkSession::try_open(ssh, &cancel_token).await?
-        } else {
-            None
-        };
+        // Even small overwrites need access to the server's advertised extensions.
+        let bulk = BulkSession::try_open(ssh, &cancel_token).await?;
         upload_to_destination(
             sftp,
             bulk.as_ref(),

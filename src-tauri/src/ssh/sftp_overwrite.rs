@@ -1,10 +1,32 @@
-//! Publish a staged file on SFTP v3 servers without atomic replacement.
+//! Publish staged uploads and preserve recovery data on SFTP v3.
 use russh_sftp::{
     client::{error::Error, RawSftpSession, SftpSession},
-    protocol::StatusCode,
+    protocol::{FileAttributes, Packet, StatusCode, Version},
 };
 use std::future::Future;
 use uuid::Uuid;
+
+const POSIX_RENAME: &str = "posix-rename@openssh.com";
+
+pub(crate) fn supports_posix_rename(version: &Version) -> bool {
+    version
+        .extensions
+        .get(POSIX_RENAME)
+        .is_some_and(|v| v == "1")
+}
+
+pub(crate) async fn posix_rename(sftp: &RawSftpSession, from: &str, to: &str) -> Result<(), Error> {
+    let mut data = Vec::with_capacity(8 + from.len() + to.len());
+    for path in [from, to] {
+        data.extend_from_slice(&(path.len() as u32).to_be_bytes());
+        data.extend_from_slice(path.as_bytes());
+    }
+    match sftp.extended(POSIX_RENAME, data).await? {
+        Packet::Status(status) if status.status_code == StatusCode::Ok => Ok(()),
+        Packet::Status(status) => Err(status.into()),
+        _ => Err(Error::UnexpectedPacket),
+    }
+}
 
 pub(crate) fn sibling(path: &str, prefix: &str) -> String {
     let name = format!(".nexterm-{prefix}-{}", Uuid::new_v4());
@@ -17,7 +39,7 @@ pub(crate) fn sibling(path: &str, prefix: &str) -> String {
 pub(crate) trait Files: Sync {
     fn rename(&self, from: &str, to: &str) -> impl Future<Output = Result<(), Error>> + Send;
     fn remove(&self, path: &str) -> impl Future<Output = Result<(), Error>> + Send;
-    fn exists(&self, path: &str) -> impl Future<Output = Result<bool, Error>> + Send;
+    fn lstat(&self, path: &str) -> impl Future<Output = Result<FileAttributes, Error>> + Send;
 }
 
 impl Files for SftpSession {
@@ -29,8 +51,8 @@ impl Files for SftpSession {
         self.remove_file(path).await
     }
 
-    async fn exists(&self, path: &str) -> Result<bool, Error> {
-        exists(self.symlink_metadata(path).await)
+    async fn lstat(&self, path: &str) -> Result<FileAttributes, Error> {
+        self.symlink_metadata(path).await
     }
 }
 
@@ -43,17 +65,62 @@ impl Files for RawSftpSession {
         self.remove(path).await.map(drop)
     }
 
-    async fn exists(&self, path: &str) -> Result<bool, Error> {
-        exists(self.lstat(path).await)
+    async fn lstat(&self, path: &str) -> Result<FileAttributes, Error> {
+        self.lstat(path).await.map(|reply| reply.attrs)
     }
 }
 
-fn exists<T>(result: Result<T, Error>) -> Result<bool, Error> {
-    match result {
-        Ok(_) => Ok(true),
-        Err(error) if super::is_no_such_file(&error) => Ok(false),
-        Err(error) => Err(error),
+/// A conservative metadata match, not an inode identity: v3 exposes neither
+/// a stable file ID nor conditional RENAME/REMOVE. Another writer can recreate
+/// the same attributes or change a directory entry between LSTAT and use.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    size: u64,
+    mtime: u32,
+    permissions: u32,
+    uid: Option<u32>,
+    gid: Option<u32>,
+}
+
+impl FileStamp {
+    pub(crate) fn from_attrs(attrs: &FileAttributes) -> Option<Self> {
+        let permissions = attrs.permissions?;
+        if permissions & 0o170000 != 0o100000 {
+            return None;
+        }
+        Some(Self {
+            size: attrs.size?,
+            mtime: attrs.mtime?,
+            permissions,
+            uid: attrs.uid,
+            gid: attrs.gid,
+        })
     }
+
+    pub(crate) fn has_size(self, bytes: u64) -> bool {
+        self.size == bytes
+    }
+
+    pub(crate) async fn matches(self, sftp: &impl Files, path: &str) -> bool {
+        matches!(sftp.lstat(path).await, Ok(attrs) if Self::from_attrs(&attrs) == Some(self))
+    }
+}
+
+/// Return true when the stage could not be safely removed. Never unlink a
+/// different file at the temporary pathname, even after cancellation.
+pub(crate) async fn cleanup_stage(sftp: &impl Files, path: &str, stamp: Option<FileStamp>) -> bool {
+    match sftp.lstat(path).await {
+        Ok(attrs) if stamp.is_some() && FileStamp::from_attrs(&attrs) == stamp => sftp
+            .remove(path)
+            .await
+            .is_err_and(|error| !super::is_no_such_file(&error)),
+        Err(error) if super::is_no_such_file(&error) => false,
+        _ => true,
+    }
+}
+
+async fn absent(sftp: &impl Files, path: &str) -> bool {
+    matches!(sftp.lstat(path).await, Err(error) if super::is_no_such_file(&error))
 }
 
 pub(crate) fn uncertain(error: &Error) -> bool {
@@ -65,18 +132,31 @@ pub(crate) enum SwapError<E> {
     Rejected(Error),
     Stopped(E),
     Uncertain { backup: String },
+    Changed { backup: String, entry: &'static str },
 }
 
-/// Publish after the caller has verified the destination is a regular file.
-/// Once it has been moved aside, never remove the backup unless publication
-/// was acknowledged. Restoration is cleanup, not a new user-requested write.
+/// Fallback only when atomic replacement was not advertised. The random
+/// backup name is reserved to this attempt and rechecked immediately before
+/// RENAME; it is not a server-side reservation. With v3 there is no way to
+/// make the checks and renames one operation, or to ensure the server honors
+/// RENAME's no-replacement rule. Leave recovery data untouched on doubt.
 pub(crate) async fn replace<E>(
     sftp: &impl Files,
     staged: &str,
+    stage_stamp: FileStamp,
     destination: &str,
-    check_before_publish: impl FnOnce() -> Result<(), E>,
+    original: FileStamp,
+    check: impl Fn() -> Result<(), E>,
 ) -> Result<bool, SwapError<E>> {
     let backup = sibling(destination, "backup");
+    let changed = |entry| SwapError::Changed {
+        backup: backup.clone(),
+        entry,
+    };
+    if !absent(sftp, &backup).await {
+        return Err(changed("recovery backup name"));
+    }
+    check().map_err(SwapError::Stopped)?;
     if let Err(error) = sftp.rename(destination, &backup).await {
         return Err(if uncertain(&error) {
             SwapError::Uncertain { backup }
@@ -84,29 +164,51 @@ pub(crate) async fn replace<E>(
             SwapError::Rejected(error)
         });
     }
+    if !original.matches(sftp, &backup).await {
+        return Err(changed("recovery backup"));
+    }
 
-    let failure = match check_before_publish() {
-        Err(reason) => SwapError::Stopped(reason),
-        Ok(()) => match sftp.rename(staged, destination).await {
-            Ok(()) => {
-                let cleanup_failed = sftp
-                    .remove(&backup)
-                    .await
-                    .is_err_and(|e| !super::is_no_such_file(&e));
-                return Ok(cleanup_failed);
-            }
-            // An unacknowledged rename may already have published. Never
-            // overwrite that output, or another writer's output, to recover.
-            Err(error) if uncertain(&error) => return Err(SwapError::Uncertain { backup }),
-            Err(error) => SwapError::Rejected(error),
-        },
+    let failure = if let Err(reason) = check() {
+        SwapError::Stopped(reason)
+    } else {
+        if !absent(sftp, destination).await {
+            return Err(changed("destination"));
+        }
+        if !stage_stamp.matches(sftp, staged).await {
+            return Err(changed("temporary file"));
+        }
+        match check() {
+            Err(reason) => SwapError::Stopped(reason),
+            Ok(()) => match sftp.rename(staged, destination).await {
+                Ok(()) => {
+                    // Narrow the race further: do not discard the original if
+                    // the path now names something other than our publication.
+                    if !stage_stamp.matches(sftp, destination).await {
+                        return Err(changed("published file"));
+                    }
+                    if !original.matches(sftp, &backup).await {
+                        return Err(changed("recovery backup"));
+                    }
+                    let cleanup = sftp.remove(&backup).await;
+                    if matches!(&cleanup, Err(error) if super::is_no_such_file(error)) {
+                        return Err(changed("recovery backup"));
+                    }
+                    return Ok(cleanup.is_err());
+                }
+                // Publication may already have happened. Never restore over it.
+                Err(error) if uncertain(&error) => return Err(SwapError::Uncertain { backup }),
+                Err(error) => SwapError::Rejected(error),
+            },
+        }
     };
 
-    // Plain RENAME is not guaranteed to refuse replacing an existing file on
-    // all servers. Narrow the rollback race by checking the name again first.
-    if matches!(sftp.exists(destination).await, Ok(false))
-        && sftp.rename(&backup, destination).await.is_ok()
-    {
+    // Restoration is cleanup, not a newly authorized write. Use plain v3
+    // RENAME, not a replacement extension; also check for an occupied target
+    // for servers that do not implement the v3 no-replacement rule.
+    if !original.matches(sftp, &backup).await {
+        return Err(changed("recovery backup"));
+    }
+    if absent(sftp, destination).await && sftp.rename(&backup, destination).await.is_ok() {
         Err(failure)
     } else {
         Err(SwapError::Uncertain { backup })

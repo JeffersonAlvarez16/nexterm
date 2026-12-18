@@ -19,6 +19,22 @@ struct Disk {
     backup: Option<(String, Vec<u8>)>,
     backup_path: Option<String>,
     fail_at: &'static [&'static str],
+    backup_pause: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    replace_temp: bool,
+    replace_backup: bool,
+}
+
+fn attrs(id: u32, size: usize, modified: u32, permissions: u32) -> Attrs {
+    Attrs {
+        id,
+        attrs: FileAttributes {
+            size: Some(size as u64),
+            permissions: Some(permissions),
+            atime: Some(modified),
+            mtime: Some(modified),
+            ..FileAttributes::empty()
+        },
+    }
 }
 
 struct Server {
@@ -50,17 +66,37 @@ impl Handler for Server {
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
-        assert_eq!(path, PATH);
         let disk = self.disk.lock().unwrap();
-        let size = disk.target.as_ref().ok_or(StatusCode::NoSuchFile)?.len();
-        Ok(Attrs {
-            id,
-            attrs: FileAttributes {
-                permissions: Some(0o100644),
-                size: Some(size as u64),
-                ..FileAttributes::empty()
-            },
-        })
+        if path == PATH {
+            let data = disk.target.as_ref().ok_or(StatusCode::NoSuchFile)?;
+            let mode = if data == DATA { 0o100600 } else { 0o100644 };
+            return Ok(attrs(id, data.len(), 1, mode));
+        }
+        if let Some((name, data)) = disk.staged.as_ref().filter(|(name, _)| *name == path) {
+            assert!(name.contains(".nexterm-upload-"));
+            let time = if disk.replace_temp && data == &[8; 4] {
+                2
+            } else {
+                1
+            };
+            return Ok(attrs(id, data.len(), time, 0o100600));
+        }
+        if let Some((_, data)) = disk.backup.as_ref().filter(|(name, _)| *name == path) {
+            let mode = if disk.replace_backup && data == &[7] {
+                0o120644
+            } else {
+                0o100644
+            };
+            return Ok(attrs(id, data.len(), 1, mode));
+        }
+        Err(StatusCode::NoSuchFile)
+    }
+
+    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, StatusCode> {
+        assert_eq!(handle, "file");
+        let disk = self.disk.lock().unwrap();
+        let (_, data) = disk.staged.as_ref().unwrap();
+        Ok(attrs(id, data.len(), 1, 0o100600))
     }
 
     async fn open(
@@ -111,22 +147,33 @@ impl Handler for Server {
         if disk.race && !self.extensions {
             disk.target = Some(vec![9]);
         }
+        if disk.replace_temp {
+            disk.staged.as_mut().unwrap().1 = vec![8; 4];
+        }
         Err(StatusCode::Ok)
     }
 
     async fn rename(&mut self, _: u32, from: String, to: String) -> Result<Status, StatusCode> {
         assert!(!self.extensions);
-        let mut disk = self.disk.lock().unwrap();
         if from == PATH {
-            assert_eq!(to.rsplit_once('/').unwrap().0, "/other/../target");
-            disk.actions.push("backup");
-            if disk.fail_at.contains(&"backup") {
-                return Err(StatusCode::PermissionDenied);
+            let pause = {
+                let mut disk = self.disk.lock().unwrap();
+                assert_eq!(to.rsplit_once('/').unwrap().0, "/other/../target");
+                disk.actions.push("backup");
+                if disk.fail_at.contains(&"backup") {
+                    return Err(StatusCode::PermissionDenied);
+                }
+                disk.backup_path = Some(to.clone());
+                disk.backup = Some((to, disk.target.take().unwrap()));
+                disk.backup_pause.clone()
+            };
+            if let Some((moved, release)) = pause {
+                moved.notify_one();
+                release.notified().await;
             }
-            disk.backup_path = Some(to.clone());
-            disk.backup = Some((to, disk.target.take().unwrap()));
             return Err(StatusCode::Ok);
         }
+        let mut disk = self.disk.lock().unwrap();
         assert_eq!(to, PATH);
         if disk.backup.as_ref().is_some_and(|(path, _)| *path == from) {
             disk.actions.push("restore");
@@ -143,6 +190,9 @@ impl Handler for Server {
         let (stage, data) = disk.staged.take().unwrap();
         assert_eq!(stage, from);
         assert!(disk.target.replace(data).is_none());
+        if disk.replace_backup {
+            disk.backup.as_mut().unwrap().1 = vec![7];
+        }
         Err(if disk.lose_result {
             StatusCode::ConnectionLost
         } else {
@@ -485,6 +535,121 @@ async fn n6_fallback_overwrite_preserves_original_and_reports_recovery_path() {
             json!({"type":"closed","channel":id,"code":"SFTP_FAILED"})
         };
         assert_eq!(reply, expected, "{fail_at:?}");
+    }
+}
+
+#[tokio::test]
+async fn n6_cancel_fallback_overwrite_keeps_original() {
+    let (_desktop, _, _, mut phone, disk, _) = setup(None, false).await;
+    let a = alias(&mut phone).await;
+    let (moved, release) = Default::default();
+    *disk.lock().unwrap() = Disk {
+        target: Some(vec![9]),
+        backup_pause: Some((Arc::clone(&moved), Arc::clone(&release))),
+        ..Disk::default()
+    };
+    upload(&mut phone, "replace", &a, 4, true).await;
+    let id = opened(&mut phone, "replace", 4).await;
+    chunk(&mut phone, id, 1, DATA, 4).await;
+    timeout(Duration::from_secs(2), moved.notified())
+        .await
+        .unwrap();
+    send(&mut phone, json!({"type":"cancel","channel":id})).await;
+    send(&mut phone, json!({"type":"ping"})).await;
+    assert_eq!(read_control(&mut phone).await, json!({"type":"pong"}));
+    release.notify_one();
+    assert_eq!(
+        read_control(&mut phone).await,
+        json!({"type":"closed","channel":id,"code":"CANCELED"})
+    );
+    let snapshot = disk.lock().unwrap();
+    assert_eq!(snapshot.target.as_deref(), Some(&[9][..]));
+    assert!(snapshot.staged.is_none() && snapshot.backup.is_none());
+    assert_eq!(
+        snapshot.actions,
+        ["open", "write", "close", "backup", "restore", "cleanup"]
+    );
+}
+
+#[tokio::test]
+async fn n6_lost_fallback_publish_ack_keeps_recovery_backup() {
+    let (_desktop, _, _, mut phone, disk, _) = setup(None, false).await;
+    let a = alias(&mut phone).await;
+    *disk.lock().unwrap() = Disk {
+        target: Some(vec![9]),
+        lose_result: true,
+        ..Disk::default()
+    };
+    upload(&mut phone, "replace", &a, 4, true).await;
+    let id = opened(&mut phone, "replace", 4).await;
+    chunk(&mut phone, id, 1, DATA, 4).await;
+    let reply = read_control(&mut phone).await;
+    let snapshot = disk.lock().unwrap();
+    assert_eq!(snapshot.target.as_deref(), Some(DATA));
+    assert!(snapshot.staged.is_none());
+    let (backup, bytes) = snapshot.backup.as_ref().unwrap();
+    assert_eq!(bytes, &[9]);
+    assert_eq!(
+        reply,
+        json!({"type":"closed","channel":id,"code":"OUTCOME_UNKNOWN","backupPath":backup})
+    );
+    assert_eq!(
+        snapshot.actions,
+        ["open", "write", "close", "backup", "rename"]
+    );
+}
+
+#[tokio::test]
+async fn n6_overwrite_preserves_unverified_temp_and_backup_entries() {
+    for (extensions, replace_temp, replace_backup) in [
+        (false, true, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
+        let (_desktop, _, _, mut phone, disk, _) = setup(None, extensions).await;
+        let a = alias(&mut phone).await;
+        *disk.lock().unwrap() = Disk {
+            target: Some(vec![9]),
+            replace_temp,
+            replace_backup,
+            ..Disk::default()
+        };
+        upload(&mut phone, "replace", &a, 4, true).await;
+        let id = opened(&mut phone, "replace", 4).await;
+        chunk(&mut phone, id, 1, DATA, 4).await;
+        let reply = read_control(&mut phone).await;
+        let snapshot = disk.lock().unwrap();
+        let mut expected = json!({"type":"closed","channel":id,"code":"OUTCOME_UNKNOWN"});
+        if !extensions {
+            let (backup, bytes) = snapshot.backup.as_ref().unwrap();
+            assert_eq!(bytes, if replace_backup { &[7] } else { &[9] });
+            expected["backupPath"] = json!(backup);
+        }
+        assert_eq!(reply, expected);
+        assert_eq!(
+            snapshot.target.as_deref(),
+            if extensions {
+                Some(&[9][..])
+            } else if replace_backup {
+                Some(DATA)
+            } else {
+                None
+            }
+        );
+        assert_eq!(
+            snapshot.staged.as_ref().map(|(_, bytes)| bytes.as_slice()),
+            replace_temp.then_some(&[8; 4][..])
+        );
+        assert_eq!(
+            &snapshot.actions[3..],
+            if extensions {
+                &[][..]
+            } else if replace_backup {
+                &["backup", "rename"][..]
+            } else {
+                &["backup"][..]
+            }
+        );
     }
 }
 
