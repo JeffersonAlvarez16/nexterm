@@ -888,3 +888,31 @@ async fn agent_approval_cannot_authorize_a_replacement_request_or_reclassified_h
     );
     assert!(ssh.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn revoke_invalidates_pending_approval() {
+    let mut desktop = Desktop::new();
+    let (profile, mut ssh) = desktop.host(Environment::Development).await;
+    let agent = desktop.create(vec![profile], vec![]).await;
+    desktop.service.set_enabled(true).await.unwrap();
+    let mut link = desktop.connect(&agent).await;
+
+    send(
+        &mut link,
+        json!({"type":"request","rid":"hosts","op":"list_hosts"}),
+    )
+    .await;
+    let alias = recv(&mut link).await["result"]["hosts"][0]["alias"].clone();
+
+    send(
+        &mut link,
+        json!({"type":"request","rid":"run","op":"run_command","alias":alias,"command":"status"}),
+    )
+    .await;
+    let pending = next_approval(&mut desktop).await;
+    desktop.service.revoke(agent.agent_id).await.unwrap();
+    eof(&mut link).await;
+
+    assert!(desktop.service.respond(pending.request_id, true).is_err());
+    assert!(ssh.try_recv().is_err());
+}
