@@ -87,6 +87,8 @@
 	--accent-wash: oklch(
 		0.3 0.04 var(--hue-accent)
 	); /* #3c2918  selected-row / badge bg */
+	--accent-selection-wash: color-mix(in srgb, var(--accent) 10%, transparent);
+	--selection-text: var(--text-primary);
 	--focus-ring: oklch(0.8 0.13 66); /* #f6ac5c  brighter amber, 2px outer ring */
 	/* back-compat */
 	--accent-emphasis: var(--accent-strong);
@@ -347,6 +349,8 @@
 	--text-secondary: oklch(0.48 0.03 200); /* #586e75 base01 */
 	--text-muted: oklch(0.42 0.028 200); /* #657b83 base00 */
 	--text-faint: oklch(0.37 0.026 200); /* #586e75 darker */
+	/* Base0 is below AA on its own; keep selected row text legible over the wash. */
+	--selection-text: color-mix(in srgb, var(--text-primary) 75%, white);
 
 	/* ─── Accent — amber-yellow ─── */
 	--accent: oklch(0.7 0.14 45); /* #b58900 yellow */
@@ -719,20 +723,19 @@ body {
 	grid-template-rows: 1fr var(--statusbar-height);
 	height: 100%;
 	width: 100%;
-	transition: grid-template-columns var(--transition-slow);
 }
 
 .app-layout-sidebar-collapsed {
-	grid-template-columns: var(--sidebar-collapsed-width) 1fr;
+	--sidebar-width: var(--sidebar-collapsed-width);
 }
 
 /* Draggable handle on the right edge of the left sidebar (mirrors the
-   side-panel resizer). Absolutely positioned at the sidebar/content border;
-   its `left` is driven inline from the persisted sidebar width. */
+   side-panel resizer). Shares the sidebar track width with the grid. */
 .sidebar-resize-handle {
 	position: absolute;
 	top: 0;
 	bottom: var(--statusbar-height);
+	left: var(--sidebar-width);
 	width: 8px;
 	transform: translateX(-4px);
 	cursor: col-resize;
@@ -1795,12 +1798,6 @@ body {
 	border-left-color: var(--hairline-strong);
 }
 
-.sidebar-nested-session-active {
-	background-color: var(--accent-wash);
-	border-color: var(--drag-accent-border);
-	border-left-color: var(--accent);
-}
-
 /* Dead session: still listed so it can be reconnected or closed, but visibly
    demoted so it never reads as live. */
 .sidebar-nested-session-dead {
@@ -2315,40 +2312,33 @@ body {
 .session-view-toggle {
 	display: flex;
 	align-items: center;
+	gap: 2px;
 }
 
+.terminal-toolbar-icon,
 .session-view-toggle-btn {
-	display: flex;
-	align-items: center;
-	padding: 2px 12px;
-	height: 22px;
-	border: 1px solid var(--hairline);
-	background: none;
+	display: grid;
+	place-items: center;
+	width: 28px;
+	height: 28px;
+	padding: 0;
+	border: 0;
+	border-radius: var(--radius-md);
+	background: transparent;
 	color: var(--text-muted);
-	font-size: var(--fs-meta);
-	font-weight: var(--fw-medium);
 	cursor: pointer;
 	transition:
 		color var(--transition-fast),
 		background-color var(--transition-fast);
-	white-space: nowrap;
-	line-height: 1;
 }
 
-.session-view-toggle-btn:first-child {
-	border-radius: var(--radius-sm) 0 0 var(--radius-sm);
-	border-right-width: 0;
-}
-
-.session-view-toggle-btn:last-child {
-	border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
-}
-
+.terminal-toolbar-icon:not(:disabled):hover,
 .session-view-toggle-btn:hover {
 	color: var(--text-primary);
 	background-color: var(--bg-raised);
 }
 
+.terminal-toolbar-icon:focus-visible,
 .session-view-toggle-btn:focus-visible {
 	outline: 2px solid var(--focus-ring);
 	outline-offset: -2px;
@@ -2357,7 +2347,6 @@ body {
 .session-view-toggle-btn-active {
 	background-color: var(--accent-wash);
 	color: var(--accent);
-	border-color: var(--accent);
 }
 
 .session-view-toggle-btn-active:hover {
@@ -3102,48 +3091,8 @@ body {
 
 /* ─── Terminal Tab Bar Action Cluster ──────────────── */
 
-.terminal-tab-new,
-.terminal-tab-split,
-.terminal-tab-split-direction {
-	display: inline-flex;
-	align-items: center;
-	justify-content: center;
-	width: 26px;
-	height: 24px;
-	padding: 0;
-	background: transparent;
-	border: 1px solid transparent;
-	border-radius: var(--radius-sm);
-	color: var(--text-tertiary);
-	cursor: pointer;
-	line-height: 1;
-	transition:
-		color var(--transition-fast),
-		background-color var(--transition-fast),
-		border-color var(--transition-fast),
-		transform var(--transition-fast);
-}
-
-.terminal-tab-new:hover,
-.terminal-tab-split:hover,
-.terminal-tab-split-direction:hover {
-	background-color: var(--bg-raised-2);
-	color: var(--text-primary);
-	border-color: var(--border-subtle);
-}
-
-.terminal-tab-new:focus-visible,
-.terminal-tab-split:focus-visible,
-.terminal-tab-split-direction:focus-visible {
-	outline: 2px solid var(--focus-ring);
-	outline-offset: -1px;
-}
-
-.terminal-tab-new:active,
-.terminal-tab-split:active,
-.terminal-tab-split-direction:active {
-	background-color: var(--bg-raised);
-	transform: scale(0.96);
+.terminal-toolbar-icon {
+	flex-shrink: 0;
 }
 
 .terminal-tab-split:disabled {
@@ -3158,10 +3107,10 @@ body {
 .terminal-tabbar-info {
 	display: flex;
 	align-items: center;
-	gap: 8px;
-	padding: 0 6px 0 8px;
+	gap: 6px;
+	padding: 0 4px;
 	margin-left: auto;
-	flex-shrink: 0;
+	min-width: min-content;
 	font-size: var(--fs-meta);
 	color: var(--text-muted);
 	font-family: var(--font-mono);
@@ -3206,90 +3155,141 @@ body {
 	border: 1px solid rgba(59, 130, 246, 0.5);
 }
 
-/* Host chip — copies user@host on click; the session id lives in its tooltip. */
-.terminal-infobar-chip {
-	display: inline-flex;
-	align-items: center;
-	gap: 6px;
-	height: 20px;
-	padding: 0 6px;
+.terminal-connection {
+	position: relative;
+	min-width: min-content;
+}
+
+.terminal-connection-pill {
+	display: flex;
+	flex-direction: column;
+	width: 100%;
+	padding: 2px 9px;
+	border: 0;
+	border-radius: var(--radius-md);
 	background-color: var(--bg-raised);
-	border: 1px solid var(--hairline);
-	border-radius: var(--radius-sm);
-	color: var(--text-secondary);
-	font-family: inherit;
-	font-size: inherit;
-	letter-spacing: inherit;
-	line-height: 1;
-	cursor: pointer;
-	max-width: 60%;
-	transition:
-		background-color var(--transition-fast),
-		border-color var(--transition-fast),
-		color var(--transition-fast);
-}
-
-.terminal-infobar-chip:hover {
-	background-color: var(--bg-raised-2);
-	border-color: var(--hairline-strong);
 	color: var(--text-primary);
+	font: 12px/14px var(--font-sans);
+	text-align: left;
+	cursor: pointer;
+	transition: background-color var(--transition-fast);
 }
 
-.terminal-infobar-chip:focus-visible {
+.terminal-connection-pill:hover,
+.terminal-connection-pill[aria-expanded="true"] {
+	background-color: var(--accent-wash);
+}
+
+.terminal-connection-pill:focus-visible {
 	outline: 2px solid var(--focus-ring);
 	outline-offset: 1px;
 }
 
-.terminal-infobar-dot {
-	width: 6px;
-	height: 6px;
-	border-radius: 50%;
-	background-color: var(--connected);
-	box-shadow: 0 0 6px var(--connected-glow);
-	flex-shrink: 0;
+.terminal-connection-heading {
+	display: flex;
+	align-items: center;
+	gap: 6px;
 }
 
-.terminal-infobar-host {
-	font-weight: var(--fw-medium);
+.terminal-connection-dot {
+	width: 7px;
+	height: 7px;
+	border-radius: 50%;
+	flex-shrink: 0;
+	background-color: var(--text-muted);
+}
+
+.terminal-connection-dot[data-status="connected"] {
+	background-color: var(--connected);
+}
+
+.terminal-connection-dot[data-status="connecting"] {
+	background-color: var(--connecting);
+}
+
+.terminal-connection-profile {
+	min-width: 0;
+	max-width: 20ch;
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
+	font-size: 13px;
+	font-weight: var(--fw-semibold);
 }
 
-.terminal-infobar-elapsed {
-	margin-left: auto;
-	color: var(--text-muted);
+.terminal-connection-status {
+	flex-shrink: 0;
+	color: var(--text-secondary);
 	white-space: nowrap;
 }
 
-.terminal-infobar-action {
-	display: inline-flex;
-	align-items: center;
-	justify-content: center;
-	width: 24px;
-	height: 24px;
-	padding: 0;
-	background: none;
-	border: none;
-	border-radius: var(--radius-sm);
-	color: var(--text-muted);
-	font-size: 13px;
-	line-height: 1;
-	cursor: pointer;
-	flex-shrink: 0;
-	transition:
-		color var(--transition-fast),
-		background-color var(--transition-fast);
+.terminal-connection-target {
+	padding-inline-start: 13px;
+	color: var(--text-secondary);
+	font-family: var(--font-mono);
+	white-space: nowrap;
 }
 
-.terminal-infobar-action:hover {
-	color: var(--accent);
-	background-color: var(--accent-wash);
+.terminal-connection-popover {
+	position: absolute;
+	top: calc(100% + 6px);
+	right: 0;
+	z-index: 40;
+	box-sizing: border-box;
+	width: 280px;
+	padding: 12px;
+	background-color: var(--bg-dialog);
+	border: 1px solid var(--hairline);
+	border-radius: var(--radius-md);
+	box-shadow: var(--shadow-md);
+	color: var(--text-primary);
+	font: 13px/1.4 var(--font-sans);
+	letter-spacing: normal;
+	user-select: text;
 }
 
-.terminal-infobar-action:focus-visible {
+.terminal-connection-popover:focus-visible,
+.terminal-connection-actions button:focus-visible {
 	outline: 2px solid var(--focus-ring);
 	outline-offset: -2px;
+}
+
+.terminal-connection-popover h2 {
+	margin: 0;
+	font-size: inherit;
+	font-weight: var(--fw-semibold);
+}
+
+.terminal-connection-popover dl {
+	display: grid;
+	grid-template-columns: max-content minmax(0, 1fr);
+	gap: 4px 12px;
+	margin: 8px 0 10px;
+}
+
+.terminal-connection-popover dt,
+.terminal-connection-elapsed {
+	color: var(--text-secondary);
+}
+
+.terminal-connection-popover dd {
+	margin: 0;
+	overflow-wrap: anywhere;
+}
+
+.terminal-connection-elapsed {
+	display: block;
+}
+
+.terminal-connection-actions {
+	border-top: 1px solid var(--hairline);
+	padding-top: 4px;
+}
+
+.terminal-connection-feedback:not(:empty) {
+	display: block;
+	padding: 4px 8px 0;
+	color: var(--text-secondary);
 }
 
 /* ─── Terminal Empty State ───────────────────────── */
@@ -3398,24 +3398,6 @@ body {
    tracks "where I am", not a stale keyboard-focus index. */
 .lp-profile-row-focused {
 	background-color: var(--bg-raised);
-}
-
-/* The active connection (its session is the one shown in the terminal): the
-   persistent "you are here" marker, a copper bar on the leading edge. A bar
-   rather than a full outline so it reads as a marker, not as a selected box. */
-.lp-profile-row-active {
-	background-color: var(--bg-active);
-}
-
-.lp-profile-row-active::before {
-	content: "";
-	position: absolute;
-	left: 0;
-	top: 6px;
-	bottom: 6px;
-	width: 2px;
-	border-radius: 1px;
-	background-color: var(--accent);
 }
 
 /* ─── Status Dots ─────────────────────────────────── */
@@ -6575,7 +6557,10 @@ dialog::backdrop {
 }
 
 .sftp-table-body {
-	flex: 1;
+	flex: 1 1 0px;
+	min-height: 0;
+	/* Virtual row padding contributes to scroll height, not pane sizing. */
+	contain: size;
 	overflow-y: auto;
 	overflow-x: auto;
 	background-color: var(--bg-primary);
@@ -6625,23 +6610,18 @@ dialog::backdrop {
 	color: var(--text-secondary);
 }
 
-.sftp-row-selected {
-	background-color: var(--accent-subtle) !important;
-	border-bottom-color: var(--drag-accent-border) !important;
+.sftp-row.sftp-row-selected {
+	background-color: var(--accent-selection-wash);
+	border-bottom-color: transparent;
+	box-shadow: inset 2px 0 var(--accent);
 }
 
-.sftp-row-selected:hover {
-	background-color: var(--accent-wash) !important;
+.sftp-row.sftp-row-selected :is(.sftp-file-name, .sftp-col-size, .sftp-col-date, .sftp-col-perms .sftp-perms) {
+	color: var(--selection-text);
 }
 
-.sftp-row-selected .sftp-file-name {
-	color: var(--text-primary);
-}
-
-.sftp-row-selected .sftp-col-size,
-.sftp-row-selected .sftp-col-date,
-.sftp-row-selected .sftp-col-perms .sftp-perms {
-	color: var(--text-secondary);
+.sftp-row-selected .sftp-perms {
+	opacity: 1;
 }
 
 /* Column widths — shared between header and rows */
@@ -9224,20 +9204,19 @@ dialog::backdrop {
 	box-shadow: inset 0 2px 0 var(--accent);
 }
 
-/* Remove default focus outline and add custom focus-visible */
-.sftp-pane:focus {
+/* Keyboard focus remains distinct from the selected row's accent marker. */
+.sftp-pane:focus:not(:focus-visible) {
 	outline: none;
 }
 
-.sftp-pane:focus-visible {
-	outline: none;
-	box-shadow: inset 0 2px 0 var(--accent);
-}
-
-/* Keyboard-focused row (distinct from mouse-selected) */
+.sftp-pane:focus-visible,
 .sftp-row-focused {
-	outline: 1px solid var(--drag-accent-border);
-	outline-offset: -1px;
+	outline: 2px solid var(--focus-ring);
+	outline-offset: -2px;
+}
+
+.sftp-row-focused {
+	outline-offset: -4px;
 	border-radius: var(--radius-sm);
 	background-color: var(--focus-ring-wash);
 }

@@ -12,22 +12,24 @@
 // Transfer progress is streamed via Tauri Channel. The command returns
 // the TransferId once the transfer completes (or fails/cancels).
 
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use russh_sftp::client::SftpSession;
-use tauri::ipc::Channel;
+use tauri::ipc::{Channel, Response};
 use tauri::State;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::error::AppError;
-use crate::ssh::sftp;
+use crate::ssh::sftp::{self, listing};
 use crate::state::{
     AppState, FileContent, FileEntry, FileType, SearchResult, SessionId, SharedSessions,
-    TransferDirection, TransferEvent, TransferId, TransferState,
+    SharedSshHandle, TransferDirection, TransferEvent, TransferId, TransferState,
 };
 
 fn open_with_selected_app(path: &Path, app_path: &str) -> Result<(), AppError> {
@@ -248,13 +250,68 @@ pub(crate) async fn session_sftp(
     Ok(sftp.clone())
 }
 
+// The active transfer record supplies the stop signal; this one-shot outcome
+// lets cancel IPC wait for cleanup without retaining the sessions lock.
+type TransferOutcome = Option<Result<(), String>>;
+static TRANSFER_OUTCOMES: Mutex<BTreeMap<TransferId, watch::Receiver<TransferOutcome>>> =
+    Mutex::new(BTreeMap::new());
+
+struct TransferCompletion {
+    id: TransferId,
+    sender: watch::Sender<TransferOutcome>,
+}
+
+impl TransferCompletion {
+    fn track(id: TransferId) -> Self {
+        let (sender, receiver) = watch::channel(None);
+        TRANSFER_OUTCOMES.lock().unwrap().insert(id, receiver);
+        Self { id, sender }
+    }
+
+    fn mark_finished(&self, result: &Result<TransferId, AppError>) {
+        let outcome = match result {
+            Err(AppError::TransferCancelled) => Ok(()),
+            Err(error) => Err(error.to_string()),
+            Ok(_) => Err("Transfer already completed".into()),
+        };
+        self.sender.send_replace(Some(outcome));
+    }
+}
+
+impl Drop for TransferCompletion {
+    fn drop(&mut self) {
+        TRANSFER_OUTCOMES.lock().unwrap().remove(&self.id);
+    }
+}
+
+async fn unregister_transfer(
+    state: &AppState,
+    session_id: SessionId,
+    sftp_session: &Arc<SftpSession>,
+    completion: TransferCompletion,
+    result: Result<TransferId, AppError>,
+) -> Result<TransferId, AppError> {
+    if let Some(sftp) = state
+        .sessions
+        .lock()
+        .await
+        .get_mut(&session_id)
+        .and_then(|session| session.sftp.as_mut())
+        .filter(|sftp| Arc::ptr_eq(&sftp.session, sftp_session))
+    {
+        sftp.active_transfers.remove(&completion.id);
+    }
+    completion.mark_finished(&result);
+    result
+}
+
 /// Register only against the SFTP instance that will run this transfer.
 async fn register_transfer(
     state: &AppState,
     session_id: SessionId,
     sftp_session: &Arc<SftpSession>,
     transfer: TransferState,
-) -> Result<(), AppError> {
+) -> Result<(SharedSshHandle, TransferCompletion), AppError> {
     let mut sessions = state.sessions.lock().await;
     let session = sessions
         .get_mut(&session_id)
@@ -262,13 +319,15 @@ async fn register_transfer(
     if session.state != crate::state::SessionState::Connected {
         return Err(AppError::NotConnected);
     }
+    let ssh = session.ssh_handle.clone().ok_or(AppError::NotConnected)?;
     let sftp = session
         .sftp
         .as_mut()
         .filter(|sftp| Arc::ptr_eq(&sftp.session, sftp_session))
         .ok_or(AppError::NotConnected)?;
+    let completion = TransferCompletion::track(transfer.id);
     sftp.active_transfers.insert(transfer.id, transfer);
-    Ok(())
+    Ok((ssh, completion))
 }
 
 /// Open the SFTP subsystem on an existing SSH session.
@@ -294,6 +353,11 @@ pub async fn sftp_close(state: State<'_, AppState>, session_id: SessionId) -> Re
             .ssh_handle
             .as_ref()
             .and_then(|ssh| ssh.sftp_open.lock().unwrap().take());
+        for ((id, _), active) in LISTINGS.lock().unwrap().iter() {
+            if *id == session_id {
+                active.cancel.cancel();
+            }
+        }
         (session.sftp.take(), opening)
     };
     // Dropping an unpublished subsystem can close its stream, so do so
@@ -315,15 +379,239 @@ pub async fn sftp_close(state: State<'_, AppState>, session_id: SessionId) -> Re
 // All operations below use ensure_sftp() to clone the shared session.
 // The sessions map is used only for lookup and publication, never for I/O.
 
-/// List remote directory contents.
+type ListingKey = (SessionId, Uuid);
+static LISTINGS: Mutex<BTreeMap<ListingKey, ListingControl>> = Mutex::new(BTreeMap::new());
+const LISTING_BATCH_WINDOW: u32 = 4;
+const LISTING_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct ListingControl {
+    cancel: CancellationToken,
+    ack: watch::Sender<u32>,
+}
+
+struct ListingRegistration(ListingKey);
+
+impl Drop for ListingRegistration {
+    fn drop(&mut self) {
+        LISTINGS.lock().unwrap().remove(&self.0);
+    }
+}
+
+// Desktop listing IPC only; keep FileEntry intact for stat and other consumers.
+// The webview retains these tuples and reconstructs paths from the listed directory.
+// Keep the optional kind codes in sync with CompactRemoteEntry in listingEntries.ts.
+#[derive(serde::Serialize)]
+struct CompactListingEntry(
+    String,
+    u64,
+    Option<i64>,
+    u32,
+    #[serde(skip_serializing_if = "Option::is_none")] Option<u8>,
+);
+
+impl From<FileEntry> for CompactListingEntry {
+    fn from(entry: FileEntry) -> Self {
+        let kind = match (entry.file_type, entry.link_target.as_deref()) {
+            (FileType::File, _) => None,
+            (FileType::Directory, _) => Some(1),
+            (FileType::Symlink, Some("directory")) => Some(2),
+            (FileType::Symlink, Some("file")) => Some(3),
+            (FileType::Symlink, Some("broken")) => Some(4),
+            (FileType::Other, _) => Some(5),
+            (FileType::Symlink, _) => Some(6),
+        };
+        Self(
+            entry.name,
+            entry.size,
+            entry.modified,
+            entry.permissions,
+            kind,
+        )
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+enum ListingEvent {
+    Ready,
+    Batch {
+        entries: Vec<CompactListingEntry>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        checkpoint: Option<u32>,
+    },
+}
+
+struct ListingOutput {
+    channel: Channel<Response>,
+    cancel: CancellationToken,
+    ack: watch::Receiver<u32>,
+    started: Instant,
+    first_batch: Option<Duration>,
+    batches: u32,
+    bytes: usize,
+    entries: usize,
+    serialize: Duration,
+    wait: Duration,
+}
+
+impl ListingOutput {
+    fn send(&mut self, event: ListingEvent) -> Result<(), AppError> {
+        let start = Instant::now();
+        let json = serde_json::to_string(&event)?;
+        self.serialize += start.elapsed();
+        self.bytes += json.len();
+        self.channel
+            .send(Response::new(json))
+            .map_err(|_| AppError::Sftp("Could not send directory listing to the browser".into()))
+    }
+
+    async fn batch(&mut self, entries: Vec<FileEntry>, finish: bool) -> Result<(), AppError> {
+        if self.cancel.is_cancelled() {
+            return Err(AppError::TransferCancelled);
+        }
+        self.batches += 1;
+        self.entries += entries.len();
+        // Bound messages queued in Tauri and the webview. A final checkpoint
+        // also guarantees that IPC completion cannot overtake the final batch.
+        let checkpoint =
+            (finish || self.batches.is_multiple_of(LISTING_BATCH_WINDOW)).then_some(self.batches);
+        let entries = entries.into_iter().map(CompactListingEntry::from).collect();
+        self.send(ListingEvent::Batch {
+            entries,
+            checkpoint,
+        })?;
+        if self.entries != 0 && self.first_batch.is_none() {
+            self.first_batch = Some(self.started.elapsed());
+        }
+        if let Some(checkpoint) = checkpoint {
+            let start = Instant::now();
+            let result = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => Err(AppError::TransferCancelled),
+                result = tokio::time::timeout(LISTING_ACK_TIMEOUT, self.ack.wait_for(|ack| *ack >= checkpoint)) => {
+                    result.ok().and_then(Result::ok).map(|_| ())
+                        .ok_or_else(|| AppError::Sftp("Directory listing browser acknowledgement timed out".into()))
+                }
+            };
+            self.wait += start.elapsed();
+            result?;
+        }
+        Ok(())
+    }
+}
+
+impl listing::BatchSink for ListingOutput {
+    async fn send_batch(&mut self, entries: Vec<FileEntry>) -> Result<(), AppError> {
+        self.batch(entries, false).await
+    }
+}
+
+/// Stream directory entries in bounded batches while the browser consumes them.
 #[tauri::command]
 pub async fn sftp_list_dir(
     state: State<'_, AppState>,
     session_id: SessionId,
+    request_id: Uuid,
     path: String,
-) -> Result<Vec<FileEntry>, AppError> {
-    let sftp_session = ensure_sftp(&state, session_id).await?;
-    sftp::list_dir(&sftp_session, &path).await
+    on_entries: Channel<Response>,
+) -> Result<(), AppError> {
+    let key = (session_id, request_id);
+    let (ssh, cancel, ack) = {
+        let sessions = state.sessions.lock().await;
+        let session = sessions
+            .get(&session_id)
+            .ok_or(AppError::SessionNotFound(session_id))?;
+        if session.state != crate::state::SessionState::Connected {
+            return Err(AppError::NotConnected);
+        }
+        let ssh = session.ssh_handle.clone().ok_or(AppError::NotConnected)?;
+        let cancel = session.cancel_token.child_token();
+        let (ack_tx, ack_rx) = watch::channel(0);
+        let mut active = LISTINGS.lock().unwrap();
+        match active.entry(key) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(ListingControl {
+                    cancel: cancel.clone(),
+                    ack: ack_tx,
+                });
+            }
+            std::collections::btree_map::Entry::Occupied(_) => {
+                return Err(AppError::Sftp(
+                    "Directory listing request is already active".into(),
+                ));
+            }
+        }
+        (ssh, cancel, ack_rx)
+    };
+    let _registration = ListingRegistration(key);
+    let started = Instant::now();
+    let mut output = ListingOutput {
+        channel: on_entries,
+        cancel: cancel.clone(),
+        ack,
+        started,
+        first_batch: None,
+        batches: 0,
+        bytes: 0,
+        entries: 0,
+        serialize: Duration::ZERO,
+        wait: Duration::ZERO,
+    };
+
+    output.send(ListingEvent::Ready)?;
+    tracing::info!(target: crate::SFTP_LISTING_LOG_TARGET, %request_id, "SFTP listing started");
+    let result = async {
+        let raw = listing::open(&ssh, &cancel).await;
+        tracing::info!(target: crate::SFTP_LISTING_LOG_TARGET, %request_id, isolated = raw.is_ok(),
+            open_ms = started.elapsed().as_millis() as u64, "SFTP listing channel ready");
+        match raw {
+            Ok(raw) => {
+                listing::stream_raw(raw, &path, request_id, &cancel, &mut output).await?;
+            }
+            Err(_) if cancel.is_cancelled() => return Err(AppError::TransferCancelled),
+            Err(_) => {
+                // Use the shared subsystem if the dedicated open was refused,
+                // or if an earlier CHANNEL_OPEN is still pending.
+                let shared = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(AppError::TransferCancelled),
+                    shared = ensure_sftp(&state, session_id) => shared?,
+                };
+                listing::stream_shared(shared, &path, request_id, &cancel, &mut output).await?;
+            }
+        }
+        output.batch(Vec::new(), true).await
+    }
+    .await;
+    tracing::info!(target: crate::SFTP_LISTING_LOG_TARGET, %request_id, successful = result.is_ok(),
+        cancelled = cancel.is_cancelled(), entries = output.entries, batches = output.batches,
+        json_bytes = output.bytes, serialize_ms = output.serialize.as_millis() as u64,
+        first_batch_ms = ?output.first_batch.map(|duration| duration.as_millis()),
+        ack_wait_ms = output.wait.as_millis() as u64, total_ms = started.elapsed().as_millis() as u64,
+        "SFTP listing IPC phases");
+    result
+}
+
+/// Acknowledge receipt of the current batch window.
+#[tauri::command]
+pub fn sftp_list_dir_ack(session_id: SessionId, request_id: Uuid, checkpoint: u32) {
+    if let Some(active) = LISTINGS.lock().unwrap().get(&(session_id, request_id)) {
+        active.ack.send_if_modified(|ack| {
+            if checkpoint <= *ack {
+                return false;
+            }
+            *ack = checkpoint;
+            true
+        });
+    }
+}
+
+/// Stop a superseded directory listing without closing the shared SFTP session.
+#[tauri::command]
+pub fn sftp_cancel_list_dir(session_id: SessionId, request_id: Uuid) {
+    if let Some(active) = LISTINGS.lock().unwrap().get(&(session_id, request_id)) {
+        active.cancel.cancel();
+    }
 }
 
 /// Get metadata for a remote file/directory.
@@ -493,7 +781,7 @@ pub async fn sftp_upload(
     let transfer_id = Uuid::new_v4();
 
     let sftp_session = ensure_sftp(&state, session_id).await?;
-    register_transfer(
+    let (ssh, completion) = register_transfer(
         &state,
         session_id,
         &sftp_session,
@@ -512,6 +800,7 @@ pub async fn sftp_upload(
     // Pass the same transfer_id down so events and cancellation use ONE id
     let result = sftp::upload(
         &sftp_session,
+        &ssh,
         &local,
         &remote_path,
         transfer_id,
@@ -520,17 +809,7 @@ pub async fn sftp_upload(
     )
     .await;
 
-    // Clean up transfer state (brief lock)
-    {
-        let mut sessions = state.sessions.lock().await;
-        if let Some(handle) = sessions.get_mut(&session_id) {
-            if let Some(ref mut sftp_handle) = handle.sftp {
-                sftp_handle.active_transfers.remove(&transfer_id);
-            }
-        }
-    }
-
-    result
+    unregister_transfer(&state, session_id, &sftp_session, completion, result).await
 }
 
 /// Download a remote file to the local filesystem with chunked progress.
@@ -561,13 +840,12 @@ pub async fn sftp_download(
     let transfer_id = Uuid::new_v4();
 
     let sftp_session = ensure_sftp(&state, session_id).await?;
-    let total_bytes = sftp_session
+    let size_hint = sftp_session
         .metadata(&remote_path)
         .await
         .map_err(|e| AppError::Sftp(format!("Failed to stat remote file: {e}")))?
-        .size
-        .unwrap_or(0);
-    register_transfer(
+        .size;
+    let (ssh, completion) = register_transfer(
         &state,
         session_id,
         &sftp_session,
@@ -575,7 +853,7 @@ pub async fn sftp_download(
             id: transfer_id,
             direction: TransferDirection::Download,
             file_name,
-            total_bytes,
+            total_bytes: size_hint.unwrap_or(0),
             bytes_transferred: 0,
             cancel_token: cancel_token.clone(),
         },
@@ -586,25 +864,17 @@ pub async fn sftp_download(
     // Pass the same transfer_id down so events and cancellation use ONE id
     let result = sftp::download(
         &sftp_session,
+        &ssh,
         &remote_path,
         &local,
+        size_hint,
         transfer_id,
         on_progress,
         cancel_token,
     )
     .await;
 
-    // Clean up transfer state (brief lock)
-    {
-        let mut sessions = state.sessions.lock().await;
-        if let Some(handle) = sessions.get_mut(&session_id) {
-            if let Some(ref mut sftp_handle) = handle.sftp {
-                sftp_handle.active_transfers.remove(&transfer_id);
-            }
-        }
-    }
-
-    result
+    unregister_transfer(&state, session_id, &sftp_session, completion, result).await
 }
 
 /// Recursively download a remote directory tree to the local filesystem.
@@ -626,6 +896,7 @@ pub async fn sftp_download_folder(
     // Optional conflict policy: "skip" | "overwrite" (default "overwrite").
     // Existing callers that omit this parameter get the historic overwrite behavior.
     conflict_policy: Option<String>,
+    plan_id: Option<Uuid>,
 ) -> Result<TransferId, AppError> {
     sftp_download_folder_inner(
         &state,
@@ -634,6 +905,7 @@ pub async fn sftp_download_folder(
         PathBuf::from(local_path),
         on_progress,
         conflict_policy.into(),
+        plan_id,
     )
     .await
 }
@@ -645,6 +917,7 @@ async fn sftp_download_folder_inner(
     local: PathBuf,
     on_progress: Channel<TransferEvent>,
     policy: sftp::ConflictPolicy,
+    plan_id: Option<Uuid>,
 ) -> Result<TransferId, AppError> {
     let folder_name = remote_path
         .rsplit('/')
@@ -655,9 +928,9 @@ async fn sftp_download_folder_inner(
     let cancel_token = CancellationToken::new();
     let transfer_id = Uuid::new_v4();
 
-    let sftp_session = async {
+    let (sftp_session, ssh, completion) = async {
         let sftp_session = ensure_sftp(state, session_id).await?;
-        register_transfer(
+        let (ssh, completion) = register_transfer(
             state,
             session_id,
             &sftp_session,
@@ -671,32 +944,27 @@ async fn sftp_download_folder_inner(
             },
         )
         .await?;
-        Ok(sftp_session)
+        Ok((sftp_session, ssh, completion))
     }
     .await
     .inspect_err(|error| sftp::report_download_failure(error, transfer_id, &on_progress))?;
 
+    let prepared =
+        plan_id.and_then(|id| take_download_plan(id, &sftp_session, &remote_path, &local));
     let result = sftp::download_dir(
         &sftp_session,
+        &ssh,
         &remote_path,
         &local,
         transfer_id,
         on_progress,
         cancel_token,
         policy,
+        prepared,
     )
     .await;
 
-    {
-        let mut sessions = state.sessions.lock().await;
-        if let Some(handle) = sessions.get_mut(&session_id) {
-            if let Some(ref mut sftp_handle) = handle.sftp {
-                sftp_handle.active_transfers.remove(&transfer_id);
-            }
-        }
-    }
-
-    result
+    unregister_transfer(state, session_id, &sftp_session, completion, result).await
 }
 
 /// Recursively upload a local directory tree to the remote server.
@@ -728,7 +996,7 @@ pub async fn sftp_upload_folder(
     let transfer_id = Uuid::new_v4();
 
     let sftp_session = ensure_sftp(&state, session_id).await?;
-    register_transfer(
+    let (ssh, completion) = register_transfer(
         &state,
         session_id,
         &sftp_session,
@@ -747,6 +1015,7 @@ pub async fn sftp_upload_folder(
 
     let result = sftp::upload_dir(
         &sftp_session,
+        &ssh,
         &local,
         &remote_path,
         transfer_id,
@@ -756,41 +1025,57 @@ pub async fn sftp_upload_folder(
     )
     .await;
 
-    {
-        let mut sessions = state.sessions.lock().await;
-        if let Some(handle) = sessions.get_mut(&session_id) {
-            if let Some(ref mut sftp_handle) = handle.sftp {
-                sftp_handle.active_transfers.remove(&transfer_id);
-            }
-        }
-    }
-
-    result
+    unregister_transfer(&state, session_id, &sftp_session, completion, result).await
 }
 
-/// Cancel an active file transfer.
+/// Cancel an active file transfer and wait for its remote cleanup before acknowledging it.
 #[tauri::command]
 pub async fn sftp_cancel_transfer(
     state: State<'_, AppState>,
     session_id: SessionId,
     transfer_id: TransferId,
 ) -> Result<(), AppError> {
-    let sessions = state.sessions.lock().await;
-    let handle = sessions
-        .get(&session_id)
-        .ok_or(AppError::SessionNotFound(session_id))?;
-    let sftp_handle = handle
-        .sftp
-        .as_ref()
-        .ok_or_else(|| AppError::Sftp("SFTP session not available".to_string()))?;
+    cancel_transfer_inner(&state, session_id, transfer_id).await
+}
 
-    if let Some(transfer) = sftp_handle.active_transfers.get(&transfer_id) {
+async fn cancel_transfer_inner(
+    state: &AppState,
+    session_id: SessionId,
+    transfer_id: TransferId,
+) -> Result<(), AppError> {
+    let mut outcome = {
+        let sessions = state.sessions.lock().await;
+        let handle = sessions
+            .get(&session_id)
+            .ok_or(AppError::SessionNotFound(session_id))?;
+        let sftp_handle = handle
+            .sftp
+            .as_ref()
+            .ok_or_else(|| AppError::Sftp("SFTP session not available".into()))?;
+        let transfer = sftp_handle
+            .active_transfers
+            .get(&transfer_id)
+            .ok_or_else(|| AppError::Sftp(format!("Transfer not found: {transfer_id}")))?;
+        let outcome = TRANSFER_OUTCOMES
+            .lock()
+            .unwrap()
+            .get(&transfer_id)
+            .cloned()
+            .ok_or_else(|| AppError::Sftp("SFTP transfer cleanup could not be confirmed".into()))?;
         transfer.cancel_token.cancel();
-        tracing::info!("Cancelled transfer {transfer_id}");
-        Ok(())
-    } else {
-        Err(AppError::Sftp(format!("Transfer not found: {transfer_id}")))
-    }
+        outcome
+    };
+    let status = outcome
+        .wait_for(Option::is_some)
+        .await
+        .map_err(|_| AppError::Sftp("SFTP transfer cleanup could not be confirmed".into()))?;
+    status
+        .as_ref()
+        .expect("watch predicate checked")
+        .clone()
+        .map_err(AppError::Sftp)?;
+    tracing::info!("Cancelled transfer {transfer_id}");
+    Ok(())
 }
 
 // ─── Open with External Application ─────────────────────
@@ -1220,6 +1505,55 @@ pub async fn local_stat(path: String) -> Result<Option<sftp::LocalFileStat>, App
     sftp::local_stat_internal(std::path::Path::new(&path)).await
 }
 
+// Only cache a small number of transfer plans. Plans are short-lived, tied to
+// the exact session instance and both paths, and never trusted from the UI.
+const PLAN_TTL: Duration = Duration::from_secs(300);
+const MAX_PLANS: usize = 8;
+const MAX_PLAN_BYTES: usize = 8 * 1024 * 1024;
+
+struct PreparedDownload {
+    id: Uuid,
+    session: Weak<SftpSession>,
+    remote: String,
+    local: PathBuf,
+    prepared_at: Instant,
+    plan: sftp::DownloadPlan,
+}
+
+static DOWNLOAD_PLANS: Mutex<VecDeque<PreparedDownload>> = Mutex::new(VecDeque::new());
+
+fn expire_download_plans(plans: &mut VecDeque<PreparedDownload>) {
+    plans.retain(|plan| plan.prepared_at.elapsed() < PLAN_TTL && plan.session.strong_count() > 0);
+}
+
+fn remember_download_plan(plan: PreparedDownload) {
+    if plan.plan.approximate_size() > MAX_PLAN_BYTES {
+        return;
+    }
+    let mut plans = DOWNLOAD_PLANS.lock().unwrap();
+    expire_download_plans(&mut plans);
+    plans.retain(|existing| existing.id != plan.id || !existing.session.ptr_eq(&plan.session));
+    if plans.len() == MAX_PLANS {
+        plans.pop_front();
+    }
+    plans.push_back(plan);
+}
+
+fn take_download_plan(
+    id: Uuid,
+    session: &Arc<SftpSession>,
+    remote: &str,
+    local: &Path,
+) -> Option<sftp::DownloadPlan> {
+    let mut plans = DOWNLOAD_PLANS.lock().unwrap();
+    expire_download_plans(&mut plans);
+    let owner = Arc::downgrade(session);
+    let index = plans.iter().position(|plan| {
+        plan.id == id && plan.session.ptr_eq(&owner) && plan.remote == remote && plan.local == local
+    })?;
+    plans.remove(index).map(|plan| plan.plan)
+}
+
 /// Pre-walk a remote directory and return every file that conflicts with an
 /// existing local file at the corresponding destination path.
 ///
@@ -1234,20 +1568,181 @@ pub async fn sftp_check_conflicts(
     session_id: SessionId,
     remote_path: String,
     local_path: String,
+    plan_id: Option<Uuid>,
 ) -> Result<Vec<sftp::ConflictEntry>, AppError> {
     let sftp_session = ensure_sftp(&state, session_id).await?;
-    sftp::check_conflicts(
-        &sftp_session,
-        &remote_path,
-        std::path::Path::new(&local_path),
-    )
-    .await
+    let local = PathBuf::from(local_path);
+    let (conflicts, plan) = sftp::check_conflicts(&sftp_session, &remote_path, &local).await?;
+    if let Some(id) = plan_id {
+        remember_download_plan(PreparedDownload {
+            id,
+            session: Arc::downgrade(&sftp_session),
+            remote: remote_path,
+            local,
+            prepared_at: Instant::now(),
+            plan,
+        });
+    }
+    Ok(conflicts)
 }
 
 // ─── Tests ────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn listing_ipc_is_at_least_three_times_smaller_for_75k_files() {
+        use super::*;
+        use serde_json::{json, Value};
+        use tauri::ipc::InvokeResponseBody;
+
+        let cancel = CancellationToken::new();
+        let (ack_tx, ack) = watch::channel(u32::MAX);
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let captured = messages.clone();
+        let channel = Channel::new(move |body| {
+            let InvokeResponseBody::Json(body) = body else {
+                panic!("expected JSON event");
+            };
+            captured.lock().unwrap().push(body);
+            Ok(())
+        });
+        let mut output = ListingOutput {
+            channel,
+            cancel,
+            ack,
+            started: Instant::now(),
+            first_batch: None,
+            batches: 0,
+            bytes: 0,
+            entries: 0,
+            serialize: Duration::ZERO,
+            wait: Duration::ZERO,
+        };
+        let make_file = |i| {
+            let name = format!("FACTURA{i:05}.xml");
+            FileEntry {
+                path: format!("/home/example/BUZZSRI/errores/{name}"),
+                name,
+                file_type: FileType::File,
+                size: 8192 + i,
+                permissions: 0o100644,
+                permissions_str: "-rw-r--r--".into(),
+                modified: Some(1_700_000_000 + i as i64),
+                accessed: Some(1_700_000_000),
+                owner: Some(1000),
+                group: Some(1000),
+                link_target: None,
+            }
+        };
+        const TOTAL: usize = 75_000;
+        output.send(ListingEvent::Ready).unwrap();
+        let mut before = r#"{"type":"ready"}"#.len();
+        for (i, start) in (0..TOTAL).step_by(listing::BATCH_SIZE).enumerate() {
+            let entries: Vec<_> = (start..(start + listing::BATCH_SIZE).min(TOTAL))
+                .map(|index| make_file(index as u64))
+                .collect();
+            let mut legacy = json!({ "type": "batch", "entries": &entries });
+            if (i + 1) % LISTING_BATCH_WINDOW as usize == 0 {
+                legacy["checkpoint"] = json!(i + 1);
+            }
+            before += legacy.to_string().len();
+            output.batch(entries, false).await.unwrap();
+        }
+        let final_checkpoint = output.batches + 1;
+        before += json!({ "type": "batch", "entries": [], "checkpoint": final_checkpoint })
+            .to_string()
+            .len();
+        output.batch(Vec::new(), true).await.unwrap();
+        let messages = messages.lock().unwrap();
+        let after: usize = messages.iter().map(String::len).sum();
+        assert!(
+            after * 3 <= before,
+            "listing JSON bytes (old -> compact): {before} -> {after}"
+        );
+        assert_eq!((before, after), (17_625_611, 3_300_611));
+        assert_eq!(output.bytes, after);
+        assert_eq!(output.entries, TOTAL);
+        let first: Value = serde_json::from_str(&messages[1]).unwrap();
+        assert_eq!(
+            first["entries"][0],
+            json!(["FACTURA00000.xml", 8192, 1_700_000_000, 0o100644])
+        );
+        let final_event: Value = serde_json::from_str(messages.last().unwrap()).unwrap();
+        assert_eq!(
+            final_event,
+            json!({ "type": "batch", "entries": [], "checkpoint": final_checkpoint })
+        );
+        drop(ack_tx);
+    }
+
+    #[test]
+    fn listing_wire_kinds_preserve_directories_symlinks_and_other_entries() {
+        use super::*;
+        use serde_json::json;
+        for (file_type, link_target, kind) in [
+            (FileType::Directory, None, 1),
+            (FileType::Symlink, Some("directory"), 2),
+            (FileType::Symlink, Some("file"), 3),
+            (FileType::Symlink, Some("broken"), 4),
+            (FileType::Other, None, 5),
+            (FileType::Symlink, None, 6),
+        ] {
+            let row = CompactListingEntry::from(FileEntry {
+                name: "é\".txt".into(),
+                path: "/parent/é\".txt".into(),
+                file_type,
+                size: 7,
+                permissions: 0o755,
+                permissions_str: "unused".into(),
+                modified: None,
+                accessed: None,
+                owner: None,
+                group: None,
+                link_target: link_target.map(str::to_owned),
+            });
+            assert_eq!(
+                serde_json::to_value(row).unwrap(),
+                json!(["é\".txt", 7, null, 0o755, kind])
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn listing_waits_for_browser_checkpoint_before_producing_more_batches() {
+        use super::*;
+        let (ack_tx, ack) = watch::channel(0);
+        let cancel = CancellationToken::new();
+        let channel = Channel::new(|_| Ok(()));
+        let mut output = ListingOutput {
+            channel,
+            cancel: cancel.clone(),
+            ack,
+            started: Instant::now(),
+            first_batch: None,
+            batches: 0,
+            bytes: 0,
+            entries: 0,
+            serialize: Duration::ZERO,
+            wait: Duration::ZERO,
+        };
+
+        for _ in 1..LISTING_BATCH_WINDOW {
+            output.batch(Vec::new(), false).await.unwrap();
+        }
+        {
+            let mut batch = std::pin::pin!(output.batch(Vec::new(), false));
+            assert!(futures_util::poll!(&mut batch).is_pending());
+            ack_tx.send_replace(LISTING_BATCH_WINDOW);
+            assert!(batch.await.is_ok());
+        }
+
+        let mut finish = std::pin::pin!(output.batch(Vec::new(), true));
+        assert!(futures_util::poll!(&mut finish).is_pending());
+        cancel.cancel();
+        assert!(matches!(finish.await, Err(AppError::TransferCancelled)));
+    }
+
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -1283,6 +1778,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancel_ipc_acknowledges_only_after_transfer_cleanup() {
+        use super::*;
+        use russh_sftp::{protocol::StatusCode, server};
+
+        struct Peer;
+        impl server::Handler for Peer {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> Self::Error {
+                StatusCode::OpUnsupported
+            }
+        }
+        let (client, peer) = tokio::io::duplex(1024);
+        server::run(peer, Peer).await;
+        let sftp = Arc::new(SftpSession::new(client).await.unwrap());
+        let state = make_empty_state();
+        let session_id = Uuid::new_v4();
+        let transfer_id = Uuid::new_v4();
+        let token = CancellationToken::new();
+        let mut session = make_disconnected_session(session_id);
+        session.sftp = Some(crate::state::SftpSessionHandle {
+            session: sftp.clone(),
+            active_transfers: [(
+                transfer_id,
+                TransferState {
+                    id: transfer_id,
+                    direction: TransferDirection::Upload,
+                    file_name: "file".into(),
+                    total_bytes: 42,
+                    bytes_transferred: 0,
+                    cancel_token: token.clone(),
+                },
+            )]
+            .into(),
+        });
+        state.sessions.lock().await.insert(session_id, session);
+        let completion = TransferCompletion::track(transfer_id);
+        let mut cancel = std::pin::pin!(cancel_transfer_inner(&state, session_id, transfer_id));
+        tokio::select! {
+            biased;
+            result = &mut cancel => panic!("cancel acknowledged before cleanup: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(token.is_cancelled());
+        assert!(
+            state.sessions.try_lock().is_ok(),
+            "cancel held the sessions lock while waiting"
+        );
+        let result = unregister_transfer(
+            &state,
+            session_id,
+            &sftp,
+            completion,
+            Err(AppError::TransferCancelled),
+        )
+        .await;
+        assert!(matches!(result, Err(AppError::TransferCancelled)));
+        cancel.await.unwrap();
+        assert!(state.sessions.lock().await[&session_id]
+            .sftp
+            .as_ref()
+            .unwrap()
+            .active_transfers
+            .is_empty());
+    }
+
+    #[tokio::test]
     async fn recursive_download_emits_one_failed_event_when_session_is_missing() {
         let state = make_empty_state();
         let session_id = Uuid::new_v4();
@@ -1309,6 +1870,7 @@ mod tests {
             destination.clone(),
             on_progress,
             super::sftp::ConflictPolicy::Overwrite,
+            None,
         )
         .await
         .unwrap_err();

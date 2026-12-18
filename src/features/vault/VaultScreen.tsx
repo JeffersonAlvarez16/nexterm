@@ -126,6 +126,7 @@ export function VaultScreen({ vaultExists, onUnlocked, onVaultReset }: VaultScre
 
   return (
     <div className="vault-overlay">
+      <div className="shell-drag-region" data-tauri-drag-region aria-hidden="true" />
       <div className="vault-card">
         <div className="vault-icon">
           <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">

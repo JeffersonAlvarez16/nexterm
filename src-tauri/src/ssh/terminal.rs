@@ -54,6 +54,78 @@ const PTY_MODES: &[(russh::Pty, u32)] = &[
 /// This avoids backpressure on the frontend even during burst typing.
 const COMMAND_CHANNEL_SIZE: usize = 256;
 
+const OUTPUT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(12);
+const OUTPUT_CAP: usize = 32 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlushReason {
+    Size,
+    Deadline,
+    Idle,
+    Close,
+}
+
+impl FlushReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Size => "size",
+            Self::Deadline => "deadline",
+            Self::Idle => "idle",
+            Self::Close => "close",
+        }
+    }
+}
+
+#[derive(Default)]
+struct OutputBatcher {
+    pending: Vec<u8>,
+    next_flush: Option<tokio::time::Instant>,
+    interactive: bool,
+}
+
+impl OutputBatcher {
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.next_flush.filter(|_| !self.pending.is_empty())
+    }
+
+    fn flush(
+        &mut self,
+        now: tokio::time::Instant,
+        reason: FlushReason,
+        send: &mut impl FnMut(Vec<u8>, FlushReason) -> bool,
+    ) -> bool {
+        if self.pending.is_empty() {
+            return true;
+        }
+        self.next_flush = Some(now + OUTPUT_INTERVAL);
+        send(std::mem::take(&mut self.pending), reason)
+    }
+
+    fn push(
+        &mut self,
+        now: tokio::time::Instant,
+        mut bytes: &[u8],
+        mut send: impl FnMut(Vec<u8>, FlushReason) -> bool,
+    ) -> bool {
+        if self.deadline().is_some_and(|deadline| now >= deadline)
+            && !self.flush(now, FlushReason::Deadline, &mut send)
+        {
+            return false;
+        }
+        let immediate = self.interactive || self.next_flush.is_none_or(|deadline| now >= deadline);
+        self.interactive = false;
+        while !bytes.is_empty() {
+            let take = bytes.len().min(OUTPUT_CAP - self.pending.len());
+            self.pending.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.pending.len() == OUTPUT_CAP && !self.flush(now, FlushReason::Size, &mut send) {
+                return false;
+            }
+        }
+        !immediate || self.flush(now, FlushReason::Idle, &mut send)
+    }
+}
+
 // ─── Open PTY ───────────────────────────────────────────
 
 /// Open a PTY channel on an existing SSH session.
@@ -170,74 +242,78 @@ fn spawn_terminal_task(
     tokio::spawn(async move {
         use russh::ChannelMsg;
 
-        loop {
+        let diag_enabled = crate::terminal_diag_enabled();
+        macro_rules! diag {
+            ($($fields:tt)*) => {
+                if diag_enabled {
+                    tracing::info!(target: crate::TERMINAL_DIAG_LOG_TARGET, %terminal_id, $($fields)*);
+                }
+            };
+        }
+        let mut batch = OutputBatcher::default();
+        let mut send_output = |data: Vec<u8>, reason: FlushReason| {
+            let bytes = data.len();
+            let sent = on_output.send(TerminalEvent::Output { data }).is_ok();
+            diag!(
+                event = "channel_batch",
+                bytes,
+                reason = reason.as_str(),
+                result = if sent { "ok" } else { "err" },
+            );
+            sent
+        };
+        let reason = loop {
+            let deadline = batch.deadline();
             tokio::select! {
+                _ = async {
+                    match deadline {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if !batch.flush(tokio::time::Instant::now(), FlushReason::Deadline, &mut send_output) {
+                        break None;
+                    }
+                }
                 // Branch 1: SSH channel output
                 msg = channel.wait() => {
                     match msg {
-                        Some(ChannelMsg::Data { data }) => {
-                            if on_output
-                                .send(TerminalEvent::Output {
-                                    data: data.to_vec(),
-                                })
-                                .is_err()
-                            {
-                                tracing::debug!(
-                                    "Terminal output channel dropped for {terminal_id}"
-                                );
-                                break;
-                            }
-                        }
-                        Some(ChannelMsg::ExtendedData { data, ext: _ }) => {
-                            // Extended data (stderr) — forward as output
-                            if on_output
-                                .send(TerminalEvent::Output {
-                                    data: data.to_vec(),
-                                })
-                                .is_err()
-                            {
-                                break;
+                        Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                            diag!(event = "ssh_output", bytes = data.len());
+                            if !batch.push(tokio::time::Instant::now(), &data, &mut send_output) {
+                                tracing::debug!("Terminal output channel dropped for {terminal_id}");
+                                break None;
                             }
                         }
                         Some(ChannelMsg::ExitStatus { exit_status }) => {
+                            diag!(event = "ssh_exit_status", exit_status);
                             tracing::info!(
                                 "Terminal {terminal_id} exited with status {exit_status}"
                             );
-                            let _ = on_output.send(TerminalEvent::Closed {
-                                reason: format!("Process exited with code {exit_status}"),
-                            });
-                            break;
+                            break Some(format!("Process exited with code {exit_status}"));
                         }
                         Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
+                            diag!(event = "ssh_exit_signal");
                             tracing::info!(
                                 "Terminal {terminal_id} killed by signal: {signal_name:?}"
                             );
-                            let _ = on_output.send(TerminalEvent::Closed {
-                                reason: format!("Process killed by signal {signal_name:?}"),
-                            });
-                            break;
+                            break Some(format!("Process killed by signal {signal_name:?}"));
                         }
                         Some(ChannelMsg::Eof) => {
+                            diag!(event = "ssh_eof");
                             tracing::debug!("Terminal {terminal_id} EOF");
-                            let _ = on_output.send(TerminalEvent::Closed {
-                                reason: "Shell session ended".to_string(),
-                            });
-                            break;
+                            break Some("Shell session ended".to_string());
                         }
                         Some(ChannelMsg::Close) => {
+                            diag!(event = "ssh_close");
                             tracing::debug!("Terminal {terminal_id} channel closed");
-                            let _ = on_output.send(TerminalEvent::Closed {
-                                reason: "Channel closed".to_string(),
-                            });
-                            break;
+                            break Some("Channel closed".to_string());
                         }
                         None => {
                             // Channel stream ended
+                            diag!(event = "ssh_stream_end");
                             tracing::debug!("Terminal {terminal_id} channel stream ended");
-                            let _ = on_output.send(TerminalEvent::Closed {
-                                reason: "Connection lost".to_string(),
-                            });
-                            break;
+                            break Some("Connection lost".to_string());
                         }
                         Some(_) => {
                             // Ignore other message types (WindowAdjust, etc.)
@@ -249,55 +325,87 @@ fn spawn_terminal_task(
                 cmd = command_rx.recv() => {
                     match cmd {
                         Some(TerminalCommand::Write(data)) => {
-                            if let Err(e) = channel.data(&data[..]).await {
+                            // Never schedule input behind the output timer; the response
+                            // to this input also bypasses the current batch window.
+                            batch.interactive = true;
+                            let start_us = diag_enabled.then(|| {
+                                let start_us = chrono::Utc::now().timestamp_micros();
+                                diag!(event = "ssh_write_start", bytes = data.len(), start_us);
+                                start_us
+                            });
+                            let result = channel.data(&data[..]).await;
+                            if let Some(start_us) = start_us {
+                                diag!(
+                                    event = "ssh_write_end",
+                                    bytes = data.len(),
+                                    start_us,
+                                    end_us = chrono::Utc::now().timestamp_micros(),
+                                    result = match &result {
+                                        Ok(()) => "ok",
+                                        Err(russh::Error::SendError) => "err_send",
+                                        Err(russh::Error::IO(_)) => "err_io",
+                                        Err(_) => "err_other",
+                                    },
+                                );
+                            }
+                            if let Err(e) = result {
                                 tracing::error!(
                                     "Terminal {terminal_id} write failed: {e}"
                                 );
+                                batch.flush(tokio::time::Instant::now(), FlushReason::Close, &mut send_output);
                                 let _ = on_output.send(TerminalEvent::Error {
                                     message: format!("Write failed: {e}"),
                                 });
-                                break;
+                                break None;
                             }
                         }
                         Some(TerminalCommand::Resize(cols, rows)) => {
+                            diag!(event = "pty_resize", cols, rows);
                             if let Err(e) = channel.window_change(cols, rows, 0, 0).await {
                                 tracing::error!(
                                     "Terminal {terminal_id} resize failed: {e}"
                                 );
-                                // Resize failure is non-fatal — don't break
+                                // Keep the stream open; flush immediately before the control event.
+                                batch.flush(tokio::time::Instant::now(), FlushReason::Idle, &mut send_output);
                                 let _ = on_output.send(TerminalEvent::Error {
                                     message: format!("Resize failed: {e}"),
                                 });
                             }
                         }
                         Some(TerminalCommand::Close) => {
+                            diag!(event = "ssh_close_requested");
                             tracing::debug!("Terminal {terminal_id} close requested");
+                            batch.flush(tokio::time::Instant::now(), FlushReason::Close, &mut send_output);
                             if let Err(e) = channel.close().await {
                                 tracing::warn!(
                                     "Terminal {terminal_id} close error (may already be closed): {e}"
                                 );
                             }
-                            let _ = on_output.send(TerminalEvent::Closed {
-                                reason: "Terminal closed by user".to_string(),
-                            });
-                            break;
+                            break Some("Terminal closed by user".to_string());
                         }
                         None => {
                             // All senders dropped — terminal handle was dropped
+                            diag!(event = "ssh_close_handle_dropped");
                             tracing::debug!(
                                 "Terminal {terminal_id} command channel closed (handle dropped)"
                             );
+                            batch.flush(tokio::time::Instant::now(), FlushReason::Close, &mut send_output);
                             let _ = channel.close().await;
-                            let _ = on_output.send(TerminalEvent::Closed {
-                                reason: "Terminal handle dropped".to_string(),
-                            });
-                            break;
+                            break Some("Terminal handle dropped".to_string());
                         }
                     }
                 }
             }
+        };
+        if let Some(reason) = reason {
+            if batch.flush(
+                tokio::time::Instant::now(),
+                FlushReason::Close,
+                &mut send_output,
+            ) {
+                let _ = on_output.send(TerminalEvent::Closed { reason });
+            }
         }
-
         tracing::debug!("Terminal {terminal_id} task exiting");
     })
 }
@@ -340,4 +448,300 @@ pub async fn close_terminal(command_tx: &mpsc::Sender<TerminalCommand>) -> Resul
     // Use try_send for close — if the channel is full or closed, that's fine
     let _ = command_tx.try_send(TerminalCommand::Close);
     Ok(())
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+    use std::{sync::Arc, time::Duration};
+    use tokio::time::Instant;
+
+    #[test]
+    fn output_starts_immediately_then_combines_a_burst_at_the_deadline() {
+        let mut batch = OutputBatcher::default();
+        let start = Instant::now();
+        let mut events = Vec::new();
+        let mut send = |bytes, reason| {
+            events.push((bytes, reason));
+            true
+        };
+        batch.push(start, b"echo", &mut send);
+        batch.push(start, b"one ", &mut send);
+        batch.push(start, b"two", &mut send);
+        batch.push(start + OUTPUT_INTERVAL, b"!", &mut send);
+        assert_eq!(
+            events,
+            [
+                (b"echo".to_vec(), FlushReason::Idle),
+                (b"one two".to_vec(), FlushReason::Deadline),
+            ],
+        );
+    }
+
+    #[test]
+    fn interactive_echo_and_close_flush_pending_bytes_in_order() {
+        let mut batch = OutputBatcher::default();
+        let start = Instant::now();
+        let mut events = Vec::new();
+        let mut send = |bytes, reason| {
+            events.push((bytes, reason));
+            true
+        };
+        batch.push(start, b"prompt", &mut send);
+        batch.push(start, b"pending ", &mut send);
+        assert_eq!(batch.deadline(), Some(start + OUTPUT_INTERVAL));
+        batch.interactive = true;
+        batch.push(start, b"typed", &mut send);
+        assert_eq!(batch.deadline(), None);
+        batch.push(start, b"tail", &mut send);
+        batch.flush(start, FlushReason::Close, &mut send);
+        assert_eq!(
+            events,
+            [
+                (b"prompt".to_vec(), FlushReason::Idle),
+                (b"pending typed".to_vec(), FlushReason::Idle),
+                (b"tail".to_vec(), FlushReason::Close),
+            ],
+        );
+    }
+
+    struct TerminalPeer(mpsc::Sender<russh::Channel<russh::server::Msg>>);
+
+    impl russh::server::Handler for TerminalPeer {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _: &str) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            channel: russh::Channel<russh::server::Msg>,
+            _: &mut russh::server::Session,
+        ) -> Result<bool, Self::Error> {
+            self.0.send(channel).await.unwrap();
+            Ok(true)
+        }
+    }
+
+    struct TerminalTestClient(russh::keys::PublicKey);
+
+    impl russh::client::Handler for TerminalTestClient {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            key: &russh::keys::PublicKey,
+        ) -> Result<bool, Self::Error> {
+            Ok(key == &self.0)
+        }
+    }
+
+    struct TerminalTest {
+        server: russh::server::RunningSession<TerminalPeer>,
+        _client: russh::client::Handle<TerminalTestClient>,
+        peer: russh::Channel<russh::server::Msg>,
+        commands: mpsc::Sender<TerminalCommand>,
+        output: mpsc::UnboundedReceiver<serde_json::Value>,
+        reader: tokio::task::JoinHandle<()>,
+    }
+
+    impl TerminalTest {
+        async fn open() -> Self {
+            use russh::{client, keys, server};
+
+            let key =
+                keys::PrivateKey::random(&mut rand::rngs::OsRng, keys::Algorithm::Ed25519).unwrap();
+            let client = TerminalTestClient(key.public_key().clone());
+            let config = Arc::new(server::Config {
+                keys: vec![key],
+                ..Default::default()
+            });
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (peer_tx, mut peer_rx) = mpsc::channel(1);
+            let (server, client) = tokio::join!(
+                server::run_stream(config, server_io, TerminalPeer(peer_tx)),
+                client::connect_stream(Arc::default(), client_io, client),
+            );
+            let mut client = client.unwrap();
+            assert!(client.authenticate_none("test").await.unwrap().success());
+            let channel = client.channel_open_session().await.unwrap();
+            let peer = peer_rx.recv().await.unwrap();
+            let (commands, command_rx) = mpsc::channel(COMMAND_CHANNEL_SIZE);
+            let (output_tx, output) = mpsc::unbounded_channel();
+            let on_output = Channel::new(move |body: tauri::ipc::InvokeResponseBody| {
+                output_tx.send(body.deserialize().unwrap()).unwrap();
+                Ok(())
+            });
+            let reader = spawn_terminal_task(uuid::Uuid::new_v4(), channel, command_rx, on_output);
+            Self {
+                server: server.unwrap(),
+                _client: client,
+                peer,
+                commands,
+                output,
+                reader,
+            }
+        }
+
+        async fn read_output(&mut self, len: usize) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            while bytes.len() < len {
+                let message = self.output.recv().await.expect("terminal output ended");
+                assert_eq!(message["event"], "output", "{message}");
+                let batch = serde_json::from_value::<Vec<u8>>(message["data"]["data"].clone())
+                    .expect("output bytes");
+                assert!(!batch.is_empty() && batch.len() <= OUTPUT_CAP);
+                bytes.extend(batch);
+            }
+            bytes
+        }
+
+        async fn close(self) {
+            close_terminal(&self.commands).await.unwrap();
+            self.reader.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn large_redraw_and_small_output_flush_without_more_data() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut terminal = TerminalTest::open().await;
+            let mut redraw = b"\x1b[?1049h".to_vec();
+            redraw.resize(OUTPUT_CAP + 1, b'~');
+            let echo = b"\r\n-- INSERT --";
+            let server = terminal.server.handle();
+            // Write directly into the server session so its first SSH message
+            // fills the cap. Channel::data would split into 8 KiB copy buffers.
+            server
+                .data(terminal.peer.id(), russh::CryptoVec::from_slice(&redraw))
+                .await
+                .unwrap();
+            server
+                .data(terminal.peer.id(), russh::CryptoVec::from_slice(echo))
+                .await
+                .unwrap();
+            // Start the deadline check after observing the first full batch, not
+            // at send time (which would include the encrypted transport and IPC).
+            assert_eq!(terminal.read_output(OUTPUT_CAP).await, redraw[..OUTPUT_CAP]);
+            let tail =
+                tokio::time::timeout(OUTPUT_INTERVAL * 2, terminal.read_output(1 + echo.len()))
+                    .await
+                    .expect("small redraw never flushed without more SSH data");
+            assert_eq!(tail, [b"~", echo.as_slice()].concat());
+            assert!(terminal.output.try_recv().is_err());
+            terminal.close().await;
+        })
+        .await
+        .expect("in-memory terminal scenario timed out");
+    }
+
+    #[tokio::test]
+    async fn input_is_forwarded_after_large_alternate_screen_redraw() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut terminal = TerminalTest::open().await;
+            let mut redraw = b"\x1b[?1049h".to_vec();
+            redraw.resize(OUTPUT_CAP + 1, b'~');
+            terminal.peer.data(redraw.as_slice()).await.unwrap();
+            assert_eq!(terminal.read_output(redraw.len()).await, redraw);
+            let input = b"ihola mundo";
+            for byte in input {
+                write_data(&terminal.commands, std::slice::from_ref(byte))
+                    .await
+                    .unwrap();
+            }
+            let mut received = Vec::new();
+            while received.len() < input.len() {
+                match terminal.peer.wait().await {
+                    Some(russh::ChannelMsg::Data { data }) => received.extend_from_slice(&data),
+                    Some(russh::ChannelMsg::WindowAdjusted { .. }) => {}
+                    other => panic!("expected terminal input, got {other:?}"),
+                }
+            }
+            assert_eq!(received, input);
+            terminal.close().await;
+        })
+        .await
+        .expect("in-memory terminal scenario timed out");
+    }
+
+    #[tokio::test]
+    async fn session_disconnect_flushes_buffered_terminal_output() {
+        use crate::state::{SessionHandle, SessionState};
+        use russh::keys::ssh_encoding::Decode;
+
+        let id = uuid::Uuid::new_v4();
+        let mut session = SessionHandle {
+            id,
+            profile: Default::default(),
+            user_id: uuid::Uuid::nil(),
+            username: String::new(),
+            state: SessionState::Connected,
+            ssh_handle: None,
+            bastion_handle: None,
+            terminals: Default::default(),
+            sftp: None,
+            tunnels: Default::default(),
+            keepalive_task: None,
+            monitoring_task: None,
+            cancel_token: CancellationToken::new(),
+            remote_forward_registry: None,
+        };
+        let (command_tx, mut commands) = mpsc::channel(1);
+        let (ready_tx, ready) = tokio::sync::oneshot::channel();
+        let (output_tx, mut output) = mpsc::unbounded_channel();
+        let reader_task = tokio::spawn(async move {
+            let now = Instant::now();
+            let mut batch = OutputBatcher::default();
+            let mut send = |bytes, _| output_tx.send(bytes).is_ok();
+            batch.push(now, b"first", &mut send);
+            batch.push(now, b"tail", &mut send);
+            ready_tx.send(()).unwrap();
+            assert!(matches!(
+                commands.recv().await,
+                Some(TerminalCommand::Close)
+            ));
+            batch.flush(Instant::now(), FlushReason::Close, &mut send);
+        });
+        session.terminals.insert(
+            id,
+            TerminalChannelHandle {
+                id,
+                channel_id: russh::ChannelId::decode(&mut &[0; 4][..]).unwrap(),
+                command_tx,
+                reader_task: Some(reader_task),
+                cols: 80,
+                rows: 24,
+            },
+        );
+        ready.await.unwrap();
+        assert_eq!(output.try_recv().unwrap(), b"first");
+        assert!(output.try_recv().is_err());
+        crate::ssh::session::disconnect(&mut session).await.unwrap();
+        assert_eq!(
+            output
+                .try_recv()
+                .expect("disconnect lost the pending batch"),
+            b"tail"
+        );
+        assert!(session.terminals.is_empty());
+        assert_eq!(session.state, SessionState::Disconnected);
+    }
+
+    #[test]
+    fn terminal_output_is_capped_without_changing_byte_order() {
+        let mut batch = OutputBatcher::default();
+        let start = Instant::now();
+        let mut events = Vec::new();
+        let mut send = |bytes, reason| {
+            assert_eq!(reason, FlushReason::Size);
+            events.push(bytes);
+            true
+        };
+        let bytes = vec![42; OUTPUT_CAP * 2];
+        batch.push(start, &bytes, &mut send);
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|event| event.len() == OUTPUT_CAP));
+        assert_eq!(events.concat(), bytes);
+    }
 }

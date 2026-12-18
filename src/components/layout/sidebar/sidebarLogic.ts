@@ -66,17 +66,27 @@ export function isLiveSessionState(state: SessionEntry["state"]): boolean {
 }
 
 // ─── Search filter ────────────────────────────────────────
+export function formatEndpoint(host: string, port: number, username?: string): string {
+	return `${username === undefined ? "" : `${username || "?"}@`}${host}:${port}`;
+}
+
 export function filterProfiles(
 	profiles: ConnectionProfile[],
 	query: string,
+	profileSessions?: ReadonlyMap<string, readonly SessionEntry[]>,
 ): ConnectionProfile[] {
 	if (!query.trim()) return profiles;
 	const q = query.toLowerCase();
+	const matches = (value: string) => value.toLowerCase().includes(q);
 	return profiles.filter(
 		(p) =>
-			p.name.toLowerCase().includes(q) ||
-			p.host.toLowerCase().includes(q) ||
-			p.users.some((u) => u.username.toLowerCase().includes(q)),
+			matches(p.name) ||
+			matches(formatEndpoint(p.host, p.port)) ||
+			p.users.some((u) => matches(formatEndpoint(p.host, p.port, u.username))) ||
+			profileSessions?.get(p.id)?.some((s) =>
+				matches(formatEndpoint(s.host, s.port, s.username)) ||
+				(s.state === "connected" && matches(formatElapsed(s.connectedAt))),
+			),
 	);
 }
 

@@ -14,6 +14,7 @@ export const es: Record<TranslationKey, string> = {
   "sidebar.newProfile": "Nuevo perfil",
   "sidebar.connecting": "Conectando...",
   "sidebar.connect": "Conectar",
+  "sidebar.connectAs": "Conectar como {username}",
   "sidebar.disconnect": "Desconectar",
   "sidebar.edit": "Editar",
   "sidebar.delete": "Eliminar",
@@ -285,6 +286,12 @@ export const es: Record<TranslationKey, string> = {
   "terminal.closeTab": "Cerrar terminal",
   "terminal.renameTab": "Renombrar terminal",
   "terminal.connected": "Conectado",
+  "terminal.connectionDetails": "Detalles de conexión",
+  "terminal.connectionProfile": "Perfil",
+  "terminal.connectionSince": "Hora de conexión",
+  "terminal.connectionElapsed": "Conectado hace {duration}",
+  "terminal.connectionOpenFiles": "Abrir Archivos",
+  "terminal.connectionCopyFailed": "No se pudo copiar la dirección",
   "terminal.copyHost": "Copiar usuario@host",
   "terminal.copied": "Copiado",
   "terminal.clearTerminal": "Limpiar terminal",
@@ -518,7 +525,7 @@ export const es: Record<TranslationKey, string> = {
   "settings.open": "Ajustes",
   "settings.theme": "Tema",
   "settings.themeHint":
-    "Se aplica a la interfaz y a todas las terminales abiertas.",
+    "Elige la paleta y el color de acento para la interfaz y todas las terminales abiertas.",
   "settings.themeLabel": "Tema de color",
   "settings.languageHint":
     "Idioma de la interfaz. Se guarda en este dispositivo.",
@@ -704,6 +711,9 @@ export const es: Record<TranslationKey, string> = {
   "sftp.conflict.skipAll": "Omitir todo",
   "sftp.conflict.overwrite": "Sobreescribir",
   "sftp.conflict.overwriteAll": "Sobreescribir todo",
+  "sftp.entryCount": "{count} elementos",
+  "sftp.filteredEntryCount": "{count} elementos · {filtered} filtrados",
+  "sftp.loadingEntryCount": "Cargando… {count}",
 
   // General
   "general.ok": "OK",

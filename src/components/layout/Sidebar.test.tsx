@@ -5,19 +5,25 @@
 // flag. Sessions whose transport died stay listed so they remain reachable.
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, within } from "@testing-library/react";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+const sidebarStyles = ["globals.css", "shell.css"].map((file) =>
+  readFileSync(resolve(process.cwd(), "src/styles", file), "utf8"),
+);
 
 // ── i18n mock ─────────────────────────────────────────────────────────────────
 vi.mock("../../lib/i18n", () => ({
   useI18n: () => ({
-    t: (k: string) => {
+    t: (k: string, params?: { username?: string }) => {
       const labels: Record<string, string> = {
         "sidebar.passwords": "Passwords",
         "session.connected": "Connected",
         "session.disconnected": "Disconnected",
         "session.error": "Error",
       };
-      return labels[k] ?? k;
+      return k === "sidebar.connectAs" ? `Connect as ${params?.username}` : labels[k] ?? k;
     },
   }),
 }));
@@ -46,10 +52,11 @@ vi.mock("../../stores/profileStore", () => ({
 // ── sessionStore mock ───────────────────────────────────────────────────────────
 const mockSetActiveSession = vi.fn();
 let _sessions = new Map<string, SessionEntry>();
+let _activeSessionId: string | null = null;
 vi.mock("../../stores/sessionStore", () => ({
   useSessionStore: vi.fn(() => ({
     sessions: _sessions,
-    activeSessionId: null,
+    activeSessionId: _activeSessionId,
     setActiveSession: mockSetActiveSession,
   })),
 }));
@@ -116,12 +123,39 @@ function session(
   };
 }
 
-function renderSidebar(collapsed = false) {
+it.each([false, true])("pins New beside Passwords when collapsed=%s", (collapsed) => {
+  const onNewProfile = vi.fn();
+  renderSidebar(collapsed, onNewProfile);
+  const footer = screen.getByRole("button", { name: "Passwords" }).parentElement!;
+  const newProfile = within(footer).getByRole("button", { name: "sidebar.newProfile" });
+
+  fireEvent.click(newProfile);
+  expect(onNewProfile).toHaveBeenCalledOnce();
+});
+
+it("expands an offline profile to show its credential and connects as that user", () => {
+  _profiles = [profile];
+  const onConnect = vi.fn();
+  renderSidebar(false, noop, onConnect);
+  const disclosure = screen.getByRole("button", { name: /^Prod box/ });
+  expect(disclosure).toHaveAttribute("aria-expanded", "false");
+  expect(screen.queryByRole("button", { name: "Connect as deploy" })).not.toBeInTheDocument();
+
+  fireEvent.click(disclosure);
+  expect(disclosure).toHaveAttribute("aria-expanded", "true");
+  fireEvent.click(screen.getByRole("button", { name: "Connect as deploy" }));
+  expect(onConnect).toHaveBeenCalledExactlyOnceWith(profile.id, "u1");
+
+  fireEvent.click(disclosure);
+  expect(screen.queryByRole("button", { name: "Connect as deploy" })).not.toBeInTheDocument();
+});
+
+function renderSidebar(collapsed = false, onNewProfile = noop, onConnect = noop) {
   return render(
     <Sidebar
-      onConnect={noop}
+      onConnect={onConnect}
       onDisconnect={noop}
-      onNewProfile={noop}
+      onNewProfile={onNewProfile}
       onEditProfile={noop}
       connectingProfileId={null}
       connectError={null}
@@ -136,6 +170,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   _profiles = [];
   _sessions = new Map();
+  _activeSessionId = null;
   _workspaceState = {
     passwordsViewOpen: false,
     setPasswordsViewOpen: mockSetPasswordsViewOpen,
@@ -195,7 +230,6 @@ describe("Sidebar — dead sessions stay listed", () => {
       .closest(".sidebar-nested-session");
     expect(row).toHaveClass("sidebar-nested-session-dead");
     expect(screen.getByText("deploy")).toBeInTheDocument();
-    expect(row).not.toHaveTextContent(profile.host);
     expect(row).toHaveAttribute("title", "deploy@prod.example.com:22");
   });
 
@@ -237,7 +271,6 @@ describe("Sidebar — dead sessions stay listed", () => {
       .getByText("admin")
       .closest(".sidebar-nested-session");
     expect(screen.queryByText("Connected")).toBeNull();
-    expect(liveRow).not.toHaveTextContent(profile.host);
     expect(liveRow).toHaveAttribute("title", "admin@prod.example.com:22");
     expect(
       liveRow?.querySelector(".sidebar-nested-session-elapsed"),
@@ -250,6 +283,108 @@ describe("Sidebar — dead sessions stay listed", () => {
       liveRow?.querySelector(".sidebar-nested-disconnect-btn"),
     ).not.toBeNull();
   });
+});
+
+describe("Sidebar — connection details", () => {
+  beforeEach(() => {
+    _profiles = [profile];
+    _sessions = new Map([
+      ["s1", { ...session("s1", "connected", "deploy"), connectedAt: Date.now() - 17 * 60_000 }],
+      ["s2", {
+        ...session("s2", "connected", "admin"),
+        host: "192.0.2.1",
+        port: 2200,
+        connectedAt: Date.now() - 42 * 60_000,
+      }],
+    ]);
+  });
+
+  // Use the real stylesheets; Vitest stubs stylesheet imports.
+  function withSidebarStyles(assert: () => void) {
+    const styles = sidebarStyles.map((css) => {
+      const style = document.createElement("style");
+      style.textContent = css;
+      return style;
+    });
+    document.head.append(...styles);
+    try {
+      assert();
+    } finally {
+      styles.forEach((style) => style.remove());
+    }
+  }
+
+  it("hides inactive details at rest without removing their accessible descriptions", () => {
+    withSidebarStyles(() => {
+      renderSidebar();
+      const disclosure = screen.getByRole("button", { name: /^Prod box/ });
+      expect(within(disclosure).getByText("deploy@prod.example.com:22")).not.toBeVisible();
+      expect(screen.getByText("17m", { selector: ".lp-elapsed" })).not.toBeVisible();
+      expect(disclosure).toHaveAccessibleDescription("deploy@prod.example.com:22 · 17m");
+
+      const inactive = screen.getByRole("button", { name: /^admin/ });
+      expect(inactive).toBeVisible();
+      expect(within(inactive).getByText("@192.0.2.1:2200")).not.toBeVisible();
+      expect(within(inactive).getByText("42m")).not.toBeVisible();
+      expect(inactive).toHaveAccessibleDescription("admin@192.0.2.1:2200 · 42m");
+    });
+  });
+
+  it("keeps the active session details visible when expanded or represented by its profile", () => {
+    _activeSessionId = "s2";
+    withSidebarStyles(() => {
+      renderSidebar();
+      const active = screen.getByRole("button", { name: /^admin/ });
+      expect(active).toHaveAttribute("aria-current", "true");
+      expect(within(active).getByText("@192.0.2.1:2200")).toBeVisible();
+      expect(within(active).getByText("42m")).toBeVisible();
+      expect(within(screen.getByRole("button", { name: /^deploy/ })).getByText("17m")).not.toBeVisible();
+
+      const disclosure = screen.getByRole("button", { name: /^Prod box/ });
+      fireEvent.click(disclosure);
+      expect(disclosure).toHaveAttribute("aria-expanded", "false");
+      expect(within(disclosure).getByText("deploy@prod.example.com:22")).toBeVisible();
+      expect(screen.getByText("42m")).toBeVisible();
+    });
+  });
+
+  it.each(["session", "profile"])("reveals details only in the focused %s row", (row) => {
+    renderSidebar();
+    const inactive = screen.getByRole("button", { name: /^admin/ });
+    const disclosure = screen.getByRole("button", { name: /^Prod box/ });
+    const sessionDetails = [
+      within(inactive).getByText("@192.0.2.1:2200"),
+      within(inactive).getByText("42m"),
+    ];
+    const profileDetails = [
+      within(disclosure).getByText("deploy@prod.example.com:22"),
+      screen.getByText("17m", { selector: ".lp-elapsed" }),
+    ];
+    const [focused, visible, hidden] = row === "session"
+      ? [inactive, sessionDetails, profileDetails] as const
+      : [disclosure, profileDetails, sessionDetails] as const;
+
+    // Set focus before applying the cascade: jsdom caches computed styles across
+    // focus changes, so exercise the two focus targets on separate fresh DOMs.
+    focused.focus();
+    expect(focused).toHaveFocus();
+    withSidebarStyles(() => {
+      visible.forEach((detail) => expect(detail).toBeVisible());
+      hidden.forEach((detail) => expect(detail).not.toBeVisible());
+    });
+  });
+
+  it.each(["Prod box", "deploy", "prod.example.com", "deploy@prod.example.com:22", "admin@192.0.2.1:2200", ":2200", "42m"])(
+    "finds the profile with search query %s even when its details are hidden",
+    (query) => {
+      _profiles.push({ ...profile, id: "p2", name: "Other host", host: "other.example.com", users: [] });
+      renderSidebar();
+      const search = screen.getByRole("textbox", { name: "sidebar.search" });
+      fireEvent.change(search, { target: { value: query } });
+      expect(screen.getByRole("button", { name: /^Prod box/ })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /^Other host/ })).not.toBeInTheDocument();
+    },
+  );
 });
 
 describe("Sidebar — actions overflow menu", () => {
@@ -299,9 +434,7 @@ describe("Sidebar — actions overflow menu", () => {
 
   it("keeps a single prominent New action outside the menu", () => {
     renderSidebar();
-    expect(
-      screen.getByRole("button", { name: "sidebar.newProfileShort" }),
-    ).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "sidebar.newProfile" })).toHaveLength(1);
     expect(screen.queryByText("sidebar.import")).toBeNull();
     expect(screen.queryByText("sidebar.export")).toBeNull();
   });

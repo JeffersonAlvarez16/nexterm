@@ -1,17 +1,15 @@
 // components/layout/sidebar/SidebarActions.tsx — Search box and profile actions
 //
-// The primary action ("New") stays inline; the low-frequency transfer actions
-// (import/export) live behind an overflow menu so the row carries one clear weight.
+// Transfer actions stay in the search row; New is pinned in the sidebar footer.
 
 import { useEffect, useRef, useState } from "react";
-import { ExportIcon, ImportIcon, PlusIcon, SearchIcon } from "./icons";
+import { ExportIcon, ImportIcon, SearchIcon } from "./icons";
 import type { Translate } from "./sidebarLogic";
 
 interface SidebarActionsProps {
 	searchQuery: string;
 	onSearchChange: (value: string) => void;
 	searchInputRef: React.RefObject<HTMLInputElement | null>;
-	onNewProfile: () => void;
 	onImportClick: () => void;
 	onExportClick: () => void;
 	t: Translate;
@@ -21,7 +19,6 @@ export function SidebarActions({
 	searchQuery,
 	onSearchChange,
 	searchInputRef,
-	onNewProfile,
 	onImportClick,
 	onExportClick,
 	t,
@@ -60,6 +57,7 @@ export function SidebarActions({
 					className="sidebar-search-input"
 					type="text"
 					placeholder={t("sidebar.search")}
+					aria-label={t("sidebar.search")}
 					value={searchQuery}
 					onChange={(e) => onSearchChange(e.target.value)}
 					autoComplete="off"
@@ -72,16 +70,6 @@ export function SidebarActions({
 			</div>
 
 			<div className="sidebar-actions-row">
-				<button
-					type="button"
-					className="sidebar-new-btn sidebar-action-btn-primary"
-					onClick={onNewProfile}
-					title={t("sidebar.newProfile")}
-				>
-					<PlusIcon size={12} strokeWidth={2.5} hidden />
-					<span>{t("sidebar.newProfileShort")}</span>
-				</button>
-
 				<div className="sidebar-more-wrapper" ref={menuRef}>
 					<button
 						type="button"

@@ -18,19 +18,10 @@ interface ThemeStoreState {
  * Applies theme side-effects: updates the CSS [data-theme] attribute on <html>
  * and re-colors all live xterm terminal instances.
  *
- * LAMPLIGHT is the CSS default — its data-theme attribute is REMOVED rather than set,
- * so the default :root {} block applies without any attribute selector overhead.
- *
- * Exported so ThemeProvider can call it on mount (idempotent with the FOUC inline script).
+ * ThemeProvider also calls this on mount, matching the pre-React bootstrap in index.html.
  */
 export function applyThemeSideEffects(id: ThemeId): void {
-  if (id === DEFAULT_THEME_ID) {
-    // LAMPLIGHT is the CSS default: no [data-theme] attribute needed or wanted.
-    // Spec: "no [data-theme] attribute for LAMPLIGHT"
-    delete document.documentElement.dataset.theme;
-  } else {
-    document.documentElement.dataset.theme = id;
-  }
+  document.documentElement.dataset.theme = id;
   applyThemeToAllTerminals(THEMES[id].terminalTheme);
 }
 

@@ -16,8 +16,11 @@ import type {
 } from "../../lib/types";
 import type { PaneState } from "./sftp.types";
 import type { WorkspacePaneSnapshot } from "../../stores/workspaceStore";
+import { normalizeRemotePath } from "./remotePath";
+import { startRemoteListing, type RemoteListingPreview } from "./remoteListing";
+import type { CompactRemoteEntry } from "./listingEntries";
 
-const INITIAL_PANE_STATE: PaneState = {
+const INITIAL_PANE_STATE: PaneState<never> = {
   path: "",
   entries: [],
   loading: false,
@@ -39,11 +42,13 @@ interface UseSftpOptions {
   initialRemotePane?: WorkspacePaneSnapshot;
 }
 
-function toPaneState(snapshot?: WorkspacePaneSnapshot): PaneState {
+function toPaneState<T = FileEntry>(snapshot?: WorkspacePaneSnapshot, remote = false): PaneState<T> {
+  const path = snapshot?.path ?? "";
+  const history = snapshot?.history ?? [];
   return {
     ...INITIAL_PANE_STATE,
-    path: snapshot?.path ?? "",
-    history: [...(snapshot?.history ?? [])],
+    path: remote ? normalizeRemotePath(path) : path,
+    history: remote ? history.map(normalizeRemotePath) : [...history],
     historyIndex: snapshot?.historyIndex ?? -1,
   };
 }
@@ -60,12 +65,22 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
   const [localPane, setLocalPane] = useState<PaneState>(() =>
     toPaneState(options?.initialLocalPane),
   );
-  const [remotePane, setRemotePane] = useState<PaneState>(() =>
-    toPaneState(options?.initialRemotePane),
+  const [remotePane, setRemotePane] = useState<PaneState<CompactRemoteEntry>>(() =>
+    toPaneState<CompactRemoteEntry>(options?.initialRemotePane, true),
   );
+  const [remotePreview, setRemotePreview] = useState<RemoteListingPreview | null>(null);
+  const remoteListing = useRef<ReturnType<typeof startRemoteListing> | null>(null);
+  const stopRemoteListing = useCallback(() => {
+    remoteListing.current?.cancel();
+    remoteListing.current = null;
+  }, []);
 
-  const { addTransfer, updateProgress, completeTransfer, failTransfer } =
-    useTransferStore();
+  // Progress changes the transfer map, not the actions. Do not re-render the
+  // directory panes in response to bytes arriving on the IPC channel.
+  const addTransfer = useTransferStore((state) => state.addTransfer);
+  const updateProgress = useTransferStore((state) => state.updateProgress);
+  const completeTransfer = useTransferStore((state) => state.completeTransfer);
+  const failTransfer = useTransferStore((state) => state.failTransfer);
 
   // A distinct identity also rejects callbacks retained from an earlier visit
   // to the same session (e.g. an old transfer's completion callback).
@@ -75,6 +90,17 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
   const directoryRequest = useRef({ local: 0, remote: 0 });
   const directoryNavigation = useRef<Partial<Record<Pane, DirectoryNavigation>>>({});
   const visiblePaths = useRef({ local: localPane.path, remote: remotePane.path });
+  const canUploadRemote = !!remotePane.path &&
+    (!remotePreview || remotePreview.path === remotePane.path);
+  const uploadTarget = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    uploadTarget.current = canUploadRemote ? remotePane.path : null;
+  }, [canUploadRemote, remotePane, remotePreview?.path]);
+
+  const getRemoteUploadPath = useCallback(
+    () => activeScope.current === scope ? uploadTarget.current : null,
+    [scope],
+  );
   useLayoutEffect(() => {
     visiblePaths.current = { local: localPane.path, remote: remotePane.path };
   }, [localPane.path, remotePane.path]);
@@ -84,10 +110,11 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
     return () => {
       activeScope.current = null;
       generation.current++;
+      stopRemoteListing();
       sftpInitializedRef.current = false;
       initializingRef.current = false;
     };
-  }, [scope]);
+  }, [scope, stopRemoteListing]);
 
   const initSftp = useCallback(async () => {
     if (activeScope.current !== scope || sftpInitializedRef.current || initializingRef.current) return;
@@ -100,7 +127,7 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
       if (generation.current !== startedIn) return;
       sftpInitializedRef.current = true;
       setSftpInitialized(true);
-      setRemoteHome(homePath);
+      setRemoteHome(normalizeRemotePath(homePath));
     } catch (err) {
       if (generation.current === startedIn) setInitError(String(err));
     } finally {
@@ -112,7 +139,8 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
     setSftpInitialized(false);
     setInitError(null);
     setRemoteHome(null);
-    setRemotePane(toPaneState(options?.initialRemotePane));
+    setRemotePreview(null);
+    setRemotePane(toPaneState<CompactRemoteEntry>(options?.initialRemotePane, true));
     setLocalPane(toPaneState(options?.initialLocalPane));
   }, [options?.initialLocalPane, options?.initialRemotePane]);
 
@@ -120,10 +148,12 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
   const resetSftp = useCallback(() => {
     if (activeScope.current !== scope) return;
     generation.current++;
+    stopRemoteListing();
+    uploadTarget.current = null;
     sftpInitializedRef.current = false;
     initializingRef.current = false;
     resetPaneState();
-  }, [scope, resetPaneState]);
+  }, [scope, resetPaneState, stopRemoteListing]);
 
   // Reset before committing the new session so other hooks never see the old
   // initialized flag or panes under the new session ID.
@@ -153,18 +183,24 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
 
       const request = ++directoryRequest.current[pane];
       const isCurrent = () => generation.current === startedIn && directoryRequest.current[pane] === request;
-      const setPane = pane === "remote" ? setRemotePane : setLocalPane;
-      setPane((prev) => ({ ...prev, loading: true, error: null }));
+      const remote = pane === "remote";
+      const setLoadState = (loading: boolean, error: string | null) => {
+        if (remote) setRemotePane((prev) => ({ ...prev, loading, error }));
+        else setLocalPane((prev) => ({ ...prev, loading, error }));
+      };
+      if (remote) {
+        stopRemoteListing();
+        // Event handlers from the previous commit may still be called before
+        // React has painted the preview for the new destination.
+        if (position !== "refresh") uploadTarget.current = null;
+      }
+      setLoadState(true, null);
 
       try {
-        const path = typeof target === "string" ? target : await target();
+        const targetPath = typeof target === "string" ? target : await target();
         if (!isCurrent()) return;
-        const entries = await (pane === "remote"
-          ? tauriInvoke<FileEntry[]>("sftp_list_dir", { sessionId: scope.sessionId, path })
-          : tauriInvoke<FileEntry[]>("list_local_dir", { path }));
-        if (!isCurrent()) return;
-        if (navigation) navigation.path = path;
-        setPane((prev) => {
+        const path = remote ? normalizeRemotePath(targetPath) : targetPath;
+        const commit = <T,>(prev: PaneState<T>, entries: T[]): PaneState<T> => {
           if (position === "refresh") return { ...prev, entries, loading: false, error: null };
           const history = position === undefined
             ? [...prev.history.slice(0, prev.historyIndex + 1), path]
@@ -173,15 +209,34 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
             path, entries, loading: false, error: null, history,
             historyIndex: position ?? history.length - 1,
           };
-        });
+        };
+        if (remote) {
+          setRemotePreview({ path, entries: [], count: 0 });
+          const listing = startRemoteListing(scope.sessionId, path, (preview) => {
+            if (isCurrent()) setRemotePreview(preview);
+          });
+          remoteListing.current = listing;
+          const entries = await listing.result;
+          if (!isCurrent()) return;
+          setRemotePane((prev) => commit(prev, entries));
+        } else {
+          const entries = await tauriInvoke<FileEntry[]>("list_local_dir", { path });
+          if (!isCurrent()) return;
+          setLocalPane((prev) => commit(prev, entries));
+        }
+        if (navigation) navigation.path = path;
       } catch (err) {
         if (!isCurrent()) return;
-        setPane((prev) => ({ ...prev, loading: false, error: String(err) }));
+        setLoadState(false, String(err));
       } finally {
+        if (remote && isCurrent()) {
+          remoteListing.current = null;
+          setRemotePreview(null);
+        }
         if (navigation) navigation.pending = false;
       }
     },
-    [scope],
+    [scope, stopRemoteListing],
   );
 
   const listRemoteDir = useCallback(
@@ -195,7 +250,8 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
   );
 
   const navigateRemoteUp = useCallback(() => {
-    const parent = remotePane.path.replace(/\/[^/]+\/?$/, "") || "/";
+    const path = remoteListing.current?.path ?? remotePane.path;
+    const parent = path.replace(/\/[^/]+\/?$/, "") || "/";
     void listRemoteDir(parent);
   }, [remotePane.path, listRemoteDir]);
 
@@ -514,7 +570,7 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
   );
 
   const downloadFolder = useCallback(
-    async (remotePath: string, localPath: string, conflictPolicy?: string) => {
+    async (remotePath: string, localPath: string, conflictPolicy?: string, planId?: string) => {
       const refresh = capturePaneRefresh("local");
       const channel = new Channel<TransferEvent>();
 
@@ -553,6 +609,7 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
         localPath,
         onProgress: channel,
         conflictPolicy: conflictPolicy ?? null,
+        ...(planId && { planId }),
       });
     },
     [
@@ -623,7 +680,10 @@ export function useSftp(sessionId: SessionId, options?: UseSftpOptions) {
     initError,
     localPane,
     remotePane,
+    remotePreview,
     remoteHome,
+    canUploadRemote,
+    getRemoteUploadPath,
 
     // Init
     initSftp,

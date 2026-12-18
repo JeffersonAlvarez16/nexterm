@@ -20,7 +20,7 @@
 import {
   useCallback,
   useEffect,
-  useMemo,
+  useId,
   useRef,
   useState,
   type KeyboardEvent,
@@ -28,9 +28,10 @@ import {
 } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeTextFile } from "@tauri-apps/plugin-fs";
-import { useSessionStore, type TerminalTab } from "../../stores/sessionStore";
+import { useSessionStore, type SessionEntry, type TerminalTab } from "../../stores/sessionStore";
 import { useProfileStore } from "../../stores/profileStore";
 import { useToastStore } from "../../stores/toastStore";
+import { buildWorkspaceKey, useWorkspaceStore } from "../../stores/workspaceStore";
 import {
   usePaneLayoutStore,
   MAX_PANE_COUNT,
@@ -60,71 +61,197 @@ interface TerminalTabsProps {
   viewsHidden?: boolean;
 }
 
-/** How long the host chip shows the "copied" confirmation label. */
 const COPY_FEEDBACK_MS = 1500;
 
-/** Format elapsed time since a timestamp into a human-readable string */
-function formatElapsed(connectedAt: number): string {
-  const diff = Math.max(0, Math.floor((Date.now() - connectedAt) / 1000));
-  if (diff < 60) return `${diff}s`;
-  if (diff < 3600) return `${Math.floor(diff / 60)}m`;
-  const h = Math.floor(diff / 3600);
-  const m = Math.floor((diff % 3600) / 60);
-  return m > 0 ? `${h}h ${m}m` : `${h}h`;
+function ConnectionElapsed({ connectedAt }: { connectedAt: number }) {
+  const { t, locale } = useI18n();
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const seconds = Math.max(0, Math.floor((now - connectedAt) / 1000));
+  const formatUnit = (value: number, unit: string) =>
+    new Intl.NumberFormat(locale, { style: "unit", unit, unitDisplay: "narrow" }).format(value);
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  const duration = [
+    hours > 0 && formatUnit(hours, "hour"),
+    minutes > 0 && formatUnit(minutes, "minute"),
+    seconds < 60 && formatUnit(seconds, "second"),
+  ].filter(Boolean).join(" ");
+  return <span className="terminal-connection-elapsed">{t("terminal.connectionElapsed", { duration })}</span>;
 }
 
-function PlusIcon() {
+function ConnectionSummary({ session }: { session: SessionEntry }) {
+  const { t, locale } = useI18n();
+  const id = useId();
+  const [open, setOpen] = useState(false);
+  const [copyFeedback, setCopyFeedback] = useState<"terminal.copied" | "terminal.connectionCopyFailed" | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const feedbackTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // SessionEntry.host stores the connected endpoint, including its port.
+  const portSuffix = `:${session.port}`;
+  const host = session.host.endsWith(portSuffix) ? session.host.slice(0, -portSuffix.length) : session.host;
+  const address = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  const target = `${session.username}@${address}${portSuffix}`;
+  const status = session.state === "connected" ? "connected"
+    : session.state === "connecting" || session.state === "authenticating" ? "connecting"
+    : "disconnected";
+  const statusLabel = t(`session.${status}`);
+  const detailsLabel = t("terminal.connectionDetails");
+  const connectedAt = session.connectedAt > 0 ? new Date(session.connectedAt) : null;
+
+  const closeAndRestoreFocus = useCallback(() => {
+    setOpen(false);
+    triggerRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    dialogRef.current?.focus({ preventScroll: true });
+    function dismissOutside(event: PointerEvent) {
+      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
+    }
+    function dismissOnEscape(event: globalThis.KeyboardEvent) {
+      if (event.key === "Escape" && !event.defaultPrevented) {
+        event.preventDefault();
+        closeAndRestoreFocus();
+      }
+    }
+    document.addEventListener("pointerdown", dismissOutside);
+    document.addEventListener("keydown", dismissOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", dismissOutside);
+      document.removeEventListener("keydown", dismissOnEscape);
+      if (feedbackTimer.current !== null) clearTimeout(feedbackTimer.current);
+    };
+  }, [open, closeAndRestoreFocus]);
+
+  async function copyHost() {
+    const dialog = dialogRef.current;
+    let feedback: NonNullable<typeof copyFeedback>;
+    try {
+      // Keep the same clipboard value as the previous host chip.
+      await navigator.clipboard.writeText(`${session.username}@${session.host}`);
+      feedback = "terminal.copied";
+    } catch {
+      feedback = "terminal.connectionCopyFailed";
+    }
+    if (!dialog || dialogRef.current !== dialog) return;
+    setCopyFeedback(feedback);
+    if (feedbackTimer.current !== null) clearTimeout(feedbackTimer.current);
+    feedbackTimer.current = setTimeout(() => setCopyFeedback(null), COPY_FEEDBACK_MS);
+  }
+
   return (
-    <svg
-      width="13"
-      height="13"
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.8"
-      strokeLinecap="round"
-      aria-hidden="true"
+    <div
+      className="terminal-connection"
+      ref={rootRef}
+      onBlur={(event) => {
+        if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+      }}
     >
-      <line x1="8" y1="3" x2="8" y2="13" />
-      <line x1="3" y1="8" x2="13" y2="8" />
-    </svg>
+      <button
+        type="button"
+        className="terminal-connection-pill"
+        ref={triggerRef}
+        onClick={() => {
+          setCopyFeedback(null);
+          setOpen(!open);
+        }}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-controls={open ? id : undefined}
+        aria-label={`${detailsLabel}: ${session.profileName}, ${target}, ${statusLabel}`}
+        title={`${session.profileName}\n${target}\n${statusLabel}`}
+      >
+        <span className="terminal-connection-heading">
+          <span className="terminal-connection-dot" data-status={status} aria-hidden="true" />
+          <span className="terminal-connection-profile">{session.profileName}</span>
+          <span className="terminal-connection-status">{statusLabel}</span>
+        </span>
+        <span className="terminal-connection-target">{target}</span>
+      </button>
+      {open && (
+        <div
+          role="dialog"
+          aria-labelledby={`${id}-title`}
+          id={id}
+          tabIndex={-1}
+          className="terminal-connection-popover"
+          ref={dialogRef}
+        >
+          <h2 id={`${id}-title`}>{detailsLabel}</h2>
+          <dl>
+            <dt>{t("terminal.connectionProfile")}</dt><dd>{session.profileName}</dd>
+            <dt>{t("connection.username")}</dt><dd>{session.username}</dd>
+            <dt>{t("connection.host")}</dt><dd>{host}</dd>
+            <dt>{t("connection.port")}</dt><dd>{session.port}</dd>
+            {connectedAt && (
+              <>
+                <dt>{t("terminal.connectionSince")}</dt>
+                <dd>
+                  <time dateTime={connectedAt.toISOString()}>
+                    {connectedAt.toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" })}
+                  </time>
+                  {status === "connected" && <ConnectionElapsed connectedAt={session.connectedAt} />}
+                </dd>
+              </>
+            )}
+          </dl>
+          <div className="terminal-connection-actions">
+            <button type="button" className="terminal-tabbar-menu-item" onClick={() => void copyHost()}>
+              {t("terminal.copyHost")}
+            </button>
+            {status === "connected" && (
+              <button
+                type="button"
+                className="terminal-tabbar-menu-item"
+                onClick={() => {
+                  const key = buildWorkspaceKey(session.profileId, session.userId);
+                  useWorkspaceStore.getState().setMainView(key, "files");
+                  closeAndRestoreFocus();
+                }}
+              >
+                {t("terminal.connectionOpenFiles")}
+              </button>
+            )}
+            <span role="status" className="terminal-connection-feedback">{copyFeedback && t(copyFeedback)}</span>
+          </div>
+        </div>
+      )}
+    </div>
   );
 }
 
-function SplitHorizontalIcon() {
+function ToolbarIcon({ kind }: { kind: "add" | "split-horizontal" | "split-vertical" | "more" }) {
   return (
     <svg
-      width="13"
-      height="13"
-      viewBox="0 0 16 16"
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
-      strokeWidth="1.5"
+      strokeWidth="1.75"
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
     >
-      <rect x="2" y="2" width="12" height="12" rx="2" />
-      <line x1="8" y1="2" x2="8" y2="14" />
-    </svg>
-  );
-}
-
-function SplitVerticalIcon() {
-  return (
-    <svg
-      width="13"
-      height="13"
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <rect x="2" y="2" width="12" height="12" rx="2" />
-      <line x1="2" y1="8" x2="14" y2="8" />
+      {kind === "add" ? (
+        <path d="M12 5v14M5 12h14" />
+      ) : kind === "more" ? (
+        <path d="M5 12h.1m6.9 0h.1m6.9 0h.1" strokeWidth="2.75" />
+      ) : (
+        <>
+          <rect x="3" y="4" width="18" height="16" rx="3" />
+          <path d={kind === "split-horizontal" ? "M12 4v16" : "M3 12h18"} />
+        </>
+      )}
     </svg>
   );
 }
@@ -168,45 +295,10 @@ export function TerminalTabs({
   const paneLayout = paneLayouts[sessionId];
   const paneCount = paneLayout?.slots.length ?? 0;
 
-  // Connection info for the info bar
-  const hostLabel = useMemo(
-    () => (session ? `${session.username}@${session.host}` : ""),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [session?.username, session?.host],
-  );
-
-  // Tick elapsed time every 30s
-  const [, setTick] = useState(0);
-  useEffect(() => {
-    const interval = setInterval(() => setTick((t) => t + 1), 30_000);
-    return () => clearInterval(interval);
-  }, []);
-  const elapsed = session ? formatElapsed(session.connectedAt) : "";
-
   // Overflow menu holding the secondary bar actions.
   const [overflowOpen, setOverflowOpen] = useState(false);
   const overflowRef = useRef<HTMLDivElement>(null);
   const overflowTriggerRef = useRef<HTMLButtonElement>(null);
-
-  // Host chip: copies user@host and swaps its label to a confirmation for a moment.
-  const [hostCopied, setHostCopied] = useState(false);
-  const copyFeedbackTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => {
-    return () => {
-      if (copyFeedbackTimer.current) clearTimeout(copyFeedbackTimer.current);
-    };
-  }, []);
-
-  const handleCopyHost = useCallback(() => {
-    if (!hostLabel) return;
-    void navigator.clipboard.writeText(hostLabel);
-    setHostCopied(true);
-    if (copyFeedbackTimer.current) clearTimeout(copyFeedbackTimer.current);
-    copyFeedbackTimer.current = setTimeout(
-      () => setHostCopied(false),
-      COPY_FEEDBACK_MS,
-    );
-  }, [hostLabel]);
 
   const profile = useProfileStore((s) =>
     s.profiles.find((p) => p.id === session?.profileId),
@@ -674,27 +766,27 @@ export function TerminalTabs({
         <div className="terminal-tabbar-actions">
           <button
             type="button"
-            className="terminal-tab-new"
+            className="terminal-toolbar-icon terminal-tab-new"
             onClick={() => void handleNewTab()}
             title={t("terminal.newTab")}
             aria-label={t("terminal.newTab")}
           >
-            <PlusIcon />
+            <ToolbarIcon kind="add" />
           </button>
           <button
             type="button"
-            className="terminal-tab-split"
+            className="terminal-toolbar-icon terminal-tab-split"
             onClick={() => void handleSplit()}
             title={t("terminal.splitHorizontal")}
             disabled={paneCount >= MAX_PANE_COUNT}
             aria-label={t("terminal.splitHorizontal")}
           >
-            <SplitHorizontalIcon />
+            <ToolbarIcon kind="split-horizontal" />
           </button>
           {paneCount >= 2 && (
             <button
               type="button"
-              className="terminal-tab-split-direction"
+              className="terminal-toolbar-icon terminal-tab-split-direction"
               onClick={handleDirectionToggle}
               title={
                 paneLayout?.direction === "horizontal"
@@ -707,11 +799,7 @@ export function TerminalTabs({
                   : t("terminal.splitHorizontal")
               }
             >
-              {paneLayout?.direction === "horizontal" ? (
-                <SplitVerticalIcon />
-              ) : (
-                <SplitHorizontalIcon />
-              )}
+              <ToolbarIcon kind={paneLayout?.direction === "horizontal" ? "split-vertical" : "split-horizontal"} />
             </button>
           )}
           {paneCount >= 2 && (
@@ -773,31 +861,19 @@ export function TerminalTabs({
               <span>REC {formattedDuration}</span>
             </button>
           )}
-          <button
-            type="button"
-            className="terminal-infobar-chip"
-            onClick={handleCopyHost}
-            title={`${hostLabel}\n${sessionId}`}
-            aria-label={t("terminal.copyHost")}
-          >
-            <span className="terminal-infobar-dot" />
-            <span className="terminal-infobar-host">
-              {hostCopied ? t("terminal.copied") : hostLabel}
-            </span>
-          </button>
-          <span className="terminal-infobar-elapsed">{elapsed}</span>
+          <ConnectionSummary key={sessionId} session={session} />
           <div className="terminal-tabbar-overflow" ref={overflowRef}>
             <button
               type="button"
               ref={overflowTriggerRef}
-              className="terminal-infobar-action"
+              className="terminal-toolbar-icon terminal-infobar-action"
               onClick={() => setOverflowOpen((v) => !v)}
               aria-haspopup="menu"
               aria-expanded={overflowOpen}
               title={t("terminal.moreActions")}
               aria-label={t("terminal.moreActions")}
             >
-              ⋯
+              <ToolbarIcon kind="more" />
             </button>
             {overflowOpen && (
               <div className="terminal-tabbar-menu" role="menu">

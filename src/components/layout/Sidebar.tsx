@@ -11,7 +11,7 @@ import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { useI18n } from "../../lib/i18n";
 import { FOCUS_SEARCH_EVENT } from "../../lib/useGlobalShortcuts";
 import { groupProfiles, type ProfileGroup } from "./sidebarGrouping";
-import { PadlockIcon } from "./sidebar/icons";
+import { PadlockIcon, PlusIcon } from "./sidebar/icons";
 import { ProfileList } from "./sidebar/ProfileList";
 import { SidebarActions } from "./sidebar/SidebarActions";
 import { SidebarRail } from "./sidebar/SidebarRail";
@@ -141,18 +141,16 @@ export function Sidebar({
 		}
 	}, [connectError, onClearError]);
 
-	const sessionEntries = Array.from(sessions.values());
-
-	// Build a map: profileId -> active sessions for that profile
+	// Build a map: profileId -> sessions for that profile
 	const profileSessionMap = useMemo(() => {
 		const map = new Map<string, SessionEntry[]>();
-		for (const s of sessionEntries) {
+		for (const s of sessions.values()) {
 			const existing = map.get(s.profileId) ?? [];
 			existing.push(s);
 			map.set(s.profileId, existing);
 		}
 		return map;
-	}, [sessionEntries]);
+	}, [sessions]);
 
 	// Track which profiles we've already auto-expanded
 	const autoExpandedRef = useRef<Set<string>>(new Set());
@@ -186,8 +184,8 @@ export function Sidebar({
 	}, [profileSessionMap]);
 
 	const filteredProfiles = useMemo(
-		() => filterProfiles(profiles, searchQuery),
-		[profiles, searchQuery],
+		() => filterProfiles(profiles, searchQuery, profileSessionMap),
+		[profiles, searchQuery, profileSessionMap],
 	);
 
 	// Group the filtered profiles (only group when not searching)
@@ -392,7 +390,6 @@ export function Sidebar({
 						searchQuery={searchQuery}
 						onSearchChange={setSearchQuery}
 						searchInputRef={searchInputRef}
-						onNewProfile={onNewProfile}
 						onImportClick={() => void handleImportClick()}
 						onExportClick={handleExportClick}
 						t={t}
@@ -464,6 +461,18 @@ export function Sidebar({
 								<PadlockIcon />
 							</span>
 							<span className="sidebar-footer-label">{t("sidebar.passwords")}</span>
+						</button>
+						<button
+							type="button"
+							className="sidebar-footer-btn sidebar-footer-new"
+							onClick={onNewProfile}
+							title={t("sidebar.newProfile")}
+							aria-label={t("sidebar.newProfile")}
+						>
+							<span className="sidebar-footer-icon" aria-hidden="true">
+								<PlusIcon size={14} strokeWidth={2} hidden />
+							</span>
+							<span className="sidebar-footer-label">{t("sidebar.newProfile")}</span>
 						</button>
 					</div>
 				</>

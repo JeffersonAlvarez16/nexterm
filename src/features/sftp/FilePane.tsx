@@ -2,14 +2,17 @@
 //
 // Shows: PathBar (nav + always-editable path input), sortable table columns,
 // file rows with icons, loading state, empty state, error state.
-// Supports keyboard navigation: Arrow Up/Down, Enter, Backspace.
+// Supports keyboard navigation: Arrow Up/Down, Home/End, Enter, Backspace.
 
 import { useState, useMemo, useCallback, useRef, useEffect } from "react";
+import { defaultRangeExtractor, observeElementOffset, observeElementRect, useVirtualizer } from "@tanstack/react-virtual";
 import { Spinner } from "../../components/ui/Spinner";
 import { PathBar } from "./PathBar";
 import { FilePaneRow } from "./FilePaneRow";
-import { useI18n } from "../../lib/i18n";
+import { REMOTE_LISTING_PREVIEW_LIMIT } from "./remoteListing";
+import { useI18n, type TranslationKey } from "../../lib/i18n";
 import type { FileEntry, SearchResult } from "../../lib/types";
+import { isCompact, listingPath, materializeEntry, type ListingEntry } from "./listingEntries";
 import type { SortConfig, SortField } from "./sftp.types";
 import type { FilePaneProps, SearchMode } from "./filePaneTypes";
 import {
@@ -27,11 +30,27 @@ import {
     searchResultEntry,
     serializeDragPayload,
     sortEntries,
+    sortEntriesInSlices,
+    SORT_RUN_SIZE,
 } from "./filePaneLogic";
 
 export type { SearchMode };
 
 const TYPE_SEARCH_RESET_MS = 1500;
+const INITIAL_RECT = { width: 0, height: 240 };
+const ROW_HEIGHT = 28;
+const SEARCH_ROW_HEIGHT = 42;
+// Leaves room for overscan and partially visible rows under the 200-row ceiling.
+const MAX_VIEWPORT_HEIGHT = ROW_HEIGHT * 180;
+const ignore = () => {};
+const EMPTY_ROWS: ListingEntry[] = [];
+
+// Remove the fallback once all three keys are present in the shared catalog.
+const COUNT_MESSAGES = {
+    "sftp.entryCount": { en: "{count} items", es: "{count} elementos" },
+    "sftp.filteredEntryCount": { en: "{count} items · {filtered} filtered", es: "{count} elementos · {filtered} filtrados" },
+    "sftp.loadingEntryCount": { en: "Loading… {count}", es: "Cargando… {count}" },
+} as const;
 
 // ─── Column Header ──────────────────────────────────────
 
@@ -72,6 +91,7 @@ export function FilePane({
     path,
     entries,
     loading,
+    listingPreview,
     error,
     onNavigate,
     onNavigateUp,
@@ -98,10 +118,20 @@ export function FilePane({
     isFocused,
     onPaneFocus,
     onTransfer,
+    transferDisabledReason,
     onNewFolder,
     selectedCount,
-}: FilePaneProps) {
-    const { t } = useI18n();
+}: FilePaneProps & { transferDisabledReason?: string }) {
+    const { t, locale } = useI18n();
+    const numberFormat = useMemo(() => new Intl.NumberFormat(locale), [locale]);
+    const countText = (key: keyof typeof COUNT_MESSAGES, total: number, filtered?: number) => {
+        const count = numberFormat.format(total);
+        const params: Record<string, string> = { count };
+        if (filtered !== undefined) params.filtered = numberFormat.format(filtered);
+        const translated = t(key as TranslationKey, params);
+        return translated && translated !== key ? translated : COUNT_MESSAGES[key][locale]
+            .replace("{count}", count).replace("{filtered}", params.filtered ?? "");
+    };
     const [sort, setSort] = useState<SortConfig>({
         field: "name",
         direction: "asc",
@@ -109,6 +139,9 @@ export function FilePane({
     const searchInputRef = useRef<HTMLInputElement>(null);
     const tableBodyRef = useRef<HTMLDivElement>(null);
     const [focusedIndex, setFocusedIndex] = useState(-1);
+    const [segmentStart, setSegmentStart] = useState(0);
+    const [measuredHeight, setMeasuredHeight] = useState(INITIAL_RECT.height);
+    const [sortedLarge, setSortedLarge] = useState<{ input: ListingEntry[]; order: SortConfig; rows: ListingEntry[] }>();
     const [typeSearchQuery, setTypeSearchQuery] = useState("");
     const typeSearchTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(
         null,
@@ -118,15 +151,90 @@ export function FilePane({
         setSort((prev) => nextSortConfig(prev, field));
     }, []);
 
-    const filteredEntries = useMemo(
-        () => filterEntries(entries, searchQuery, searchMode),
-        [entries, searchQuery, searchMode],
-    );
+    const input = loading ? listingPreview?.entries ?? EMPTY_ROWS : entries;
+    const filteredEntries = useMemo(() => {
+        // Only sort/filter the preview during streaming, not the accumulated list.
+        const rows = loading && input.length > REMOTE_LISTING_PREVIEW_LIMIT
+            ? input.slice(0, REMOTE_LISTING_PREVIEW_LIMIT) : input;
+        return filterEntries(rows, searchQuery, searchMode);
+    }, [input, loading, searchQuery, searchMode]);
+    const needsSlices = source === "remote" && filteredEntries.length > SORT_RUN_SIZE;
+    useEffect(() => {
+        if (!needsSlices) {
+            setSortedLarge(undefined);
+            return;
+        }
+        const stop = new AbortController();
+        void sortEntriesInSlices(filteredEntries, sort, stop.signal).then((rows) => {
+            if (rows && !stop.signal.aborted) setSortedLarge({ input: filteredEntries, order: sort, rows });
+        });
+        return () => stop.abort();
+    }, [filteredEntries, sort, needsSlices]);
 
-    const sortedEntries = useMemo(
-        () => sortEntries(filteredEntries, sort),
-        [filteredEntries, sort],
+    const sortedSmall = useMemo(
+        () => sortEntries(needsSlices ? filteredEntries.slice(0, REMOTE_LISTING_PREVIEW_LIMIT) : filteredEntries, sort),
+        [filteredEntries, sort, needsSlices],
     );
+    const currentSort = sortedLarge?.input === filteredEntries && sortedLarge.order === sort ? sortedLarge.rows : undefined;
+    const sorting = needsSlices && !currentSort;
+    const sortedEntries = currentSort ?? sortedSmall;
+    const readOnly = loading || sorting;
+    const shownPath = listingPreview?.path ?? path;
+    const listingStatus = loading
+        ? listingPreview ? countText("sftp.loadingEntryCount", listingPreview.count) : t("general.loading")
+        : searchMode === "filter" && searchQuery
+            ? countText("sftp.filteredEntryCount", entries.length, filteredEntries.length)
+            : countText("sftp.entryCount", entries.length);
+    const canDrop = !!onDrop && (source === "local" || (!!path && shownPath === path));
+    const transferTitle = source === "local" ? t("sftp.uploadTitle") : t("sftp.downloadTitle");
+    const transferLabel = transferDisabledReason ? `${transferTitle} — ${transferDisabledReason}` : transferTitle;
+
+    const visibleSearchResults = searchMode === "search" && searchResults?.length && !searchLoading && !loading
+        ? searchResults : undefined;
+    const items = visibleSearchResults ?? (searchLoading || error ? EMPTY_ROWS : sortedEntries);
+    const rowHeight = visibleSearchResults ? SEARCH_ROW_HEIGHT : ROW_HEIGHT;
+    // TanStack caches a measurement object for each index. Our rows are fixed
+    // height, so only measure the segment around the viewport, with arithmetic
+    // padding for the rest of the directory.
+    const segmentSize = 128;
+    const firstIndex = Math.min(segmentStart, Math.max(0, Math.floor((items.length - 1) / segmentSize - 1) * segmentSize));
+    const count = Math.min(items.length - firstIndex, Math.ceil(measuredHeight / rowHeight) + segmentSize * 3);
+    const virtualizer = useVirtualizer({
+        count,
+        paddingStart: firstIndex * rowHeight,
+        paddingEnd: (items.length - firstIndex - count) * rowHeight,
+        getScrollElement: () => tableBodyRef.current,
+        getItemKey: useCallback((index: number) => {
+            const row = items[firstIndex + index]!;
+            return isCompact(row) ? row[0] : row.path;
+        }, [items, firstIndex]),
+        estimateSize: () => rowHeight,
+        initialRect: INITIAL_RECT,
+        observeElementRect: (instance, callback) => observeElementRect(instance, (rect) => {
+            // Ignore runaway layout sizes and keep a small fallback for hidden panes.
+            const height = Math.min(rect.height || INITIAL_RECT.height, MAX_VIEWPORT_HEIGHT);
+            setMeasuredHeight(height);
+            callback({ width: rect.width, height });
+        }),
+        observeElementOffset: (instance, callback) => observeElementOffset(instance, (offset, scrolling) => {
+            setSegmentStart(Math.max(0, Math.floor(offset / rowHeight / segmentSize) - 1) * segmentSize);
+            callback(offset, scrolling);
+        }),
+        overscan: 8,
+        rangeExtractor: (range) => {
+            const indexes = defaultRangeExtractor(range);
+            // Keep CSS :nth-child striping anchored to the full list.
+            const first = indexes[0];
+            if (first !== undefined && first % 2 === 1) indexes.unshift(first - 1);
+            return indexes;
+        },
+    });
+    const rows = virtualizer.getVirtualItems();
+    const rowWindowStyle = {
+        paddingTop: rows[0]?.start ?? 0,
+        paddingBottom: virtualizer.getTotalSize() - (rows[rows.length - 1]?.end ?? 0),
+    };
+    const rowStyle = useMemo(() => ({ height: rowHeight, boxSizing: "border-box" as const }), [rowHeight]);
 
     // Focus search input on Ctrl+F / Cmd+F
     useEffect(() => {
@@ -145,7 +253,9 @@ export function FilePane({
     useEffect(() => {
         setFocusedIndex(-1);
         setTypeSearchQuery("");
-    }, [path]);
+        virtualizer.scrollToOffset(0);
+        setSegmentStart(0);
+    }, [shownPath, virtualizer]);
 
     // Clean up type-search timeout on unmount
     useEffect(() => {
@@ -157,18 +267,23 @@ export function FilePane({
 
     /** Move the keyboard cursor to an index: select the entry and scroll it into view. */
     const focusEntryAt = useCallback(
-        (index: number, items: FileEntry[]) => {
+        (index: number, items: ListingEntry[]) => {
             setFocusedIndex(index);
             const entry = items[index];
             if (entry && onSelectionChange) {
-                onSelectionChange(new Set([entry.path]));
+                onSelectionChange(new Set([listingPath(entry, shownPath)]));
             }
-            const row = tableBodyRef.current?.children[index] as
-                | HTMLElement
-                | undefined;
-            row?.scrollIntoView({ block: "nearest" });
+            const el = tableBodyRef.current;
+            if (!visibleSearchResults && el) {
+                const top = index * rowHeight;
+                const bottom = top + rowHeight;
+                const viewport = Math.min(el.clientHeight || measuredHeight, MAX_VIEWPORT_HEIGHT);
+                if (top < el.scrollTop || bottom > el.scrollTop + viewport) {
+                    virtualizer.scrollToOffset(top < el.scrollTop ? top : bottom - viewport);
+                }
+            }
         },
-        [onSelectionChange],
+        [onSelectionChange, shownPath, virtualizer, visibleSearchResults, rowHeight, measuredHeight],
     );
 
     /** Open an entry: navigate into directories, delegate files to onFileAction. */
@@ -184,7 +299,7 @@ export function FilePane({
     );
 
     const runTypeSearch = useCallback(
-        (key: string, items: FileEntry[]) => {
+        (key: string, items: ListingEntry[]) => {
             const nextQuery = typeSearchQuery + key;
             setTypeSearchQuery(nextQuery);
 
@@ -216,9 +331,17 @@ export function FilePane({
             }
 
             const items = sortedEntries;
-            if (items.length === 0) return;
+            if (readOnly || items.length === 0) return;
 
             switch (e.key) {
+                case "Home":
+                case "End": {
+                    if (visibleSearchResults || searchLoading || error) return;
+                    e.preventDefault();
+                    setTypeSearchQuery("");
+                    focusEntryAt(e.key === "Home" ? 0 : items.length - 1, items);
+                    break;
+                }
                 case "ArrowDown": {
                     e.preventDefault();
                     setTypeSearchQuery("");
@@ -239,7 +362,7 @@ export function FilePane({
                     setTypeSearchQuery("");
                     const entry = items[focusedIndex];
                     if (!entry) return;
-                    openEntry(entry);
+                    openEntry(materializeEntry(entry, shownPath));
                     break;
                 }
                 case "Escape": {
@@ -270,6 +393,11 @@ export function FilePane({
         },
         [
             sortedEntries,
+            readOnly,
+            visibleSearchResults,
+            searchLoading,
+            error,
+            shownPath,
             focusedIndex,
             typeSearchQuery,
             focusEntryAt,
@@ -279,21 +407,15 @@ export function FilePane({
         ],
     );
 
-    // Whether we're showing search results (recursive mode with results)
-    const showSearchResults =
-        searchMode === "search" &&
-        searchResults &&
-        searchResults.length > 0 &&
-        !searchLoading;
-
     const handleRowClick = useCallback(
         (entry: FileEntry, e: React.MouseEvent) => {
-            if (!onSelectionChange) return;
+            tableBodyRef.current?.focus({ preventScroll: true });
+            if (readOnly || !onSelectionChange) return;
             onSelectionChange(
-                nextRowClickSelection(entry, e, selectedEntries, sortedEntries),
+                nextRowClickSelection(entry, e, selectedEntries, sortedEntries, shownPath),
             );
         },
-        [selectedEntries, onSelectionChange, sortedEntries],
+        [readOnly, selectedEntries, onSelectionChange, sortedEntries, shownPath],
     );
 
     const handleRowContextMenu = useCallback(
@@ -316,6 +438,7 @@ export function FilePane({
                 entry,
                 selectedEntries,
                 sortedEntries,
+                shownPath,
             );
             // Serialize richer objects (not bare paths) so the receiving pane can
             // preserve fileType — folder transfers require fileType==="directory".
@@ -326,18 +449,18 @@ export function FilePane({
             e.dataTransfer.effectAllowed = "copy";
             onDragStart(selected);
         },
-        [onDragStart, selectedEntries, sortedEntries],
+        [onDragStart, selectedEntries, sortedEntries, shownPath],
     );
 
     const handleDragOver = useCallback((e: React.DragEvent) => {
         e.preventDefault();
-        e.dataTransfer.dropEffect = "copy";
-    }, []);
+        e.dataTransfer.dropEffect = canDrop ? "copy" : "none";
+    }, [canDrop]);
 
     const handleDrop = useCallback(
         (e: React.DragEvent) => {
             e.preventDefault();
-            if (!onDrop) return;
+            if (!canDrop || !onDrop) return;
             // SftpBrowser handles the actual cross-pane transfer logic; we just
             // reconstruct FileEntry objects from the dragged metadata.
             const syntheticEntries = parseDragPayload(
@@ -346,7 +469,7 @@ export function FilePane({
             if (!syntheticEntries) return;
             onDrop(syntheticEntries);
         },
-        [onDrop],
+        [canDrop, onDrop],
     );
 
     // Handle search result double-click: navigate to containing directory
@@ -371,6 +494,10 @@ export function FilePane({
     );
 
     const hasSearch = !!onSearchQueryChange;
+    const typeSearchFound = useMemo(
+        () => !typeSearchQuery || findPrefixMatchIndex(sortedEntries, typeSearchQuery) !== -1,
+        [sortedEntries, typeSearchQuery],
+    );
 
     return (
         <div
@@ -379,7 +506,7 @@ export function FilePane({
             onDrop={handleDrop}
             onContextMenu={(e) => {
                 e.preventDefault();
-                onContextMenu?.(e, null);
+                if (!listingPreview) onContextMenu?.(e, null);
             }}
             onClick={onPaneFocus}
             onKeyDown={handleKeyDown}
@@ -395,7 +522,7 @@ export function FilePane({
                         className="sftp-icon-btn"
                         onClick={onNavigateUp}
                         title={t("sftp.goUp")}
-                        disabled={!path || path === "/"}
+                        disabled={!shownPath || shownPath === "/"}
                     >
                         <svg
                             width="14"
@@ -414,12 +541,9 @@ export function FilePane({
                     <button
                         className={`sftp-icon-btn sftp-action-btn ${!onTransfer || !selectedCount ? "" : "sftp-action-btn-active"}`}
                         onClick={onTransfer ?? undefined}
-                        title={
-                            source === "local"
-                                ? t("sftp.uploadTitle")
-                                : t("sftp.downloadTitle")
-                        }
-                        disabled={!onTransfer || !selectedCount}
+                        title={transferLabel}
+                        aria-label={transferLabel}
+                        disabled={!onTransfer || !selectedCount || !!listingPreview}
                     >
                         {source === "local" ? (
                             <svg
@@ -476,6 +600,7 @@ export function FilePane({
                         <button
                             className="sftp-icon-btn"
                             onClick={onNewFolder}
+                            disabled={!!listingPreview}
                             title={t("sftp.newFolderTitle")}
                         >
                             <svg
@@ -498,10 +623,10 @@ export function FilePane({
             </div>
 
             {/* PathBar (nav buttons + always-editable path input) */}
-            {path && !showSearchResults && (
+            {(shownPath || source === "remote") && !visibleSearchResults && (
                 <PathBar
                     source={source}
-                    path={path}
+                    path={shownPath}
                     onNavigate={onNavigate}
                     canGoBack={canGoBack ?? false}
                     canGoForward={canGoForward ?? false}
@@ -575,12 +700,6 @@ export function FilePane({
                             {t("sftp.search")}
                         </button>
                     </div>
-                    {/* Match count for filter mode */}
-                    {searchMode === "filter" && searchQuery && (
-                        <span className="sftp-search-count">
-                            {filteredEntries.length} of {entries.length} files
-                        </span>
-                    )}
                     {/* Result count for search mode */}
                     {searchMode === "search" &&
                         searchResults &&
@@ -593,8 +712,14 @@ export function FilePane({
                 </div>
             )}
 
+            <div className="sftp-search-count" role={loading ? "status" : undefined}
+                style={{ display: "flex", alignItems: "center", gap: 6, padding: "4px 8px" }}>
+                {loading && <span aria-hidden="true"><Spinner size={12} /></span>}
+                {listingStatus}
+            </div>
+
             {/* Search results view (recursive mode) */}
-            {showSearchResults ? (
+            {visibleSearchResults ? (
                 <>
                     <div className="sftp-table-header">
                         <div className="sftp-col-header sftp-col-name">
@@ -604,43 +729,49 @@ export function FilePane({
                             {t("sftp.colSize")}
                         </div>
                     </div>
-                    <div className="sftp-table-body">
-                        {searchResults.map((result) => (
-                            <div
-                                key={result.path}
-                                className="sftp-row"
-                                onDoubleClick={() =>
-                                    handleSearchResultDoubleClick(result)
-                                }
-                            >
-                                <div className="sftp-col-name">
-                                    <span className="sftp-file-icon">
-                                        {result.fileType === "directory"
-                                            ? "\u{1F4C1}"
-                                            : "\u{1F4C4}"}
-                                    </span>
-                                    <div className="sftp-search-result-name">
-                                        <span
-                                            className="sftp-file-name"
-                                            title={result.fileName}
-                                        >
-                                            {result.fileName}
-                                        </span>
-                                        <span
-                                            className="sftp-search-result-path"
-                                            title={result.relativePath}
-                                        >
-                                            {result.relativePath}
-                                        </span>
+                    <div className="sftp-table-body" ref={tableBodyRef}>
+                        <div style={rowWindowStyle}>
+                            {rows.map(({ index, key }) => {
+                                const result = visibleSearchResults[firstIndex + index]!;
+                                return (
+                                    <div
+                                        key={key}
+                                        style={rowStyle}
+                                        className="sftp-row"
+                                        onDoubleClick={() =>
+                                            handleSearchResultDoubleClick(result)
+                                        }
+                                    >
+                                        <div className="sftp-col-name">
+                                            <span className="sftp-file-icon">
+                                                {result.fileType === "directory"
+                                                    ? "\u{1F4C1}"
+                                                    : "\u{1F4C4}"}
+                                            </span>
+                                            <div className="sftp-search-result-name">
+                                                <span
+                                                    className="sftp-file-name"
+                                                    title={result.fileName}
+                                                >
+                                                    {result.fileName}
+                                                </span>
+                                                <span
+                                                    className="sftp-search-result-path"
+                                                    title={result.relativePath}
+                                                >
+                                                    {result.relativePath}
+                                                </span>
+                                            </div>
+                                        </div>
+                                        <div className="sftp-col-size">
+                                            {result.fileType === "directory"
+                                                ? "\u2014"
+                                                : formatSize(result.size)}
+                                        </div>
                                     </div>
-                                </div>
-                                <div className="sftp-col-size">
-                                    {result.fileType === "directory"
-                                        ? "\u2014"
-                                        : formatSize(result.size)}
-                                </div>
-                            </div>
-                        ))}
+                                );
+                            })}
+                        </div>
                     </div>
                 </>
             ) : (
@@ -677,18 +808,14 @@ export function FilePane({
                         />
                     </div>
 
-                    {/* Content */}
-                    <div className="sftp-table-body" ref={tableBodyRef}>
-                        {(loading || searchLoading) && (
-                            <div className="sftp-state-message">
-                                <Spinner size={20} />
-                                <span>
-                                    {searchLoading
-                                        ? t("sftp.searching")
-                                        : t("general.loading")}
-                                </span>
-                            </div>
-                        )}
+                    {/* Status sits outside the fixed-height scroller. */}
+                    {(!loading && (searchLoading || sorting)) && (
+                        <div className="sftp-state-message" role="status" style={{ padding: "4px 8px", flexShrink: 0 }}>
+                            <span aria-hidden="true"><Spinner size={16} /></span>
+                            <span>{searchLoading ? t("sftp.searching") : t("general.loading")}</span>
+                        </div>
+                    )}
+                    <div className="sftp-table-body" ref={tableBodyRef} tabIndex={-1}>
 
                         {error && !loading && (
                             <div className="sftp-state-message sftp-state-error">
@@ -702,7 +829,7 @@ export function FilePane({
                             </div>
                         )}
 
-                        {!loading &&
+                        {!readOnly &&
                             !searchLoading &&
                             !error &&
                             sortedEntries.length === 0 && (
@@ -711,25 +838,28 @@ export function FilePane({
                                 </div>
                             )}
 
-                        {!loading &&
-                            !searchLoading &&
-                            !error &&
-                            sortedEntries.map((entry, idx) => (
-                                <FilePaneRow
-                                    key={entry.path}
-                                    entry={entry}
-                                    isSelected={
-                                        selectedEntries?.has(entry.path) ??
-                                        false
-                                    }
-                                    isKeyboardFocused={idx === focusedIndex}
-                                    draggable={!!onDragStart}
-                                    onRowClick={handleRowClick}
-                                    onRowDoubleClick={openEntry}
-                                    onRowContextMenu={handleRowContextMenu}
-                                    onRowDragStart={handleDragStart}
-                                />
-                            ))}
+                        {rows.length > 0 && (
+                            <div style={rowWindowStyle}>
+                                {rows.map(({ index, key }) => {
+                                    const row = sortedEntries[firstIndex + index]!;
+                                    return (
+                                        <FilePaneRow
+                                            key={key}
+                                            style={rowStyle}
+                                            row={row}
+                                            directory={shownPath}
+                                            isSelected={selectedEntries?.has(listingPath(row, shownPath)) ?? false}
+                                            isKeyboardFocused={firstIndex + index === focusedIndex}
+                                            draggable={!readOnly && !!onDragStart}
+                                            onRowClick={handleRowClick}
+                                            onRowDoubleClick={readOnly ? ignore : openEntry}
+                                            onRowContextMenu={readOnly ? ignore : handleRowContextMenu}
+                                            onRowDragStart={readOnly ? ignore : handleDragStart}
+                                        />
+                                    );
+                                })}
+                            </div>
+                        )}
                     </div>
                 </>
             )}
@@ -738,8 +868,7 @@ export function FilePane({
             {typeSearchQuery && (
                 <div
                     className={`sftp-type-search-badge ${
-                        findPrefixMatchIndex(sortedEntries, typeSearchQuery) ===
-                        -1
+                        !typeSearchFound
                             ? "sftp-type-search-badge-no-match"
                             : ""
                     }`}

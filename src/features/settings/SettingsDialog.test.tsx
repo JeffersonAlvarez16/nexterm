@@ -35,6 +35,7 @@ vi.mock("../terminal/useTerminal", () => ({
 }));
 
 import { SettingsDialog } from "./SettingsDialog";
+import { THEME_IDS } from "../../lib/themes";
 import { useThemeStore } from "../../stores/themeStore";
 import { useTerminalSettingsStore } from "../../stores/terminalSettingsStore";
 import { usePasswordStore } from "../../stores/passwordStore";
@@ -101,7 +102,11 @@ describe("SettingsDialog — theme", () => {
     const select = document.getElementById(
       "settings-theme",
     ) as HTMLSelectElement;
-    expect(select.options).toHaveLength(6);
+    expect(Array.from(select.options, (option) => option.value)).toEqual(THEME_IDS);
+
+    fireEvent.change(select, { target: { value: "graphite-blue" } });
+    expect(document.documentElement.dataset.theme).toBe("graphite-blue");
+    expect(select.value).toBe("graphite-blue");
   });
 });
 

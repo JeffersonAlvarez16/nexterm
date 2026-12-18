@@ -271,7 +271,8 @@ export function SftpBrowser({
 						onGoHome={sftp.goLocalHome}
 						isFocused={activePane === "local"}
 						onPaneFocus={() => setActivePane("local")}
-						onTransfer={transfers.uploadSelected}
+						onTransfer={sftp.canUploadRemote ? transfers.uploadSelected : undefined}
+						transferDisabledReason={!sftp.canUploadRemote && sftp.remotePane.loading ? t("general.loading") : undefined}
 						selectedCount={localSelected.size}
 					/>
 				</div>
@@ -293,6 +294,7 @@ export function SftpBrowser({
 						path={sftp.remotePane.path}
 						entries={sftp.remotePane.entries}
 						loading={sftp.remotePane.loading}
+						listingPreview={sftp.remotePreview}
 						error={sftp.remotePane.error}
 						onNavigate={sftp.navigateRemote}
 						onNavigateUp={sftp.navigateRemoteUp}
@@ -337,6 +339,8 @@ export function SftpBrowser({
 					y={contextMenu.y}
 					entry={contextMenu.entry}
 					source={contextMenu.source}
+					uploadDisabled={!sftp.canUploadRemote}
+					uploadDisabledReason={!sftp.canUploadRemote && sftp.remotePane.loading ? t("general.loading") : undefined}
 					onAction={
 						contextMenu.source === "local" ? handleLocalFileAction : handleFileAction
 					}

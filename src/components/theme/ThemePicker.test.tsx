@@ -76,6 +76,7 @@ describe("ThemePicker — open and close", () => {
     expect(screen.getByRole("listbox")).toBeDefined();
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByRole("listbox")).toBeNull();
+    expect(btn).toHaveFocus();
   });
 
   it("clicking trigger again closes the popover", () => {
@@ -127,6 +128,22 @@ describe("ThemePicker — listbox contents", () => {
 });
 
 describe("ThemePicker — selection", () => {
+  it.each(["Orange", "Rose", "Blue", "Green"])("offers Graphite %s with an accent preview", (accent) => {
+    render(<ThemePicker />);
+    const trigger = screen.getByRole("button", { name: "theme.picker" });
+    fireEvent.click(trigger);
+    const option = screen.getByRole("option", { name: `Graphite ${accent}` });
+    const expected = { Orange: "#ea9e51", Rose: "#f198b2", Blue: "#8bb9fb", Green: "#8ed09e" };
+    expect(option.querySelector('[title="accent"]')).toHaveStyle({
+      background: expected[accent as keyof typeof expected],
+    });
+
+    fireEvent.click(option);
+    expect(trigger).toHaveTextContent(`Graphite ${accent}`);
+    expect(trigger).toHaveFocus();
+    expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
+  });
+
   it("clicking a theme option applies that theme", () => {
     render(<ThemePicker />);
     fireEvent.click(screen.getByRole("button", { name: /theme\.picker/i }));
@@ -156,21 +173,17 @@ describe("ThemePicker — keyboard navigation", () => {
     fireEvent.click(screen.getByRole("button", { name: /theme\.picker/i }));
     const listbox = screen.getByRole("listbox");
     fireEvent.keyDown(listbox, { key: "ArrowDown" });
-    // After ArrowDown from first item, focused index should advance
-    const options = screen.getAllByRole("option");
-    // At least one option should have data-focused or tabIndex=0 or similar
-    expect(options.length).toBeGreaterThan(0);
+    expect(screen.getByRole("option", { name: "Dark" })).toHaveFocus();
   });
 
   it("Enter on a focused option applies that theme and closes", () => {
     render(<ThemePicker />);
     fireEvent.click(screen.getByRole("button", { name: /theme\.picker/i }));
     const listbox = screen.getByRole("listbox");
-    // Arrow down to second option (index 1 = dark)
-    fireEvent.keyDown(listbox, { key: "ArrowDown" });
     fireEvent.keyDown(listbox, { key: "ArrowDown" });
     fireEvent.keyDown(listbox, { key: "Enter" });
-    // Should have applied the theme at index 1 (dark) and closed
+    expect(useThemeStore.getState().themeId).toBe("dark");
     expect(screen.queryByRole("listbox")).toBeNull();
+    expect(screen.getByRole("button", { name: "theme.picker" })).toHaveFocus();
   });
 });

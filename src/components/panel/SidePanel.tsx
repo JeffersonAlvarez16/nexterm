@@ -374,7 +374,9 @@ export function SidePanel() {
       e.currentTarget.setPointerCapture(e.pointerId);
       isDraggingRef.current = true;
       dragStartXRef.current = e.clientX;
-      dragStartWidthRef.current = panelWidth;
+      // The shell can clamp the panel to the space currently available.
+      const visibleWidth = e.currentTarget.parentElement?.offsetWidth || panelWidth;
+      dragStartWidthRef.current = visibleWidth;
       setIsDragging(true);
     },
     [panelWidth],
@@ -433,7 +435,7 @@ export function SidePanel() {
 
   return (
     <div className="side-panel-wrapper" data-open={contentOpen}>
-      {/* The fixed slot reserves space; the rail expands over the terminal. */}
+      {/* The fixed rail is a separate surface alongside the collapsible tool pane. */}
       <div className="side-panel-rail-slot">
         <div
           role="toolbar"
@@ -581,6 +583,7 @@ export function SidePanel() {
               onPointerDown={handleResizePointerDown}
               onPointerMove={handleResizePointerMove}
               onPointerUp={handleResizePointerUp}
+              onPointerCancel={handleResizePointerUp}
             />
           </>
         )}
@@ -588,7 +591,6 @@ export function SidePanel() {
           <section
             aria-label={t("panel.region")}
             className="side-panel-section"
-            style={{ width: `${panelWidth}px` }}
           >
             {/* Header with close button */}
             <div className="side-panel-header">

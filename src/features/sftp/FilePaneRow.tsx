@@ -3,8 +3,9 @@
 // Memoized so re-rendering the pane (selection, filter, focus changes) only
 // re-renders the rows whose own props actually changed.
 
-import { memo } from "react";
+import { memo, useMemo, type CSSProperties } from "react";
 import type { FileEntry } from "../../lib/types";
+import { materializeEntry, type ListingEntry } from "./listingEntries";
 import {
         formatDate,
         formatSize,
@@ -13,7 +14,9 @@ import {
 } from "./filePaneLogic";
 
 interface FilePaneRowProps {
-        entry: FileEntry;
+        row: ListingEntry;
+        directory: string;
+        style: CSSProperties;
         isSelected: boolean;
         isKeyboardFocused: boolean;
         draggable: boolean;
@@ -28,7 +31,9 @@ interface FilePaneRowProps {
 }
 
 export const FilePaneRow = memo(function FilePaneRow({
-        entry,
+        row,
+        directory,
+        style,
         isSelected,
         isKeyboardFocused,
         draggable,
@@ -37,8 +42,10 @@ export const FilePaneRow = memo(function FilePaneRow({
         onRowContextMenu,
         onRowDragStart,
 }: FilePaneRowProps) {
+        const entry = useMemo(() => materializeEntry(row, directory), [row, directory]);
         return (
                 <div
+                        style={style}
                         className={`sftp-row ${isSelected ? "sftp-row-selected" : ""} ${isKeyboardFocused ? "sftp-row-focused" : ""}`}
                         onClick={(e) => onRowClick(entry, e)}
                         onDoubleClick={() => onRowDoubleClick(entry)}

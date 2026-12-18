@@ -12,9 +12,9 @@ export interface SortConfig {
   direction: SortDirection;
 }
 
-export interface PaneState {
+export interface PaneState<T = FileEntry> {
   path: string;
-  entries: FileEntry[];
+  entries: T[];
   loading: boolean;
   error: string | null;
   history: string[];

@@ -622,6 +622,7 @@ function App() {
 				connectError={connectError}
 				onClearError={clearError}
 				onStartTour={handleStartTour}
+				sidePanel={!passwordsViewOpen && activeSession ? <SidePanel /> : undefined}
 			>
 				{/* Content area */}
 				{passwordsViewOpen ? (
@@ -699,15 +700,10 @@ function App() {
 									</div>
 								)}
 							</div>
-							{/* Side panel docked to the right — Tunnels/History/Monitoring/Docker/Proxmox */}
-							<SidePanel />
 						</div>
 					</div>
 				) : (
-					/* No active SSH session: the launchpad fills the main area. The
-					   per-session SidePanel rail is omitted here — it has nothing
-					   session-scoped to show. The password manager now lives as a
-					   top-level section reachable from the left sidebar. */
+					/* No active SSH session: the launchpad fills the main area. */
 					<div className="session-view">
 						<div className="session-content">
 							<div className="session-main">

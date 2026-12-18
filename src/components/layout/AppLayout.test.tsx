@@ -7,6 +7,13 @@
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+// Vitest stubs CSS imports (even ?raw) to empty strings, so read the real
+// stylesheets from disk to assert the shell layout contract.
+const globalsCss = readFileSync(resolve(process.cwd(), "src/styles/globals.css"), "utf8");
+const shellCss = readFileSync(resolve(process.cwd(), "src/styles/shell.css"), "utf8");
 
 // ── localStorage stub ─────────────────────────────────────────────────────────
 const lsStore = vi.hoisted(() => {
@@ -42,13 +49,18 @@ beforeEach(() => {
 // The real Sidebar pulls in @dnd-kit, Tauri dialogs and several stores; mock it
 // to a thin stub so this test exercises only AppLayout's resize logic.
 vi.mock("./Sidebar", () => ({
-  Sidebar: ({ collapsed }: { collapsed: boolean }) => (
-    <aside data-testid="sidebar" data-collapsed={String(collapsed)} />
+  Sidebar: ({ collapsed, onToggleCollapsed }: {
+    collapsed: boolean;
+    onToggleCollapsed: () => void;
+  }) => (
+    <aside className="sidebar" data-testid="sidebar">
+      <button onClick={onToggleCollapsed}>{collapsed ? "Expand" : "Collapse"} sidebar</button>
+    </aside>
   ),
 }));
 
 vi.mock("./StatusBar", () => ({
-  StatusBar: () => <div data-testid="status-bar" />,
+  StatusBar: () => <footer className="statusbar" data-testid="status-bar" />,
 }));
 
 import {
@@ -60,7 +72,7 @@ import {
 
 const noop = () => {};
 
-function renderLayout() {
+function renderLayout(children = <div data-testid="content" />) {
   return render(
     <AppLayout
       onConnect={noop}
@@ -70,8 +82,9 @@ function renderLayout() {
       connectingProfileId={null}
       connectError={null}
       onClearError={noop}
+      sidePanel={<div data-testid="session-tools" />}
     >
-      <div data-testid="content" />
+      {children}
     </AppLayout>,
   );
 }
@@ -79,6 +92,115 @@ function renderLayout() {
 beforeEach(() => {
   lsStore.clear();
   vi.clearAllMocks();
+});
+
+it("provides a window drag region and separates session tools from the main panel", () => {
+  const { container } = renderLayout();
+  const dragRegion = container.querySelector("[data-tauri-drag-region]");
+  const main = screen.getByRole("main");
+  const status = screen.getByTestId("status-bar");
+  const tools = screen.getByTestId("session-tools");
+
+  expect(dragRegion).toBeInTheDocument();
+  expect(dragRegion).toHaveAttribute("aria-hidden", "true");
+  expect(main).toContainElement(screen.getByTestId("content"));
+  expect(main.parentElement).toContainElement(status);
+  expect(main.parentElement).not.toContainElement(tools);
+});
+
+describe("shell layout styles", () => {
+  // jsdom does not perform layout; check the production cascade and containment.
+  function withShellStyles(assert: () => void) {
+    const styles = [globalsCss, shellCss].map((css) => {
+      const style = document.createElement("style");
+      style.textContent = css;
+      return style;
+    });
+    document.head.append(...styles);
+    try {
+      assert();
+    } finally {
+      styles.forEach((style) => style.remove());
+    }
+  }
+
+  it("lets the session shrink above the status bar without clipping the window header", () => {
+    withShellStyles(() => {
+      renderLayout(<div className="session-view" data-testid="session" />);
+      const main = screen.getByRole("main");
+      const session = screen.getByTestId("session");
+      const status = screen.getByTestId("status-bar");
+
+      expect(session.parentElement).toBe(main);
+      expect(main.nextElementSibling).toBe(status);
+      expect(getComputedStyle(main).minHeight).toBe("0px");
+      expect(getComputedStyle(status).flexShrink).toBe("0");
+      expect(getComputedStyle(session).overflow).toBe("visible");
+      expect(getComputedStyle(session).minHeight).toBe("0px");
+    });
+  });
+
+  it("uses the same sidebar track for the main panel and toolbar, bounded by the traffic lights", () => {
+    withShellStyles(() => {
+      const { container } = renderLayout(<div className="terminal-tabbar" />);
+      const layout = container.querySelector<HTMLElement>(".app-layout")!;
+      const workspace = screen.getByRole("main").closest(".shell-workspace")!;
+      const sidebar = screen.getByTestId("sidebar");
+      const handle = screen.getByRole("separator", { name: "Resize sidebar" });
+
+      expect(getComputedStyle(sidebar).gridRow).toBe("2");
+      expect(getComputedStyle(workspace).gridArea).toBe("2 / 2");
+      expect(shellCss).toMatch(/\.app-layout\s*\{[^}]*grid-template-columns:\s*var\(--sidebar-width\) minmax\(0, 1fr\)/);
+      expect(shellCss).toMatch(/\.shell-main-panel \.terminal-tabbar\s*\{[^}]*max\(var\(--shell-traffic-inset\), calc\(var\(--sidebar-width\) \+ 2 \* var\(--shell-gap\)\)\)/);
+
+      fireEvent.keyDown(handle, { key: "ArrowRight" });
+      expect(layout.style.getPropertyValue("--sidebar-width")).toBe("316px");
+      fireEvent.click(screen.getByRole("button", { name: "Collapse sidebar" }));
+      expect(layout.style.getPropertyValue("--sidebar-width")).toBe("");
+      // jsdom exposes the alias verbatim in computed custom property values.
+      const collapsedStyles = getComputedStyle(layout);
+      expect(collapsedStyles.getPropertyValue("--sidebar-width").trim()).toBe("var(--sidebar-collapsed-width)");
+      expect(collapsedStyles.getPropertyValue("--sidebar-collapsed-width").trim()).toBe("54px");
+      expect(localStorage.getItem("nexterm.sidebar.width")).toBe("316");
+      fireEvent.click(screen.getByRole("button", { name: "Expand sidebar" }));
+      expect(layout.style.getPropertyValue("--sidebar-width")).toBe("316px");
+    });
+  });
+
+  it("passes header gaps through to the native drag surface without disabling tab controls", () => {
+    withShellStyles(() => {
+      const { container } = renderLayout(
+        <div className="terminal-tabbar" data-testid="toolbar">
+          <div className="terminal-tabbar-viewswitch">
+            <button>Files</button>
+          </div>
+          <div className="terminal-tabbar-scroll" role="tablist">
+            <div role="tab"><span data-testid="tab-label">Terminal</span></div>
+          </div>
+          <div className="terminal-tabbar-info" data-testid="right-controls">
+            <button>More actions</button>
+          </div>
+        </div>,
+      );
+      const drag = container.querySelector(".shell-drag-region")!;
+      const toolbar = screen.getByTestId("toolbar");
+      const tabLabel = screen.getByTestId("tab-label");
+      const files = screen.getByRole("button", { name: "Files" });
+      const more = screen.getByRole("button", { name: "More actions" });
+
+      expect(drag).toBeEmptyDOMElement();
+      expect(drag).toHaveAttribute("data-tauri-drag-region");
+      expect(getComputedStyle(drag).pointerEvents).toBe("auto");
+      expect(shellCss).toMatch(/\.shell-drag-region\s*\{[^}]*inset:\s*0 0 auto var\(--shell-traffic-inset\)/);
+      expect(getComputedStyle(toolbar).pointerEvents).toBe("none");
+      expect(getComputedStyle(screen.getByRole("tablist")).pointerEvents).toBe("none");
+      expect(getComputedStyle(screen.getByTestId("right-controls")).pointerEvents).toBe("none");
+      for (const control of [files, tabLabel, more]) {
+        expect(control.closest("[data-tauri-drag-region]")).toBeNull();
+        expect(getComputedStyle(control).pointerEvents).toBe("auto");
+      }
+    });
+  });
 });
 
 describe("AppLayout — sidebar resize handle", () => {
@@ -92,8 +214,8 @@ describe("AppLayout — sidebar resize handle", () => {
   it("drives the grid first column from the default width on first render", () => {
     const { container } = renderLayout();
     const layout = container.querySelector(".app-layout") as HTMLElement;
-    expect(layout.style.gridTemplateColumns).toBe(
-      `${SIDEBAR_WIDTH_DEFAULT}px 1fr`,
+    expect(layout.style.getPropertyValue("--sidebar-width")).toBe(
+      `${SIDEBAR_WIDTH_DEFAULT}px`,
     );
   });
 
@@ -107,7 +229,7 @@ describe("AppLayout — sidebar resize handle", () => {
     fireEvent.pointerUp(handle, { pointerId: 1, clientX: 360 });
 
     // 300 default + 60 delta = 360, inside [220, 520]
-    expect(layout.style.gridTemplateColumns).toBe("360px 1fr");
+    expect(layout.style.getPropertyValue("--sidebar-width")).toBe("360px");
   });
 
   it("clamps the width to the maximum when dragged far right", () => {
@@ -119,7 +241,7 @@ describe("AppLayout — sidebar resize handle", () => {
     fireEvent.pointerMove(handle, { pointerId: 1, clientX: 2000 });
     fireEvent.pointerUp(handle, { pointerId: 1, clientX: 2000 });
 
-    expect(layout.style.gridTemplateColumns).toBe(`${SIDEBAR_WIDTH_MAX}px 1fr`);
+    expect(layout.style.getPropertyValue("--sidebar-width")).toBe(`${SIDEBAR_WIDTH_MAX}px`);
   });
 
   it("clamps the width to the minimum when dragged far left", () => {
@@ -131,7 +253,7 @@ describe("AppLayout — sidebar resize handle", () => {
     fireEvent.pointerMove(handle, { pointerId: 1, clientX: -2000 });
     fireEvent.pointerUp(handle, { pointerId: 1, clientX: -2000 });
 
-    expect(layout.style.gridTemplateColumns).toBe(`${SIDEBAR_WIDTH_MIN}px 1fr`);
+    expect(layout.style.getPropertyValue("--sidebar-width")).toBe(`${SIDEBAR_WIDTH_MIN}px`);
   });
 
   it("persists the new width to localStorage after a drag", () => {
@@ -149,15 +271,15 @@ describe("AppLayout — sidebar resize handle", () => {
     localStorage.setItem("nexterm.sidebar.width", "420");
     const { container } = renderLayout();
     const layout = container.querySelector(".app-layout") as HTMLElement;
-    expect(layout.style.gridTemplateColumns).toBe("420px 1fr");
+    expect(layout.style.getPropertyValue("--sidebar-width")).toBe("420px");
   });
 
   it("ignores out-of-range persisted widths and falls back to the default", () => {
     localStorage.setItem("nexterm.sidebar.width", "99999");
     const { container } = renderLayout();
     const layout = container.querySelector(".app-layout") as HTMLElement;
-    expect(layout.style.gridTemplateColumns).toBe(
-      `${SIDEBAR_WIDTH_DEFAULT}px 1fr`,
+    expect(layout.style.getPropertyValue("--sidebar-width")).toBe(
+      `${SIDEBAR_WIDTH_DEFAULT}px`,
     );
   });
 
@@ -170,6 +292,6 @@ describe("AppLayout — sidebar resize handle", () => {
       screen.queryByRole("separator", { name: "Resize sidebar" }),
     ).not.toBeInTheDocument();
     // Collapsed must defer to the CSS var, not the persisted px width.
-    expect(layout.style.gridTemplateColumns).toBe("");
+    expect(layout.style.getPropertyValue("--sidebar-width")).toBe("");
   });
 });

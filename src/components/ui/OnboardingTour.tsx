@@ -35,10 +35,10 @@ const TOUR_STEPS: TourStep[] = [
     placement: "right",
   },
   {
-    target: ".sidebar-action-btn-primary",
+    target: ".sidebar-footer-new, .sidebar-rail-btn-primary",
     title: "tour.newProfile.title",
     description: "tour.newProfile.description",
-    placement: "bottom",
+    placement: "top",
   },
   {
     target: ".sidebar-actions-row",

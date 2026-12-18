@@ -6,14 +6,17 @@
 // Key design decisions:
 // - SFTP session is opened on-demand (first SFTP operation triggers it)
 // - File operations map russh_sftp errors to AppError::Sftp
-// - Uploads/downloads use 64KB chunks with progress events via Tauri Channel
+// - Bulk uploads/downloads pipeline bounded SFTP requests and throttle progress
 // - Transfers support cancellation via CancellationToken + tokio::select!
 // - Never buffers entire file in memory
 
+use std::collections::HashSet;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use tauri::ipc::Channel;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
@@ -25,11 +28,86 @@ use crate::state::{
     TransferEvent, TransferId,
 };
 
-use russh_sftp::client::SftpSession;
+#[path = "sftp_bulk.rs"]
+mod bulk;
+
+#[path = "sftp_listing.rs"]
+pub(crate) mod listing;
+
+use bulk::BulkSession;
+use russh_sftp::client::{fs::File as SftpFile, SftpSession};
 use russh_sftp::protocol::OpenFlags;
 
-/// Chunk size for file transfers (64KB)
 const TRANSFER_CHUNK_SIZE: usize = 64 * 1024;
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(125);
+
+struct Progress<'a> {
+    channel: &'a Channel<TransferEvent>,
+    transfer_id: TransferId,
+    total: u64,
+    state: Mutex<ProgressState>,
+}
+
+#[derive(Default)]
+struct ProgressState {
+    bytes: u64,
+    emitted: u64,
+    last: Option<Instant>,
+}
+
+impl<'a> Progress<'a> {
+    fn new(channel: &'a Channel<TransferEvent>, transfer_id: TransferId, total: u64) -> Self {
+        Self {
+            channel,
+            transfer_id,
+            total,
+            state: Mutex::default(),
+        }
+    }
+
+    fn add(&self, bytes: u64) {
+        self.add_at(bytes, Instant::now());
+    }
+
+    fn add_at(&self, bytes: u64, now: Instant) {
+        let mut state = self.state.lock().unwrap();
+        state.bytes += bytes;
+        if state
+            .last
+            .is_none_or(|last| now.duration_since(last) >= PROGRESS_INTERVAL)
+        {
+            self.emit(&mut state);
+            state.last = Some(now);
+        }
+    }
+
+    fn emit(&self, state: &mut ProgressState) {
+        if state.emitted != state.bytes {
+            let _ = self.channel.send(TransferEvent::Progress {
+                transfer_id: self.transfer_id,
+                bytes_transferred: state.bytes,
+                total_bytes: self.total,
+            });
+            state.emitted = state.bytes;
+        }
+    }
+
+    // Send the final cumulative count before the caller sends Completed/Failed.
+    fn flush(&self) {
+        self.emit(&mut self.state.lock().unwrap());
+    }
+}
+
+async fn cancellable<T>(
+    cancel: &CancellationToken,
+    operation: impl std::future::Future<Output = Result<T, AppError>>,
+) -> Result<T, AppError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(AppError::TransferCancelled),
+        result = operation => result,
+    }
+}
 
 // ─── Open SFTP ──────────────────────────────────────────
 
@@ -592,218 +670,300 @@ pub async fn search_files(
     Ok(results)
 }
 
-// ─── Chunked Upload ─────────────────────────────────────
+// ─── File Transfers ────────────────────────────────────
 
-/// Upload a local file to the remote server with progress reporting.
-///
-/// - Reads local file in 64KB chunks
-/// - Writes to remote via SFTP
-/// - Sends TransferEvent progress through Tauri Channel
-/// - Supports cancellation via CancellationToken
-/// - Never buffers entire file in memory
-pub async fn upload(
-    sftp: &SftpSession,
-    local_path: &Path,
-    remote_path: &str,
-    transfer_id: TransferId,
-    on_progress: Channel<TransferEvent>,
-    cancel_token: CancellationToken,
-) -> Result<TransferId, AppError> {
-    // Open local file
-    let mut local_file = tokio::fs::File::open(local_path)
-        .await
-        .map_err(AppError::Io)?;
+const UPLOAD_FLAGS: OpenFlags = OpenFlags::CREATE
+    .union(OpenFlags::TRUNCATE)
+    .union(OpenFlags::WRITE);
 
-    // Get file size
-    let metadata = tokio::fs::metadata(local_path)
-        .await
-        .map_err(AppError::Io)?;
-    let total_bytes = metadata.len();
+enum TransferFile<'a> {
+    Sequential(SftpFile),
+    Pipeline(&'a BulkSession, String),
+}
 
-    let file_name = local_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("unknown")
-        .to_string();
+fn check_transfer_cancelled(cancel: &CancellationToken) -> Result<(), AppError> {
+    if cancel.is_cancelled() {
+        Err(AppError::TransferCancelled)
+    } else {
+        Ok(())
+    }
+}
 
-    // Send Started event
-    let _ = on_progress.send(TransferEvent::Started {
-        transfer_id,
-        file_name: file_name.clone(),
-        total_bytes,
-        direction: TransferDirection::Upload,
-    });
+impl<'a> TransferFile<'a> {
+    async fn open(
+        sftp: &SftpSession,
+        bulk: Option<&'a BulkSession>,
+        path: &str,
+        flags: OpenFlags,
+        cancel: &CancellationToken,
+    ) -> Result<Self, AppError> {
+        check_transfer_cancelled(cancel)?;
+        // Once OPEN has been sent, collect its reply even on cancellation:
+        // if the server created a handle, the caller must still close it.
+        match bulk {
+            Some(session) => session
+                .open(path, flags)
+                .await
+                .map(|handle| Self::Pipeline(session, handle)),
+            None => sftp
+                .open_with_flags(path, flags)
+                .await
+                .map(Self::Sequential),
+        }
+        .map_err(|e| AppError::Sftp(format!("Failed to open remote file '{path}': {e}")))
+    }
 
-    // Open remote file for writing (create + truncate)
-    let mut remote_file = sftp
-        .open_with_flags(
-            remote_path,
-            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
-        )
-        .await
-        .map_err(|e| AppError::Sftp(format!("Failed to open remote file for upload: {e}")))?;
-
-    let mut bytes_transferred: u64 = 0;
-    let mut buf = vec![0u8; TRANSFER_CHUNK_SIZE];
-
-    loop {
-        tokio::select! {
-            _ = cancel_token.cancelled() => {
-                // Transfer cancelled — close remote file and report
-                let _ = remote_file.shutdown().await;
-                let _ = on_progress.send(TransferEvent::Failed {
-                    transfer_id,
-                    error: "Transfer cancelled".to_string(),
-                });
-                return Err(AppError::TransferCancelled);
+    async fn download(
+        &mut self,
+        local: &mut tokio::fs::File,
+        size_hint: Option<u64>,
+        progress: &Progress<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<(), AppError> {
+        match self {
+            Self::Pipeline(session, handle) => {
+                session
+                    .download(handle, local, size_hint, cancel, |n| progress.add(n))
+                    .await
             }
-            result = local_file.read(&mut buf) => {
-                match result {
-                    Ok(0) => {
-                        // EOF — upload complete
-                        remote_file.flush().await.map_err(|e| {
-                            AppError::Sftp(format!("Failed to flush remote file: {e}"))
-                        })?;
-                        remote_file.shutdown().await.map_err(|e| {
-                            AppError::Sftp(format!("Failed to close remote file: {e}"))
-                        })?;
-
-                        let _ = on_progress.send(TransferEvent::Completed { transfer_id });
-                        return Ok(transfer_id);
+            Self::Sequential(remote) => {
+                let mut buf = vec![0; TRANSFER_CHUNK_SIZE];
+                loop {
+                    let n = cancellable(cancel, async {
+                        remote.read(&mut buf).await.map_err(|e| {
+                            AppError::Sftp(format!("Failed to read from remote file: {e}"))
+                        })
+                    })
+                    .await?;
+                    if n == 0 {
+                        return Ok(());
                     }
-                    Ok(n) => {
-                        // Write chunk to remote
-                        remote_file.write_all(&buf[..n]).await.map_err(|e| {
+                    local.write_all(&buf[..n]).await.map_err(AppError::Io)?;
+                    progress.add(n as u64);
+                }
+            }
+        }
+    }
+
+    async fn upload(
+        &mut self,
+        mut local: tokio::fs::File,
+        progress: &Progress<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<(), AppError> {
+        match self {
+            Self::Pipeline(session, handle) => {
+                session
+                    .upload(handle, local, cancel, |n| progress.add(n))
+                    .await
+            }
+            Self::Sequential(remote) => {
+                let mut buf = vec![0; TRANSFER_CHUNK_SIZE];
+                loop {
+                    let n = cancellable(cancel, async {
+                        local.read(&mut buf).await.map_err(AppError::Io)
+                    })
+                    .await?;
+                    if n == 0 {
+                        return Ok(());
+                    }
+                    let mut chunk = &buf[..n];
+                    while !chunk.is_empty() {
+                        check_transfer_cancelled(cancel)?;
+                        // Let an already issued sequential write receive its reply.
+                        let written = remote.write(chunk).await.map_err(|e| {
                             AppError::Sftp(format!("Failed to write to remote file: {e}"))
                         })?;
-
-                        bytes_transferred += n as u64;
-
-                        // Send progress event
-                        let _ = on_progress.send(TransferEvent::Progress {
-                            transfer_id,
-                            bytes_transferred,
-                            total_bytes,
-                        });
-                    }
-                    Err(e) => {
-                        let _ = remote_file.shutdown().await;
-                        let error_msg = format!("Failed to read local file: {e}");
-                        let _ = on_progress.send(TransferEvent::Failed {
-                            transfer_id,
-                            error: error_msg.clone(),
-                        });
-                        return Err(AppError::Io(e));
+                        if written == 0 {
+                            return Err(AppError::Io(io::ErrorKind::WriteZero.into()));
+                        }
+                        progress.add(written as u64);
+                        chunk = &chunk[written..];
                     }
                 }
+            }
+        }
+    }
+
+    async fn finish_after(
+        self,
+        result: Result<(), AppError>,
+        writing: bool,
+        cancel: &CancellationToken,
+    ) -> Result<(), AppError> {
+        let sync = writing && result.is_ok() && !cancel.is_cancelled();
+        // Never race CLOSE against cancellation. Once CLOSE is sent, its
+        // response determines whether we can acknowledge cancellation.
+        let closed = match self {
+            Self::Pipeline(session, handle) => session
+                .finish(handle, sync)
+                .await
+                .map_err(|e| AppError::Sftp(format!("Failed to finish remote file: {e}"))),
+            Self::Sequential(mut remote) => {
+                let flushed = if sync {
+                    remote
+                        .flush()
+                        .await
+                        .map_err(|e| AppError::Sftp(format!("Failed to flush remote file: {e}")))
+                } else {
+                    Ok(())
+                };
+                let closed = remote
+                    .shutdown()
+                    .await
+                    .map_err(|e| AppError::Sftp(format!("Failed to close remote file: {e}")));
+                flushed.and(closed)
+            }
+        };
+        match result {
+            Ok(()) => {
+                closed?;
+                check_transfer_cancelled(cancel)
+            }
+            Err(AppError::TransferCancelled) => closed.and(Err(AppError::TransferCancelled)),
+            Err(error) => {
+                if let Err(close_error) = closed {
+                    tracing::debug!("SFTP cleanup also failed: {close_error}");
+                }
+                Err(error)
             }
         }
     }
 }
 
-// ─── Chunked Download ───────────────────────────────────
+async fn upload_open_file(
+    mut remote: TransferFile<'_>,
+    local: tokio::fs::File,
+    progress: &Progress<'_>,
+    cancel: &CancellationToken,
+) -> Result<(), AppError> {
+    let result = remote.upload(local, progress, cancel).await;
+    remote.finish_after(result, true, cancel).await
+}
 
-/// Download a remote file to the local filesystem with progress reporting.
-///
-/// - Reads remote file in 64KB chunks via SFTP
-/// - Writes to local file
-/// - Sends TransferEvent progress through Tauri Channel
-/// - Supports cancellation via CancellationToken
-/// - Never buffers entire file in memory
-pub async fn download(
-    sftp: &SftpSession,
-    remote_path: &str,
+async fn download_open_file(
+    mut remote: TransferFile<'_>,
     local_path: &Path,
+    size_hint: Option<u64>,
+    progress: &Progress<'_>,
+    cancel: &CancellationToken,
+) -> Result<(), AppError> {
+    let create = async {
+        check_transfer_cancelled(cancel)?;
+        tokio::fs::File::create(local_path)
+            .await
+            .map_err(AppError::Io)
+    }
+    .await;
+    let mut local = match create {
+        Ok(file) => file,
+        Err(error) => return remote.finish_after(Err(error), false, cancel).await,
+    };
+    let copy = remote
+        .download(&mut local, size_hint, progress, cancel)
+        .await;
+    let remove_partial = matches!(copy, Err(AppError::TransferCancelled | AppError::Sftp(_)));
+    let flushed = local.flush().await.map_err(AppError::Io);
+    drop(local);
+
+    let result = remote.finish_after(copy.and(flushed), false, cancel).await;
+    if remove_partial || matches!(result, Err(AppError::TransferCancelled)) {
+        let _ = tokio::fs::remove_file(local_path).await;
+    }
+    result
+}
+
+/// Upload a local file with bounded buffering, progress, and cancellation.
+pub async fn upload(
+    sftp: &SftpSession,
+    ssh: &SharedSshHandle,
+    local_path: &Path,
+    remote_path: &str,
     transfer_id: TransferId,
     on_progress: Channel<TransferEvent>,
     cancel_token: CancellationToken,
 ) -> Result<TransferId, AppError> {
-    // Get remote file size first
-    let remote_metadata = sftp
-        .metadata(remote_path)
+    let local = tokio::fs::File::open(local_path)
         .await
-        .map_err(|e| AppError::Sftp(format!("Failed to stat remote file '{remote_path}': {e}")))?;
+        .map_err(AppError::Io)?;
+    let total_bytes = local.metadata().await.map_err(AppError::Io)?.len();
+    let file_name = local_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let _ = on_progress.send(TransferEvent::Started {
+        transfer_id,
+        file_name,
+        total_bytes,
+        direction: TransferDirection::Upload,
+    });
+    let progress = Progress::new(&on_progress, transfer_id, total_bytes);
+    let result = async {
+        let bulk = if total_bytes > TRANSFER_CHUNK_SIZE as u64 {
+            BulkSession::try_open(ssh, &cancel_token).await?
+        } else {
+            None
+        };
+        let remote = TransferFile::open(
+            sftp,
+            bulk.as_ref(),
+            remote_path,
+            UPLOAD_FLAGS,
+            &cancel_token,
+        )
+        .await?;
+        upload_open_file(remote, local, &progress, &cancel_token).await
+    }
+    .await;
+    progress.flush();
+    finish_transfer(result, transfer_id, &on_progress)
+}
 
-    let total_bytes = remote_metadata.size.unwrap_or(0);
-
+/// Download a remote file with bounded buffering, progress, and cancellation.
+#[allow(clippy::too_many_arguments)]
+pub async fn download(
+    sftp: &SftpSession,
+    ssh: &SharedSshHandle,
+    remote_path: &str,
+    local_path: &Path,
+    size_hint: Option<u64>,
+    transfer_id: TransferId,
+    on_progress: Channel<TransferEvent>,
+    cancel_token: CancellationToken,
+) -> Result<TransferId, AppError> {
+    let total_bytes = size_hint.unwrap_or(0);
     let file_name = remote_path
         .rsplit('/')
         .next()
         .unwrap_or("unknown")
         .to_string();
-
-    // Send Started event
     let _ = on_progress.send(TransferEvent::Started {
         transfer_id,
-        file_name: file_name.clone(),
+        file_name,
         total_bytes,
         direction: TransferDirection::Download,
     });
-
-    // Open remote file for reading
-    let mut remote_file = sftp
-        .open(remote_path)
-        .await
-        .map_err(|e| AppError::Sftp(format!("Failed to open remote file for download: {e}")))?;
-
-    // Create local file (create or truncate)
-    let mut local_file = tokio::fs::File::create(local_path)
-        .await
-        .map_err(AppError::Io)?;
-
-    let mut bytes_transferred: u64 = 0;
-    let mut buf = vec![0u8; TRANSFER_CHUNK_SIZE];
-
-    loop {
-        tokio::select! {
-            _ = cancel_token.cancelled() => {
-                let _ = local_file.flush().await;
-                drop(local_file);
-                // Optionally remove partial file
-                let _ = tokio::fs::remove_file(local_path).await;
-                let _ = on_progress.send(TransferEvent::Failed {
-                    transfer_id,
-                    error: "Transfer cancelled".to_string(),
-                });
-                return Err(AppError::TransferCancelled);
-            }
-            result = remote_file.read(&mut buf) => {
-                match result {
-                    Ok(0) => {
-                        // EOF — download complete
-                        local_file.flush().await.map_err(AppError::Io)?;
-
-                        let _ = on_progress.send(TransferEvent::Completed { transfer_id });
-                        return Ok(transfer_id);
-                    }
-                    Ok(n) => {
-                        // Write chunk to local file
-                        local_file.write_all(&buf[..n]).await.map_err(AppError::Io)?;
-
-                        bytes_transferred += n as u64;
-
-                        // Send progress event
-                        let _ = on_progress.send(TransferEvent::Progress {
-                            transfer_id,
-                            bytes_transferred,
-                            total_bytes,
-                        });
-                    }
-                    Err(e) => {
-                        drop(local_file);
-                        // Remove partial file on error
-                        let _ = tokio::fs::remove_file(local_path).await;
-                        let error_msg = format!("Failed to read from remote file: {e}");
-                        let _ = on_progress.send(TransferEvent::Failed {
-                            transfer_id,
-                            error: error_msg.clone(),
-                        });
-                        return Err(AppError::Sftp(error_msg));
-                    }
-                }
-            }
-        }
+    let progress = Progress::new(&on_progress, transfer_id, total_bytes);
+    let result = async {
+        let bulk = if size_hint.is_none_or(|size| size > TRANSFER_CHUNK_SIZE as u64) {
+            BulkSession::try_open(ssh, &cancel_token).await?
+        } else {
+            None
+        };
+        let remote = TransferFile::open(
+            sftp,
+            bulk.as_ref(),
+            remote_path,
+            OpenFlags::READ,
+            &cancel_token,
+        )
+        .await?;
+        download_open_file(remote, local_path, size_hint, &progress, &cancel_token).await
     }
+    .await;
+    progress.flush();
+    finish_transfer(result, transfer_id, &on_progress)
 }
 
 // ─── Simple Download (for open-external) ────────────────
@@ -903,11 +1063,12 @@ pub async fn download_to_path_with_progress(
         AppError::Io(e)
     })?;
 
-    let mut bytes_transferred: u64 = 0;
+    let progress = Progress::new(on_progress, transfer_id, total_bytes);
     let mut buf = vec![0u8; TRANSFER_CHUNK_SIZE];
 
     loop {
         let n = remote_file.read(&mut buf).await.map_err(|e| {
+            progress.flush();
             let error_msg = format!("Failed to read remote file '{remote_path}': {e}");
             let _ = on_progress.send(TransferEvent::Failed {
                 transfer_id,
@@ -919,6 +1080,7 @@ pub async fn download_to_path_with_progress(
             break;
         }
         local_file.write_all(&buf[..n]).await.map_err(|e| {
+            progress.flush();
             let _ = on_progress.send(TransferEvent::Failed {
                 transfer_id,
                 error: format!("Failed to write local file: {e}"),
@@ -926,16 +1088,10 @@ pub async fn download_to_path_with_progress(
             AppError::Io(e)
         })?;
 
-        bytes_transferred += n as u64;
-
-        // Send progress event
-        let _ = on_progress.send(TransferEvent::Progress {
-            transfer_id,
-            bytes_transferred,
-            total_bytes,
-        });
+        progress.add(n as u64);
     }
 
+    progress.flush();
     local_file.flush().await.map_err(AppError::Io)?;
 
     // Send Completed event
@@ -967,33 +1123,32 @@ fn is_safe_component(name: &str) -> bool {
     }
 }
 
-/// Walk a remote directory tree and collect every dir/file pair to mirror locally.
-///
-/// Returns `(dirs, files, total_bytes)` where:
-/// - `dirs` is parent-before-child ordered
-/// - `files` lists `(remote_path, local_path, size)` for every regular file
-/// - `total_bytes` is the sum of file sizes — used as the aggregate progress denominator
-///
-/// Symlinks and other non-regular entries are skipped to avoid loops and ambiguity.
-/// Entry names that cannot be safely mapped to a local path component are also skipped
-/// (with a warning) to guard against path-traversal attacks from malicious SFTP servers.
-async fn walk_remote_dir(
-    sftp: &SftpSession,
-    remote_root: &str,
-    local_root: &Path,
-) -> Result<
-    (
-        Vec<std::path::PathBuf>,
-        Vec<(String, std::path::PathBuf, u64)>,
-        u64,
-    ),
-    AppError,
-> {
-    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
-    let mut files: Vec<(String, std::path::PathBuf, u64)> = Vec::new();
-    let mut total_bytes: u64 = 0;
-    let mut stack: Vec<(String, std::path::PathBuf)> =
-        vec![(remote_root.to_string(), local_root.to_path_buf())];
+/// A server-derived snapshot. All destination entries are relative to the root.
+pub(crate) struct DownloadPlan {
+    dirs: Vec<PathBuf>,
+    files: Vec<(String, PathBuf, u64)>,
+    total_bytes: u64,
+}
+
+impl DownloadPlan {
+    pub(crate) fn approximate_size(&self) -> usize {
+        self.dirs.capacity() * std::mem::size_of::<PathBuf>()
+            + self.files.capacity() * std::mem::size_of::<(String, PathBuf, u64)>()
+            + self.dirs.iter().map(PathBuf::capacity).sum::<usize>()
+            + self
+                .files
+                .iter()
+                .map(|(remote, local, _)| remote.capacity() + local.capacity())
+                .sum::<usize>()
+    }
+}
+
+/// Collect regular entries, with directories ordered parent before child.
+async fn walk_remote_dir(sftp: &SftpSession, remote_root: &str) -> Result<DownloadPlan, AppError> {
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    let mut total_bytes = 0;
+    let mut stack = vec![(remote_root.to_string(), PathBuf::new())];
 
     while let Some((rdir, ldir)) = stack.pop() {
         dirs.push(ldir.clone());
@@ -1030,7 +1185,11 @@ async fn walk_remote_dir(
         }
     }
 
-    Ok((dirs, files, total_bytes))
+    Ok(DownloadPlan {
+        dirs,
+        files,
+        total_bytes,
+    })
 }
 
 pub(crate) async fn prepare_download_root(path: &Path) -> io::Result<PathBuf> {
@@ -1196,7 +1355,7 @@ pub(crate) fn report_download_failure(
     });
 }
 
-fn complete_recursive_download(
+fn finish_transfer(
     result: Result<(), AppError>,
     transfer_id: TransferId,
     on_progress: &Channel<TransferEvent>,
@@ -1214,124 +1373,166 @@ fn complete_recursive_download(
 ///
 /// `Overwrite` (the default) truncates an existing file. `Skip` leaves an
 /// existing file untouched and counts its size toward aggregate progress.
-pub async fn download_dir(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn download_dir(
     sftp: &SftpSession,
+    ssh: &SharedSshHandle,
     remote_path: &str,
     local_path: &Path,
     transfer_id: TransferId,
     on_progress: Channel<TransferEvent>,
     cancel_token: CancellationToken,
     conflict_policy: ConflictPolicy,
+    prepared: Option<DownloadPlan>,
 ) -> Result<TransferId, AppError> {
-    let result = download_dir_inner(
-        sftp,
-        remote_path,
-        local_path,
-        transfer_id,
-        &on_progress,
-        cancel_token,
-        conflict_policy,
-    )
+    let result = async {
+        let plan = match prepared {
+            Some(plan) => plan,
+            None => cancellable(&cancel_token, walk_remote_dir(sftp, remote_path)).await?,
+        };
+        let folder_name = remote_path
+            .rsplit('/')
+            .find(|s| !s.is_empty())
+            .unwrap_or("folder")
+            .to_string();
+        let _ = on_progress.send(TransferEvent::Started {
+            transfer_id,
+            file_name: folder_name,
+            total_bytes: plan.total_bytes,
+            direction: TransferDirection::Download,
+        });
+        let progress = Progress::new(&on_progress, transfer_id, plan.total_bytes);
+        let result = async {
+            let (new_root, root) = cancellable(&cancel_token, async {
+                let new_root = tokio::fs::symlink_metadata(local_path)
+                    .await
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+                let root = prepare_download_root(local_path)
+                    .await
+                    .map_err(|e| download_io_error("prepare local directory", local_path, e))?;
+                for dir in &plan.dirs {
+                    create_download_dir(&root, dir).await.map_err(|e| {
+                        download_io_error("create local directory", &root.join(dir), e)
+                    })?;
+                }
+                Ok((new_root, root))
+            })
+            .await?;
+            let bulk = if plan.files.is_empty() {
+                None
+            } else {
+                BulkSession::try_open(ssh, &cancel_token).await?
+            };
+            let parallel = (new_root || conflict_policy == ConflictPolicy::Skip)
+                && distinct_parallel_paths(
+                    plan.files
+                        .iter()
+                        .map(|(_, path, _)| path.to_str().unwrap_or("")),
+                );
+            let concurrency = folder_concurrency(bulk.as_ref(), parallel);
+            let (root, bulk, progress) = (&root, bulk.as_ref(), &progress);
+            run_folder_files(
+                plan.files,
+                concurrency,
+                &cancel_token,
+                move |(remote_path, relative, size), stop| async move {
+                    if conflict_policy == ConflictPolicy::Skip
+                        && download_file_exists(root, &relative).await.map_err(|e| {
+                            download_io_error("check local file", &root.join(&relative), e)
+                        })?
+                    {
+                        progress.add(size);
+                        return Ok(());
+                    }
+
+                    let mut remote =
+                        TransferFile::open(sftp, bulk, &remote_path, OpenFlags::READ, &stop)
+                            .await?;
+                    let copy = async {
+                        check_transfer_cancelled(&stop)?;
+                        let mut local = open_download_file(root, &relative).await.map_err(|e| {
+                            download_io_error("create local file", &root.join(&relative), e)
+                        })?;
+                        let result = remote
+                            .download(&mut local, Some(size), progress, &stop)
+                            .await;
+                        result.and(flush_download_file(&mut local).await)
+                    }
+                    .await;
+                    remote.finish_after(copy, false, &stop).await
+                },
+            )
+            .await
+        }
+        .await;
+        progress.flush();
+        result
+    }
     .await;
-    complete_recursive_download(result, transfer_id, &on_progress)
+    finish_transfer(result, transfer_id, &on_progress)
 }
 
-async fn download_dir_inner(
-    sftp: &SftpSession,
-    remote_path: &str,
-    local_path: &Path,
-    transfer_id: TransferId,
-    on_progress: &Channel<TransferEvent>,
-    cancel_token: CancellationToken,
-    conflict_policy: ConflictPolicy,
-) -> Result<(), AppError> {
-    let folder_name = remote_path
-        .rsplit('/')
-        .find(|s| !s.is_empty())
-        .unwrap_or("folder")
-        .to_string();
-
-    // Keep the plan relative so local writes only use the resolved root.
-    let (dirs, files, total_bytes) = tokio::select! {
-        _ = cancel_token.cancelled() => return Err(AppError::TransferCancelled),
-        result = walk_remote_dir(sftp, remote_path, Path::new("")) => result?,
-    };
-
-    let _ = on_progress.send(TransferEvent::Started {
-        transfer_id,
-        file_name: folder_name,
-        total_bytes,
-        direction: TransferDirection::Download,
-    });
-
-    let root = prepare_download_root(local_path)
-        .await
-        .map_err(|e| download_io_error("prepare local directory", local_path, e))?;
-    for ldir in &dirs {
-        create_download_dir(&root, ldir)
-            .await
-            .map_err(|e| download_io_error("create local directory", &root.join(ldir), e))?;
-    }
-
-    let mut bytes_transferred: u64 = 0;
-    let mut buf = vec![0u8; TRANSFER_CHUNK_SIZE];
-
-    for (rfile, lfile, file_size) in &files {
-        if cancel_token.is_cancelled() {
-            return Err(AppError::TransferCancelled);
+async fn run_folder_files<I, F, Work>(
+    files: I,
+    concurrency: usize,
+    cancel: &CancellationToken,
+    mut run: F,
+) -> Result<(), AppError>
+where
+    I: IntoIterator,
+    F: FnMut(I::Item, CancellationToken) -> Work,
+    Work: std::future::Future<Output = Result<(), AppError>>,
+{
+    let stop = cancel.child_token();
+    let mut files = files.into_iter();
+    let mut pending = FuturesUnordered::new();
+    let mut failure = None;
+    loop {
+        while !stop.is_cancelled() && pending.len() < concurrency {
+            let Some(file) = files.next() else { break };
+            pending.push(run(file, stop.clone()));
         }
-
-        if conflict_policy == ConflictPolicy::Skip
-            && download_file_exists(&root, lfile)
-                .await
-                .map_err(|e| download_io_error("check local file", &root.join(lfile), e))?
-        {
-            bytes_transferred += file_size;
-            let _ = on_progress.send(TransferEvent::Progress {
-                transfer_id,
-                bytes_transferred,
-                total_bytes,
-            });
-            continue;
-        }
-
-        let mut remote_file = sftp
-            .open(rfile)
-            .await
-            .map_err(|e| AppError::Sftp(format!("Failed to open remote file '{rfile}': {e}")))?;
-        let mut local_file = open_download_file(&root, lfile)
-            .await
-            .map_err(|e| download_io_error("create local file", &root.join(lfile), e))?;
-
-        loop {
-            let bytes_read = tokio::select! {
-                _ = cancel_token.cancelled() => {
-                    let _ = local_file.flush().await;
-                    return Err(AppError::TransferCancelled);
+        match pending.next().await {
+            None => return failure.map_or_else(|| check_transfer_cancelled(cancel), Err),
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                // Do not drop sibling jobs: propagate a cooperative stop and
+                // wait for their in-flight requests and CLOSE acknowledgments.
+                stop.cancel();
+                if failure.is_none() || matches!(failure, Some(AppError::TransferCancelled)) {
+                    failure = Some(error);
+                } else if !matches!(error, AppError::TransferCancelled) {
+                    tracing::debug!("Sibling SFTP transfer failed during cleanup: {error}");
                 }
-                result = remote_file.read(&mut buf) => result.map_err(|e| {
-                    AppError::Sftp(format!("Failed to read remote file '{rfile}': {e}"))
-                })?,
-            };
-
-            if bytes_read == 0 {
-                flush_download_file(&mut local_file).await?;
-                break;
             }
-            local_file
-                .write_all(&buf[..bytes_read])
-                .await
-                .map_err(|e| download_io_error("write local file", &root.join(lfile), e))?;
-            bytes_transferred += bytes_read as u64;
-            let _ = on_progress.send(TransferEvent::Progress {
-                transfer_id,
-                bytes_transferred,
-                total_bytes,
-            });
         }
     }
+}
 
-    Ok(())
+fn folder_concurrency(bulk: Option<&BulkSession>, parallel: bool) -> usize {
+    if parallel {
+        bulk.map_or(1, BulkSession::parallel_files)
+    } else {
+        1
+    }
+}
+
+// Pre-existing hard link aliases must not be overwritten concurrently. Even
+// when only creating new files, reject ambiguous names on case-insensitive volumes.
+fn distinct_parallel_paths<'a>(paths: impl Iterator<Item = &'a str>) -> bool {
+    let mut seen = HashSet::new();
+    for path in paths {
+        if path.is_empty()
+            || !path.is_ascii()
+            || path
+                .split(&['/', '\\'][..])
+                .any(|name| name.ends_with(['.', ' ']))
+            || !seen.insert(path.to_ascii_lowercase())
+        {
+            return false;
+        }
+    }
+    true
 }
 
 // ─── Recursive Folder Upload ────────────────────────────
@@ -1360,14 +1561,14 @@ fn should_skip_existing(policy: ConflictPolicy, destination_exists: bool) -> boo
 /// directory is already present. SFTP servers report an existing path with
 /// several different status codes, so existence is confirmed with a stat instead
 /// of matching on the failure itself.
-async fn ensure_remote_dir(sftp: &SftpSession, path: &str) -> Result<(), AppError> {
+async fn ensure_remote_dir(sftp: &SftpSession, path: &str) -> Result<bool, AppError> {
     let create_err = match sftp.create_dir(path).await {
-        Ok(()) => return Ok(()),
+        Ok(()) => return Ok(true),
         Err(e) => e,
     };
 
     match remote_exists(sftp, path).await {
-        Ok(Some(entry)) if entry.file_type == FileType::Directory => Ok(()),
+        Ok(Some(entry)) if entry.file_type == FileType::Directory => Ok(false),
         _ => Err(AppError::Sftp(format!(
             "Failed to create remote directory '{path}': {create_err}"
         ))),
@@ -1447,8 +1648,10 @@ async fn walk_local_dir(
 /// - `Overwrite` (default, None) — truncate and overwrite.
 /// - `Skip` — leave the existing remote file; advance the progress counter
 ///   synthetically so the overall progress still reaches 100 %.
+#[allow(clippy::too_many_arguments)]
 pub async fn upload_dir(
     sftp: &SftpSession,
+    ssh: &SharedSshHandle,
     local_path: &Path,
     remote_path: &str,
     transfer_id: TransferId,
@@ -1456,169 +1659,74 @@ pub async fn upload_dir(
     cancel_token: CancellationToken,
     conflict_policy: ConflictPolicy,
 ) -> Result<TransferId, AppError> {
-    let folder_name = local_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("folder")
-        .to_string();
-
-    // Pre-walk (cancellable). Computes total bytes for accurate progress.
-    let (dirs, files, total_bytes) = tokio::select! {
-        _ = cancel_token.cancelled() => {
-            let _ = on_progress.send(TransferEvent::Failed {
-                transfer_id,
-                error: "Transfer cancelled".to_string(),
-            });
-            return Err(AppError::TransferCancelled);
-        }
-        result = walk_local_dir(local_path, remote_path) => {
-            match result {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = on_progress.send(TransferEvent::Failed {
-                        transfer_id,
-                        error: format!("Failed to walk local directory: {e}"),
-                    });
-                    return Err(e);
-                }
-            }
-        }
-    };
-
-    let _ = on_progress.send(TransferEvent::Started {
-        transfer_id,
-        file_name: folder_name,
-        total_bytes,
-        direction: TransferDirection::Upload,
-    });
-
-    for rdir in &dirs {
-        if let Err(e) = ensure_remote_dir(sftp, rdir).await {
-            let _ = on_progress.send(TransferEvent::Failed {
-                transfer_id,
-                error: format!("{e}"),
-            });
-            return Err(e);
-        }
-    }
-
-    let mut bytes_transferred: u64 = 0;
-    let mut buf = vec![0u8; TRANSFER_CHUNK_SIZE];
-
-    for (lfile, rfile, file_size) in &files {
-        if cancel_token.is_cancelled() {
-            let _ = on_progress.send(TransferEvent::Failed {
-                transfer_id,
-                error: "Transfer cancelled".to_string(),
-            });
-            return Err(AppError::TransferCancelled);
-        }
-
-        // ── Conflict policy: Skip ────────────────────────────────────────────
-        // When policy=Skip and the remote file already exists, skip the transfer
-        // but still advance bytes_transferred by the file's size so the overall
-        // progress still reaches 100 %.
-        if conflict_policy == ConflictPolicy::Skip {
-            let exists = match remote_exists(sftp, rfile).await {
-                Ok(entry) => entry.is_some(),
-                Err(e) => {
-                    // Real SFTP error (permission, network, …) — fail the transfer.
-                    let _ = on_progress.send(TransferEvent::Failed {
-                        transfer_id,
-                        error: format!("{e}"),
-                    });
-                    return Err(e);
-                }
-            };
-            if should_skip_existing(conflict_policy, exists) {
-                bytes_transferred += file_size;
-                let _ = on_progress.send(TransferEvent::Progress {
-                    transfer_id,
-                    bytes_transferred,
-                    total_bytes,
-                });
-                continue;
-            }
-        }
-
-        let mut local_file = tokio::fs::File::open(lfile).await.map_err(|e| {
-            let _ = on_progress.send(TransferEvent::Failed {
-                transfer_id,
-                error: format!("Failed to open local file '{}': {e}", lfile.display()),
-            });
-            AppError::Io(e)
-        })?;
-
-        let mut remote_file = sftp
-            .open_with_flags(
-                rfile,
-                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
-            )
-            .await
-            .map_err(|e| {
-                let error_msg = format!("Failed to open remote file '{rfile}' for upload: {e}");
-                let _ = on_progress.send(TransferEvent::Failed {
-                    transfer_id,
-                    error: error_msg.clone(),
-                });
-                AppError::Sftp(error_msg)
-            })?;
-
-        loop {
-            tokio::select! {
-                _ = cancel_token.cancelled() => {
-                    let _ = remote_file.shutdown().await;
-                    let _ = on_progress.send(TransferEvent::Failed {
-                        transfer_id,
-                        error: "Transfer cancelled".to_string(),
-                    });
-                    return Err(AppError::TransferCancelled);
-                }
-                result = local_file.read(&mut buf) => {
-                    match result {
-                        Ok(0) => {
-                            remote_file.flush().await.map_err(|e| {
-                                AppError::Sftp(format!("Failed to flush remote file '{rfile}': {e}"))
-                            })?;
-                            remote_file.shutdown().await.map_err(|e| {
-                                AppError::Sftp(format!("Failed to close remote file '{rfile}': {e}"))
-                            })?;
-                            break;
-                        }
-                        Ok(n) => {
-                            remote_file.write_all(&buf[..n]).await.map_err(|e| {
-                                let error_msg = format!("Failed to write remote file '{rfile}': {e}");
-                                let _ = on_progress.send(TransferEvent::Failed {
-                                    transfer_id,
-                                    error: error_msg.clone(),
-                                });
-                                AppError::Sftp(error_msg)
-                            })?;
-                            bytes_transferred += n as u64;
-                            let _ = on_progress.send(TransferEvent::Progress {
-                                transfer_id,
-                                bytes_transferred,
-                                total_bytes,
-                            });
-                        }
-                        Err(e) => {
-                            let _ = remote_file.shutdown().await;
-                            let error_msg =
-                                format!("Failed to read local file '{}': {e}", lfile.display());
-                            let _ = on_progress.send(TransferEvent::Failed {
-                                transfer_id,
-                                error: error_msg,
-                            });
-                            return Err(AppError::Io(e));
-                        }
+    let result = async {
+        let (dirs, files, total_bytes) =
+            cancellable(&cancel_token, walk_local_dir(local_path, remote_path)).await?;
+        let file_name = local_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("folder")
+            .to_string();
+        let _ = on_progress.send(TransferEvent::Started {
+            transfer_id,
+            file_name,
+            total_bytes,
+            direction: TransferDirection::Upload,
+        });
+        let progress = Progress::new(&on_progress, transfer_id, total_bytes);
+        let result = async {
+            // The first mkdir reveals whether there may already be aliases at
+            // the destination. Preserve sequential overwrite order when merging.
+            let new_root = cancellable(&cancel_token, async {
+                let mut new_root = false;
+                for (index, directory) in dirs.iter().enumerate() {
+                    let created = ensure_remote_dir(sftp, directory).await?;
+                    if index == 0 {
+                        new_root = created;
                     }
                 }
-            }
+                Ok(new_root)
+            })
+            .await?;
+            let bulk = if files.is_empty() {
+                None
+            } else {
+                BulkSession::try_open(ssh, &cancel_token).await?
+            };
+            let parallel = (new_root || conflict_policy == ConflictPolicy::Skip)
+                && distinct_parallel_paths(files.iter().map(|(_, path, _)| path.as_str()));
+            let concurrency = folder_concurrency(bulk.as_ref(), parallel);
+            let (bulk, progress) = (bulk.as_ref(), &progress);
+            run_folder_files(
+                files,
+                concurrency,
+                &cancel_token,
+                move |(local_path, remote_path, size), stop| async move {
+                    if conflict_policy == ConflictPolicy::Skip
+                        && should_skip_existing(
+                            conflict_policy,
+                            remote_exists(sftp, &remote_path).await?.is_some(),
+                        )
+                    {
+                        progress.add(size);
+                        return Ok(());
+                    }
+                    let local = tokio::fs::File::open(local_path)
+                        .await
+                        .map_err(AppError::Io)?;
+                    let remote =
+                        TransferFile::open(sftp, bulk, &remote_path, UPLOAD_FLAGS, &stop).await?;
+                    upload_open_file(remote, local, progress, &stop).await
+                },
+            )
+            .await
         }
+        .await;
+        progress.flush();
+        result
     }
-
-    let _ = on_progress.send(TransferEvent::Completed { transfer_id });
-    Ok(transfer_id)
+    .await;
+    finish_transfer(result, transfer_id, &on_progress)
 }
 
 // ─── Conflict Policy ────────────────────────────────────
@@ -1760,35 +1868,102 @@ pub struct ConflictEntry {
 /// This is used to show a count-based folder conflict dialog BEFORE starting the
 /// transfer, so the user can choose Skip All or Overwrite All up-front without
 /// per-file interruptions.
-pub async fn check_conflicts(
+pub(crate) async fn check_conflicts(
     sftp: &SftpSession,
     remote_path: &str,
-    local_path: &std::path::Path,
-) -> Result<Vec<ConflictEntry>, AppError> {
-    let (_dirs, files, _total) = walk_remote_dir(sftp, remote_path, local_path).await?;
-
+    local_path: &Path,
+) -> Result<(Vec<ConflictEntry>, DownloadPlan), AppError> {
+    let plan = walk_remote_dir(sftp, remote_path).await?;
     let mut conflicts = Vec::new();
-    for (rfile, lfile, incoming_size) in files {
-        if let Some(stat) = local_stat_internal(&lfile).await? {
+    for (remote_file, relative, incoming_size) in &plan.files {
+        let local_file = local_path.join(relative);
+        if let Some(stat) = local_stat_internal(&local_file).await? {
             conflicts.push(ConflictEntry {
-                remote_path: rfile,
-                local_path: lfile.to_string_lossy().into_owned(),
-                incoming_size,
+                remote_path: remote_file.clone(),
+                local_path: local_file.to_string_lossy().into_owned(),
+                incoming_size: *incoming_size,
                 existing_size: stat.size,
                 existing_modified: stat.modified,
             });
         }
     }
-
-    Ok(conflicts)
+    Ok((conflicts, plan))
 }
 
 // ─── Tests ──────────────────────────────────────────────
 
 #[cfg(test)]
+#[path = "sftp_listing_tests.rs"]
+mod listing_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn folder_error_waits_for_sibling_cleanup_and_does_not_start_remaining_files() {
+        let started = tokio::sync::Notify::new();
+        let closed = std::cell::Cell::new(false);
+        let cancel = CancellationToken::new();
+        let result = run_folder_files([0, 1, 2], 2, &cancel, |file, stop| {
+            let (started, closed) = (&started, &closed);
+            async move {
+                match file {
+                    0 => {
+                        started.notify_one();
+                        stop.cancelled().await;
+                        tokio::task::yield_now().await;
+                        closed.set(true);
+                        Err(AppError::TransferCancelled)
+                    }
+                    1 => {
+                        started.notified().await;
+                        Err(AppError::Sftp("first file failed".into()))
+                    }
+                    _ => panic!("folder started more files after failure"),
+                }
+            }
+        })
+        .await;
+        assert!(matches!(result, Err(AppError::Sftp(ref error)) if error == "first file failed"));
+        assert!(closed.get(), "folder returned before its sibling closed");
+        assert!(
+            !cancel.is_cancelled(),
+            "one failed child cancelled the caller's token"
+        );
+    }
     use russh_sftp::protocol::StatusCode;
+
+    #[test]
+    fn transfer_progress_coalesces_chunks_and_preserves_latest_count() {
+        use std::time::{Duration, Instant};
+        let id = uuid::Uuid::new_v4();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let channel = Channel::new({
+            let events = events.clone();
+            move |body| {
+                let tauri::ipc::InvokeResponseBody::Json(body) = body else {
+                    panic!("expected JSON event")
+                };
+                events
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_str::<serde_json::Value>(&body).unwrap());
+                Ok(())
+            }
+        });
+        let start = Instant::now();
+        let progress = Progress::new(&channel, id, 100);
+        for ms in [0, 1, 124, 125, 126] {
+            progress.add_at(10, start + Duration::from_millis(ms));
+        }
+        progress.flush();
+        progress.flush();
+        let events = events.lock().unwrap();
+        assert_eq!(*events, [10, 40, 50].map(|bytes| serde_json::json!({
+            "event": "progress", "data": { "transferId": id, "bytesTransferred": bytes, "totalBytes": 100 }
+        })));
+    }
 
     #[test]
     fn format_permissions_file() {
@@ -2072,7 +2247,7 @@ mod tests {
         });
 
         let result = flush_download_file(&mut FailFlush).await;
-        let error = complete_recursive_download(result, transfer_id, &on_progress).unwrap_err();
+        let error = finish_transfer(result, transfer_id, &on_progress).unwrap_err();
         assert!(matches!(&error, AppError::Io(_)));
         assert_eq!(error.to_string(), "I/O error: test flush failed");
         assert_eq!(

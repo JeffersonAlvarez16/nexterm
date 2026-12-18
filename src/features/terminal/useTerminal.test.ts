@@ -4,6 +4,11 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { renderHook, act } from "@testing-library/react";
 import type { ITheme } from "@xterm/xterm";
 import { tauriInvoke } from "../../lib/tauri";
+import { Channel } from "@tauri-apps/api/core";
+import { Terminal } from "@xterm/xterm";
+import { useSessionStore } from "../../stores/sessionStore";
+import { RESIZE_DEBOUNCE_MS } from "../../lib/constants";
+import type { TerminalEvent } from "../../lib/types";
 
 // ── localStorage stub so themeStore (imported dynamically by useTerminal) can work ──
 vi.hoisted(() => {
@@ -34,10 +39,13 @@ vi.mock("@xterm/xterm", () => ({
       onData: vi.fn().mockReturnValue({ dispose: vi.fn() }),
       onBinary: vi.fn().mockReturnValue({ dispose: vi.fn() }),
       focus: vi.fn(),
+      resize: vi.fn(),
+      refresh: vi.fn(),
       dispose: vi.fn(),
       write: vi.fn(),
       writeln: vi.fn(),
       element: document.createElement("div"),
+      textarea: document.createElement("textarea"),
       options: {},
       attachCustomKeyEventHandler: vi.fn(),
       hasSelection: vi.fn().mockReturnValue(false),
@@ -600,6 +608,112 @@ function laidOutContainer(width = 800) {
   return container;
 }
 
+describe("terminal diagnostics", () => {
+  const terminalId = "term-diag";
+  const sessionId = "sess-diag";
+  const invoke = vi.mocked(tauriInvoke);
+  const diagnosticCalls = () =>
+    invoke.mock.calls.filter(([cmd]) => cmd === "terminal_diag_log");
+
+  async function open(onOpening?: (channel: Channel<TerminalEvent>) => void) {
+    const container = laidOutContainer();
+    document.body.append(container);
+    invoke.mockClear().mockImplementationOnce(async (_cmd, args) => {
+      onOpening?.(args?.onOutput as Channel<TerminalEvent>);
+      return terminalId as never;
+    });
+    const { result } = renderHook(() => useTerminal());
+    await result.current.openTerminal(container, sessionId);
+    const term = vi.mocked(Terminal).mock.results.slice(-1)[0]!.value as Terminal;
+    container.append(term.element!);
+    term.element!.append(term.textarea!);
+    const sendInput = vi.mocked(term.onData).mock.calls[0]![0];
+    const channel = vi.mocked(Channel).mock.results.slice(-1)[0]!.value as Channel<TerminalEvent>;
+    let closed = false;
+    return {
+      term,
+      sendInput,
+      receive: (event: TerminalEvent) => channel.onmessage(event),
+      close: async () => {
+        if (closed) return;
+        closed = true;
+        await result.current.closeTerminal(terminalId, sessionId);
+        container.remove();
+      },
+    };
+  }
+
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("is disabled by default without adding IPC calls or xterm write callbacks", async () => {
+    const terminal = await open();
+    try {
+      terminal.sendInput("ñ");
+      terminal.receive({ event: "output", data: { data: [120, 121] } });
+      await vi.advanceTimersByTimeAsync(250);
+      expect(terminal.term.write).toHaveBeenCalledExactlyOnceWith(Uint8Array.of(120, 121));
+      expect(invoke.mock.calls.map(([cmd]) => cmd)).toEqual(["open_terminal", "write_terminal"]);
+      expect(invoke).toHaveBeenLastCalledWith("write_terminal", {
+        sessionId, terminalId, data: [195, 177],
+      });
+    } finally {
+      await terminal.close();
+    }
+  });
+
+  it("batches numeric-only input, channel, focus and write observations until disposal", async () => {
+    vi.stubGlobal("__NEXTERM_TERMINAL_DIAG__", true);
+    const previous = useSessionStore.getState();
+    useSessionStore.setState({
+      activeSessionId: sessionId,
+      sessions: new Map([[sessionId, { activeTerminalId: terminalId } as never]]),
+    });
+    const terminal = await open((channel) => channel.onmessage({
+      event: "output", data: { data: [120, 121] },
+    }));
+    try {
+      terminal.term.textarea!.focus();
+      terminal.term.textarea!.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "ñ" }));
+      terminal.sendInput("ñ");
+      terminal.term.textarea!.blur();
+      document.body.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Escape" }));
+      terminal.receive({ event: "output", data: { data: [122] } });
+      terminal.receive({ event: "error", data: { message: "private error text" } });
+      const writes = vi.mocked(terminal.term.write).mock.calls;
+      expect(writes.map(([data]) => data)).toEqual([Uint8Array.of(120, 121), Uint8Array.of(122)]);
+      await vi.advanceTimersByTimeAsync(25);
+      writes[0]?.[1]?.();
+      await vi.advanceTimersByTimeAsync(224);
+      expect(diagnosticCalls()).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(diagnosticCalls()).toEqual([["terminal_diag_log", {
+        terminalId,
+        report: {
+          inputEvents: 1, inputBytes: 2, inputMaxBytes: 2,
+          channelEvents: 3, channelBytes: 3, channelMaxBytes: 2,
+          writes: 2, writeBytes: 3, writeMaxBytes: 2,
+          writeCompletions: 1, writeLatencyUs: 25_000, writeMaxLatencyUs: 25_000,
+          focusedKeydowns: 1, unfocusedKeydowns: 1,
+        },
+      }]]);
+      await terminal.close();
+      writes[1]?.[1]?.();
+      terminal.receive({ event: "output", data: { data: [123] } });
+      document.body.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(250);
+      expect(diagnosticCalls()).toHaveLength(1);
+      expect(terminal.term.write).toHaveBeenCalledTimes(2);
+    } finally {
+      await terminal.close();
+      useSessionStore.setState(previous);
+    }
+  });
+});
+
 describe("reattachTerminal — observer lifecycle (S23)", () => {
   it.each(["superseded", "closed", "unmounted"] as const)(
     "does not resize or observe a %s reattach after waiting for layout",
@@ -694,6 +808,7 @@ describe("terminal resize failures (S24)", () => {
 // onContextLoss registered, and addon pushed to disposables; (b) when
 // WebglAddon constructor throws (no-WebGL env), openTerminal does NOT crash.
 
+import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { useTerminal } from "./useTerminal";
 
@@ -720,7 +835,7 @@ describe("WebglAddon integration — openTerminal", () => {
   let container: HTMLDivElement;
 
   beforeEach(() => {
-    container = document.createElement("div");
+    container = laidOutContainer();
     // Reset mock constructor state — use function syntax for constructor compatibility
     MockWebglAddon.mockClear();
     MockWebglAddon.mockImplementation(function MockWebglAddon() {
@@ -739,20 +854,73 @@ describe("WebglAddon integration — openTerminal", () => {
     expect(MockWebglAddon).toHaveBeenCalledTimes(1);
 
     // The constructed instance must have been passed to term.loadAddon()
-    const { Terminal } = await import("@xterm/xterm");
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const termInstance = vi
-      .mocked(Terminal)
-      .mock.results.find((r) => r.type === "return")?.value as any;
-    expect(termInstance).toBeDefined();
-    expect(termInstance.loadAddon).toHaveBeenCalledWith(
-      expect.objectContaining({
-        onContextLoss: expect.any(Function),
-        dispose: expect.any(Function),
-      }),
-    );
-
     expect(typeof terminalId).toBe("string");
+    const term = result.current.getTerminal(terminalId!);
+    expect(term?.loadAddon).toHaveBeenCalledWith(MockWebglAddon.mock.results[0]?.value);
+    expect(vi.mocked(term!.open).mock.invocationCallOrder[0]).toBeLessThan(
+      MockWebglAddon.mock.invocationCallOrder[0]!,
+    );
+  });
+
+  it("defers WebGL until a hidden terminal can fit, and repaints without waiting for output", async () => {
+    const sessionId = "sess-webgl-hidden";
+    const terminalId = "term-webgl-hidden";
+    const invoke = vi.mocked(tauriInvoke).mockClear().mockResolvedValueOnce(terminalId);
+    const hiddenContainer = document.createElement("div");
+    let measureWidth = 0;
+    Object.defineProperties(hiddenContainer, {
+      offsetParent: { get: () => measureWidth ? document.body : null },
+      offsetWidth: { get: () => measureWidth },
+      offsetHeight: { get: () => measureWidth ? 600 : 0 },
+    });
+    document.body.append(hiddenContainer);
+    const { result } = renderHook(() => useTerminal());
+    let resized!: () => void;
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(notify: () => void) { resized = notify; }
+      observe() {}
+      disconnect() {}
+    });
+    vi.useFakeTimers();
+
+    try {
+      await result.current.openTerminal(hiddenContainer, sessionId);
+      expect(MockWebglAddon).not.toHaveBeenCalled();
+      expect(invoke.mock.calls).toEqual([["open_terminal", expect.objectContaining({
+        sessionId, cols: 80, rows: 24,
+      })]]);
+      const term = result.current.getTerminal(terminalId)!;
+      const fit = vi.mocked(FitAddon).mock.results.slice(-1)[0]!.value as FitAddon;
+      const channel = invoke.mock.calls[0]![1]?.onOutput as Channel<TerminalEvent>;
+      channel.onmessage({ event: "output", data: { data: [120] } });
+      expect(term.write).toHaveBeenCalledExactlyOnceWith(Uint8Array.of(120));
+      expect(fit.fit).not.toHaveBeenCalled();
+      expect(term.refresh).not.toHaveBeenCalled();
+
+      measureWidth = 800;
+      resized();
+      await vi.advanceTimersByTimeAsync(RESIZE_DEBOUNCE_MS);
+      expect(term.resize).toHaveBeenCalledExactlyOnceWith(80, 24);
+      expect(fit.fit).toHaveBeenCalledTimes(1);
+      expect(MockWebglAddon).toHaveBeenCalledTimes(1);
+      expect(term.refresh).toHaveBeenCalledExactlyOnceWith(0, 23);
+      expect(invoke).toHaveBeenLastCalledWith("resize_terminal", { sessionId, terminalId, cols: 80, rows: 24 });
+
+      measureWidth = 0;
+      resized();
+      measureWidth = 800;
+      resized();
+      await vi.advanceTimersByTimeAsync(RESIZE_DEBOUNCE_MS);
+      expect(MockWebglAddon).toHaveBeenCalledTimes(1);
+      expect(fit.fit).toHaveBeenCalledTimes(2);
+      expect(term.refresh).toHaveBeenCalledTimes(2);
+      expect(term.write).toHaveBeenCalledTimes(1);
+    } finally {
+      await result.current.closeTerminal(terminalId, sessionId);
+      hiddenContainer.remove();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("registers onContextLoss handler on the WebglAddon instance", async () => {

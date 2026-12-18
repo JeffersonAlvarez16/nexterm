@@ -10,6 +10,7 @@ import type { SessionEntry } from "../../../stores/sessionStore";
 import type { ConnectionProfile } from "../../../lib/types";
 import {
 	formatElapsed,
+	formatEndpoint,
 	getSessionStateKey,
 	isDeadSession,
 	isLiveSessionState,
@@ -85,23 +86,21 @@ export function SortableProfileCard({
 
 	// Build subtitle: for single-user show user@host:port; for multi show "N credentials · host"
 	const isSingleUser = p.users.length <= 1;
-	const defaultUser = p.users.find((u) => u.isDefault) ?? p.users[0];
-
-	const rawSubtitle =
-		isSingleUser && defaultUser
-			? `${defaultUser.username || "?"}@${p.host}:${p.port}`
-			: `${p.host}:${p.port}`;
-
+	const rawSubtitle = formatEndpoint(p.host, p.port, isSingleUser ? p.users[0]?.username : undefined);
 	const subtitle = middleEllipsis(rawSubtitle, 32);
-
 	const credentialBadge = isSingleUser
 		? null
 		: t("sidebar.credentials", { n: p.users.length });
 
-	// Find live sessions for this profile to show elapsed time
-	const liveSession = connected
-		? profileSessions?.find((s) => s.state === "connected")
-		: undefined;
+	// When collapsed, the profile row stands in for the active session.
+	const activeSession = profileSessions?.find((s) => s.id === activeSessionId);
+	const representsActiveSession = !!activeSession && !isExpanded;
+	const timingSession = representsActiveSession
+		? activeSession
+		: profileSessions?.find((s) => s.state === "connected");
+	const elapsedLabel = timingSession?.state === "connected"
+		? formatElapsed(timingSession.connectedAt)
+		: null;
 
 	// User picker state (for multi-user connect)
 	const [pickerOpen, setPickerOpen] = useState(false);
@@ -124,6 +123,11 @@ export function SortableProfileCard({
 		return () => document.removeEventListener("mousedown", handleClickOutside);
 	}, [pickerOpen, overflowOpen]);
 
+	// A session row already identifies its credential, even after disconnect.
+	const sessionUserIds = new Set(profileSessions?.map((s) => s.userId));
+	const idleUsers = p.users.filter((u) => !sessionUserIds.has(u.id));
+	const hasChildren = hasSessions || idleUsers.length > 0;
+
 	// Which users already have an active session?
 	const connectedUserIds = new Set(
 		(profileSessions ?? [])
@@ -145,17 +149,6 @@ export function SortableProfileCard({
 		onConnect(p.id, userId);
 	}
 
-	// Live row shows elapsed time instead of connect button prominence
-	const elapsedLabel = liveSession
-		? formatElapsed(liveSession.connectedAt)
-		: null;
-
-	// Does this profile own the session currently shown in the terminal? That is
-	// the "you are here" marker, distinct from the transient keyboard focus.
-	const ownsActiveSession =
-		!!activeSessionId &&
-		(profileSessions?.some((s) => s.id === activeSessionId) ?? false);
-
 	return (
 		<div ref={setNodeRef} style={style}>
 			{/* Profile card */}
@@ -164,7 +157,7 @@ export function SortableProfileCard({
 					"lp-profile-row",
 					connected ? "lp-profile-row-live" : "",
 					connecting ? "lp-profile-row-connecting" : "",
-					ownsActiveSession && !isExpanded ? "lp-profile-row-active" : "",
+					representsActiveSession ? "lp-profile-row-active" : "",
 					isFocused ? "lp-profile-row-focused" : "",
 				]
 					.filter(Boolean)
@@ -185,7 +178,7 @@ export function SortableProfileCard({
 
 				<div className="lp-profile-leading" aria-hidden="true">
 					<span className="sidebar-profile-chevron-slot">
-						{hasSessions ? (
+						{hasChildren ? (
 							<span
 								className={`sidebar-chevron sidebar-profile-chevron ${isExpanded ? "" : "sidebar-chevron-collapsed"}`}
 							>
@@ -196,26 +189,49 @@ export function SortableProfileCard({
 					<StatusDot connected={connected} connecting={connecting} />
 				</div>
 
-				{/* Text block */}
-				<div className="lp-profile-text">
-					<div className="lp-profile-name">{p.name}</div>
-					<div className="lp-profile-meta">
+				<button
+					type="button"
+					className="lp-profile-text"
+					title={elapsedLabel ? `${rawSubtitle} · ${elapsedLabel}` : rawSubtitle}
+					aria-expanded={hasChildren ? isExpanded : undefined}
+					onKeyDown={(e) => {
+						if (e.key === "Enter" || e.key === " ") e.stopPropagation();
+					}}
+				>
+					<span className="lp-profile-name">{p.name}</span>
+					<span className="lp-profile-meta">
 						{credentialBadge && (
 							<span className="lp-credential-badge">{credentialBadge}</span>
 						)}
-						<span className="lp-profile-host" title={rawSubtitle}>
+						<span className="lp-profile-host" aria-hidden="true">
 							{subtitle}
 						</span>
-					</div>
-				</div>
+					</span>
+				</button>
 
 				{/* Right side: elapsed time for live sessions, action buttons */}
-				<div className="lp-profile-actions" onClick={(e) => e.stopPropagation()}>
-					{connected && elapsedLabel && (
-						<span className="lp-elapsed">{elapsedLabel}</span>
+				<div
+					className="lp-profile-actions"
+					onClick={(e) => e.stopPropagation()}
+					onKeyDown={(e) => {
+						// Native buttons handle Enter/Space without triggering the list shortcuts.
+						e.stopPropagation();
+						if (e.key !== "Escape") return;
+						if (pickerOpen) {
+							setPickerOpen(false);
+							pickerRef.current?.querySelector("button")?.focus();
+						}
+						if (overflowOpen) {
+							setOverflowOpen(false);
+							overflowRef.current?.querySelector("button")?.focus();
+						}
+					}}
+				>
+					{elapsedLabel && (
+						<span className="lp-elapsed" aria-hidden="true">{elapsedLabel}</span>
 					)}
 
-					{/* Connect button — always visible */}
+					{/* Connect action is revealed on hover/focus, or while connecting. */}
 					<div className="lp-connect-wrapper" ref={pickerRef}>
 						<button
 							className={`lp-action-btn lp-action-btn-connect ${connected ? "lp-action-btn-add" : ""}`}
@@ -228,7 +244,7 @@ export function SortableProfileCard({
 										? t("sidebar.newSession")
 										: connectLabel
 							}
-							tabIndex={-1}
+							aria-expanded={isSingleUser ? undefined : pickerOpen}
 						>
 							{connecting ? (
 								<span className="lp-spinner" />
@@ -272,9 +288,10 @@ export function SortableProfileCard({
 							className="lp-action-btn lp-action-btn-overflow"
 							onClick={() => setOverflowOpen((prev) => !prev)}
 							title={t("sidebar.overflow")}
-							tabIndex={-1}
+							aria-label={t("sidebar.overflow")}
+							aria-expanded={overflowOpen}
 						>
-							<span className="lp-overflow-dots">&#xB7;&#xB7;&#xB7;</span>
+							<span className="lp-overflow-dots" aria-hidden="true">&#xB7;&#xB7;&#xB7;</span>
 						</button>
 						{overflowOpen && (
 							<div className="lp-overflow-menu">
@@ -304,11 +321,12 @@ export function SortableProfileCard({
 				</div>
 			</div>
 
-			{/* Nested sessions under profile (visible when expanded) */}
-			{isExpanded && hasSessions && profileSessions && (
+			{isExpanded && hasChildren && (
 				<div className="sidebar-nested-sessions">
-					{profileSessions.map((s) => {
+					{profileSessions?.map((s) => {
 						const dead = isDeadSession(s.state);
+						const endpoint = formatEndpoint(s.host, s.port, s.username);
+						const elapsed = s.state === "connected" ? formatElapsed(s.connectedAt) : null;
 						return (
 							<div
 								key={s.id}
@@ -320,24 +338,30 @@ export function SortableProfileCard({
 									.filter(Boolean)
 									.join(" ")}
 								onClick={() => onSetActiveSession(s.id)}
-								title={`${s.username}@${s.host}:${s.port}`}
+								title={endpoint}
 							>
 								<button
 									type="button"
 									className="sidebar-nested-session-left"
+									title={elapsed ? `${endpoint} · ${elapsed}` : endpoint}
 									aria-current={s.id === activeSessionId ? "true" : undefined}
 									onKeyDown={(e) => e.stopPropagation()}
 								>
 									<TreeBranchIcon />
-									<span className="sidebar-nested-session-username">{s.username}</span>
+									<span className="sidebar-nested-session-username">
+										{s.username || "?"}
+										<span className="sidebar-nested-session-address" aria-hidden="true">
+											@{formatEndpoint(s.host, s.port)}
+										</span>
+									</span>
 									<SessionStateIndicator state={s.state} />
 									{dead ? (
 										<span className="sidebar-nested-session-state">
 											{t(getSessionStateKey(s.state))}
 										</span>
-									) : s.state === "connected" ? (
-										<span className="sidebar-nested-session-elapsed">
-											{formatElapsed(s.connectedAt)}
+									) : elapsed ? (
+										<span className="sidebar-nested-session-elapsed" aria-hidden="true">
+											{elapsed}
 										</span>
 									) : null}
 								</button>
@@ -355,6 +379,25 @@ export function SortableProfileCard({
 									</button>
 								)}
 							</div>
+						);
+					})}
+					{idleUsers.map((user) => {
+						const username = user.username || "?";
+						return (
+							<button
+								key={user.id}
+								type="button"
+								className="sidebar-nested-session sidebar-nested-credential"
+								aria-label={t("sidebar.connectAs", { username })}
+								title={`${username}@${p.host}:${p.port}`}
+								disabled={connecting}
+								onClick={() => onConnect(p.id, user.id)}
+								onKeyDown={(e) => e.stopPropagation()}
+							>
+								<TreeBranchIcon />
+								<span className="sidebar-nested-session-username">{username}</span>
+								<PlayIcon />
+							</button>
 						);
 					})}
 				</div>

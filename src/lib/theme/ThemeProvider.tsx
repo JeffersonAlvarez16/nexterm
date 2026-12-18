@@ -1,9 +1,8 @@
 // src/lib/theme/ThemeProvider.tsx — Applies [data-theme] on mount and on theme changes.
 //
 // The FOUC inline script in index.html sets data-theme synchronously before React
-// mounts (using the same Zustand persist envelope parse logic). ThemeProvider is
-// idempotent with that script: it re-applies the same value on mount (no flicker)
-// and keeps data-theme in sync when the user switches themes at runtime.
+// mounts using the same persisted IDs and Graphite Orange fallback. Keep the
+// saved ID explicit, including Lamplight, so it cannot pick up the default palette.
 
 import { useEffect, type ReactNode } from "react";
 import { useThemeStore } from "../../stores/themeStore";

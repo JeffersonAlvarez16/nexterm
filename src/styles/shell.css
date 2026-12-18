@@ -1,0 +1,588 @@
+/* Graphite presets share one neutral palette. Keep the accent and terminal
+   canvas/selection values in sync with lib/themes.ts. Legacy presets retain
+   their existing tokens in globals.css. */
+:root[data-theme^="graphite-"] {
+  --hue-neutral: 265;
+  --hue-accent: 65;
+  --bg-abyss: #191a1c;
+  --bg-base: #202124;
+  --bg-panel: #28292c;
+  --bg-raised: #303135;
+  --bg-raised-2: #393b40;
+  --bg-dialog: #2b2c30;
+  --bg-overlay: rgb(14 15 17 / 64%);
+  --hairline: #3d3f44;
+  --hairline-strong: #55575f;
+  --border-subtle: #35373c;
+  --text-primary: #e7e8eb;
+  --text-secondary: #b9bbc2;
+  --text-muted: #a0a2aa;
+  --text-faint: #7e818a;
+  --accent: #ea9e51;
+  --accent-on: #191a1c;
+  --accent-strong: color-mix(in srgb, var(--accent) 80%, white);
+  --accent-wash: color-mix(in srgb, var(--accent) 15%, var(--bg-panel));
+  --focus-ring: var(--accent-strong);
+  --focus-ring-wash: color-mix(in srgb, var(--accent) 15%, transparent);
+  --focus-ring-wash-subtle: color-mix(in srgb, var(--accent) 5%, transparent);
+  --accent-glow: color-mix(in srgb, var(--accent) 25%, transparent);
+  --drag-accent-wash: var(--accent-wash);
+  --drag-accent-border: color-mix(in srgb, var(--accent) 35%, transparent);
+  --terminal-selection: #694a2bb3;
+}
+
+:root[data-theme="graphite-rose"] {
+  --hue-accent: 0;
+  --accent: #f198b2;
+  --terminal-selection: #63384ab3;
+}
+
+:root[data-theme="graphite-blue"] {
+  --hue-accent: 255;
+  --accent: #8bb9fb;
+  --terminal-selection: #324f76b3;
+}
+
+:root[data-theme="graphite-green"] {
+  --hue-accent: 150;
+  --accent: #8ed09e;
+  --terminal-selection: #355b40b3;
+}
+
+:root {
+  color-scheme: dark;
+  --shell-gap: 8px;
+  --shell-header-height: 38px;
+  --shell-traffic-inset: 78px;
+  --shell-drag-tail: 48px;
+  --shell-radius: 11px;
+  --shell-rail-width: 42px;
+  --shell-window: color-mix(in srgb, var(--bg-base) 80%, var(--bg-abyss));
+  --shell-border: color-mix(in srgb, var(--hairline) 78%, var(--bg-panel));
+}
+
+/* The native title bar overlays the WebView. Keep a real hit target behind the
+   transparent parts of the terminal toolbar without covering the traffic lights. */
+.shell-drag-region {
+  position: absolute;
+  inset: 0 0 auto var(--shell-traffic-inset);
+  height: var(--shell-header-height);
+  user-select: none;
+}
+
+.app-layout {
+  box-sizing: border-box;
+  grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
+  grid-template-rows: var(--shell-header-height) minmax(0, 1fr);
+  column-gap: var(--shell-gap);
+  padding: 0 var(--shell-gap) var(--shell-gap);
+  background: var(--shell-window);
+}
+
+.app-layout-sidebar-collapsed {
+  --sidebar-collapsed-width: 54px;
+}
+
+.app-layout > .sidebar {
+  grid-row: 2;
+}
+
+.app-layout > .sidebar-resize-handle {
+  top: var(--shell-header-height);
+  bottom: var(--shell-gap);
+  /* Add the outer inset and center the hit area in the gap between panels. */
+  transform: translateX(var(--shell-gap));
+}
+
+.shell-workspace {
+  grid-area: 2 / 2;
+  display: flex;
+  gap: var(--shell-gap);
+  min-width: 0;
+  min-height: 0;
+}
+
+.shell-main-panel,
+.app-layout > .sidebar,
+.shell-workspace .side-panel-rail,
+.shell-workspace .side-panel-content-open {
+  background: var(--bg-panel);
+  border: 1px solid var(--shell-border);
+  border-radius: var(--shell-radius);
+  box-shadow: none;
+}
+
+.shell-main-panel {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.shell-main-panel > .app-content {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: visible;
+  background: transparent;
+}
+
+/* Keep TerminalTabs mounted with its viewport, but place its existing chrome
+   in the window header. No position/overflow boundary between bar and shell. */
+.shell-main-panel .session-view {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  flex: 1 1 0px;
+  /* Keep the visible-overflow flex item from growing to its content height. */
+  min-height: 0;
+  height: auto;
+  position: static;
+  overflow: visible;
+}
+
+.shell-main-panel .session-content,
+.shell-main-panel .session-dead-overlay {
+  grid-area: 1 / 1;
+}
+
+.shell-main-panel .session-content,
+.shell-main-panel .session-main,
+.shell-main-panel .session-terminal-area {
+  min-height: 0;
+  overflow: visible;
+}
+
+.shell-main-panel .session-dead-overlay {
+  position: relative;
+  border-radius: var(--shell-radius) var(--shell-radius) 0 0;
+}
+
+.shell-main-panel .session-terminal-area-bar-only {
+  height: 0;
+}
+
+.shell-main-panel .terminal-tabbar {
+  position: absolute;
+  z-index: 25;
+  /* The second grid column starts after the outer inset, sidebar, and gap.
+     When collapsed, the traffic lights extend farther than that column. */
+  inset: 0 var(--shell-drag-tail) auto
+    max(var(--shell-traffic-inset), calc(var(--sidebar-width) + 2 * var(--shell-gap)));
+  align-items: center;
+  gap: 6px;
+  height: var(--shell-header-height);
+  padding: 0;
+  background: transparent;
+  border: 0;
+  pointer-events: none;
+}
+
+/* Tauri needs the drag region itself to receive clicks in the gaps, including
+   the unused width in the tab strip. Re-enable hit testing on actual controls. */
+.shell-main-panel .terminal-tabbar :is(button:not(:disabled), [role="tab"], [role="menu"], [role="dialog"], .terminal-env-badge) {
+  pointer-events: auto;
+}
+
+.shell-main-panel :is(.terminal-tabbar-viewswitch, .terminal-tabbar-actions, .terminal-tabbar-info) {
+  border: 0;
+}
+
+.shell-main-panel .terminal-tabbar-viewswitch {
+  padding-left: 0;
+}
+
+.shell-main-panel .terminal-tabbar-scroll {
+  align-items: center;
+  gap: 4px;
+  padding-block: 2px;
+}
+
+.shell-main-panel .terminal-tab {
+  height: 28px;
+  border-radius: var(--radius-md);
+  font-size: var(--fs-body);
+}
+
+.shell-main-panel .terminal-tab-active {
+  background: var(--accent-wash);
+}
+
+.shell-main-panel .terminal-tab::before {
+  inset: 6px auto 6px 0;
+  width: 2px;
+  height: auto;
+  border-radius: 1px;
+}
+
+.shell-main-panel :is(.terminal-views, .session-files-area, .session-editor-area, .passwords-view, .lp-welcome) {
+  border-radius: calc(var(--shell-radius) - 1px) calc(var(--shell-radius) - 1px) 0 0;
+}
+
+.shell-main-panel .lp-welcome {
+  background: var(--bg-panel);
+}
+
+/* Left sidebar: short rows, continuous tree guides, and a fixed action dock. */
+.sidebar .sidebar-topbar {
+  padding: 8px 8px 6px 10px;
+}
+
+.sidebar .sidebar-brand {
+  gap: 7px;
+}
+
+.sidebar :is(.sidebar-brand-mark, .sidebar-rail-mark) {
+  width: 23px;
+  height: 23px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+  color: var(--text-primary);
+  border: 1px solid var(--shell-border);
+  box-shadow: none;
+  font-size: var(--fs-small);
+}
+
+.sidebar .sidebar-brand-name {
+  font-size: var(--fs-body);
+}
+
+.sidebar .sidebar-search {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px 6px;
+  border-bottom-color: var(--shell-border);
+}
+
+.sidebar .sidebar-search-wrapper {
+  flex: 1;
+  min-width: 0;
+}
+
+.sidebar .sidebar-search-input {
+  height: 28px;
+  padding-block: 0;
+  border-radius: var(--radius-md);
+  font-size: var(--fs-small);
+  box-shadow: none;
+}
+
+.sidebar .sidebar-actions-row {
+  margin-top: 0;
+}
+
+.sidebar .sidebar-section-content {
+  padding-top: 4px;
+}
+
+.sidebar .lp-group-gap {
+  margin-top: 4px;
+}
+
+.sidebar .lp-group-header {
+  padding: 4px 6px;
+  margin: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+}
+
+.sidebar .lp-group-header:hover {
+  background: var(--bg-raised);
+}
+
+.sidebar .lp-group-label {
+  text-transform: none;
+  letter-spacing: 0.02em;
+  font-size: var(--fs-small);
+}
+
+.sidebar .lp-profile-row {
+  gap: 4px;
+  padding: 2px 4px 2px 2px;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.sidebar .lp-profile-row-live:not(:hover, :focus-within, .lp-profile-row-active, .lp-profile-row-focused) {
+  background: transparent;
+}
+
+.sidebar .lp-profile-text {
+  gap: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sidebar .lp-profile-name {
+  width: 100%;
+  font-size: var(--fs-body);
+  line-height: 16px;
+}
+
+.sidebar .lp-profile-meta {
+  width: 100%;
+  height: auto;
+}
+
+.sidebar .lp-profile-row:not(:hover, :focus-within, .lp-profile-row-active) :is(.lp-profile-host, .lp-elapsed),
+.sidebar .sidebar-nested-session:not(:hover, :focus-within, .sidebar-nested-session-active) :is(.sidebar-nested-session-address, .sidebar-nested-session-elapsed) {
+  display: none;
+}
+
+.sidebar :is(.lp-profile-host, .lp-elapsed, .sidebar-nested-session-elapsed) {
+  color: var(--selection-text);
+}
+
+.sidebar .lp-action-btn {
+  width: 21px;
+  height: 22px;
+}
+
+.sidebar .lp-action-btn-overflow[aria-expanded="false"]:not(:focus) {
+  pointer-events: none;
+}
+
+.sidebar .lp-profile-row:hover .lp-action-btn-overflow {
+  pointer-events: auto;
+}
+
+.sidebar .lp-profile-row:focus-within .lp-action-btn-overflow,
+.sidebar .lp-action-btn-overflow[aria-expanded="true"],
+.sidebar .lp-action-btn-connect[aria-expanded="true"] {
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+}
+
+.sidebar .lp-profile-row:focus-within .lp-drag-handle {
+  opacity: 1;
+}
+
+.sidebar .sidebar-nested-sessions {
+  margin: 0 4px 2px 19px;
+  padding-inline-start: 6px;
+  border-inline-start: 1px solid var(--shell-border);
+}
+
+.sidebar .sidebar-nested-session {
+  min-height: 24px;
+  margin: 1px 0;
+  padding: 1px 5px;
+  border: 0;
+  box-shadow: none;
+}
+
+.sidebar .sidebar-nested-session-username {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-small);
+}
+
+.sidebar .sidebar-nested-session-elapsed {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-meta);
+}
+
+.sidebar .sidebar-nested-credential {
+  display: flex;
+  width: 100%;
+  justify-content: flex-start;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  background: transparent;
+  color: var(--text-secondary);
+  text-align: left;
+}
+
+.sidebar .sidebar-nested-credential:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.sidebar .sidebar-nested-credential > svg:last-child {
+  margin-inline-start: auto;
+  opacity: 0;
+}
+
+.sidebar .sidebar-nested-credential:is(:hover, :focus-visible) > svg:last-child,
+.sidebar .sidebar-nested-session:focus-within .sidebar-nested-disconnect-btn {
+  opacity: 1;
+}
+
+.sidebar :is(.sidebar-nested-session-active, .lp-profile-row-active) {
+  background-color: var(--accent-selection-wash);
+  box-shadow: inset 2px 0 var(--accent);
+  color: var(--selection-text);
+}
+
+.sidebar .lp-profile-row-active .lp-profile-name,
+.sidebar .sidebar-nested-session-address {
+  color: var(--selection-text);
+}
+
+.sidebar .lp-profile-list:focus-visible .lp-profile-row-focused {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.sidebar .sidebar-footer-btn-active,
+.sidebar .sidebar-rail-btn-active {
+  background: var(--accent-wash);
+  box-shadow: inset 2px 0 var(--accent);
+}
+
+.sidebar .sidebar-footer {
+  display: grid;
+  gap: 2px;
+  padding: 5px 7px 6px;
+  border-top-color: var(--shell-border);
+}
+
+.sidebar .sidebar-footer-btn {
+  height: 28px;
+  padding: 3px 7px;
+  font-size: var(--fs-body);
+  border-color: transparent;
+}
+
+.sidebar :is(.sidebar-footer-new, .sidebar-rail-btn-primary) {
+  color: var(--accent);
+}
+
+.sidebar .sidebar-rail-footer {
+  gap: 3px;
+}
+
+/* Right rail floats independently; opening a tool leaves room for the main panel. */
+.shell-workspace .side-panel-wrapper {
+  border: 0;
+  max-width: 49%;
+  min-width: var(--shell-rail-width);
+}
+
+.shell-workspace .side-panel-rail-slot {
+  order: 1;
+}
+
+.shell-workspace .side-panel-rail {
+  width: var(--shell-rail-width);
+  padding: 5px 4px;
+  gap: 3px;
+}
+
+.shell-workspace .side-panel-rail-group + .side-panel-rail-group {
+  margin-top: 3px;
+  padding-top: 4px;
+  border-color: var(--shell-border);
+}
+
+.shell-workspace .side-panel-rail-btn {
+  width: 30px;
+  height: 30px;
+  border-color: transparent;
+}
+
+.shell-workspace .side-panel-rail-btn-active::before {
+  left: -3px;
+}
+
+.shell-workspace .side-panel-content {
+  min-width: 0;
+  flex-shrink: 1;
+}
+
+.shell-workspace .side-panel-content-open {
+  margin-inline-end: var(--shell-gap);
+}
+
+.shell-workspace .side-panel-section {
+  width: 100%;
+  min-width: 0;
+}
+
+/* Status controls are part of the main panel, not a full-width strip. */
+.shell-main-panel .statusbar {
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 0 6px;
+  min-height: 24px;
+  padding: 1px 7px;
+  border-color: var(--shell-border);
+  border-radius: 0 0 var(--shell-radius) var(--shell-radius);
+  background: transparent;
+}
+
+.shell-main-panel .statusbar-divider {
+  display: none;
+}
+
+.shell-main-panel .statusbar-cluster {
+  gap: 4px;
+}
+
+.shell-main-panel .statusbar-cluster-right {
+  min-width: 0;
+}
+
+.shell-main-panel .statusbar-target {
+  color: var(--text-muted);
+}
+
+.shell-main-panel .statusbar button {
+  border-color: transparent;
+  white-space: nowrap;
+  box-shadow: none;
+}
+
+.shell-main-panel .statusbar button:hover {
+  background: var(--bg-raised);
+  color: var(--text-primary);
+}
+
+.theme-picker-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.theme-picker-trigger-swatch {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.theme-picker-menu {
+  max-height: 60vh;
+  overflow-y: auto;
+  box-shadow: var(--shadow-md);
+}
+
+.app-layout :is(button, [role="button"], [role="option"]):focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.vault-overlay {
+  background: var(--shell-window);
+}
+
+.vault-overlay .vault-card {
+  border-color: var(--shell-border);
+  border-radius: var(--shell-radius);
+  box-shadow: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shell-workspace .side-panel-content {
+    transition: none;
+  }
+}
