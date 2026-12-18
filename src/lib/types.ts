@@ -311,6 +311,69 @@ export interface GenerateSshKeyResult {
   publicKeyPath: string;
 }
 
+// ─── Local AI agent access ────────────────────────────────
+
+export interface AgentAllowlistRule {
+  kind: "exact" | "prefix";
+  pattern: string;
+}
+
+export interface AgentGrant {
+  name: string;
+  hosts: string[];
+  allowlist: AgentAllowlistRule[];
+  enabled: boolean;
+}
+
+export interface AgentMetadata extends AgentGrant {
+  id: string;
+  created_at: string;
+}
+
+export interface AgentRegistry {
+  enabled: boolean;
+  kill_switch: boolean;
+  agents: AgentMetadata[];
+}
+
+export interface AgentApprovalRequest {
+  request_id: string;
+  agent_name: string;
+  host: string;
+  profile_id: string;
+  protected: boolean;
+  operation: string;
+  target: string;
+  expires_at: string;
+}
+
+export type AgentAuditDecision = "allowed" | "approved" | "denied" | "needs_approval" | "expired" | "rejected";
+
+/** Text fields are already masked by the backend. */
+export interface AgentAuditRecord {
+  timestamp: string;
+  agent_id: string;
+  agent_name: string;
+  request_kind: string;
+  profile_id: string | null;
+  host_label: string | null;
+  command_or_path: string | null;
+  decision: AgentAuditDecision;
+  approver: "auto-rule" | "user" | "none";
+  result: {
+    outcome?: string;
+    request_id?: string;
+    exit_code: number | null;
+    duration_ms: number;
+    stdout_bytes: number;
+    stderr_bytes: number;
+    stdout_truncated: boolean;
+    stderr_truncated: boolean;
+  } | null;
+  output_excerpt: string | null;
+  output_excerpt_truncated: boolean;
+}
+
 // ─── File Content (SFTP file viewer) ────────────────
 
 export interface FileContent {

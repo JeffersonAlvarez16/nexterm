@@ -29,6 +29,8 @@ import { CriticalUpdateScreen } from "./features/updater/CriticalUpdateScreen";
 import { TerminalTabs } from "./features/terminal/TerminalTabs";
 import { SessionViewToggle } from "./features/terminal/SessionViewToggle";
 import { PairingApprovalDialog } from "./features/remote/PairingApprovalDialog";
+import { AgentApprovalDialog } from "./features/agents/AgentApprovalDialog";
+import "./styles/agents.css";
 import { RemoteEditCoordinator } from "./features/sftp/RemoteEditCoordinator";
 import { FileEditor } from "./features/editor/FileEditor";
 import { OnboardingTour } from "./components/ui/OnboardingTour";
@@ -302,6 +304,16 @@ function hasLiveSession(profileId: string, userId: string): boolean {
 }
 
 function App() {
+	const [agentApprovalOpen, setAgentApprovalOpen] = useState(false);
+	return (
+		<>
+			<AppContent agentApprovalOpen={agentApprovalOpen} />
+			<AgentApprovalDialog onPendingChange={setAgentApprovalOpen} />
+		</>
+	);
+}
+
+function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 	const {
 		sessions,
 		activeSessionId,
@@ -323,7 +335,7 @@ function App() {
 	const [vaultReady, setVaultReady] = useState(false);
 	const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
 
-	useGlobalShortcuts(vaultReady);
+	useGlobalShortcuts(vaultReady && !agentApprovalOpen);
 
 	const handleVaultLocked = useCallback(() => {
 		setVaultReady(false);
