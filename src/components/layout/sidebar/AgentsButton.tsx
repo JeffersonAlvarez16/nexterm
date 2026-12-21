@@ -13,7 +13,7 @@ export function AgentsButton({ compact, enabled, onOpen }: {
     <button type="button" className={compact ? "sidebar-rail-btn" : "sidebar-footer-btn"}
       title={label} aria-label={label} aria-haspopup="dialog"
       aria-describedby={enabled ? description : undefined} onClick={onOpen}>
-      <span className="agent-entry-icon" aria-hidden="true">
+      <span className={`agent-entry-icon${compact ? "" : " sidebar-footer-icon"}`} aria-hidden="true">
         <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor"
           strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round">
           <rect x="2.5" y="5" width="11" height="8.5" rx="2" />

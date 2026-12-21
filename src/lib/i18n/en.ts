@@ -4,6 +4,11 @@ export const en = {
   // Sidebar
   "sidebar.profiles": "Profiles",
   "sidebar.sessions": "Active Sessions",
+  "sidebar.connected": "Connected",
+  "sidebar.directory": "Directory",
+  "sidebar.directSession": "Direct session",
+  "sidebar.quickActions": "Quick actions",
+  "sidebar.reorderProfile": "Reorder {name}",
   "sidebar.search": "Search profiles...",
   "sidebar.noProfiles": "No profiles yet.",
   "sidebar.noProfilesCta": "Click + to create one.",
@@ -182,11 +187,11 @@ export const en = {
   "welcome.connectingTo": "Connecting to {host}...",
   "welcome.cancelConnect": "Cancel",
   // Sidebar groups (derived, presentational only)
-  "sidebar.group.production": "PRODUCTION",
-  "sidebar.group.development": "DEVELOPMENT",
-  "sidebar.group.certification": "CERTIFICATION",
-  "sidebar.group.staging": "STAGING",
-  "sidebar.group.other": "PROFILES",
+  "sidebar.group.production": "Production",
+  "sidebar.group.development": "Development",
+  "sidebar.group.certification": "Certification",
+  "sidebar.group.staging": "Staging",
+  "sidebar.group.other": "Profiles",
   // Connection dialog — folder field
   "connection.folder": "Folder",
   "connection.folderPlaceholder": "e.g. Production",

@@ -194,7 +194,7 @@
   background: var(--bg-panel);
 }
 
-/* Left sidebar: short rows, continuous tree guides, and a fixed action dock. */
+/* Left sidebar: pinned search and dock around a single scrollable browser. */
 .sidebar .sidebar-topbar {
   padding: 8px 8px 6px 10px;
 }
@@ -243,134 +243,274 @@
   margin-top: 0;
 }
 
-.sidebar .sidebar-section-content {
-  padding-top: 4px;
+.sidebar-browser {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 6px 8px 10px;
+  scrollbar-width: thin;
 }
 
-.sidebar .lp-group-gap {
-  margin-top: 4px;
-}
-
-.sidebar .lp-group-header {
-  padding: 4px 6px;
+.sidebar-heading {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
   margin: 0;
-  border: 0;
+  padding-inline: 5px;
+  color: var(--text-primary);
+  font-size: var(--fs-body);
+  font-weight: var(--fw-semibold);
+}
+
+.sidebar-heading-count,
+.sidebar .lp-group-count {
+  color: var(--text-muted);
+  font-weight: var(--fw-regular);
+  font-variant-numeric: tabular-nums;
+}
+
+.sidebar-connected + .sidebar-directory {
+  margin-block-start: 10px;
+  padding-block-start: 5px;
+  border-block-start: 1px solid var(--shell-border);
+}
+
+.sidebar-live-list {
+  margin: 0;
+  padding: 3px;
+  list-style: none;
+  border: 1px solid var(--shell-border);
+  border-radius: var(--radius-md);
+  background: var(--bg-primary);
+}
+
+.sidebar-live-row {
+  display: flex;
+  align-items: center;
+  min-height: 30px;
   border-radius: var(--radius-sm);
 }
 
-.sidebar .lp-group-header:hover {
-  background: var(--bg-raised);
+.sidebar-live-row:is(:hover, :focus-within) {
+  background-color: var(--bg-raised);
 }
 
-.sidebar .lp-group-label {
-  text-transform: none;
-  letter-spacing: 0.02em;
-  font-size: var(--fs-small);
-}
-
-.sidebar .lp-profile-row {
-  gap: 4px;
-  padding: 2px 4px 2px 2px;
-  border-color: transparent;
-  box-shadow: none;
-}
-
-.sidebar .lp-profile-row-live:not(:hover, :focus-within, .lp-profile-row-active, .lp-profile-row-focused) {
-  background: transparent;
-}
-
-.sidebar .lp-profile-text {
-  gap: 0;
-  padding: 0;
-  border: 0;
-  background: none;
-  text-align: left;
-  cursor: pointer;
-}
-
-.sidebar .lp-profile-name {
-  width: 100%;
-  font-size: var(--fs-body);
-  line-height: 16px;
-}
-
-.sidebar .lp-profile-meta {
-  width: 100%;
-  height: auto;
-}
-
-.sidebar .lp-profile-row:not(:hover, :focus-within, .lp-profile-row-active) :is(.lp-profile-host, .lp-elapsed),
-.sidebar .sidebar-nested-session:not(:hover, :focus-within, .sidebar-nested-session-active) :is(.sidebar-nested-session-address, .sidebar-nested-session-elapsed) {
-  display: none;
-}
-
-.sidebar :is(.lp-profile-host, .lp-elapsed, .sidebar-nested-session-elapsed) {
+.sidebar-live-row.sidebar-live-row-active {
+  background-color: var(--accent-selection-wash);
+  box-shadow: inset 2px 0 var(--accent);
   color: var(--selection-text);
 }
 
-.sidebar .lp-action-btn {
-  width: 21px;
-  height: 22px;
-}
-
-.sidebar .lp-action-btn-overflow[aria-expanded="false"]:not(:focus) {
-  pointer-events: none;
-}
-
-.sidebar .lp-profile-row:hover .lp-action-btn-overflow {
-  pointer-events: auto;
-}
-
-.sidebar .lp-profile-row:focus-within .lp-action-btn-overflow,
-.sidebar .lp-action-btn-overflow[aria-expanded="true"],
-.sidebar .lp-action-btn-connect[aria-expanded="true"] {
-  opacity: 1;
-  transform: none;
-  pointer-events: auto;
-}
-
-.sidebar .lp-profile-row:focus-within .lp-drag-handle {
-  opacity: 1;
-}
-
-.sidebar .sidebar-nested-sessions {
-  margin: 0 4px 2px 19px;
-  padding-inline-start: 6px;
-  border-inline-start: 1px solid var(--shell-border);
-}
-
-.sidebar .sidebar-nested-session {
-  min-height: 24px;
-  margin: 1px 0;
-  padding: 1px 5px;
+.sidebar-live-select {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+  min-height: 30px;
+  padding: 0 4px 0 8px;
   border: 0;
-  box-shadow: none;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: var(--fs-body);
+  text-align: start;
+  cursor: pointer;
 }
 
+.sidebar-live-name,
+.sidebar-live-user,
+.sidebar .lp-group-label,
 .sidebar .sidebar-nested-session-username {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: var(--fs-small);
 }
 
-.sidebar .sidebar-nested-session-elapsed {
-  flex-shrink: 0;
-  font-family: var(--font-mono);
-  font-size: var(--fs-meta);
+.sidebar-live-user {
+  max-inline-size: 54%;
 }
 
-.sidebar .sidebar-nested-credential {
-  display: flex;
-  width: 100%;
-  justify-content: flex-start;
-  align-items: center;
-  gap: 5px;
-  font-family: var(--font-mono);
-  background: transparent;
+.sidebar-live-user,
+.sidebar-live-separator {
   color: var(--text-secondary);
-  text-align: left;
+}
+
+.sidebar-live-separator {
+  flex: none;
+}
+
+.sidebar-live-select .lp-status-dot {
+  width: 5px;
+  height: 5px;
+  margin-inline-end: 2px;
+}
+
+.sidebar-live-actions {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  padding-inline-end: 3px;
+}
+
+.sidebar-live-disconnect:hover {
+  color: var(--danger);
+  background: var(--error-wash);
+}
+
+.sidebar .lp-profile-list {
+  padding: 0;
+  height: auto;
+  overflow: visible;
+}
+
+.sidebar .lp-group + .lp-group {
+  margin-block-start: 3px;
+}
+
+.sidebar .lp-group-header {
+  min-height: 30px;
+  padding: 0 6px;
+  margin: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+}
+
+.sidebar .lp-group-header:is(:hover, :focus-within) {
+  background: var(--bg-raised);
+}
+
+.sidebar .lp-group-label {
+  color: var(--text-secondary);
+  font-size: var(--fs-body);
+  font-weight: var(--fw-regular);
+  text-transform: none;
+  letter-spacing: normal;
+}
+
+.sidebar .lp-group-count {
+  padding-inline-end: 4px;
+}
+
+.sidebar-directory-icon {
+  width: 14px;
+  height: 14px;
+  color: var(--text-muted);
+  flex: none;
+}
+
+.sidebar-folder-profiles {
+  padding-inline-start: 14px;
+}
+
+.sidebar .lp-profile-row {
+  gap: 2px;
+  padding: 0 3px;
+  min-height: 28px;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  cursor: default;
+}
+
+.sidebar .lp-profile-row:is(:hover, :focus-within) {
+  background: var(--bg-raised);
+}
+
+.sidebar .lp-profile-text {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  text-align: start;
+}
+
+.sidebar button.lp-profile-text {
+  cursor: pointer;
+}
+
+.sidebar .lp-profile-name {
+  font-size: var(--fs-body);
+  font-weight: var(--fw-regular);
+  letter-spacing: normal;
+}
+
+.sidebar .lp-profile-actions {
+  gap: 1px;
+}
+
+.sidebar :is(.lp-action-btn, .lp-drag-handle) {
+  width: 24px;
+  height: 24px;
+}
+
+.sidebar .lp-drag-handle {
+  border-radius: var(--radius-sm);
+}
+
+.sidebar :is(.lp-action-btn-connect, .lp-action-btn-overflow, .lp-drag-handle) {
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sidebar .sidebar-live-row:not(:hover, :focus-within) :is(.lp-elapsed, .sidebar-live-disconnect, .lp-action-btn-overflow[aria-expanded="false"]),
+  .sidebar .lp-profile-row:not(:hover, :focus-within) :is(.lp-drag-handle, .lp-action-btn-overflow[aria-expanded="false"], .lp-action-btn-connect:not(:disabled, [aria-expanded="true"])) {
+    opacity: 0;
+  }
+
+  .sidebar .sidebar-nested-session:not(:hover, :focus-within) .sidebar-nested-credential > svg {
+    opacity: 0;
+  }
+}
+
+.sidebar .sidebar-nested-sessions {
+  margin: 0;
+  padding-inline-start: 36px;
+  list-style: none;
+}
+
+.sidebar .sidebar-nested-session {
+  min-height: 28px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  box-shadow: none;
+}
+
+.sidebar .sidebar-nested-session:is(:hover, :focus-within) {
+  background: var(--bg-raised);
+}
+
+.sidebar :is(.sidebar-nested-session-left, .sidebar-nested-credential) {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  width: 100%;
+  min-height: 28px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--fs-small);
+  text-align: start;
+}
+
+.sidebar .sidebar-nested-session-state {
+  margin-inline-start: auto;
+  color: var(--text-muted);
+  opacity: 1;
 }
 
 .sidebar .sidebar-nested-credential:disabled {
@@ -378,28 +518,18 @@
   opacity: 0.6;
 }
 
-.sidebar .sidebar-nested-credential > svg:last-child {
+.sidebar .sidebar-nested-credential > svg {
   margin-inline-start: auto;
-  opacity: 0;
-}
-
-.sidebar .sidebar-nested-credential:is(:hover, :focus-visible) > svg:last-child,
-.sidebar .sidebar-nested-session:focus-within .sidebar-nested-disconnect-btn {
-  opacity: 1;
-}
-
-.sidebar :is(.sidebar-nested-session-active, .lp-profile-row-active) {
-  background-color: var(--accent-selection-wash);
-  box-shadow: inset 2px 0 var(--accent);
-  color: var(--selection-text);
-}
-
-.sidebar .lp-profile-row-active .lp-profile-name,
-.sidebar .sidebar-nested-session-address {
-  color: var(--selection-text);
+  flex: none;
 }
 
 .sidebar .lp-profile-list:focus-visible .lp-profile-row-focused {
+  background: var(--bg-raised);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.sidebar :is(button, .lp-drag-handle):focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: -2px;
 }
@@ -411,17 +541,35 @@
 }
 
 .sidebar .sidebar-footer {
-  display: grid;
+  display: flex;
+  align-items: stretch;
   gap: 2px;
-  padding: 5px 7px 6px;
+  padding: 5px 6px;
   border-top-color: var(--shell-border);
 }
 
 .sidebar .sidebar-footer-btn {
-  height: 28px;
-  padding: 3px 7px;
-  font-size: var(--fs-body);
+  flex: 1 1 auto;
+  justify-content: center;
+  gap: 4px;
+  min-width: 0;
+  width: auto;
+  min-height: 30px;
+  padding: 3px;
+  font-size: var(--fs-small);
+  font-weight: var(--fw-regular);
   border-color: transparent;
+}
+
+.sidebar .sidebar-footer-icon > svg {
+  width: 13px;
+  height: 13px;
+}
+
+.sidebar .sidebar-footer-label {
+  overflow: visible;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .sidebar :is(.sidebar-footer-new, .sidebar-rail-btn-primary) {

@@ -3,35 +3,40 @@
 // Sizes and stroke weights stay caller-controlled so each call site keeps the
 // exact markup it had before extraction.
 
-import type { SessionEntry } from "../../../stores/sessionStore";
-
 interface GlyphProps {
 	size: number;
 	strokeWidth: number;
 	hidden?: boolean;
 }
 
-export function SessionStateIndicator({
-	state,
-}: {
-	state: SessionEntry["state"];
-}) {
-	if (state === "connected")
-		return <span className="indicator indicator-success" />;
-	if (state === "connecting" || state === "authenticating")
-		return <span className="indicator indicator-warning" />;
-	if (state === "disconnected")
-		return <span className="indicator indicator-muted" />;
-	return <span className="indicator indicator-error" />;
-}
-
 export function ChevronIcon({ collapsed }: { collapsed: boolean }) {
 	return (
-		<span
-			className={`sidebar-chevron ${collapsed ? "sidebar-chevron-collapsed" : ""}`}
+		<svg
+			className={`sidebar-chevron${collapsed ? " sidebar-chevron-collapsed" : ""}`}
+			viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5"
+			strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"
 		>
-			{"▼"}
-		</span>
+			<path d="m4.5 6.5 3.5 3.5 3.5-3.5" />
+		</svg>
+	);
+}
+
+export function FolderIcon() {
+	return (
+		<svg className="sidebar-directory-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+			strokeWidth="1.2" strokeLinejoin="round" aria-hidden="true">
+			<path d="M2 4h4l1.5 1.5H14V12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1Z" />
+		</svg>
+	);
+}
+
+export function TerminalIcon() {
+	return (
+		<svg className="sidebar-directory-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+			strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+			<rect x="2" y="3" width="12" height="10" rx="1.5" />
+			<path d="m5 6 2 2-2 2m4 0h2" />
+		</svg>
 	);
 }
 
@@ -44,10 +49,8 @@ export function StatusDot({
 	connected: boolean;
 	connecting: boolean;
 }) {
-	if (connected) return <span className="lp-status-dot lp-status-dot-live" />;
-	if (connecting)
-		return <span className="lp-status-dot lp-status-dot-connecting" />;
-	return <span className="lp-status-dot lp-status-dot-idle" />;
+	const state = connected ? "live" : connecting ? "connecting" : "idle";
+	return <span className={`lp-status-dot lp-status-dot-${state}`} aria-hidden="true" />;
 }
 
 // ─── Padlock icon ─────────────────────────────────────────
@@ -265,25 +268,6 @@ export function DisconnectIcon() {
 		>
 			<path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
 			<line x1="12" y1="2" x2="12" y2="12" />
-		</svg>
-	);
-}
-
-export function TreeBranchIcon() {
-	return (
-		<svg
-			className="sidebar-tree-branch"
-			width="10"
-			height="14"
-			viewBox="0 0 10 14"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth="1.5"
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-		>
-			<path d="M2 0v8a3 3 0 0 0 3 3h5" />
 		</svg>
 	);
 }

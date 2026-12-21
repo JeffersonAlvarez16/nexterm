@@ -101,7 +101,7 @@ export function SidebarRail({
 				</button>
 			</div>
 
-			<div className="sidebar-rail-live" aria-label={t("sidebar.sessions")}>
+			<div className="sidebar-rail-live" role="group" aria-label={t("sidebar.sessions")}>
 				{activeRailProfiles.length === 0 ? (
 					<span className="sidebar-rail-empty-dot" title={t("sidebar.noProfiles")} />
 				) : (

@@ -6,6 +6,11 @@ export const es: Record<TranslationKey, string> = {
   // Sidebar
   "sidebar.profiles": "Perfiles",
   "sidebar.sessions": "Sesiones Activas",
+  "sidebar.connected": "Conectadas",
+  "sidebar.directory": "Directorio",
+  "sidebar.directSession": "Sesión directa",
+  "sidebar.quickActions": "Acciones rápidas",
+  "sidebar.reorderProfile": "Reordenar {name}",
   "sidebar.search": "Buscar perfiles...",
   "sidebar.noProfiles": "Sin perfiles.",
   "sidebar.noProfilesCta": "Haz clic en + para crear uno.",
@@ -191,11 +196,11 @@ export const es: Record<TranslationKey, string> = {
   "welcome.connectingTo": "Conectando a {host}...",
   "welcome.cancelConnect": "Cancelar",
   // Sidebar groups (derived, presentational only)
-  "sidebar.group.production": "PRODUCCIÓN",
-  "sidebar.group.development": "DESARROLLO",
-  "sidebar.group.certification": "CERTIFICACIÓN",
-  "sidebar.group.staging": "STAGING",
-  "sidebar.group.other": "PERFILES",
+  "sidebar.group.production": "Producción",
+  "sidebar.group.development": "Desarrollo",
+  "sidebar.group.certification": "Certificación",
+  "sidebar.group.staging": "Staging",
+  "sidebar.group.other": "Perfiles",
   // Connection dialog — folder field
   "connection.folder": "Carpeta",
   "connection.folderPlaceholder": "ej. Producción",
