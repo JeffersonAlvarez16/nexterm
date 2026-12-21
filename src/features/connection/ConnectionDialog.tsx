@@ -22,7 +22,11 @@ import type {
   ProxyJumpConfig,
   EnvironmentTag,
 } from "../../lib/types";
-import { classifyTestResult, type TestTone } from "./testResult";
+import {
+  classifyTestResult,
+  TEST_FAILURE_LABELS,
+  type TestTone,
+} from "./testResult";
 import { normalizeStartupCommands } from "./startupCommands";
 import { KeygenDialog } from "./KeygenDialog";
 
@@ -551,11 +555,11 @@ export function ConnectionDialog({
         [userId]: { tone: cls.tone, message: result.message },
       }));
     } catch (err) {
-      // Genuine network/unreachable error — Rust returned Err(AppError)
+      // The test never reached authentication (network, unreadable key…)
       setTestResults((prev) => ({
         ...prev,
         [userId]: {
-          tone: "danger" as TestTone,
+          tone: "error" as TestTone,
           message: err instanceof Error ? err.message : String(err),
         },
       }));
@@ -885,6 +889,7 @@ export function ConnectionDialog({
             {profile.users.map((user) => {
               const usernameError = errors[`user-${user.id}-username`];
               const keyPathError = errors[`user-${user.id}-keyPath`];
+              const testResult = testResults[user.id];
               return (
                 <div key={user.id} className="cd-user-row">
                   <div className="cd-user-row-line">
@@ -1117,19 +1122,15 @@ export function ConnectionDialog({
                               ? "cd-user-row-connect-untrusted"
                               : tr?.tone === "authFailed"
                                 ? "cd-user-row-connect-auth-failed"
-                                : tr?.tone === "danger"
+                                : tr
                                   ? "cd-user-row-connect-fail"
                                   : "";
                         const connTitle =
                           tr?.tone === "success"
                             ? t("connection.testSuccess")
-                            : tr?.tone === "authFailed"
-                              ? `${t("connection.testAuthFailed")}: ${tr.message}`
-                              : tr?.tone === "untrusted"
-                                ? `${t("connection.testUntrusted")}: ${tr.message}`
-                                : tr?.tone === "danger"
-                                  ? `${t("connection.testMitm")}: ${tr.message}`
-                                  : t("connection.testUser");
+                            : tr
+                              ? `${t(TEST_FAILURE_LABELS[tr.tone])}: ${tr.message}`
+                              : t("connection.testUser");
                         return (
                           <button
                             type="button"
@@ -1239,6 +1240,11 @@ export function ConnectionDialog({
 
                   {keyPathError && (
                     <div className="cd-field-error">{keyPathError}</div>
+                  )}
+                  {testResult && testResult.tone !== "success" && (
+                    <div className="cd-field-error" role="alert">
+                      {t(TEST_FAILURE_LABELS[testResult.tone])}: {testResult.message}
+                    </div>
                   )}
                 </div>
               );

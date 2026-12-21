@@ -5,7 +5,21 @@
 
 import type { TestConnectionResult } from "../../lib/types";
 
-export type TestTone = "success" | "authFailed" | "untrusted" | "danger";
+export type TestTone =
+  | "success"
+  | "authFailed"
+  | "untrusted"
+  | "danger"
+  /** The test could not run: unreachable host, unreadable key, etc. */
+  | "error";
+
+/** i18n key that introduces the message of each failed test. */
+export const TEST_FAILURE_LABELS = {
+  authFailed: "connection.testAuthFailed",
+  untrusted: "connection.testUntrusted",
+  danger: "connection.testMitm",
+  error: "connection.testFailed",
+} as const satisfies Record<Exclude<TestTone, "success">, string>;
 
 export interface TestClassification {
   tone: TestTone;

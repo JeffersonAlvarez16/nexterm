@@ -204,6 +204,59 @@ describe("ConnectionDialog — SSH key picker dropdown", () => {
   });
 });
 
+// ─── Test result message ──────────────────────────────────────────────────────
+
+describe("ConnectionDialog — test result message", () => {
+  async function runTest(testConnection: () => Promise<unknown>) {
+    vi.clearAllMocks();
+    currentMockProfiles = STABLE_PROFILES;
+    mockTauriInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_ssh_keys") return Promise.resolve([]);
+      if (cmd === "test_connection") return testConnection();
+      return Promise.resolve(undefined);
+    });
+    await renderDialogAndWaitForKeys();
+    fireEvent.change(screen.getByLabelText("connection.host"), {
+      target: { value: "10.0.0.1" },
+    });
+    fireEvent.change(screen.getByLabelText("connection.username"), {
+      target: { value: "dev" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTitle("connection.testUser"));
+    });
+  }
+
+  it("shows why the test failed without blaming the host key", async () => {
+    await runTest(() => Promise.reject("Key error: Key file not found: /tmp/key"));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "connection.testFailed: Key error: Key file not found: /tmp/key",
+    );
+    expect(alert).not.toHaveTextContent("connection.testMitm");
+    expect(STABLE_SAVE).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["trusted", "connection.testAuthFailed"],
+    ["unknown", "connection.testUntrusted"],
+    ["changed", "connection.testMitm"],
+  ])("shows the reason when the host key is %s", async (hostKey, label) => {
+    await runTest(() =>
+      Promise.resolve({ authenticated: false, hostKey, message: "details" }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(`${label}: details`);
+  });
+
+  it("shows no message when the test succeeds", async () => {
+    await runTest(() =>
+      Promise.resolve({ authenticated: true, hostKey: "trusted", message: "ok" }),
+    );
+    await screen.findByTitle("connection.testSuccess");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
 // ─── Folder input ─────────────────────────────────────────────────────────────
 
 describe("ConnectionDialog — folder field", () => {
