@@ -39,6 +39,48 @@ pub fn load_private_key(path: &Path, passphrase: Option<&str>) -> Result<Private
     decode_private_key(&key_data, passphrase, &path.display().to_string())
 }
 
+/// Load a private key that may need a passphrase the caller does not have yet.
+///
+/// Returns `Ok(None)` ONLY when the file really is an encrypted private key, so
+/// the caller can prompt. Every other failure (missing file, no permission, a
+/// `.pub` file, an unknown format) is returned as an error: asking for a
+/// passphrase would hide the actual problem.
+pub fn load_key_or_needs_passphrase(path: &Path) -> Result<Option<PrivateKey>, AppError> {
+    let err = match load_private_key(path, None) {
+        Ok(key) => return Ok(Some(key)),
+        Err(err) => err,
+    };
+    let Ok(data) = std::fs::read_to_string(path).map(Zeroizing::new) else {
+        return Err(err);
+    };
+    if is_encrypted_private_key(&data) {
+        return Ok(None);
+    }
+    if russh::keys::ssh_key::PublicKey::from_openssh(data.trim()).is_ok()
+        || path.extension().is_some_and(|ext| ext == "pub")
+    {
+        return Err(AppError::KeyError(format!(
+            "{} is a public key — select the private key file (same name without .pub)",
+            path.display()
+        )));
+    }
+    Err(err)
+}
+
+/// Whether `data` is a private key protected by a passphrase, in any format
+/// [`decode_private_key`] supports.
+fn is_encrypted_private_key(data: &str) -> bool {
+    if let Ok(key) = PrivateKey::from_openssh(data.as_bytes()) {
+        return key.is_encrypted();
+    }
+    // PKCS#8 (`BEGIN ENCRYPTED PRIVATE KEY`), legacy PEM (`Proc-Type: 4,ENCRYPTED`)
+    // and PuTTY (`Encryption: aes256-cbc`).
+    data.contains("BEGIN ENCRYPTED PRIVATE KEY")
+        || data.contains("Proc-Type: 4,ENCRYPTED")
+        || (data.trim_start().starts_with("PuTTY-User-Key-File-")
+            && !data.contains("Encryption: none"))
+}
+
 /// Decode a private key from its textual contents, trying every format we
 /// support, with optional passphrase decryption.
 ///
@@ -280,6 +322,64 @@ mr0wgcTcPXfyIfsFi3SUAq3beD6lLzcj5sAYNM2HBXirQN9XhBDitw==
         assert!(result.is_ok(), "PKCS#1 RSA file should load: {result:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_key(name: &str, contents: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        std::fs::write(&path, contents).unwrap();
+        (dir, path)
+    }
+
+    fn needs_passphrase_error(path: &Path) -> String {
+        match load_key_or_needs_passphrase(path) {
+            Err(AppError::KeyError(msg)) => msg,
+            other => panic!("expected KeyError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn missing_key_is_reported_instead_of_asking_for_a_passphrase() {
+        assert!(needs_passphrase_error(Path::new("/nonexistent/key")).contains("not found"));
+    }
+
+    #[test]
+    fn public_key_file_is_reported_instead_of_asking_for_a_passphrase() {
+        let (_dir, path) = write_key("id_ed25519.pub", "ssh-ed25519 AAAAC3Nza user@host\n");
+        assert!(needs_passphrase_error(&path).contains("is a public key"));
+    }
+
+    #[test]
+    fn unknown_format_is_reported_instead_of_asking_for_a_passphrase() {
+        let (_dir, path) = write_key("id_other", "this is not a key file");
+        assert!(needs_passphrase_error(&path).contains("Failed to load key"));
+    }
+
+    #[test]
+    fn encrypted_keys_still_ask_for_a_passphrase() {
+        let key = PrivateKey::random(
+            &mut russh::keys::ssh_key::rand_core::OsRng,
+            russh::keys::ssh_key::Algorithm::Ed25519,
+        )
+        .unwrap();
+        let openssh = key
+            .encrypt(&mut russh::keys::ssh_key::rand_core::OsRng, "secret")
+            .unwrap()
+            .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+            .unwrap();
+        let mut pkcs8 = Vec::new();
+        russh::keys::encode_pkcs8_pem_encrypted(&key, b"secret", 10, &mut pkcs8).unwrap();
+
+        for contents in [openssh.as_str(), std::str::from_utf8(&pkcs8).unwrap()] {
+            let (_dir, path) = write_key("id_encrypted", contents);
+            assert!(load_key_or_needs_passphrase(&path).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn unencrypted_key_loads_without_a_passphrase() {
+        let (_dir, path) = write_key("id_rsa", PKCS1_RSA_KEY);
+        assert!(load_key_or_needs_passphrase(&path).unwrap().is_some());
     }
 
     #[test]

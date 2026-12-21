@@ -253,9 +253,9 @@ pub fn resolve_jump_auth(
             passphrase_in_keychain,
         } => {
             let path = std::path::PathBuf::from(shellexpand::tilde(private_key_path).to_string());
-            match keys::load_private_key(&path, None) {
-                Ok(key) => Ok(Some(AuthMethod::PublicKey { key: Box::new(key) })),
-                Err(_) => {
+            match keys::load_key_or_needs_passphrase(&path)? {
+                Some(key) => Ok(Some(AuthMethod::PublicKey { key: Box::new(key) })),
+                None => {
                     if *passphrase_in_keychain {
                         if let Some(v) = vault {
                             if let Some(passphrase) =
@@ -1092,9 +1092,9 @@ pub fn resolve_auth_method(
             let path = std::path::PathBuf::from(shellexpand::tilde(private_key_path).to_string());
 
             // Try loading without passphrase first
-            match keys::load_private_key(&path, None) {
-                Ok(key) => Ok(Some(AuthMethod::PublicKey { key: Box::new(key) })),
-                Err(_) => {
+            match keys::load_key_or_needs_passphrase(&path)? {
+                Some(key) => Ok(Some(AuthMethod::PublicKey { key: Box::new(key) })),
+                None => {
                     // Key is encrypted — prefer explicitly-provided passphrase
                     if let Some(pp) = password {
                         let key = keys::load_private_key(&path, Some(pp))?;
