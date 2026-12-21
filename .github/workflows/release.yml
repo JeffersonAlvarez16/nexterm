@@ -221,7 +221,7 @@ jobs:
           for name in nexterm nexterm-mcp nexterm-remote-bridge; do
             binary="$MACOS/$name"
             test -x "$binary"
-            lipo -verify_arch arm64 x86_64 "$binary"
+            lipo "$binary" -verify_arch arm64 x86_64
             codesign --verify --strict --all-architectures --verbose=2 \
               -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$binary"
           done
