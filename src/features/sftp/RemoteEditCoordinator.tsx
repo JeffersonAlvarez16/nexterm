@@ -11,6 +11,7 @@ import { tauriInvoke } from "../../lib/tauri";
 import type { FileContent, TransferEvent } from "../../lib/types";
 import { useRemoteEditStore } from "../../stores/remoteEditStore";
 import { RemoteDiffModal } from "./RemoteDiffModal";
+import { protectArchiveClose } from "../archive/ArchiveCloseCoordinator";
 
 function normalizeMtime(value: unknown): number | null {
   if (typeof value === "number") return value;
@@ -118,6 +119,10 @@ export function RemoteEditCoordinator() {
 
     void getCurrentWindow()
       .onCloseRequested((event) => {
+        if (protectArchiveClose("window", () => { void getCurrentWindow().close(); })) {
+          event.preventDefault();
+          return;
+        }
         const hasPending = Object.values(useRemoteEditStore.getState().sessions).some(
           (session) => session.dirty || session.syncing,
         );

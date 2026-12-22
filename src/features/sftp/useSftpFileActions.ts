@@ -6,6 +6,7 @@
 import { useCallback } from "react";
 import { open as openDialog, save } from "@tauri-apps/plugin-dialog";
 import { useI18n } from "../../lib/i18n";
+import { isArchiveName, openRemoteArchive } from "../archive/archiveModel";
 import { tauriInvoke } from "../../lib/tauri";
 import type { SessionId } from "../../lib/types";
 import { useEditorStore } from "../../stores/editorStore";
@@ -94,8 +95,12 @@ export function useSftpFileActions({
 					// Only open files and symlinks-to-files (not directories)
 					if (!isOpenableFile(entry)) return;
 					const extFileName = entry.name;
+					if (isArchiveName(extFileName)) {
+						openRemoteArchive(sessionId, entry.path);
+						break;
+					}
 
-					// For remote files: route to in-app editor for text files.
+					// For other remote files: route to in-app editor for text files.
 					// Binary files and very large files (>15 MB) fall back to external-open.
 					// We open in the editor optimistically — if the Rust side detects binary,
 					// the editor will show an error state with a "use external app" hint.

@@ -11,6 +11,8 @@ import { PathBar } from "./PathBar";
 import { FilePaneRow } from "./FilePaneRow";
 import { REMOTE_LISTING_PREVIEW_LIMIT } from "./remoteListing";
 import { useI18n, type TranslationKey } from "../../lib/i18n";
+import { hasOpenDialog } from "../../lib/useGlobalShortcuts";
+import { isArchiveName } from "../archive/archiveModel";
 import type { FileEntry, SearchResult } from "../../lib/types";
 import { isCompact, listingPath, materializeEntry, type ListingEntry } from "./listingEntries";
 import type { SortConfig, SortField } from "./sftp.types";
@@ -240,7 +242,7 @@ export function FilePane({
     useEffect(() => {
         if (!onSearchQueryChange) return; // only for panes with search enabled
         const handler = (e: KeyboardEvent) => {
-            if ((e.ctrlKey || e.metaKey) && e.key === "f") {
+            if ((e.ctrlKey || e.metaKey) && e.key === "f" && !hasOpenDialog(true) && !searchInputRef.current?.closest("[inert]")) {
                 e.preventDefault();
                 searchInputRef.current?.focus();
             }
@@ -407,28 +409,37 @@ export function FilePane({
         ],
     );
 
+    const focusArchiveEntry = useCallback((entry: FileEntry) => {
+        if (source !== "remote" || !isOpenableFile(entry) || !isArchiveName(entry.name)) return;
+        const index = sortedEntries.findIndex(row => listingPath(row, shownPath) === entry.path);
+        if (index >= 0) setFocusedIndex(index);
+    }, [source, sortedEntries, shownPath]);
+
     const handleRowClick = useCallback(
         (entry: FileEntry, e: React.MouseEvent) => {
             tableBodyRef.current?.focus({ preventScroll: true });
-            if (readOnly || !onSelectionChange) return;
+            if (readOnly) return;
+            focusArchiveEntry(entry);
+            if (!onSelectionChange) return;
             onSelectionChange(
                 nextRowClickSelection(entry, e, selectedEntries, sortedEntries, shownPath),
             );
         },
-        [readOnly, selectedEntries, onSelectionChange, sortedEntries, shownPath],
+        [readOnly, focusArchiveEntry, selectedEntries, onSelectionChange, sortedEntries, shownPath],
     );
 
     const handleRowContextMenu = useCallback(
         (entry: FileEntry, isSelected: boolean, e: React.MouseEvent) => {
             e.preventDefault();
             e.stopPropagation();
+            focusArchiveEntry(entry);
             // Select the entry if not already selected
             if (!isSelected && onSelectionChange) {
                 onSelectionChange(new Set([entry.path]));
             }
             onContextMenu?.(e, entry);
         },
-        [onSelectionChange, onContextMenu],
+        [focusArchiveEntry, onSelectionChange, onContextMenu],
     );
 
     const handleDragStart = useCallback(

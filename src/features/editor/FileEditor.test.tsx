@@ -1,0 +1,37 @@
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { Dialog } from "../../components/ui/Dialog";
+import { I18nProvider } from "../../lib/i18n";
+import { tauriInvoke } from "../../lib/tauri";
+import { useEditorStore } from "../../stores/editorStore";
+import { installNativeDialog } from "../../test/nativeDialog";
+import { FileEditor } from "./FileEditor";
+
+vi.mock("../../lib/tauri", () => ({ tauriInvoke: vi.fn() }));
+afterEach(cleanup);
+
+it("blocks the ordinary editor's save shortcut under an archive modal and preserves saving when the editor regains focus", async () => {
+  installNativeDialog();
+  const invoke = vi.mocked(tauriInvoke).mockReset();
+  invoke.mockResolvedValueOnce({ content:"original" }).mockResolvedValueOnce(undefined);
+  const sessionId = "regular-editor-session";
+  useEditorStore.getState().openDoc({ sessionId, source:"remote", name:"test.txt", path:"/srv/test.txt" });
+  const ui = (open: boolean) => <I18nProvider>
+    <FileEditor sessionId={sessionId} />
+    <Dialog open={open} title="Archive confirmation" aria-label="Archive confirmation" aria-modal={true} onClose={() => {}}><button>Cancel</button></Dialog>
+  </I18nProvider>;
+  const { rerender, unmount } = render(ui(false));
+  const editor = await screen.findByRole("textbox", { name:/test.txt/ });
+  fireEvent.change(editor, { target:{ value:"edited" } });
+  rerender(ui(true));
+  fireEvent.keyDown(screen.getByRole("button", { name:"Cancel" }), { ctrlKey:true, key:"s" });
+  expect(invoke.mock.calls.map(([command]) => command)).toEqual(["sftp_read_file"]);
+  expect(editor).toHaveValue("edited");
+  rerender(ui(false));
+  fireEvent.keyDown(editor, { ctrlKey:true, key:"s" });
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("sftp_write_file", { sessionId, remotePath:"/srv/test.txt", content:"edited" }));
+  await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
+  unmount();
+  const key = useEditorStore.getState().activeDocs.get(sessionId);
+  if (key) useEditorStore.getState().closeDoc(key, sessionId);
+});

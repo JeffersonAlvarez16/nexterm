@@ -8,56 +8,17 @@
 //   - Loading, error, saving states
 //   - Empty state when no docs open
 
-import { useCallback, useEffect, useRef, useMemo } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import { useEditorStore, isDocDirty } from "../../stores/editorStore";
 import type { DocKey } from "../../stores/editorStore";
 import type { SessionId } from "../../lib/types";
 import { useFileEditor } from "./useFileEditor";
+import { TextEditorSurface } from "./TextEditorSurface";
 import { useI18n } from "../../lib/i18n";
+import { hasOpenDialog } from "../../lib/useGlobalShortcuts";
 
 interface FileEditorProps {
   sessionId: SessionId;
-}
-
-// ─── Gutter ─────────────────────────────────────────────
-
-interface GutterProps {
-  lineCount: number;
-  scrollTop: number;
-  lineHeight: number;
-}
-
-function LineGutter({ lineCount, scrollTop, lineHeight }: GutterProps) {
-  const gutterRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (gutterRef.current) {
-      gutterRef.current.scrollTop = scrollTop;
-    }
-  }, [scrollTop]);
-
-  // Only render visible lines + a small buffer to avoid huge DOMs
-  const lines = useMemo(() => {
-    return Array.from({ length: Math.max(lineCount, 1) }, (_, i) => i + 1);
-  }, [lineCount]);
-
-  return (
-    <div
-      ref={gutterRef}
-      className="editor-gutter"
-      aria-hidden="true"
-    >
-      {lines.map((n) => (
-        <div
-          key={n}
-          className="editor-gutter-line"
-          style={{ height: lineHeight }}
-        >
-          {n}
-        </div>
-      ))}
-    </div>
-  );
 }
 
 // ─── FileEditor ──────────────────────────────────────────
@@ -85,10 +46,6 @@ export function FileEditor({ sessionId }: FileEditorProps) {
   const activeKey = activeDocs.get(sessionId) ?? null;
   const activeDoc = activeKey ? docs.get(activeKey) ?? null : null;
 
-  // Textarea scroll state for gutter sync
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const scrollTopRef = useRef(0);
-
   // Load effect: fire when a doc transitions to loading=true
   useEffect(() => {
     if (!activeDoc || !activeDoc.loading) return;
@@ -99,7 +56,7 @@ export function FileEditor({ sessionId }: FileEditorProps) {
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
       const isSave = (e.metaKey || e.ctrlKey) && e.key === "s";
-      if (!isSave) return;
+      if (!isSave || e.defaultPrevented || hasOpenDialog(true)) return;
       e.preventDefault();
 
       if (!activeDoc || activeDoc.loading || activeDoc.saving) return;
@@ -129,26 +86,9 @@ export function FileEditor({ sessionId }: FileEditorProps) {
     );
   }, [activeDoc, saveDoc]);
 
-  const handleChange = useCallback(
-    (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-      if (!activeKey) return;
-      setContent(activeKey, e.target.value);
-    },
-    [activeKey, setContent],
-  );
-
-  const handleScroll = useCallback(
-    (e: React.UIEvent<HTMLTextAreaElement>) => {
-      scrollTopRef.current = e.currentTarget.scrollTop;
-      // Force gutter re-sync by triggering a state-free rAF
-      const el = e.currentTarget;
-      const gutter = el.previousElementSibling as HTMLElement | null;
-      if (gutter) {
-        gutter.scrollTop = el.scrollTop;
-      }
-    },
-    [],
-  );
+  const handleChange = useCallback((value: string) => {
+    if (activeKey) setContent(activeKey, value);
+  }, [activeKey, setContent]);
 
   const handleTabClick = useCallback(
     (key: DocKey) => {
@@ -175,14 +115,6 @@ export function FileEditor({ sessionId }: FileEditorProps) {
       </div>
     );
   }
-
-  // ── Line count for gutter ────────────────────────────
-  const lineCount = activeDoc
-    ? (activeDoc.content.match(/\n/g)?.length ?? 0) + 1
-    : 1;
-
-  // Approximate line height in px for gutter (monospace, fs-body = 13px, lh-body = 1.5)
-  const LINE_HEIGHT_PX = 19; // 13 * 1.5 ≈ 19.5 → 19px avoids rounding drift
 
   const dirty = activeDoc ? isDocDirty(activeDoc) : false;
 
@@ -266,25 +198,11 @@ export function FileEditor({ sessionId }: FileEditorProps) {
             </div>
           )}
           {!activeDoc.loading && !activeDoc.error && (
-            <div className="editor-content-area">
-              <LineGutter
-                lineCount={lineCount}
-                scrollTop={scrollTopRef.current}
-                lineHeight={LINE_HEIGHT_PX}
-              />
-              <textarea
-                ref={textareaRef}
-                className="editor-textarea"
-                value={activeDoc.content}
-                onChange={handleChange}
-                onScroll={handleScroll}
-                spellCheck={false}
-                autoComplete="off"
-                autoCorrect="off"
-                autoCapitalize="off"
-                aria-label={`Editor: ${activeDoc.path}`}
-              />
-            </div>
+            <TextEditorSurface
+              value={activeDoc.content}
+              label={`Editor: ${activeDoc.path}`}
+              onChange={handleChange}
+            />
           )}
         </div>
       )}

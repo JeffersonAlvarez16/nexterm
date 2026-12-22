@@ -4,6 +4,7 @@
 // keyboard shortcuts that drive the active pane (Alt+Arrows, Tab).
 
 import { useEffect, useRef, type RefObject } from "react";
+import { hasOpenDialog } from "../../lib/useGlobalShortcuts";
 import type { PaneSource } from "./sftp.types";
 import type { useSftp } from "./useSftp";
 
@@ -48,6 +49,7 @@ export function useSftpBootstrap(
 }
 
 interface UseSftpShortcutsParams {
+	enabled?: boolean;
 	sftp: SftpApi;
 	activePane: PaneSource;
 	setActivePane: (pane: PaneSource) => void;
@@ -57,6 +59,7 @@ interface UseSftpShortcutsParams {
 
 /** Global keyboard shortcuts (PR3): Alt+Left/Right/Up navigation and Tab pane switch. */
 export function useSftpShortcuts({
+	enabled = true,
 	sftp,
 	activePane,
 	setActivePane,
@@ -64,7 +67,9 @@ export function useSftpShortcuts({
 	remotePaneRef,
 }: UseSftpShortcutsParams) {
 	useEffect(() => {
+		if (!enabled) return;
 		const handler = (e: KeyboardEvent) => {
+			if (e.defaultPrevented || hasOpenDialog(true)) return;
 			// Ignore when typing in inputs
 			if (
 				e.target instanceof HTMLInputElement ||
@@ -133,5 +138,5 @@ export function useSftpShortcuts({
 
 		window.addEventListener("keydown", handler);
 		return () => window.removeEventListener("keydown", handler);
-	}, [activePane, sftp]);
+	}, [activePane, sftp, enabled]);
 }

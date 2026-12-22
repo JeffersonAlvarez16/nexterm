@@ -18,6 +18,7 @@ interface DialogProps {
         "aria-labelledby"?: string;
         /** Literal accessible name, used when there is no visible labelling element. */
         "aria-label"?: string;
+        "aria-modal"?: boolean;
         /**
          * When false, the dialog only closes via the X button or a change to
          * the open prop. Backdrop clicks and the Escape key are ignored. Default true.
@@ -34,6 +35,7 @@ export function Dialog({
         className = "",
         "aria-labelledby": ariaLabelledby,
         "aria-label": ariaLabel,
+        "aria-modal": ariaModal,
         dismissable = true,
 }: DialogProps) {
         const dialogRef = useRef<HTMLDialogElement>(null);
@@ -115,6 +117,7 @@ export function Dialog({
                         style={{ width }}
                         aria-labelledby={ariaLabelledby}
                         aria-label={ariaLabel}
+                        aria-modal={ariaModal}
                         onCancel={(e) => {
                                 // Don't intercept Escape intended for a nested dialog.
                                 if (e.target === e.currentTarget && !dismissable) e.preventDefault();
