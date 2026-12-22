@@ -135,8 +135,16 @@ pub(crate) async fn cleanup_stage(sftp: &impl Files, path: &str, stamp: Option<F
     }
 }
 
-async fn absent(sftp: &impl Files, path: &str) -> bool {
+pub(super) async fn absent(sftp: &impl Files, path: &str) -> bool {
     matches!(sftp.lstat(path).await, Err(error) if super::is_no_such_file(&error))
+}
+
+pub(super) async fn can_restore(
+    sftp: &impl Files,
+    destination: &str,
+    rename: RenameCapabilities,
+) -> bool {
+    rename.restore_no_replace && absent(sftp, destination).await
 }
 
 pub(crate) fn uncertain(error: &Error) -> bool {
@@ -225,8 +233,7 @@ pub(crate) async fn replace<E>(
     if !original.matches(sftp, &backup).await {
         return Err(changed("recovery backup"));
     }
-    if rename.restore_no_replace
-        && absent(sftp, destination).await
+    if can_restore(sftp, destination, rename).await
         && sftp.rename(&backup, destination).await.is_ok()
     {
         Err(failure)
