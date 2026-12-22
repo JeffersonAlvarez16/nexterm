@@ -66,7 +66,13 @@ pub(super) fn read_private_file(
     limit: usize,
     bytes: &mut Vec<u8>,
 ) -> io::Result<bool> {
-    for _ in 0..8 {
+    // Each retry only loses to a replacement that lands inside this short window.
+    // Eight immediate tries could all lose on a busy machine; stay bounded, but
+    // let the writer finish between tries.
+    for attempt in 0..64 {
+        if attempt > 0 {
+            std::thread::yield_now();
+        }
         let named = match fs::symlink_metadata(path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             result => result?,
