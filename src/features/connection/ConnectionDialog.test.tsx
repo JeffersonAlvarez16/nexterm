@@ -515,6 +515,40 @@ describe("ConnectionDialog — save and connect", () => {
     if (secret) expect(onConnect.mock.calls[0]?.[3]?.jumpHost).toEqual(saved);
   });
 
+  it("separates the bastion entry on plain Save and keeps it after the credential write fails", async () => {
+    const jumpHost = { id: "jump-1", host: "relay.test", port: 22, user: "relay", authMethod: { type: "password" as const } };
+    const onConnect = vi.fn();
+    await renderExistingBastion(jumpHost, onConnect);
+    // Like the store: the profile is persisted before the credential write fails.
+    vi.mocked(STABLE_SAVE).mockImplementationOnce(async (saved: ConnectionProfile) => {
+      currentMockProfiles = [saved];
+      throw new ProfileCredentialWriteError("p-jump", "locked");
+    });
+    fireEvent.change(document.querySelector("#jump-host")!, { target: { value: "new-relay.test" } });
+    fireEvent.change(document.querySelector("#jump-password")!, { target: { value: "fixture" } });
+    await act(async () => fireEvent.click(screen.getByText("connection.save")));
+    const persisted = currentMockProfiles[0]!.jumpHost!;
+    expect(persisted.host).toBe("new-relay.test");
+    expect(persisted.id).not.toBe("jump-1");
+
+    await act(async () => fireEvent.click(screen.getByText("connection.saveConnect")));
+    expect((STABLE_SAVE.mock.calls[1]![0] as ConnectionProfile).jumpHost).toEqual(persisted);
+    expect(onConnect.mock.calls[0]?.[3]?.jumpHost).toEqual(persisted);
+  });
+
+  it("keeps the stored bastion entry when a failed save is undone in the form", async () => {
+    const jumpHost = { id: "jump-1", host: "relay.test", port: 22, user: "relay", authMethod: { type: "password" as const } };
+    await renderExistingBastion(jumpHost, vi.fn());
+    vi.mocked(STABLE_SAVE).mockRejectedValueOnce(new Error("disk"));
+    const host = document.querySelector("#jump-host")!;
+    fireEvent.change(host, { target: { value: "new-relay.test" } });
+    fireEvent.change(document.querySelector("#jump-password")!, { target: { value: "fixture" } });
+    await act(async () => fireEvent.click(screen.getByText("connection.saveConnect")));
+    fireEvent.change(host, { target: { value: "relay.test" } });
+    await act(async () => fireEvent.click(screen.getByText("connection.saveConnect")));
+    expect((STABLE_SAVE.mock.calls[1]![0] as ConnectionProfile).jumpHost).toEqual(jumpHost);
+  });
+
   it("stores other users' secrets on Save & Connect", async () => {
     const onConnect = vi.fn();
     await fillAndRender(onConnect);

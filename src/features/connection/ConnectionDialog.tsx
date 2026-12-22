@@ -538,14 +538,17 @@ export function ConnectionDialog({
           credentials.push({ userId: null, value, type: usesKey ? "passphrase" : "password" });
         } else if (value) {
           bastionSecret = value;
-          // The stored credential belongs to the previous bastion. If the new one
-          // rejects the typed value, a retry must not send it the old credential.
-          const stored = profiles.find((p) => p.id === profile.id)?.jumpHost;
-          if (stored && !sameBastionLogin(stored, profileToSave.jumpHost)) {
-            profileToSave.jumpHost = { ...profileToSave.jumpHost, id: crypto.randomUUID() };
-            setJumpHost(profileToSave.jumpHost);
-          }
         }
+        // The id names the vault entry. Derive it from the persisted profile on every
+        // save, so a failed save cannot leave the form pointing at the wrong entry. A
+        // value typed for another bastion gets its own entry: if it is rejected or not
+        // stored, a retry must not send the new bastion the previous one's credential.
+        const stored = profiles.find((p) => p.id === profile.id)?.jumpHost;
+        const keepsEntry = !value || (stored && sameBastionLogin(stored, profileToSave.jumpHost));
+        profileToSave.jumpHost = {
+          ...profileToSave.jumpHost,
+          id: keepsEntry ? (stored ?? profileToSave.jumpHost).id : crypto.randomUUID(),
+        };
       }
       const id = await saveProfile(profileToSave, { credentials });
       if (!isCurrent()) return; // Cancelled while saving: nothing to close or connect.
