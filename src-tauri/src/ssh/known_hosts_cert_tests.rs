@@ -92,6 +92,252 @@ impl Fixture {
     }
 }
 
+fn hashed_host(host: &str) -> String {
+    let salt = [17; 20];
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut mac = Hmac::<Sha1>::new_from_slice(&salt).unwrap();
+    mac.update(host.as_bytes());
+    format!(
+        "|1|{}|{}",
+        b64.encode(salt),
+        b64.encode(mac.finalize().into_bytes())
+    )
+}
+
+#[test]
+fn hashed_revocation_matches_mixed_case_host() {
+    let f = Fixture::new();
+    let upper = HOST.to_ascii_uppercase();
+    for port in [PORT, 2222] {
+        let lookup = format_host_pattern(HOST, port);
+        let line = format!(
+            "{}@revoked {} {}\n",
+            f.anchor(&lookup),
+            hashed_host(&lookup),
+            f.ca.public_key().to_openssh().unwrap()
+        );
+        assert!(matches!(
+            classify_presented_key(&parse_known_hosts_str(&line), &upper, port, &f.valid(), NOW),
+            Ok(HostKeyStatus::Revoked)
+        ));
+    }
+}
+
+#[test]
+fn hashed_authorities_and_rotation_support_canonical_and_literal_spelling() {
+    let f = Fixture::new();
+    let upper = HOST.to_ascii_uppercase();
+    let port = 2222;
+    let canonical = hashed_host(&format!("[{HOST}]:{port}"));
+    let legacy = hashed_host(&format!("[{upper}]:{port}"));
+    for pattern in [canonical, legacy] {
+        let anchor = f.anchor(&pattern);
+        assert!(matches!(
+            classify_presented_key(
+                &parse_known_hosts_str(&anchor),
+                &upper,
+                port,
+                &f.valid(),
+                NOW
+            ),
+            Ok(HostKeyStatus::Trusted)
+        ));
+        let old = format!(
+            "{anchor}{pattern} {}\n",
+            f.subject.public_key().to_openssh().unwrap()
+        );
+        let new = format!(
+            "[{HOST}]:{port} {}",
+            f.ca.public_key().to_openssh().unwrap()
+        );
+        assert_eq!(
+            rewrite_known_hosts_contents(&old, &upper, port, &new),
+            format!("{anchor}{new}\n")
+        );
+    }
+}
+
+#[test]
+fn unrelated_revocation_preserves_plain_key_negotiation() {
+    let f = Fixture::new();
+    let path = f.dir.path().join("known_hosts");
+    let pin = f.subject.public_key().to_openssh().unwrap();
+    let revoked = f.ca.public_key().to_openssh().unwrap();
+    std::fs::write(&path, format!("{HOST} {pin}\n@revoked {HOST} {revoked}\n")).unwrap();
+    let mut verifier = HostVerifier::load_at(&path, HOST, PORT).unwrap();
+    let mut preferred = russh::Preferred::DEFAULT;
+    verifier.enable_certificates(&mut preferred);
+    assert!(preferred.host_key_certificates.is_empty());
+    assert!(matches!(
+        verifier.verify(&f.subject.public_key().clone().into()),
+        Ok(HostKeyStatus::Trusted)
+    ));
+    assert!(matches!(
+        verifier.verify(&f.ca.public_key().clone().into()),
+        Ok(HostKeyStatus::Revoked)
+    ));
+}
+
+#[derive(Clone, Copy)]
+struct Peer;
+impl russh::server::Handler for Peer {
+    type Error = russh::Error;
+    async fn auth_none(&mut self, _: &str) -> Result<russh::server::Auth, Self::Error> {
+        Ok(russh::server::Auth::Accept)
+    }
+}
+
+#[tokio::test]
+async fn already_authenticated_host_or_ca_revoked_before_rekey_disconnects() {
+    for certificate in [false, true] {
+        let f = Fixture::new();
+        let path = f.dir.path().join("known_hosts");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let (policy, revoked, certificates) = if certificate {
+            let cert = f.certificate(
+                &f.ca,
+                CertType::Host,
+                Some(HOST),
+                (now - 1, now + 60),
+                false,
+            );
+            (
+                f.anchor(HOST),
+                f.ca.public_key(),
+                vec![cert.certificate().unwrap().clone()],
+            )
+        } else {
+            (
+                format!("{HOST} {}\n", f.subject.public_key().to_openssh().unwrap()),
+                f.subject.public_key(),
+                Vec::new(),
+            )
+        };
+        std::fs::write(&path, &policy).unwrap();
+        let (mut handler, _, _, _, disconnect) =
+            crate::ssh::handler::SshClientHandler::new(HOST.into(), PORT);
+        let verifier = HostVerifier::load_at(&path, HOST, PORT).unwrap();
+        let mut config = crate::ssh::session::build_client_config();
+        verifier.enable_certificates(&mut config.preferred);
+        handler.host_verifier = Some(verifier);
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let server_config = russh::server::Config {
+            keys: vec![f.subject.clone()],
+            certificates,
+            ..Default::default()
+        };
+        let (_server, client) = tokio::join!(
+            russh::server::run_stream(std::sync::Arc::new(server_config), server, Peer),
+            russh::client::connect_stream(std::sync::Arc::new(config), client, handler)
+        );
+        let mut client = client.unwrap();
+        assert!(client.authenticate_none("test").await.unwrap().success());
+        std::fs::write(
+            &path,
+            format!(
+                "{policy}@revoked {HOST} {}\n",
+                revoked.to_openssh().unwrap()
+            ),
+        )
+        .unwrap();
+        client.rekey_soon().await.unwrap();
+        let reason = tokio::time::timeout(std::time::Duration::from_secs(2), disconnect)
+            .await
+            .expect("revoked identity survived rekey")
+            .unwrap();
+        assert!(reason.to_ascii_lowercase().contains("revoked"), "{reason}");
+    }
+}
+
+#[cfg(unix)] // The isolated child selects a temporary home via HOME.
+#[tokio::test]
+async fn user_certificate_handshake_explains_rejection_without_trust_prompt() {
+    const FIXTURE_HOME: &str = "NEXTERM_USER_CERT_TEST_HOME";
+    const TEST_NAME: &str = "ssh::known_hosts::cert_tests::user_certificate_handshake_explains_rejection_without_trust_prompt";
+    let Some(home) = std::env::var_os(FIXTURE_HOME).map(PathBuf::from) else {
+        let home = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env("HOME", home.path())
+            .env(FIXTURE_HOME, home.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+    let f = Fixture::new();
+    let host = "127.0.0.1";
+    assert_eq!(known_hosts_path(), home.join(".ssh/known_hosts"));
+    std::fs::create_dir(home.join(".ssh")).unwrap();
+    let cert = f.certificate(&f.ca, CertType::User, Some(host), (NOW, NOW + 1), false);
+    for with_cert in [true, false] {
+        let listener = tokio::net::TcpListener::bind((host, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(known_hosts_path(), f.anchor(&format!("[{host}]:{port}"))).unwrap();
+        let config = russh::server::Config {
+            keys: vec![f.subject.clone()],
+            certificates: if with_cert {
+                vec![cert.certificate().unwrap().clone()]
+            } else {
+                Vec::new()
+            },
+            ..Default::default()
+        };
+        let server = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let session = russh::server::run_stream(std::sync::Arc::new(config), socket, Peer)
+                .await
+                .unwrap();
+            // Both client cases refuse the peer during the handshake.
+            let _ = session.await;
+        };
+        let profile = crate::profile::ConnectionProfile {
+            host: host.into(),
+            port,
+            ..Default::default()
+        };
+        let (_, handshake, mut channels) = crate::ssh::session::prepare_connection(&profile);
+        let result = async {
+            let client = crate::ssh::session::do_handshake(handshake, &profile, None);
+            tokio::pin!(client);
+            tokio::select! {
+                result = &mut client => {
+                    assert!(with_cert, "bare key failed before the trust decision");
+                    result
+                }
+                Ok(request) = &mut channels.hk_request_rx => {
+                    assert!(!with_cert, "a user certificate opened a trust prompt");
+                    assert!(matches!(request.status, HostKeyStatus::Unknown { .. }));
+                    channels.hk_response_tx.send(crate::state::HostKeyVerificationResponse::Reject).unwrap();
+                    client.await
+                }
+            }
+        };
+        let (_server, result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(server, result)
+        })
+        .await
+        .unwrap();
+        let Err(error) = result else {
+            panic!("an untrusted identity was accepted");
+        };
+        let expected = if with_cert {
+            "Host certificate rejected: expected a host certificate"
+        } else {
+            "SSH error: Unknown server key"
+        };
+        assert_eq!(error.to_string(), expected);
+    }
+}
+
 #[test]
 fn accepts_valid_certificate_from_one_of_several_host_cas() {
     let f = Fixture::new();

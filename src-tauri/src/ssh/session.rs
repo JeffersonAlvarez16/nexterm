@@ -201,6 +201,15 @@ impl russh::client::Handler for BastionHandler {
         *self.status.lock().unwrap() = Some(status);
         Ok(trusted)
     }
+
+    async fn kex_done(
+        &mut self,
+        _: Option<&[u8]>,
+        _: &russh::Names,
+        _: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        self.verifier.kex_done()
+    }
 }
 
 /// Pure decision: does this handshake run over a pre-established (bastion)
@@ -278,6 +287,7 @@ pub(crate) async fn authenticate_bastion(
     stored: StoredAuthSecret,
 ) -> Result<(russh::client::Handle<BastionHandler>, bool), AppError> {
     let (config, verifier) = configure_host_verification(&jump.host, jump.port)?;
+    let host_check = verifier.initial_check();
     let addr = (jump.host.as_str(), jump.port);
 
     let hk_status: Arc<std::sync::Mutex<Option<HostKeyStatus>>> =
@@ -297,7 +307,7 @@ pub(crate) async fn authenticate_bastion(
 
     // When check_server_key returns Ok(false) (Unknown/Changed/Revoked),
     // `connect` returns Err — so branch on the captured status FIRST; only a
-    // `None` status means the failure was a genuine network/protocol error.
+    // `None` status means verification did not return a classification.
     let captured_status = hk_status.lock().unwrap().take();
 
     let mut bastion = match captured_status {
@@ -309,7 +319,7 @@ pub(crate) async fn authenticate_bastion(
                 &jump.host, jump.port, status,
             )));
         }
-        None => connect_result.map_err(AppError::Ssh)?,
+        None => connect_result.map_err(|error| host_check.connection_error(error))?,
     };
 
     // ── Step 3: Authenticate to the bastion (credentials zeroized) ──
@@ -634,6 +644,7 @@ pub async fn do_handshake(
     bastion: Option<BastionConnection>,
 ) -> Result<SessionHandle, AppError> {
     let (config, verifier) = configure_host_verification(&profile.host, profile.port)?;
+    let host_check = verifier.initial_check();
     handshake.handler.host_verifier = Some(verifier);
     let config = Arc::new(config);
 
@@ -650,7 +661,7 @@ pub async fn do_handshake(
         )
         .await
         .map_err(|_| AppError::ConnectionTimeout)?
-        .map_err(AppError::Ssh)?;
+        .map_err(|error| host_check.connection_error(error))?;
         (ssh_handle, Some(handle))
     } else {
         // Direct path — byte-for-byte equivalent to the original implementation.
@@ -661,7 +672,7 @@ pub async fn do_handshake(
         )
         .await
         .map_err(|_| AppError::ConnectionTimeout)?
-        .map_err(AppError::Ssh)?;
+        .map_err(|error| host_check.connection_error(error))?;
         (ssh_handle, None)
     };
 
@@ -922,9 +933,10 @@ async fn authenticate_agent(
     match russh::keys::agent::client::AgentClient::connect_named_pipe(OPENSSH_AGENT_PIPE).await {
         Ok(agent) => agent_authenticate(ssh, username, pin, agent).await,
         Err(_) => {
-            // Fall back to Pageant (PuTTY's agent). `connect_pageant` is
-            // infallible in russh::keys (it constructs the stream lazily).
-            let agent = russh::keys::agent::client::AgentClient::connect_pageant().await;
+            // Fall back to Pageant (PuTTY's agent).
+            let agent = russh::keys::agent::client::AgentClient::connect_pageant()
+                .await
+                .map_err(|error| AppError::Agent(format!("Pageant unavailable: {error}")))?;
             agent_authenticate(ssh, username, pin, agent).await
         }
     }

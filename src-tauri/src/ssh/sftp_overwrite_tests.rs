@@ -21,6 +21,10 @@ struct Server {
     replace_stage: bool,
     replace_backup: bool,
     cancel_after_backup: Option<CancellationToken>,
+    reject_write: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
 }
 
 impl Server {
@@ -36,6 +40,7 @@ impl Server {
             replace_stage: false,
             replace_backup: false,
             cancel_after_backup: None,
+            reject_write: None,
         }
     }
 }
@@ -101,6 +106,12 @@ impl Handler for Server {
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, StatusCode> {
+        if let Some((waiting, release)) = self.reject_write.take() {
+            waiting.send(()).unwrap();
+            release.await.unwrap();
+            self.disk.lock().unwrap().actions.push("write failed");
+            return Err(StatusCode::PermissionDenied);
+        }
         let mut disk = self.disk.lock().unwrap();
         let file = disk
             .files
@@ -296,6 +307,65 @@ async fn exercise_upload(
     .await
     .and_then(|outcome| outcome.into_result(DESTINATION));
     (disk, result)
+}
+
+#[tokio::test]
+async fn sequential_upload_does_not_credit_a_held_and_rejected_write() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("upload");
+    tokio::fs::write(&path, b"rejected data").await.unwrap();
+    let file = tokio::fs::File::open(&path).await.unwrap();
+    let disk = Arc::new(Mutex::new(Disk::default()));
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (waiting, received) = tokio::sync::oneshot::channel();
+    let (release, hold) = tokio::sync::oneshot::channel();
+    let mut handler = Server::new(disk.clone());
+    handler.reject_write = Some((waiting, hold));
+    russh_sftp::server::run(server, handler).await;
+    let sftp = SftpSession::new(client).await.unwrap();
+    let (events, mut observed) = tokio::sync::mpsc::unbounded_channel();
+    let channel = Channel::new(move |body: tauri::ipc::InvokeResponseBody| {
+        events
+            .send(body.deserialize::<serde_json::Value>().unwrap())
+            .unwrap();
+        Ok(())
+    });
+    let progress = Progress::new(&channel, uuid::Uuid::nil(), 13);
+    let cancel = CancellationToken::new();
+    let upload = upload_to_destination(&sftp, None, DESTINATION, file, &progress, &cancel, true);
+    let during_write = async {
+        received.await.unwrap();
+        // The shared-session path only stages new files. Model a destination
+        // created by another client after the absence check.
+        disk.lock()
+            .unwrap()
+            .files
+            .insert(DESTINATION.into(), b"keep it".to_vec());
+        let early = tokio::time::timeout(Duration::from_millis(50), observed.recv()).await;
+        release.send(()).unwrap();
+        early
+    };
+    let (result, early) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(upload, during_write)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(AppError::Sftp(_))));
+    let disk = disk.lock().unwrap();
+    assert_eq!(disk.files.get(DESTINATION).unwrap(), b"keep it");
+    assert!(!disk
+        .actions
+        .iter()
+        .any(|action| matches!(*action, "publish" | "backup" | "posix-rename")));
+    assert!(
+        early.is_err(),
+        "progress was sent before WRITE was acknowledged: {early:?}"
+    );
+    progress.flush();
+    assert!(
+        observed.try_recv().is_err(),
+        "the rejected WRITE was counted"
+    );
 }
 
 #[tokio::test]

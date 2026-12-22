@@ -886,6 +886,15 @@ impl russh::client::Handler for TestConnectionHandler {
         *self.status.lock().unwrap() = Some(status);
         Ok(allow)
     }
+
+    async fn kex_done(
+        &mut self,
+        _: Option<&[u8]>,
+        _: &russh::Names,
+        _: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        self.verifier.kex_done()
+    }
 }
 
 /// Test connection timeout (seconds)
@@ -927,6 +936,7 @@ pub async fn test_connection(
     // Share the exact same client config (incl. keepalive) as the interactive
     // path — see `session::build_client_config` for why keepalive matters.
     let (config, verifier) = session::configure_host_verification(&host, port)?;
+    let host_check = verifier.initial_check();
     let addr = (host.as_str(), port);
 
     let hk_status: Arc<std::sync::Mutex<Option<HostKeyStatus>>> =
@@ -946,7 +956,7 @@ pub async fn test_connection(
     // Take the captured verification status BEFORE interpreting connect_result.
     // When check_server_key returns Ok(false) (Unknown/Changed), `connect`
     // returns Err — so we must branch on the captured status first; only a
-    // `None` status means the failure was a genuine network/protocol error.
+    // `None` status means verification did not return a classification.
     let captured_status = hk_status.lock().unwrap().take();
 
     let mut ssh_handle = match captured_status {
@@ -980,9 +990,8 @@ pub async fn test_connection(
                 message: "Host key is REVOKED.".to_string(),
             });
         }
-        // No status captured → check_server_key never produced a result, so the
-        // failure is a genuine network/protocol error. Preserve existing handling.
-        None => connect_result.map_err(AppError::Ssh)?,
+        // The certificate may have been refused before check_server_key ran.
+        None => connect_result.map_err(|error| host_check.connection_error(error))?,
     };
 
     // ── Resolve auth method and authenticate ──

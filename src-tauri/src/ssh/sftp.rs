@@ -49,6 +49,9 @@ use russh_sftp::client::{
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
 
 const TRANSFER_CHUNK_SIZE: usize = 64 * 1024;
+// Use russh-sftp's bounded WRITE queue; avoid an acknowledgement (and possible
+// fsync) barrier on every chunk while still reporting progress during uploads.
+const SEQUENTIAL_WRITE_BATCH: usize = 1024 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(125);
 const UPLOAD_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -781,27 +784,38 @@ impl<'a> TransferFile<'a> {
             }
             Self::Sequential(remote) => {
                 let mut buf = vec![0; TRANSFER_CHUNK_SIZE];
-                let mut bytes = 0;
+                let mut confirmed = 0;
+                let mut queued = 0;
                 loop {
                     let n = cancellable(cancel, async {
                         local.read(&mut buf).await.map_err(AppError::Io)
                     })
                     .await?;
-                    if n == 0 {
-                        return Ok(bytes);
+                    if n == 0 || queued >= SEQUENTIAL_WRITE_BATCH {
+                        remote.flush().await.map_err(|error| {
+                            AppError::Sftp(format!("Failed to write to remote file: {error}"))
+                        })?;
+                        if queued != 0 {
+                            confirmed += queued as u64;
+                            progress.add(queued as u64);
+                            queued = 0;
+                        }
+                        if n == 0 {
+                            return Ok(confirmed);
+                        }
                     }
                     let mut chunk = &buf[..n];
                     while !chunk.is_empty() {
                         check_transfer_cancelled(cancel)?;
-                        // Let an already issued sequential write receive its reply.
+                        // russh-sftp may return once it queues the WRITE, not
+                        // when the server replies. Credit bytes only at flush.
                         let written = remote.write(chunk).await.map_err(|e| {
                             AppError::Sftp(format!("Failed to write to remote file: {e}"))
                         })?;
                         if written == 0 {
                             return Err(AppError::Io(io::ErrorKind::WriteZero.into()));
                         }
-                        bytes += written as u64;
-                        progress.add(written as u64);
+                        queued += written;
                         chunk = &chunk[written..];
                     }
                 }
@@ -809,11 +823,19 @@ impl<'a> TransferFile<'a> {
         }
     }
 
-    async fn stamp(&self) -> Option<overwrite::FileStamp> {
+    async fn stamp(&mut self, writes_confirmed: bool) -> Option<overwrite::FileStamp> {
         // Snapshot the handle, not its possibly reassigned pathname. This is
         // deliberately before CLOSE; LSTAT will verify the pathname after it.
         let attrs = match self {
-            Self::Sequential(remote) => remote.metadata().await,
+            Self::Sequential(remote) => {
+                // If the upload failed or was cancelled, some queued writes may
+                // still have replies pending. Never stamp a stage we could not
+                // drain, not even for cleanup.
+                if !writes_confirmed {
+                    remote.flush().await.ok()?;
+                }
+                remote.metadata().await
+            }
             Self::Pipeline(session, handle) => session.fstat(handle).await,
         };
         overwrite::FileStamp::from_attrs(&attrs.ok()?)
@@ -833,21 +855,10 @@ impl<'a> TransferFile<'a> {
                 .finish(handle, sync)
                 .await
                 .map_err(|e| AppError::Sftp(format!("Failed to finish remote file: {e}"))),
-            Self::Sequential(mut remote) => {
-                let flushed = if sync {
-                    remote
-                        .flush()
-                        .await
-                        .map_err(|e| AppError::Sftp(format!("Failed to flush remote file: {e}")))
-                } else {
-                    Ok(())
-                };
-                let closed = remote
-                    .shutdown()
-                    .await
-                    .map_err(|e| AppError::Sftp(format!("Failed to close remote file: {e}")));
-                flushed.and(closed)
-            }
+            Self::Sequential(mut remote) => remote
+                .shutdown()
+                .await
+                .map_err(|e| AppError::Sftp(format!("Failed to close remote file: {e}"))),
         };
         match result {
             Ok(()) => {
@@ -1032,7 +1043,7 @@ async fn upload_to_destination(
     let mut remote =
         TransferFile::open_with_attrs(sftp, bulk, &stage, flags, attrs, cancel).await?;
     let written = remote.upload(local, progress, cancel).await;
-    let stamp = remote.stamp().await;
+    let stamp = remote.stamp(written.is_ok()).await;
     let mut keep_stage = false;
     let result = async {
         let bytes = written.as_ref().copied().unwrap_or_default();

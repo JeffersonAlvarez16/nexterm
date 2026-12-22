@@ -135,7 +135,7 @@ impl Handler for SshClientHandler {
     ) -> Result<bool, Self::Error> {
         let status = self
             .host_verifier
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| known_hosts::refusal_error("Host verifier was not configured"))?
             .verify(presented)?;
 
@@ -217,6 +217,18 @@ impl Handler for SshClientHandler {
                 }
             }
         }
+    }
+
+    async fn kex_done(
+        &mut self,
+        _: Option<&[u8]>,
+        _: &russh::Names,
+        _: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        self.host_verifier
+            .as_mut()
+            .ok_or_else(|| known_hosts::refusal_error("Host verifier was not configured"))?
+            .kex_done()
     }
 
     /// Called when the server opens a channel for a remote port forwarding connection.

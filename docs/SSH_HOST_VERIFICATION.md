@@ -9,9 +9,11 @@ To trust a host certificate, use a public CA key from a trusted administrator in
 @cert-authority [bastion.example.com]:2222 ssh-ed25519 <bastion-CA-public-key-base64>
 ```
 
-Host patterns support comma-separated entries, `*`, `?`, `!` exclusions, `[host]:port` for non-default ports, and OpenSSH hashed hostnames. The certificate must name the hostname (without the port) as a principal. Multiple matching CA entries are allowed.
+Host patterns support comma-separated entries, `*`, `?`, `!` exclusions, `[host]:port` for non-default ports, and OpenSSH hashed hostnames. Hash lookup checks the lowercase ASCII hostname and also the literal spelling for compatibility with older entries. The certificate must name the hostname (without the port) as a principal. Multiple matching CA entries are allowed.
 
-A presented certificate is rejected if no matching CA signed it when the host has a CA entry, if it is not a host certificate, if the host is not among its principals, if the current time is outside its validity period, or if it contains unsupported critical options. A matching plain pin cannot override a rejected certificate. For hosts without a matching CA, the plain public-key rules apply. A matching `@revoked` entry takes precedence over both a plain pin and an authority, including when it revokes the certificate's signing key. Verification errors are not trust prompts. Saving or replacing a plain key does not edit CA or revocation lines.
+Only a matching `@cert-authority` entry makes NexTerm prefer certificate algorithms. A presented certificate is rejected if no matching CA signed it, if it is not a host certificate, if the host is not among its principals, if the current time is outside its validity period, or if it contains unsupported critical options. A matching plain pin cannot override a rejected certificate. Without a matching CA, the plain public-key rules apply.
+
+A matching `@revoked` entry takes precedence over both a plain pin and an authority, including when it revokes the certificate's signing key. At rekey, NexTerm reads the current policy again and refuses a revoked identity or CA from the initial exchange. Russh 0.66.2 exposes the peer identity only during that initial exchange, not any different key or certificate sent during rekey. Verification errors are not trust prompts. Saving or replacing a plain key does not edit CA or revocation lines.
 
 ## Local regression check
 

@@ -6,6 +6,10 @@
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use russh::keys::ssh_key::{certificate::CertType, Certificate, HashAlg, PublicKey};
@@ -104,6 +108,10 @@ pub fn key_type_str(key: &PublicKey) -> String {
 /// Standard port 22 → plain hostname
 /// Non-standard port → [hostname]:port
 fn format_host_pattern(host: &str, port: u16) -> String {
+    literal_host_pattern(host, port).to_ascii_lowercase()
+}
+
+fn literal_host_pattern(host: &str, port: u16) -> String {
     if port == 22 {
         host.to_string()
     } else {
@@ -137,18 +145,22 @@ fn hashed_pattern_matches(pattern: &str, host_pattern: &str) -> bool {
     mac.verify_slice(&expected).is_ok() // constant-time compare
 }
 
+fn hashed_host_matches(pattern: &str, host: &str, port: u16) -> bool {
+    let canonical = format_host_pattern(host, port);
+    let literal = literal_host_pattern(host, port);
+    // OpenSSH normalizes host names. Older entries may have been hashed with
+    // the literal spelling, so keep that lookup as a compatibility fallback.
+    hashed_pattern_matches(pattern, &canonical)
+        || (canonical != literal && hashed_pattern_matches(pattern, &literal))
+}
+
 /// Check if a known_hosts entry matches a given host:port
 fn entry_matches_host(entry: &KnownHostEntry, host: &str, port: u16) -> bool {
-    let pattern = format_host_pattern(host, port);
-
     if entry.is_hashed {
-        // OpenSSH hashes hostnames with HMAC-SHA1 and a per-entry salt
-        // (HashKnownHosts yes — the default on Debian/Ubuntu). Recompute the
-        // HMAC over the canonical host string and compare against the stored hash.
-        return hashed_pattern_matches(&entry.host_pattern, &pattern);
+        hashed_host_matches(&entry.host_pattern, host, port)
+    } else {
+        host_list_matches(&entry.host_pattern, &format_host_pattern(host, port))
     }
-
-    host_list_matches(&entry.host_pattern, &pattern)
 }
 
 fn host_list_matches(patterns: &str, host: &str) -> bool {
@@ -330,41 +342,127 @@ pub fn classify_host_key(
 /// Hold one snapshot across algorithm negotiation and host verification.
 #[derive(Debug)]
 pub(crate) struct HostVerifier {
+    path: PathBuf,
     db: KnownHostsDb,
     host: String,
     port: u16,
+    verifier_called: Arc<AtomicBool>,
+    initial_identity: Option<Box<PublicKeyOrCertificate>>,
+    kex_complete: bool,
+}
+
+pub(crate) struct InitialHostCheck {
+    certificates_offered: bool,
+    verifier_called: Arc<AtomicBool>,
+}
+
+impl InitialHostCheck {
+    pub(crate) fn connection_error(&self, error: russh::Error) -> AppError {
+        // In russh 0.66, the client emits UnknownKey before the callback if a
+        // negotiated host certificate is actually a user certificate. After
+        // the callback, UnknownKey can instead mean the user refused a pin.
+        if matches!(error, russh::Error::UnknownKey)
+            && self.certificates_offered
+            && !self.verifier_called.load(Ordering::Acquire)
+        {
+            AppError::Other("Host certificate rejected: expected a host certificate".into())
+        } else {
+            AppError::Ssh(error)
+        }
+    }
 }
 
 impl HostVerifier {
     pub(crate) fn load(host: &str, port: u16) -> Result<Self, AppError> {
-        let contents = read_known_hosts(&known_hosts_path())
+        Self::load_at(&known_hosts_path(), host, port)
+    }
+
+    fn load_at(path: &Path, host: &str, port: u16) -> Result<Self, AppError> {
+        let contents = read_known_hosts(path)
             .map_err(|error| AppError::Other(format!("Could not read known_hosts: {error}")))?;
         let db = parse_known_hosts_str(&contents);
         Ok(Self {
+            path: path.to_owned(),
             db,
             host: host.to_owned(),
             port,
+            verifier_called: Arc::default(),
+            initial_identity: None,
+            kex_complete: false,
         })
     }
 
-    /// Negotiate certificates when an authority or revocation is scoped to
-    /// this host. Without marked policy, prefer the usual bare-key pinning.
+    fn has_authority(&self) -> bool {
+        self.db.entries.iter().any(|entry| {
+            entry.marker == Marker::CertAuthority
+                && entry_matches_host(entry, &self.host, self.port)
+        })
+    }
+
+    /// Revocation never changes which algorithms we send in KEXINIT.
     pub(crate) fn enable_certificates(&self, preferred: &mut russh::Preferred) {
-        if self.db.entries.iter().any(|entry| {
-            entry.marker != Marker::None && entry_matches_host(entry, &self.host, self.port)
-        }) {
+        if self.has_authority() {
             preferred.host_key_certificates = preferred.key.clone();
         }
     }
 
+    pub(crate) fn initial_check(&self) -> InitialHostCheck {
+        InitialHostCheck {
+            certificates_offered: self.has_authority(),
+            verifier_called: Arc::clone(&self.verifier_called),
+        }
+    }
+
     pub(crate) fn verify(
+        &mut self,
+        presented: &PublicKeyOrCertificate,
+    ) -> Result<HostKeyStatus, russh::Error> {
+        self.verifier_called.store(true, Ordering::Release);
+        let status = self.verify_with(&self.db, presented)?;
+        if !matches!(status, HostKeyStatus::Revoked) {
+            self.initial_identity = Some(Box::new(match presented {
+                PublicKeyOrCertificate::PublicKey { key, hash_alg } => {
+                    PublicKeyOrCertificate::PublicKey {
+                        key: key.clone(),
+                        hash_alg: *hash_alg,
+                    }
+                }
+                PublicKeyOrCertificate::Certificate(cert) => {
+                    PublicKeyOrCertificate::Certificate(cert.clone())
+                }
+            }));
+        }
+        Ok(status)
+    }
+
+    pub(crate) fn kex_done(&mut self) -> Result<(), russh::Error> {
+        let identity = self
+            .initial_identity
+            .as_deref()
+            .ok_or_else(|| refusal_error("SSH key exchange did not verify a host identity"))?;
+        if !std::mem::replace(&mut self.kex_complete, true) {
+            return Ok(());
+        }
+        // russh 0.66 calls check_server_key only during the first exchange.
+        // On rekey, revalidate the authenticated identity against current policy
+        // without prompting again or invalidating a trust-once decision.
+        let contents = read_known_hosts(&self.path).map_err(refusal_error)?;
+        let db = parse_known_hosts_str(&contents);
+        if matches!(self.verify_with(&db, identity)?, HostKeyStatus::Revoked) {
+            return Err(refusal_error("Host key or its signing CA is revoked"));
+        }
+        Ok(())
+    }
+
+    fn verify_with(
         &self,
+        db: &KnownHostsDb,
         presented: &PublicKeyOrCertificate,
     ) -> Result<HostKeyStatus, russh::Error> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(refusal_error)?;
-        classify_presented_key(&self.db, &self.host, self.port, presented, now.as_secs())
+        classify_presented_key(db, &self.host, self.port, presented, now.as_secs())
             .map_err(refusal_error)
     }
 }
@@ -573,7 +671,7 @@ pub fn rewrite_known_hosts_contents(
         if host_part.starts_with(['#', '@']) || host_part.is_empty() {
             out.push_str(line);
         } else if host_part.starts_with("|1|") {
-            if !hashed_pattern_matches(host_part, &pattern) {
+            if !hashed_host_matches(host_part, host, port) {
                 out.push_str(line);
             }
         } else if !host_list_matches(host_part, &pattern) {
