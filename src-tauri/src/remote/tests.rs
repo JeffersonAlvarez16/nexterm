@@ -364,3 +364,26 @@ async fn disable_ignores_an_owned_stale_regular_stage_but_reports_an_unsafe_one(
     assert!(!load_setting(&parent).unwrap());
     assert!(serde_json::to_value(state.status(&vault).await).unwrap()["disablePending"].is_null());
 }
+
+#[tokio::test]
+async fn explicit_enable_rejects_a_locked_vault_even_with_a_live_listener() {
+    let (_scratch, data) = data();
+    let state = RemoteAccess::default();
+    let vault = test_vault(&data);
+    state
+        .enable(&data, vault.clone(), Default::default())
+        .await
+        .unwrap();
+    let settings = data.join("remote/settings.json");
+    let before = fs::read(&settings).unwrap();
+    vault.lock().await.as_mut().unwrap().lock();
+    assert!(matches!(
+        state.enable(&data, vault, Default::default()).await,
+        Err(AppError::VaultLocked)
+    ));
+    assert!(UnixStream::connect(data.join("remote/control.sock"))
+        .await
+        .is_ok());
+    assert_eq!(fs::read(settings).unwrap(), before);
+    assert!(state.disable(&data).await.is_ok());
+}

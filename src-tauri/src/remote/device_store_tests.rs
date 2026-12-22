@@ -356,17 +356,29 @@ fn registry_concurrent_reads_and_atomic_replaces_report_no_errors() {
                 secure_write_durable(&path, if n % 2 == 0 { &first } else { &second }).unwrap();
             }
         });
-        let readers: Vec<_> = (0..4).map(|_| scope.spawn(|| {
-            start.wait();
-            (0..25_000).filter(|_| !matches!(store.read(), Ok(Some(ref data)) if **data == first || **data == second)).count()
-        })).collect();
-        assert_eq!(
-            readers
-                .into_iter()
-                .map(|t| t.join().unwrap())
-                .sum::<usize>(),
-            0
-        );
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    let mut errors = std::collections::BTreeMap::new();
+                    for _ in 0..25_000 {
+                        let problem = match store.read() {
+                            Ok(Some(ref data)) if **data == first || **data == second => continue,
+                            Ok(_) => "Registry missing or unexpected fixture bytes".into(),
+                            Err(error) => error.to_string(),
+                        };
+                        *errors.entry(problem).or_insert(0) += 1;
+                    }
+                    errors
+                })
+            })
+            .collect();
+        let errors: Vec<_> = readers
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .filter(|errors| !errors.is_empty())
+            .collect();
+        assert!(errors.is_empty(), "Concurrent read errors: {errors:?}");
     });
 }
 
@@ -385,8 +397,9 @@ async fn phone_recovery_preserves_a_valid_registry_and_does_not_follow_symlinks(
     let bytes = serde_json::to_vec(&registry).unwrap();
     remote.store().write(&bytes).unwrap();
     symlink(&sentinel, &settings).unwrap();
+    let vault = tests::test_vault(&data);
 
-    remote.repair(&data).await.unwrap();
+    remote.repair(&data, &vault).await.unwrap();
     assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
     assert_eq!(fs::read(registry_path(&data)).unwrap(), bytes);
     assert!(!load_setting(&parent).unwrap());
@@ -408,7 +421,7 @@ async fn phone_recovery_preserves_a_valid_registry_and_does_not_follow_symlinks(
     );
 
     secure_write_durable(&registry_path(&data), b"{corrupt").unwrap();
-    remote.repair(&data).await.unwrap();
+    remote.repair(&data, &vault).await.unwrap();
     assert_eq!(fs::read(registry_path(&data)).unwrap(), b"null");
     assert!(!load_setting(&parent).unwrap());
     assert!(!parent.join("control.sock").exists());
@@ -441,4 +454,113 @@ async fn running_listener_still_closes_on_real_registry_corruption() {
     .await
     .unwrap();
     assert_eq!(fs::read(registry_path(&data)).unwrap(), b"{corrupt");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn immutable_registry_blocks_vault_reset_without_destroying_either_file() {
+    use crate::commands::vault::reset_vault_at;
+    use std::os::fd::AsRawFd;
+    let (_dir, data) = data();
+    let app = AppState {
+        remote: Arc::new(RemoteAccess::with_store(file_store(&data, Arc::default()))),
+        ..AppState::default()
+    };
+    let bytes = paired(Uuid::new_v4());
+    app.remote.store().write(&bytes).unwrap();
+    let vault_path = data.join("vault.json");
+    Vault::create(&data, "remote fixture").unwrap();
+    let file = fs::File::open(registry_path(&data)).unwrap();
+    // SAFETY: the descriptor refers to the test-owned registry and stays open.
+    assert_eq!(
+        unsafe { libc::fchflags(file.as_raw_fd(), libc::UF_IMMUTABLE) },
+        0
+    );
+    let result = reset_vault_at(&app, &data).await;
+    assert_eq!(unsafe { libc::fchflags(file.as_raw_fd(), 0) }, 0);
+    assert!(result.is_err());
+    assert!(
+        vault_path.exists(),
+        "vault was deleted before registry invalidation"
+    );
+    assert_eq!(fs::read(registry_path(&data)).unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn registry_is_already_invalid_when_vault_deletion_starts_and_rolls_back_on_error() {
+    let (_dir, data) = data();
+    let parent = data.join("remote");
+    let remote = RemoteAccess::with_store(file_store(&data, Arc::default()));
+    let bytes = paired(Uuid::new_v4());
+    remote.store().write(&bytes).unwrap();
+    save_setting(&parent, true).unwrap();
+    let staged = std::cell::Cell::new(false);
+    let result = remote
+        .reset_for_vault(&data, || {
+            staged.set(
+                matches!(read_setting(&parent), Ok(Some(settings)) if !settings.enabled)
+                    && fs::read(registry_path(&data)).is_ok_and(|bytes| bytes == b"null"),
+            );
+            Err(AppError::Other("Injected vault deletion failure".into()))
+        })
+        .await;
+    assert!(
+        staged.get(),
+        "old registry was still live when the vault commit started"
+    );
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "Injected vault deletion failure"
+    );
+    assert_eq!(fs::read(registry_path(&data)).unwrap(), bytes);
+    assert!(!load_setting(&parent).unwrap());
+}
+
+#[test]
+fn registry_sync_failure_rolls_back_without_invoking_vault_deletion() {
+    let (_dir, data) = data();
+    let store = file_store(&data, Arc::default());
+    let bytes = paired(Uuid::new_v4());
+    store.write(&bytes).unwrap();
+    let invalidate = store.prepare_reset(false).unwrap().unwrap();
+    crate::fs_secure::fail_next_parent_sync_for_test();
+    let mut called = false;
+    let result = invalidate(&mut || {
+        called = true;
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert!(!called);
+    assert_eq!(fs::read(registry_path(&data)).unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn healthy_recovery_leaves_the_listener_and_files_unchanged() {
+    let (_dir, data) = data();
+    let remote = RemoteAccess::with_store(file_store(&data, Arc::default()));
+    let vault = tests::test_vault(&data);
+    remote.store().write(&paired(Uuid::new_v4())).unwrap();
+    remote
+        .enable(&data, vault.clone(), Default::default())
+        .await
+        .unwrap();
+    let socket = data.join("remote/control.sock");
+    let _probe = UnixStream::connect(&socket).await.unwrap();
+    let path = data.join("remote/settings.json");
+    let before = fs::read(&path).unwrap();
+    remote.repair(&data, &vault).await.unwrap();
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert!(UnixStream::connect(&socket).await.is_ok());
+}
+
+#[tokio::test]
+async fn locked_recovery_cannot_replace_a_damaged_registry() {
+    let (_dir, data) = data();
+    let remote = RemoteAccess::with_store(file_store(&data, Arc::default()));
+    check_parent(&data.join("remote"), true).unwrap();
+    let path = registry_path(&data);
+    secure_write_durable(&path, b"{corrupt").unwrap();
+    let result = remote.repair(&data, &VaultHandle::default()).await;
+    assert!(matches!(result, Err(AppError::VaultLocked)));
+    assert_eq!(fs::read(&path).unwrap(), b"{corrupt");
 }

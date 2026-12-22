@@ -7,6 +7,8 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
+#[cfg(any(target_os = "macos", test))]
+use crate::error::AppError;
 use crate::fs_secure::{sync_parent_dir, ReplaceOutcome};
 use tempfile::{NamedTempFile, TempDir};
 
@@ -44,6 +46,7 @@ fn check_private_metadata(meta: &Metadata, label: &str) -> io::Result<()> {
     ))
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(super) fn checked_private_file(path: &Path, label: &str) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -64,9 +67,15 @@ pub(super) fn read_private_file(
     bytes: &mut Vec<u8>,
 ) -> io::Result<bool> {
     for _ in 0..8 {
-        if !checked_private_file(path, label)? {
-            return Ok(false);
+        let named = match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            result => result?,
+        };
+        // A pathname lookup can also capture the just-unlinked inode.
+        if named.nlink() == 0 {
+            continue;
         }
+        check_private_metadata(&named, label)?;
         let file = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -118,19 +127,9 @@ impl PreparedWrite {
             .set_permissions(fs::Permissions::from_mode(0o600))?;
         stage.write_all(data)?;
         stage.as_file().sync_all()?;
-        let backup = if rejected {
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or(io::ErrorKind::InvalidInput)?;
-            let backup = tempfile::Builder::new()
-                .prefix(&format!("{name}.rejected-"))
-                .tempdir_in(parent)?;
-            fs::set_permissions(backup.path(), fs::Permissions::from_mode(0o700))?;
-            Some(backup)
-        } else {
-            None
-        };
+        let backup = rejected
+            .then(|| private_backup(path, "rejected"))
+            .transpose()?;
         Ok(Self {
             path: path.to_owned(),
             stage,
@@ -139,13 +138,10 @@ impl PreparedWrite {
     }
 
     pub(super) fn publish(self) -> io::Result<ReplaceOutcome> {
-        let backup = if let Some(dir) = self.backup {
-            let name = self.path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-            fs::rename(&self.path, dir.path().join(name))?;
-            Some(dir.keep().join(name))
-        } else {
-            None
-        };
+        let backup = self
+            .backup
+            .map(|dir| move_to_backup(&self.path, dir))
+            .transpose()?;
         if let Err(error) = self.stage.persist(&self.path) {
             if let Some(backup) = backup {
                 if fs::rename(&backup, &self.path).is_err() {
@@ -159,5 +155,85 @@ impl PreparedWrite {
             Ok(()) => ReplaceOutcome::Published,
             Err(error) => ReplaceOutcome::DurabilityUnconfirmed(error),
         })
+    }
+
+    /// Invalidate the registry durably before the vault can be deleted. Until
+    /// that commit succeeds, keep the original directory entry for rollback.
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn publish_before(
+        self,
+        commit: impl FnOnce() -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        let retain = self.backup.is_some();
+        let backup = match fs::symlink_metadata(&self.path) {
+            Ok(_) => Some(move_to_backup(
+                &self.path,
+                match self.backup {
+                    Some(dir) => dir,
+                    None => private_backup(&self.path, "rollback")?,
+                },
+            )?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !retain => None,
+            Err(error) => return Err(error.into()),
+        };
+        let published = self.stage.persist(&self.path).map_err(|error| error.error);
+        let replaced = published.is_ok();
+        let result = published
+            .and_then(|_| backup.as_ref().map_or(Ok(()), |path| sync_parent_dir(path)))
+            .and_then(|()| sync_parent_dir(&self.path))
+            .map_err(AppError::from)
+            .and_then(|()| commit());
+        if let Err(error) = result {
+            let restored = match &backup {
+                Some(old) => fs::rename(old, &self.path).and_then(|()| sync_parent_dir(old)),
+                None if replaced => fs::remove_file(&self.path),
+                None => Ok(()),
+            };
+            if restored.and_then(|()| sync_parent_dir(&self.path)).is_err() {
+                tracing::warn!("Could not finish phone registry rollback");
+                return Err(AppError::Other(
+                    "Could not restore the phone registry after reset failed".into(),
+                ));
+            }
+            if let Some(old) = &backup {
+                cleanup_backup_dir(old);
+            }
+            return Err(error);
+        }
+        if let (false, Some(old)) = (retain, &backup) {
+            if fs::remove_file(old).is_ok() {
+                cleanup_backup_dir(old);
+            } else {
+                tracing::warn!("Could not remove private phone registry rollback copy");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn private_backup(path: &Path, kind: &str) -> io::Result<TempDir> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("{name}.{kind}-"))
+        .tempdir_in(parent)?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
+}
+
+fn move_to_backup(path: &Path, dir: TempDir) -> io::Result<PathBuf> {
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    fs::rename(path, dir.path().join(name))?;
+    // A failed rollback must leave the original intact in its private backup.
+    Ok(dir.keep().join(name))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn cleanup_backup_dir(path: &Path) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::remove_dir(parent);
     }
 }

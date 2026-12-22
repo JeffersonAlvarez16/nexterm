@@ -3,7 +3,8 @@ use crate::error::AppError;
 use std::io;
 use zeroize::Zeroizing;
 
-pub(super) type ResetPlan<'a> = Box<dyn FnOnce() -> Result<(), AppError> + 'a>;
+pub(super) type ResetPlan<'a> =
+    Box<dyn FnOnce(&mut dyn FnMut() -> Result<(), AppError>) -> Result<(), AppError> + 'a>;
 
 pub(super) trait DeviceStore: Send + Sync {
     fn read(&self) -> Result<Option<Zeroizing<Vec<u8>>>, AppError>;
@@ -12,8 +13,15 @@ pub(super) trait DeviceStore: Send + Sync {
         Ok(())
     }
     fn clear(&self) -> Result<(), AppError>;
+    fn needs_repair(&self) -> Result<bool, AppError> {
+        Ok(false)
+    }
     fn prepare_reset(&self, repair_only: bool) -> Result<Option<ResetPlan<'_>>, AppError> {
-        Ok((!repair_only).then(|| Box::new(|| self.clear()) as ResetPlan<'_>))
+        if repair_only {
+            Ok(None)
+        } else {
+            Err(io::Error::from(io::ErrorKind::Unsupported).into())
+        }
     }
 }
 
@@ -81,6 +89,24 @@ mod file {
             Ok(read_private_file(&self.path, LABEL, LIMIT, &mut bytes)?.then_some(bytes))
         }
 
+        fn damaged(&self) -> Result<bool, AppError> {
+            match check_parent(&self.parent, false) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                result => result?,
+            }
+            match self.read_current() {
+                Ok(Some(data)) if data.as_slice() != RESET_MARKER => {
+                    Ok(Registry::decode(&data).is_err())
+                }
+                Ok(_) => Ok(false),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(error.into()),
+                Err(_) => {
+                    std::fs::symlink_metadata(&self.path)?;
+                    Ok(true)
+                }
+            }
+        }
+
         fn publish(&self, data: &[u8]) -> Result<ReplaceOutcome, AppError> {
             check_parent(&self.parent, true)?;
             if data.len() > LIMIT {
@@ -128,44 +154,27 @@ mod file {
         }
 
         fn clear(&self) -> Result<(), AppError> {
-            if let Some(commit) = self.prepare_reset(false)? {
-                commit()?;
+            if let Some(invalidate) = self.prepare_reset(false)? {
+                invalidate(&mut || Ok(()))?;
             }
             Ok(())
         }
 
+        fn needs_repair(&self) -> Result<bool, AppError> {
+            let _io = lock(&self.io)?;
+            self.damaged()
+        }
+
         fn prepare_reset(&self, repair_only: bool) -> Result<Option<ResetPlan<'_>>, AppError> {
             let io = lock(&self.io)?;
-            match check_parent(&self.parent, false) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound && repair_only => {
-                    return Ok(None)
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                result => result?,
-            }
-            let rejected = match self.read_current() {
-                Ok(Some(data)) if data.as_slice() != RESET_MARKER => {
-                    Registry::decode(&data).is_err()
-                }
-                Ok(_) => false,
-                Err(_) => {
-                    std::fs::symlink_metadata(&self.path)?;
-                    true
-                }
-            };
+            let rejected = self.damaged()?;
             if repair_only && !rejected {
                 return Ok(None);
             }
             let staged = PreparedWrite::new(&self.path, RESET_MARKER, rejected)?;
-            Ok(Some(Box::new(move || {
+            Ok(Some(Box::new(move |commit| {
                 let _io = io;
-                let outcome = staged.publish()?;
-                #[cfg(target_os = "macos")]
-                exclude_from_backup(&self.path);
-                match outcome {
-                    ReplaceOutcome::Published => Ok(()),
-                    ReplaceOutcome::DurabilityUnconfirmed(error) => Err(error.into()),
-                }
+                staged.publish_before(commit)
             })))
         }
     }
@@ -301,5 +310,19 @@ impl DeviceStore for MemoryStore {
     fn clear(&self) -> Result<(), AppError> {
         self.bytes.lock().unwrap().take();
         Ok(())
+    }
+
+    fn prepare_reset(&self, repair_only: bool) -> Result<Option<ResetPlan<'_>>, AppError> {
+        Ok((!repair_only).then(|| {
+            Box::new(|commit: &mut dyn FnMut() -> Result<(), AppError>| {
+                let mut bytes = self.bytes.lock().unwrap();
+                let previous = bytes.take();
+                let result = commit();
+                if result.is_err() {
+                    *bytes = previous;
+                }
+                result
+            }) as ResetPlan<'_>
+        }))
     }
 }

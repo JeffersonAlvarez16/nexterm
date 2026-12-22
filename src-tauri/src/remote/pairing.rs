@@ -346,19 +346,22 @@ impl Gate {
                 .record(Event::Pairing, Some(device), None, Code::PairingExpired);
             return Err(local_error(Code::PairingExpired));
         }
-        let pending = state.pending.take().unwrap();
-        self.terminal_ui.pairing_changed();
         let proof = pending
             .transcript
             .tag(&pending.key, b"nexterm-v1/pair/accept\0");
         registry.devices.insert(
             device,
             Device {
-                name: pending.view.name,
-                key: pending.key,
+                name: pending.view.name.clone(),
+                key: Key(pending.key.0),
             },
         );
-        if let Err(error) = registry.save(self.store.as_ref()) {
+        let saved = registry.save(self.store.as_ref());
+        // Only resolve the one-use decision once persistence has reported its
+        // result. A write failure still denies this attempt on the wire.
+        let pending = state.pending.take().unwrap();
+        self.terminal_ui.pairing_changed();
+        if let Err(error) = saved {
             self.audit
                 .record(Event::Pairing, Some(device), None, LocalResult::Failed);
             let _ = pending.reply.send(Err(Code::PairingDenied));

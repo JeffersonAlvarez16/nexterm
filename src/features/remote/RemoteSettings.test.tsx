@@ -219,3 +219,16 @@ it("lists active phone terminals and closes exactly the selected one", async () 
   await waitFor(() => expect(screen.queryByText("One")).not.toBeInTheDocument());
   expect(screen.getByText("Two")).toBeInTheDocument();
 });
+
+it("never offers to reset damaged phone access while the vault is locked", async () => {
+  vi.mocked(invoke).mockImplementation(async cmd => {
+    if (cmd === "remote_status") return {
+      enabled: false, unlocked: false, invite: null, pending: null, devices: [],
+      settingsUnavailable: true, devicesUnavailable: true,
+    };
+  });
+  render(<RemoteSettings />);
+  expect(await screen.findByText("remote.settingsUnavailable")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "remote.resetAccess" })).not.toBeInTheDocument();
+  expect(invoke).not.toHaveBeenCalledWith("reset_remote_access");
+});

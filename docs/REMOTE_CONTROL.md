@@ -149,9 +149,13 @@ is sent over a previously open connection that bypassed verification.
   Settings are limited to 1 KiB and the registry to 1 MiB. Unreadable, oversized, unsafe,
   or invalid files disable phone access and surface an error in Settings. **Reset phone
   access** keeps access off and moves rejected files into unique owner-only sibling
-  backup directories without following links. A settings-only repair preserves valid
-  pairings and revocations; a repaired registry requires phones to be linked again.
-  A full SSH vault reset also clears pairings, but only once the vault reset commits.
+  backup directories without following links. Repair requires an unlocked SSH vault and
+  a file that is still damaged. A settings-only repair preserves valid pairings and
+  revocations; a repaired registry requires phones to be linked again.
+  Full SSH vault reset can run while locked: it durably disables access and invalidates
+  the registry before deleting the vault. If vault deletion fails, it restores the
+  registry and leaves access off. An interruption may lose pairings but cannot carry
+  them into a new vault.
 - The listener holds up to 32 UID-checked peers. N2 replaces N1's EOF watcher with
   the client-initiated `hello` / `hello.ok` negotiation below; it does not authenticate
   peers or activate channels. Pairing, the vault lock/reset and suspend lifecycle,

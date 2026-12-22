@@ -100,6 +100,10 @@ pub async fn enable_remote_access(
 ) -> Result<(), AppError> {
     #[cfg(all(desktop, unix))]
     {
+        local_window(&window)?;
+        // Reject before consulting profiles. The backend checks again while
+        // holding the vault for the full enable transaction (profiles -> vault).
+        crate::remote::require_unlocked(&state.vault).await?;
         let data = local_data_dir(&app, &window)?;
         let profiles = state.profiles.lock().await;
         state
@@ -149,7 +153,10 @@ pub async fn reset_remote_access(
 ) -> Result<(), AppError> {
     #[cfg(all(desktop, unix))]
     {
-        state.remote.repair(&local_data_dir(&app, &window)?).await
+        state
+            .remote
+            .repair(&local_data_dir(&app, &window)?, &state.vault)
+            .await
     }
     #[cfg(not(all(desktop, unix)))]
     {

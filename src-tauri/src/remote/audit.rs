@@ -282,7 +282,9 @@ impl Writer {
 
     fn append(&mut self, record: impl Serialize) -> io::Result<()> {
         if self.log.is_none() {
-            check_parent(&self.parent, true)?;
+            // Lifecycle commands own this directory. An asynchronously logged
+            // failure must not create it after a rejected storage operation.
+            check_parent(&self.parent, false)?;
             self.log = Some(AuditLog::with_max_file_bytes(
                 self.parent.join("phone-audit.jsonl"),
                 1024 * 1024,
@@ -303,6 +305,7 @@ mod tests {
     fn overflow_counts_dropped_records_in_one_summary() {
         let (_scratch, path) = crate::remote::tests::data();
         let parent = path.join("remote");
+        check_parent(&parent, true).unwrap();
         let (queue, receiver) = sync_channel(1);
         let dropped = Arc::new(AtomicU64::new(0));
         let audit = Audit {

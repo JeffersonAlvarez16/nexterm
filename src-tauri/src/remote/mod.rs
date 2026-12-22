@@ -147,8 +147,9 @@ impl RemoteAccess {
         pairing_changed: impl Fn() + Send + Sync + 'static,
     ) -> Result<(), AppError> {
         // Lock order: shared vault, listener slot, then gate state.
-        socket_path(data)?;
         let guard = vault.lock().await;
+        unlocked(guard.as_ref())?;
+        socket_path(data)?;
         let mut active = self.active.lock().await;
         let audit = self.audit_at(data);
         let result = async {
@@ -156,9 +157,6 @@ impl RemoteAccess {
                 return Err(AppError::Other(
                     "Retry turning off phone access before enabling it".into(),
                 ));
-            }
-            if !active.as_ref().is_some_and(|listener| listener.gate.live()) {
-                unlocked(guard.as_ref())?;
             }
             self.start(
                 &mut active,
@@ -339,7 +337,9 @@ impl RemoteAccess {
         self.reset_storage(data, Some(commit_vault)).await
     }
 
-    pub(crate) async fn repair(&self, data: &Path) -> Result<(), AppError> {
+    pub(crate) async fn repair(&self, data: &Path, vault: &VaultHandle) -> Result<(), AppError> {
+        let guard = vault.lock().await;
+        unlocked(guard.as_ref())?;
         self.reset_storage(data, None::<fn() -> Result<(), AppError>>)
             .await
     }
@@ -347,9 +347,18 @@ impl RemoteAccess {
     async fn reset_storage(
         &self,
         data: &Path,
-        commit_vault: Option<impl FnOnce() -> Result<(), AppError>>,
+        mut commit_vault: Option<impl FnOnce() -> Result<(), AppError>>,
     ) -> Result<(), AppError> {
         let mut active = self.active.lock().await;
+        let repair_only = commit_vault.is_none();
+        if repair_only {
+            let _io = lock(&SETTINGS_IO)?;
+            // The vault and active-slot locks also fence pairing, revocation
+            // and lifecycle writes until the selected recovery commits.
+            if !settings_damaged(&data.join("remote"))? && !self.store().needs_repair()? {
+                return Ok(());
+            }
+        }
         stop_listener(active.take()).await;
         let audit = self.audit_at(data);
         let result = (|| {
@@ -362,23 +371,16 @@ impl RemoteAccess {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => false,
                 Err(error) => return Err(error.into()),
             };
-            let registry = self.store().prepare_reset(commit_vault.is_none())?;
+            let registry = self.store().prepare_reset(repair_only)?;
             let settings = if has_parent {
                 let path = audit.parent.join("settings.json");
-                let rejected = match read_setting(&audit.parent) {
-                    Ok(_) => false,
-                    Err(_) => {
-                        fs::symlink_metadata(&path)?;
-                        true
-                    }
-                };
+                let rejected = settings_damaged(&audit.parent)?;
                 Some(PreparedWrite::new(&path, OFF_SETTING, rejected)?)
             } else {
                 None
             };
-            // Both replacements and any private backup locations are prepared.
-            // Durably turn access off before committing the vault reset, and
-            // never erase device records unless the vault commit succeeds.
+            // Access must be durably off before the reversible registry
+            // invalidation. Only then is it safe to commit vault deletion.
             if let Some(settings) = settings {
                 settings
                     .publish()
@@ -386,13 +388,14 @@ impl RemoteAccess {
                     .inspect_err(|_| self.disable_pending.store(true, Relaxed))?;
             }
             self.disable_pending.store(false, Relaxed);
-            if let Some(commit_vault) = commit_vault {
-                commit_vault()?;
+            let mut commit = || match commit_vault.take() {
+                Some(commit_vault) => commit_vault(),
+                None => Ok(()),
+            };
+            match registry {
+                Some(invalidate) => invalidate(&mut commit),
+                None => commit(),
             }
-            if let Some(registry) = registry {
-                registry()?;
-            }
-            Ok(())
         })();
         audit.record(Event::Disable, None, None, local_result(&result));
         audit.drain().await;
@@ -414,6 +417,10 @@ fn local_result<T, E>(result: &Result<T, E>) -> LocalResult {
     } else {
         LocalResult::Failed
     }
+}
+
+pub(crate) async fn require_unlocked(vault: &VaultHandle) -> Result<(), AppError> {
+    unlocked(vault.lock().await.as_ref()).map(|_| ())
 }
 
 fn unlocked(vault: Option<&Vault>) -> Result<&Vault, AppError> {
@@ -497,6 +504,21 @@ fn read_setting(parent: &Path) -> io::Result<Option<Settings>> {
     serde_json::from_slice(&bytes)
         .map(Some)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid remote access settings"))
+}
+
+fn settings_damaged(parent: &Path) -> io::Result<bool> {
+    match check_parent(parent, false) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        result => result?,
+    }
+    match read_setting(parent) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(error),
+        Err(_) => {
+            fs::symlink_metadata(parent.join("settings.json"))?;
+            Ok(true)
+        }
+    }
 }
 
 fn load_setting(parent: &Path) -> io::Result<bool> {

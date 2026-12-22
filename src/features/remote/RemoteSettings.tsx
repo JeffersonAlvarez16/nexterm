@@ -74,7 +74,10 @@ export function RemoteSettings() {
     } finally { await refresh(); setBusy(false); }
   }
 
-  const canReset = state?.settingsUnavailable || state?.devicesUnavailable;
+  const canReset = state?.unlocked && (state.settingsUnavailable || state.devicesUnavailable);
+  useEffect(() => {
+    if (!canReset) setConfirmReset(false);
+  }, [canReset]);
   const retryDisable = state?.disablePending || disableError;
   const inviteId = state?.invite;
   const pending = state?.pending;
