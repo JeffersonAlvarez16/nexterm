@@ -88,6 +88,7 @@ export function ExportDialog({
 	setPasswordConfirm,
 	error,
 	setError,
+	permissionWarningCount,
 	loading,
 	onClose,
 	onConfirm,
@@ -102,6 +103,7 @@ export function ExportDialog({
 	setPasswordConfirm: (v: string) => void;
 	error: string | null;
 	setError: (v: string | null) => void;
+	permissionWarningCount: number | null;
 	loading: boolean;
 	onClose: () => void;
 	onConfirm: () => void;
@@ -118,85 +120,101 @@ export function ExportDialog({
 					<p className="cd-subtitle">{t("sidebar.exportDialog.subtitle")}</p>
 				</div>
 			</div>
-			<div className="cd-section-content">
-				<label className="export-checkbox-label">
-					<input
-						type="checkbox"
-						checked={includePasswords}
-						onChange={(e) => {
-							setIncludePasswords(e.target.checked);
-							if (!e.target.checked) {
-								setPassword("");
-								setPasswordConfirm("");
-								setError(null);
-							}
-						}}
-					/>
-					<span>{t("sidebar.exportDialog.includePasswords")}</span>
-				</label>
-				{includePasswords && (
-					<>
-						<p className="export-password-hint">
-							{t("sidebar.exportDialog.exportPasswordHint")}
-						</p>
-						<div className="input-group">
-							<label className="input-label">
-								{t("sidebar.exportDialog.exportPassword")}
-							</label>
+			{permissionWarningCount !== null ? (
+				<>
+					<div className="cd-section-content" role="status">
+						<p>{t("sidebar.exportSuccess", { count: permissionWarningCount })}</p>
+						<p>{t("sidebar.exportDialog.permissionsWarning")}</p>
+					</div>
+					<div className="cd-actions">
+						<button type="button" className="btn btn-primary btn-md" onClick={onClose}>
+							{t("general.close")}
+						</button>
+					</div>
+				</>
+			) : (
+				<>
+					<div className="cd-section-content">
+						<label className="export-checkbox-label">
 							<input
-								className="input"
-								type="password"
-								value={password}
-								onChange={(e) => setPassword(e.target.value)}
-								autoComplete="off"
-								autoCorrect="off"
-								autoCapitalize="off"
-								spellCheck={false}
-								data-form-type="other"
-								data-lpignore="true"
-								autoFocus
-							/>
-						</div>
-						<div className="input-group">
-							<label className="input-label">
-								{t("sidebar.exportDialog.confirmPassword")}
-							</label>
-							<input
-								className="input"
-								type="password"
-								value={passwordConfirm}
-								onChange={(e) => setPasswordConfirm(e.target.value)}
-								onKeyDown={(e) => {
-									if (e.key === "Enter") onConfirm();
+								type="checkbox"
+								checked={includePasswords}
+								onChange={(e) => {
+									setIncludePasswords(e.target.checked);
+									if (!e.target.checked) {
+										setPassword("");
+										setPasswordConfirm("");
+										setError(null);
+									}
 								}}
-								autoComplete="off"
-								autoCorrect="off"
-								autoCapitalize="off"
-								spellCheck={false}
-								data-form-type="other"
-								data-lpignore="true"
 							/>
-						</div>
-					</>
-				)}
-				{error && <div className="cd-error-message">{error}</div>}
-			</div>
-			<div className="cd-actions">
-				<button
-					className="btn btn-ghost btn-md"
-					onClick={onClose}
-					disabled={loading}
-				>
-					{t("general.cancel")}
-				</button>
-				<button
-					className="btn btn-primary btn-md"
-					onClick={onConfirm}
-					disabled={loading}
-				>
-					{loading ? t("general.loading") : t("sidebar.export")}
-				</button>
-			</div>
+							<span>{t("sidebar.exportDialog.includePasswords")}</span>
+						</label>
+						{includePasswords && (
+							<>
+								<p className="export-password-hint">
+									{t("sidebar.exportDialog.exportPasswordHint")}
+								</p>
+								<div className="input-group">
+									<label className="input-label">
+										{t("sidebar.exportDialog.exportPassword")}
+									</label>
+									<input
+										className="input"
+										type="password"
+										value={password}
+										onChange={(e) => setPassword(e.target.value)}
+										autoComplete="off"
+										autoCorrect="off"
+										autoCapitalize="off"
+										spellCheck={false}
+										data-form-type="other"
+										data-lpignore="true"
+										autoFocus
+									/>
+								</div>
+								<div className="input-group">
+									<label className="input-label">
+										{t("sidebar.exportDialog.confirmPassword")}
+									</label>
+									<input
+										className="input"
+										type="password"
+										value={passwordConfirm}
+										onChange={(e) => setPasswordConfirm(e.target.value)}
+										onKeyDown={(e) => {
+											if (e.key === "Enter") onConfirm();
+										}}
+										autoComplete="off"
+										autoCorrect="off"
+										autoCapitalize="off"
+										spellCheck={false}
+										data-form-type="other"
+										data-lpignore="true"
+									/>
+								</div>
+							</>
+						)}
+						{error && <div className="cd-error-message" role="alert">{error}</div>}
+					</div>
+					<div className="cd-actions">
+						<button
+							className="btn btn-ghost btn-md"
+							onClick={onClose}
+							disabled={loading}
+						>
+							{t("general.cancel")}
+						</button>
+						<button
+							className="btn btn-primary btn-md"
+							onClick={onConfirm}
+							disabled={loading}
+						>
+							{loading ? t("general.loading") : t("sidebar.export")}
+						</button>
+					</div>
+				</>
+			)}
 		</Dialog>
 	);
 }
@@ -253,7 +271,7 @@ export function ImportPasswordDialog({
 						autoFocus
 					/>
 				</div>
-				{error && <div className="cd-error-message">{error}</div>}
+				{error && <div className="cd-error-message" role="alert">{error}</div>}
 			</div>
 			<div className="cd-actions">
 				<button

@@ -38,7 +38,6 @@ const MOCK_KEYS = [
 ];
 const STABLE_PROFILES: never[] = [];
 const STABLE_SAVE = vi.fn().mockResolvedValue("profile-id-1");
-const STABLE_STORE_CRED = vi.fn();
 
 // ─── Mutable store override for edit-mode tests ────────────────────────────
 // The store mock below closes over this variable. Tests can swap it to inject
@@ -73,11 +72,11 @@ vi.mock("../../lib/i18n", () => ({
   useI18n: () => ({ t: (k: string) => k }),
 }));
 
-vi.mock("../../stores/profileStore", () => ({
+vi.mock("../../stores/profileStore", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../stores/profileStore")>(),
   useProfileStore: () => ({
     profiles: currentMockProfiles,
     saveProfile: STABLE_SAVE,
-    storeCredential: STABLE_STORE_CRED,
   }),
 }));
 
@@ -97,6 +96,11 @@ vi.mock("../../components/ui/Dialog", () => ({
 
 // ─── Import after mocks ───────────────────────────────────────────────────────
 import { ConnectionDialog } from "./ConnectionDialog";
+import { ProfileCredentialWriteError } from "../../stores/profileStore";
+
+function queuedCredentials() {
+  return STABLE_SAVE.mock.calls.map(([, options]) => options.credentials);
+}
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -204,6 +208,311 @@ describe("ConnectionDialog — SSH key picker dropdown", () => {
   });
 });
 
+// ─── Test result message ──────────────────────────────────────────────────────
+
+describe("ConnectionDialog — test result message", () => {
+  async function runTest(testConnection: () => Promise<unknown>) {
+    vi.clearAllMocks();
+    currentMockProfiles = STABLE_PROFILES;
+    mockTauriInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_ssh_keys") return Promise.resolve([]);
+      if (cmd === "test_connection") return testConnection();
+      return Promise.resolve(undefined);
+    });
+    await renderDialogAndWaitForKeys();
+    fireEvent.change(screen.getByLabelText("connection.host"), {
+      target: { value: "10.0.0.1" },
+    });
+    fireEvent.change(screen.getByLabelText("connection.username"), {
+      target: { value: "dev" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTitle("connection.testUser"));
+    });
+  }
+
+  it("shows why the test failed without blaming the host key", async () => {
+    await runTest(() => Promise.reject("Key error: Key file not found: /tmp/key"));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "connection.testFailed: Key error: Key file not found: /tmp/key",
+    );
+    expect(alert).not.toHaveTextContent("connection.testMitm");
+    expect(STABLE_SAVE).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["trusted", "connection.testAuthFailed"],
+    ["unknown", "connection.testUntrusted"],
+    ["changed", "connection.testMitm"],
+  ])("shows the reason when the host key is %s", async (hostKey, label) => {
+    await runTest(() =>
+      Promise.resolve({ authenticated: false, hostKey, message: "details" }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(`${label}: details`);
+  });
+
+  it("shows no message when the test succeeds", async () => {
+    await runTest(() =>
+      Promise.resolve({ authenticated: true, hostKey: "trusted", message: "ok" }),
+    );
+    await screen.findByTitle("connection.testSuccess");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+// ─── Key passphrase ───────────────────────────────────────────────────────────
+
+describe("ConnectionDialog — key passphrase", () => {
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    currentMockProfiles = STABLE_PROFILES;
+    vi.mocked(STABLE_SAVE).mockResolvedValue("new-id");
+    mockTauriInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_ssh_keys") return Promise.resolve(MOCK_KEYS);
+      if (cmd === "test_connection")
+        return Promise.resolve({ authenticated: true, hostKey: "trusted", message: "ok" });
+      return Promise.resolve(undefined);
+    });
+    await renderDialogAndWaitForKeys();
+    for (const [label, value] of [
+      ["connection.name", "srv"],
+      ["connection.host", "10.0.0.1"],
+      ["connection.username", "dev"],
+    ] as const) {
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    }
+  });
+
+  async function enterPassphrase(value = "s3cret") {
+    await switchToPublicKeyAuth();
+    fireEvent.change(screen.getByTestId("key-picker-select"), {
+      target: { value: "/Users/dev/.ssh/id_ed25519" },
+    });
+    fireEvent.change(screen.getByLabelText("connection.keyPassphrase"), {
+      target: { value },
+    });
+  }
+
+  it.each([
+    ["password", "  "],
+    ["password", " secret "],
+    ["passphrase", "  "],
+    ["passphrase", " secret "],
+  ])("tests and saves the exact user %s (%j)", async (type, value) => {
+    if (type === "passphrase") await enterPassphrase(value);
+    else fireEvent.change(screen.getByPlaceholderText("connection.passwordPlaceholder"), { target: { value } });
+
+    await act(async () => { fireEvent.click(screen.getByTitle("connection.testUser")); });
+    expect(mockTauriInvoke).toHaveBeenCalledWith("test_connection", expect.objectContaining({ password: value }));
+    const expected = [{ userId: expect.any(String), value, type }];
+    expect(queuedCredentials()).toEqual([expected]);
+
+    await act(async () => { fireEvent.click(screen.getByText("connection.save")); });
+    expect(queuedCredentials()).toEqual([expected, expected]);
+  });
+
+  it("sends null and does not store an empty user secret", async () => {
+    await act(async () => { fireEvent.click(screen.getByTitle("connection.testUser")); });
+    expect(mockTauriInvoke).toHaveBeenCalledWith("test_connection", expect.objectContaining({ password: null }));
+    await act(async () => { fireEvent.click(screen.getByText("connection.save")); });
+    expect(queuedCredentials()).toEqual([[], []]);
+  });
+
+  it.each([
+    ["password", "  "],
+    ["password", " secret "],
+    ["passphrase", "  "],
+    ["passphrase", " secret "],
+  ])("saves the exact bastion %s (%j)", async (type, value) => {
+    fireEvent.click(screen.getByLabelText("connection.jumpHostEnable"));
+    fireEvent.change(document.querySelector("#jump-host")!, { target: { value: "bastion.test" } });
+    fireEvent.change(document.querySelector("#jump-user")!, { target: { value: "ops" } });
+    if (type === "passphrase") {
+      fireEvent.change(document.querySelector("#jump-auth-type")!, { target: { value: "publicKey" } });
+      fireEvent.change(document.querySelector("#jump-key-path")!, { target: { value: "/test-key" } });
+    }
+    fireEvent.change(document.querySelector(`#jump-${type}`)!, { target: { value } });
+    await act(async () => { fireEvent.click(screen.getByText("connection.save")); });
+    const { jumpHost } = STABLE_SAVE.mock.lastCall![0];
+    if (type === "passphrase") expect(jumpHost.authMethod.passphraseInKeychain).toBe(true);
+    expect(queuedCredentials()).toEqual([[{ userId: null, value, type }]]);
+  });
+
+  it("clears bastion secrets when switching auth methods in either direction", () => {
+    fireEvent.click(screen.getByLabelText("connection.jumpHostEnable"));
+    const auth = document.querySelector("#jump-auth-type")!;
+    fireEvent.change(document.querySelector("#jump-password")!, { target: { value: "test-password" } });
+    fireEvent.change(auth, { target: { value: "publicKey" } });
+    const passphrase = document.querySelector("#jump-passphrase")!;
+    expect(passphrase).toHaveValue("");
+    fireEvent.change(passphrase, { target: { value: "test-passphrase" } });
+    fireEvent.change(auth, { target: { value: "password" } });
+    expect(document.querySelector("#jump-password")).toHaveValue("");
+    fireEvent.change(auth, { target: { value: "publicKey" } });
+    expect(document.querySelector("#jump-passphrase")).toHaveValue("");
+  });
+
+  it("keeps a typed password when pressing the active password method", () => {
+    const password = screen.getByPlaceholderText("connection.passwordPlaceholder");
+    fireEvent.change(password, { target: { value: "typed-password" } });
+    fireEvent.click(screen.getByTitle("connection.password"));
+    expect(password).toHaveValue("typed-password");
+  });
+
+  it("keeps a typed passphrase and key path when pressing the active key method", async () => {
+    await enterPassphrase();
+    await switchToPublicKeyAuth();
+    const passphrase = screen.queryByLabelText("connection.keyPassphrase");
+    expect(passphrase).toHaveValue("s3cret");
+    expect(screen.getByTestId("key-picker-select")).toHaveValue("/Users/dev/.ssh/id_ed25519");
+  });
+
+  it("does not reuse a typed passphrase as the password", async () => {
+    await enterPassphrase();
+    fireEvent.click(screen.getByTitle("connection.password"));
+    expect(screen.getByPlaceholderText("connection.passwordPlaceholder")).toHaveValue("");
+  });
+
+  it("tests with the passphrase and stores it as a passphrase", async () => {
+    await enterPassphrase();
+    await act(async () => {
+      fireEvent.click(screen.getByTitle("connection.testUser"));
+    });
+    expect(mockTauriInvoke).toHaveBeenCalledWith(
+      "test_connection",
+      expect.objectContaining({ authMethodType: "publicKey", password: "s3cret" }),
+    );
+    expect(queuedCredentials()).toEqual([[{ userId: expect.any(String), value: "s3cret", type: "passphrase" }]]);
+  });
+
+  it("stores the passphrase on save", async () => {
+    await enterPassphrase();
+    await act(async () => {
+      fireEvent.click(screen.getByText("connection.save"));
+    });
+    expect(queuedCredentials()).toEqual([[{ userId: expect.any(String), value: "s3cret", type: "passphrase" }]]);
+  });
+
+  it("does not reuse a typed password as the key passphrase", async () => {
+    fireEvent.change(screen.getByPlaceholderText("connection.passwordPlaceholder"), {
+      target: { value: "server-password" },
+    });
+    await switchToPublicKeyAuth();
+    expect(screen.getByLabelText("connection.keyPassphrase")).toHaveValue("");
+  });
+});
+
+// ─── Save & connect ───────────────────────────────────────────────────────────
+
+describe("ConnectionDialog — save and connect", () => {
+  async function fillAndRender(onConnectAfterSave?: () => void) {
+    vi.clearAllMocks();
+    currentMockProfiles = STABLE_PROFILES;
+    vi.mocked(STABLE_SAVE).mockResolvedValue("new-id");
+    mockTauriInvoke.mockResolvedValue([]);
+    const onClose = vi.fn();
+    await act(async () => {
+      render(
+        <ConnectionDialog open onClose={onClose} onConnectAfterSave={onConnectAfterSave} />,
+      );
+    });
+    for (const [label, value] of [
+      ["connection.name", "srv"],
+      ["connection.host", "10.0.0.1"],
+      ["connection.username", "dev"],
+    ] as const) {
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    }
+    fireEvent.change(screen.getByPlaceholderText("connection.passwordPlaceholder"), {
+      target: { value: "pw" },
+    });
+    return onClose;
+  }
+
+  it("saves, closes and connects as the default user", async () => {
+    const onConnect = vi.fn();
+    const onClose = await fillAndRender(onConnect);
+    await act(async () => {
+      fireEvent.click(screen.getByText("connection.saveConnect"));
+    });
+    expect(STABLE_SAVE).toHaveBeenCalledOnce();
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(onConnect).toHaveBeenCalledExactlyOnceWith("new-id", "pw", expect.any(String), {
+      host: "10.0.0.1", port: 22, username: "dev", authMethod: { type: "password" },
+    });
+    expect(queuedCredentials()).toEqual([[]]);
+  });
+
+  it("stores other users' secrets on Save & Connect", async () => {
+    const onConnect = vi.fn();
+    await fillAndRender(onConnect);
+    fireEvent.click(screen.getByText("connection.addUser"));
+    fireEvent.change(screen.getAllByLabelText("connection.username")[1]!, { target: { value: "other" } });
+    fireEvent.change(screen.getAllByPlaceholderText("connection.passwordPlaceholder")[1]!, {
+      target: { value: "  " },
+    });
+    await act(async () => fireEvent.click(screen.getByText("connection.saveConnect")));
+    expect(onConnect).toHaveBeenCalledExactlyOnceWith("new-id", "pw", expect.any(String), {
+      host: "10.0.0.1", port: 22, username: "dev", authMethod: { type: "password" },
+    });
+    const [, , targetId] = onConnect.mock.calls[0]!;
+    const savedUsers = STABLE_SAVE.mock.calls[0]?.[0]?.users;
+    const otherId = savedUsers.find((user: { username: string }) => user.username === "other").id;
+    expect(otherId).not.toBe(targetId);
+    expect(queuedCredentials()).toEqual([[{ userId: otherId, value: "  ", type: "password" }]]);
+  });
+
+  it("reports a failed store for another user, keeps values, and does not connect", async () => {
+    const onConnect = vi.fn();
+    const onClose = await fillAndRender(onConnect);
+    fireEvent.click(screen.getByText("connection.addUser"));
+    fireEvent.change(screen.getAllByLabelText("connection.username")[1]!, { target: { value: "other" } });
+    fireEvent.change(screen.getAllByPlaceholderText("connection.passwordPlaceholder")[1]!, {
+      target: { value: "other-value" },
+    });
+    STABLE_SAVE.mockRejectedValueOnce(new ProfileCredentialWriteError("new-id", new Error("disk")));
+    await act(async () => fireEvent.click(screen.getByText("connection.saveConnect")));
+    expect(queuedCredentials()).toEqual([[{ userId: expect.any(String), value: "other-value", type: "password" }]]);
+    expect(onConnect).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toHaveTextContent(/^vault\.storeCredentialFailed$/);
+    expect(screen.getAllByPlaceholderText("connection.passwordPlaceholder")[0]).toHaveValue("pw");
+    expect(screen.getAllByPlaceholderText("connection.passwordPlaceholder")[1]).toHaveValue("other-value");
+  });
+
+  it.each([
+    ["disk", "connection.saveFailed"],
+    ["Vault is locked — unlock with master password first", "vault.unlockToContinue"],
+  ])("shows a visible alert and preserves form values when saving fails: %s", async (message, key) => {
+    const onConnect = vi.fn();
+    const onClose = await fillAndRender(onConnect);
+    STABLE_SAVE.mockRejectedValueOnce(new Error(message));
+    await act(async () => fireEvent.click(screen.getByText("connection.saveConnect")));
+    expect(screen.getByRole("alert")).toHaveTextContent(key);
+    expect(screen.getByRole("alert")).toBeVisible();
+    expect(screen.getByLabelText("connection.name")).toHaveValue("srv");
+    expect(screen.getByPlaceholderText("connection.passwordPlaceholder")).toHaveValue("pw");
+    expect(queuedCredentials()).toEqual([[]]);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onConnect).not.toHaveBeenCalled();
+  });
+
+  it("does not connect when the save fails or with plain save", async () => {
+    const onConnect = vi.fn();
+    await fillAndRender(onConnect);
+    vi.mocked(STABLE_SAVE).mockRejectedValueOnce(new Error("disk"));
+    await act(async () => {
+      fireEvent.click(screen.getByText("connection.saveConnect"));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByText("connection.save"));
+    });
+    expect(STABLE_SAVE).toHaveBeenCalledTimes(2);
+    expect(onConnect).not.toHaveBeenCalled();
+  });
+});
+
 // ─── Folder input ─────────────────────────────────────────────────────────────
 
 describe("ConnectionDialog — folder field", () => {
@@ -281,6 +590,7 @@ describe("ConnectionDialog — folder field", () => {
     await waitFor(() => {
       expect(STABLE_SAVE).toHaveBeenCalledWith(
         expect.objectContaining({ folder: "staging" }),
+        expect.objectContaining({ credentials: expect.any(Array) }),
       );
     });
 
@@ -599,7 +909,7 @@ describe("ConnectionDialog — user card state", () => {
     });
 
     await waitFor(() => expect(STABLE_SAVE).toHaveBeenCalled());
-    expect(STABLE_STORE_CRED).not.toHaveBeenCalled();
+    expect(queuedCredentials()).toEqual([[]]);
   });
 
   it("exposes the auth method buttons as a segmented control", async () => {
@@ -709,6 +1019,7 @@ describe("ConnectionDialog — user card state", () => {
             port: 22,
           }),
         }),
+        expect.objectContaining({ credentials: expect.any(Array) }),
       );
     });
 
@@ -834,6 +1145,7 @@ describe("ConnectionDialog — user card state", () => {
             name: "Staging Server",
             environment: "staging",
           }),
+          expect.objectContaining({ credentials: expect.any(Array) }),
         );
       });
     });
@@ -878,6 +1190,7 @@ describe("ConnectionDialog — user card state", () => {
             name: "Prod Server",
             environment: "production",
           }),
+          expect.objectContaining({ credentials: expect.any(Array) }),
         );
       });
     });

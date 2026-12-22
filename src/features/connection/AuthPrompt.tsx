@@ -13,6 +13,8 @@ interface AuthPromptProps {
 	host: string;
 	username: string;
 	profileId: string | null;
+	/** Ask for the passphrase of an encrypted key instead of a password. */
+	keyPassphrase?: boolean;
 	onSubmit: (password: string, remember: boolean) => void;
 	onCancel: () => void;
 }
@@ -40,6 +42,7 @@ export function AuthPrompt({
 	host,
 	username,
 	profileId,
+	keyPassphrase = false,
 	onSubmit,
 	onCancel,
 }: AuthPromptProps) {
@@ -59,7 +62,7 @@ export function AuthPrompt({
 
 	function handleSubmit(e: React.FormEvent) {
 		e.preventDefault();
-		if (password.trim()) {
+		if (password) {
 			onSubmit(password, rememberPassword);
 			setPassword("");
 			setRememberPassword(false);
@@ -83,7 +86,7 @@ export function AuthPrompt({
 					<div className="cd-header-text">
 						<h3 className="cd-title">{t("auth.title")}</h3>
 						<p className="cd-subtitle">
-							{t("auth.enterPassword", { user: `${username}@${host}` })}
+							{t(keyPassphrase ? "auth.enterPassphrase" : "auth.enterPassword", { user: `${username}@${host}` })}
 						</p>
 					</div>
 				</div>
@@ -93,10 +96,10 @@ export function AuthPrompt({
 					<Input
 						id="auth-password"
 						type="password"
-						label={t("auth.password")}
+						label={t(keyPassphrase ? "connection.keyPassphrase" : "auth.password")}
 						value={password}
 						onChange={(e) => setPassword(e.target.value)}
-						placeholder={t("auth.password")}
+						placeholder={t(keyPassphrase ? "connection.keyPassphrase" : "auth.password")}
 						autoFocus
 					/>
 					{profileId && (
@@ -111,7 +114,7 @@ export function AuthPrompt({
 								<span className="cd-toggle-thumb" />
 							</button>
 							<span className="cd-toggle-label">
-								{t("auth.rememberKeychain")}
+								{t(keyPassphrase ? "auth.rememberPassphrase" : "auth.rememberKeychain")}
 							</span>
 						</div>
 					)}
@@ -122,7 +125,7 @@ export function AuthPrompt({
 					<Button variant="ghost" type="button" onClick={handleCancel}>
 						{t("auth.cancel")}
 					</Button>
-					<Button type="submit" disabled={!password.trim()}>
+					<Button type="submit" disabled={!password}>
 						{t("auth.connect")}
 					</Button>
 				</div>

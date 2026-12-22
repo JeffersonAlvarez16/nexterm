@@ -163,7 +163,7 @@ pub struct ConnectionProfile {
 
 // ─── Auth Method Config (persisted) ─────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(
     tag = "type",
     rename_all = "camelCase",

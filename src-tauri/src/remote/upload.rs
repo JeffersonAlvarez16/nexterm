@@ -1,7 +1,7 @@
 //! N6: one staged upload per owned SFTP subsystem on the existing SSH connection.
 use russh_sftp::{
     client::{error::Error, RawSftpSession},
-    protocol::{FileAttributes, OpenFlags, Packet, StatusCode, Version},
+    protocol::{FileAttributes, OpenFlags, Version},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::ssh::{
     session::{ssh_request, SSH_REQUEST_TIMEOUT},
-    sftp::{is_no_such_file, open_sftp_stream},
+    sftp::{is_no_such_file, open_sftp_stream, overwrite},
 };
 
 use super::{
@@ -24,7 +24,6 @@ use super::{
 };
 
 const HARDLINK: &str = "hardlink@openssh.com";
-const POSIX_RENAME: &str = "posix-rename@openssh.com";
 const FSYNC: &str = "fsync@openssh.com";
 
 #[derive(Deserialize)]
@@ -62,7 +61,33 @@ type Events = mpsc::Sender<(u32, Event)>;
 pub(super) enum Event {
     Opened(u64, u32, oneshot::Sender<()>),
     Wrote(u64, u32),
-    End(Result<Published, Code>),
+    End(Result<Published, UploadFailure>),
+}
+
+pub(super) struct UploadFailure {
+    pub(super) code: Code,
+    pub(super) backup_path: Option<String>,
+    preserve_stage: bool,
+}
+
+impl UploadFailure {
+    fn identity_unknown(backup_path: Option<String>) -> Self {
+        Self {
+            code: Code::OutcomeUnknown,
+            backup_path,
+            preserve_stage: true,
+        }
+    }
+}
+
+impl From<Code> for UploadFailure {
+    fn from(code: Code) -> Self {
+        Self {
+            code,
+            backup_path: None,
+            preserve_stage: false,
+        }
+    }
 }
 
 pub(super) struct Published {
@@ -80,7 +105,7 @@ pub(super) async fn start(
     events: Events,
 ) -> Result<Upload, Code> {
     let params: Params = serde_json::from_value(params).map_err(|_| Code::InvalidParams)?;
-    let (directory, name) = params.path.rsplit_once('/').ok_or(Code::InvalidParams)?;
+    let (_, name) = params.path.rsplit_once('/').ok_or(Code::InvalidParams)?;
     if !params.path.starts_with('/')
         || params.path.len() > 4096
         || params.path.contains('\0')
@@ -88,7 +113,7 @@ pub(super) async fn start(
     {
         return Err(Code::InvalidParams);
     }
-    let temporary = format!("{directory}/.nexterm-upload-{}", Uuid::new_v4());
+    let temporary = overwrite::sibling(&params.path, "upload");
     let (gate, stop) = peer.guard();
     let (share, target, _) = gate.policy.resolve(device, params.session).await?;
     let fence = Fence {
@@ -152,7 +177,7 @@ impl Worker {
         Ok(())
     }
 
-    async fn run(&mut self, target: Target) -> Result<Published, Code> {
+    async fn run(&mut self, target: Target) -> Result<Published, UploadFailure> {
         self.active()?;
         let sftp = match target {
             Target::Ssh(ssh) => ssh_request(&self.fence.stop, SSH_REQUEST_TIMEOUT, async {
@@ -184,10 +209,10 @@ impl Worker {
         result
     }
 
-    async fn transfer(&mut self, sftp: &RawSftpSession) -> Result<Published, Code> {
+    async fn transfer(&mut self, sftp: &RawSftpSession) -> Result<Published, UploadFailure> {
         let version = sftp.init().await.map_err(|_| Code::SftpFailed)?;
         if version.version != russh_sftp::protocol::VERSION {
-            return Err(Code::SftpFailed);
+            return Err(Code::SftpFailed.into());
         }
         self.active()?;
         self.destination(sftp).await?;
@@ -206,25 +231,30 @@ impl Worker {
             .map_err(|_| Code::SftpFailed)?
             .handle;
         let staged = self.stage(sftp, &version, &handle).await;
+        // Snapshot the acknowledged writes by handle before closing; the name
+        // may already have been replaced or may change before publication.
+        let stamp = sftp
+            .fstat(handle.as_str())
+            .await
+            .ok()
+            .and_then(|reply| overwrite::FileStamp::from_attrs(&reply.attrs));
         let close = sftp.close(handle).await;
         let result = match (staged, close) {
-            (Ok(sequence), Ok(_)) => self.publish(sftp, &version, sequence).await,
-            (Err(code), _) => Err(self.active().err().unwrap_or(code)),
-            (Ok(_), Err(_)) => Err(self.active().err().unwrap_or(Code::SftpFailed)),
+            (Ok(sequence), Ok(_)) => self.publish(sftp, &version, stamp, sequence).await,
+            (Err(code), _) => Err(self.active().err().unwrap_or(code).into()),
+            (Ok(_), Err(_)) => Err(self.active().err().unwrap_or(Code::SftpFailed).into()),
         };
-        // A rename moves the stage; hardlink and failed operations need unlink.
-        if matches!(&result, Ok((_, false))) {
+        // A rename moves the stage; hardlink and failed operations need unlink
+        // only if the name can still be verified and no mismatch was observed.
+        if matches!(&result, Ok((_, false))) || result.as_ref().is_err_and(|f| f.preserve_stage) {
             return result.map(|(published, _)| published);
         }
-        let cleanup_failed = sftp
-            .remove(self.temporary.as_str())
-            .await
-            .is_err_and(|err| !is_no_such_file(&err));
+        let cleanup_failed = overwrite::cleanup_stage(sftp, &self.temporary, stamp).await;
         if cleanup_failed {
             tracing::warn!("Remote upload temporary-file cleanup failed");
         }
         result.map(|(mut published, _)| {
-            published.cleanup_warning = cleanup_failed;
+            published.cleanup_warning |= cleanup_failed;
             published
         })
     }
@@ -284,12 +314,12 @@ impl Worker {
             .map_err(|_| Code::Canceled)
     }
 
-    async fn destination(&self, sftp: &RawSftpSession) -> Result<bool, Code> {
+    async fn destination(&self, sftp: &RawSftpSession) -> Result<Option<FileAttributes>, Code> {
         match sftp.lstat(self.params.path.as_str()).await {
             Ok(_) if !self.params.overwrite => Err(Code::Exists),
-            Ok(attrs) if file_kind(&attrs.attrs) == "file" => Ok(true),
+            Ok(attrs) if file_kind(&attrs.attrs) == "file" => Ok(Some(attrs.attrs)),
             Ok(_) => Err(Code::NotAFile),
-            Err(error) if is_no_such_file(&error) => Ok(false),
+            Err(error) if is_no_such_file(&error) => Ok(None),
             Err(_) => Err(Code::SftpFailed),
         }
     }
@@ -298,70 +328,72 @@ impl Worker {
         &self,
         sftp: &RawSftpSession,
         version: &Version,
+        stamp: Option<overwrite::FileStamp>,
         sequence: u64,
-    ) -> Result<(Published, bool), Code> {
+    ) -> Result<(Published, bool), UploadFailure> {
         self.active()?;
-        let exists = self.destination(sftp).await?;
+        let original = self.destination(sftp).await?;
         self.active()?;
+        let stamp = stamp
+            .filter(|stamp| stamp.has_size(self.params.size))
+            .ok_or_else(|| UploadFailure::identity_unknown(None))?;
         let (from, to) = (self.temporary.as_str(), self.params.path.as_str());
         let hardlink = !self.params.overwrite && has(version, HARDLINK);
+        let rename = overwrite::RenameCapabilities::from(version);
+        let atomic = self.params.overwrite && rename.posix;
+        let mut published = Published {
+            bytes: self.params.size,
+            sequence,
+            cleanup_warning: false,
+        };
+        if let Some(attrs) = original.filter(|_| !atomic) {
+            let original = overwrite::FileStamp::from_attrs(&attrs).ok_or(Code::SftpFailed)?;
+            // A cancel or revocation during the backup rename still permits
+            // recovery, but must stop publication before it is dispatched.
+            return match overwrite::replace(sftp, from, stamp, to, original, rename, || {
+                self.active()
+            })
+            .await
+            {
+                Ok(cleanup_failed) => {
+                    published.cleanup_warning = cleanup_failed;
+                    Ok((published, false))
+                }
+                Err(overwrite::SwapError::Rejected(error)) => Err(commit_failure(&error).into()),
+                Err(overwrite::SwapError::Stopped(code)) => Err(code.into()),
+                Err(overwrite::SwapError::Uncertain { backup }) => Err(UploadFailure {
+                    code: Code::OutcomeUnknown,
+                    backup_path: Some(backup),
+                    preserve_stage: false,
+                }),
+                Err(overwrite::SwapError::Changed { backup, .. }) => {
+                    Err(UploadFailure::identity_unknown(Some(backup)))
+                }
+            };
+        }
+        if !stamp.matches(sftp, from).await {
+            return Err(UploadFailure::identity_unknown(None));
+        }
+        self.active()?;
         // Once dispatched, await the commit result even if the phone cancels.
-        let mut removed = false;
         let commit = if hardlink {
             sftp.hardlink(from, to).await.map(drop)
-        } else if self.params.overwrite && has(version, POSIX_RENAME) {
-            let mut data = Vec::with_capacity(8 + from.len() + to.len());
-            for path in [from, to] {
-                data.extend_from_slice(&(path.len() as u32).to_be_bytes());
-                data.extend_from_slice(path.as_bytes());
-            }
-            match sftp.extended(POSIX_RENAME, data).await {
-                Ok(Packet::Status(status)) if status.status_code == StatusCode::Ok => Ok(()),
-                Ok(Packet::Status(status)) => Err(status.into()),
-                Ok(_) => Err(Error::UnexpectedPacket),
-                Err(error) => Err(error),
-            }
+        } else if atomic {
+            overwrite::posix_rename(sftp, from, to).await
         } else {
-            if exists {
-                match sftp.remove(to).await {
-                    Ok(_) => removed = true,
-                    Err(error) if is_no_such_file(&error) => {}
-                    Err(error) => return Err(commit_failure(&error)),
-                }
-                // This fallback is two operations. A revoked scope must not
-                // dispatch a new write, even if the deletion already succeeded.
-                if self.policy().is_err() {
-                    return Err(if removed {
-                        Code::DestinationRemoved
-                    } else {
-                        Code::SessionGone
-                    });
-                }
-            }
             sftp.rename(from, to).await.map(drop)
         };
         if let Err(error) = commit {
             let code = commit_failure(&error);
-            if code == Code::OutcomeUnknown {
-                return Err(code);
+            if code != Code::OutcomeUnknown
+                && !self.params.overwrite
+                && matches!(self.destination(sftp).await, Err(Code::Exists))
+            {
+                return Err(Code::Exists.into());
             }
-            if !self.params.overwrite && matches!(self.destination(sftp).await, Err(Code::Exists)) {
-                return Err(Code::Exists);
-            }
-            return Err(if removed {
-                Code::DestinationRemoved
-            } else {
-                code
-            });
+            return Err(code.into());
         }
-        Ok((
-            Published {
-                bytes: self.params.size,
-                sequence,
-                cleanup_warning: false,
-            },
-            hardlink,
-        ))
+        Ok((published, hardlink))
     }
 }
 
@@ -370,15 +402,9 @@ fn has(version: &Version, name: &str) -> bool {
 }
 
 fn commit_failure(error: &Error) -> Code {
-    match error {
-        Error::Status(status)
-            if !matches!(
-                status.status_code,
-                StatusCode::NoConnection | StatusCode::ConnectionLost
-            ) =>
-        {
-            Code::SftpFailed
-        }
-        _ => Code::OutcomeUnknown,
+    if overwrite::uncertain(error) {
+        Code::OutcomeUnknown
+    } else {
+        Code::SftpFailed
     }
 }

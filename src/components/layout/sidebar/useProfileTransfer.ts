@@ -6,6 +6,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { save, open } from "@tauri-apps/plugin-dialog";
 import type { Translate } from "./sidebarLogic";
+import type { ExportResult, ImportResult } from "../../../stores/profileStore";
+import { isVaultLockedError } from "../../../stores/profileErrors";
 
 interface ProfileTransferDeps {
 	profileCount: number;
@@ -13,11 +15,11 @@ interface ProfileTransferDeps {
 		path: string,
 		includePasswords: boolean,
 		password?: string,
-	) => Promise<number>;
+	) => Promise<ExportResult>;
 	importProfiles: (
 		path: string,
 		password?: string,
-	) => Promise<{ imported: number; skipped: number }>;
+	) => Promise<ImportResult>;
 	t: Translate;
 }
 
@@ -40,6 +42,8 @@ export function useProfileTransfer({
 	const [exportPasswordConfirm, setExportPasswordConfirm] = useState("");
 	const [exportError, setExportError] = useState<string | null>(null);
 	const [exportLoading, setExportLoading] = useState(false);
+	const [exportPermissionWarningCount, setExportPermissionWarningCount] =
+		useState<number | null>(null);
 
 	// Import password dialog state
 	const [importPasswordDialog, setImportPasswordDialog] = useState<
@@ -55,6 +59,7 @@ export function useProfileTransfer({
 		setExportPassword("");
 		setExportPasswordConfirm("");
 		setExportError(null);
+		setExportPermissionWarningCount(null);
 	}, []);
 
 	const closeImportPasswordDialog = useCallback(() => {
@@ -63,9 +68,19 @@ export function useProfileTransfer({
 		setImportError(null);
 	}, []);
 
-	// Auto-clear banner after 4 seconds
+	const showImportResult = useCallback((result: ImportResult) => {
+		const summary = t("sidebar.importSuccess", {
+			imported: result.imported,
+			skipped: result.skipped,
+		});
+		setBanner(result.errors.length
+			? { type: "error", message: [summary, ...result.errors].join(" · ") }
+			: { type: "success", message: summary });
+	}, [t]);
+
+	// Leave errors visible until dismissed; auto-clear success after 4 seconds.
 	useEffect(() => {
-		if (banner) {
+		if (banner?.type === "success") {
 			const timer = setTimeout(() => setBanner(null), 4000);
 			return () => clearTimeout(timer);
 		}
@@ -80,6 +95,7 @@ export function useProfileTransfer({
 		setExportPassword("");
 		setExportPasswordConfirm("");
 		setExportError(null);
+		setExportPermissionWarningCount(null);
 		setExportLoading(false);
 		setExportDialog(true);
 	}, [profileCount, t]);
@@ -112,18 +128,24 @@ export function useProfileTransfer({
 				setExportLoading(false);
 				return;
 			}
-			const count = await exportProfiles(
+			const { count, permissionsWarning } = await exportProfiles(
 				path,
 				exportIncludePasswords,
 				exportIncludePasswords ? exportPassword : undefined,
 			);
+			if (permissionsWarning) {
+				setExportPassword("");
+				setExportPasswordConfirm("");
+				setExportPermissionWarningCount(count);
+				return;
+			}
 			closeExportDialog();
 			setBanner({
 				type: "success",
 				message: t("sidebar.exportSuccess", { count }),
 			});
 		} catch (err) {
-			setExportError(String(err));
+			setExportError(isVaultLockedError(err) ? t("vault.unlockToContinue") : String(err));
 		} finally {
 			setExportLoading(false);
 		}
@@ -153,18 +175,11 @@ export function useProfileTransfer({
 				return;
 			}
 
-			const result = await importProfiles(filePath);
-			setBanner({
-				type: "success",
-				message: t("sidebar.importSuccess", {
-					imported: result.imported,
-					skipped: result.skipped,
-				}),
-			});
-		} catch {
-			setBanner({ type: "error", message: t("sidebar.importError") });
+			showImportResult(await importProfiles(filePath));
+		} catch (err) {
+			setBanner({ type: "error", message: t(isVaultLockedError(err) ? "vault.unlockToContinue" : "sidebar.importError") });
 		}
-	}, [importProfiles, t]);
+	}, [importProfiles, showImportResult, t]);
 
 	const handleImportWithPassword = useCallback(async () => {
 		if (!importPasswordDialog || !importPassword) return;
@@ -173,16 +188,12 @@ export function useProfileTransfer({
 		try {
 			const result = await importProfiles(importPasswordDialog, importPassword);
 			closeImportPasswordDialog();
-			setBanner({
-				type: "success",
-				message: t("sidebar.importSuccess", {
-					imported: result.imported,
-					skipped: result.skipped,
-				}),
-			});
+			showImportResult(result);
 		} catch (err) {
 			const msg = String(err);
-			if (msg.includes("Wrong export password") || msg.includes("corrupted")) {
+			if (isVaultLockedError(err)) {
+				setImportError(t("vault.unlockToContinue"));
+			} else if (msg.includes("Wrong export password") || msg.includes("corrupted")) {
 				setImportError(t("sidebar.importPassword.wrongPassword"));
 			} else {
 				setImportError(msg);
@@ -195,6 +206,7 @@ export function useProfileTransfer({
 		importPassword,
 		importProfiles,
 		closeImportPasswordDialog,
+		showImportResult,
 		t,
 	]);
 
@@ -211,6 +223,7 @@ export function useProfileTransfer({
 		exportError,
 		setExportError,
 		exportLoading,
+		exportPermissionWarningCount,
 		closeExportDialog,
 		handleExportClick,
 		handleExportConfirm,

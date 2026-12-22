@@ -70,24 +70,56 @@ export function formatEndpoint(host: string, port: number, username?: string): s
 	return `${username === undefined ? "" : `${username || "?"}@`}${host}:${port}`;
 }
 
+function searchMatcher(query: string) {
+	const q = query.trim() ? query.toLowerCase() : "";
+	return (value: string) => value.toLowerCase().includes(q);
+}
+
+type SearchMatcher = ReturnType<typeof searchMatcher>;
+
+function matchesProfile(profile: ConnectionProfile, matches: SearchMatcher) {
+	return matches(profile.name) || matches(formatEndpoint(profile.host, profile.port));
+}
+
+function matchesSession(session: SessionEntry, matches: SearchMatcher) {
+	return matches(formatEndpoint(session.host, session.port, session.username)) ||
+		(session.state === "connected" && matches(formatElapsed(session.connectedAt)));
+}
+
 export function filterProfiles(
 	profiles: ConnectionProfile[],
 	query: string,
 	profileSessions?: ReadonlyMap<string, readonly SessionEntry[]>,
 ): ConnectionProfile[] {
 	if (!query.trim()) return profiles;
-	const q = query.toLowerCase();
-	const matches = (value: string) => value.toLowerCase().includes(q);
+	const matches = searchMatcher(query);
 	return profiles.filter(
 		(p) =>
-			matches(p.name) ||
-			matches(formatEndpoint(p.host, p.port)) ||
+			matchesProfile(p, matches) ||
 			p.users.some((u) => matches(formatEndpoint(p.host, p.port, u.username))) ||
-			profileSessions?.get(p.id)?.some((s) =>
-				matches(formatEndpoint(s.host, s.port, s.username)) ||
-				(s.state === "connected" && matches(formatElapsed(s.connectedAt))),
-			),
+			profileSessions?.get(p.id)?.some((s) => matchesSession(s, matches)),
 	);
+}
+
+export function filterLiveSessions(
+	sessions: Iterable<SessionEntry>,
+	profiles: readonly ConnectionProfile[],
+	query: string,
+) {
+	const matches = searchMatcher(query);
+	const profilesById = new Map(profiles.map((profile) => [profile.id, profile]));
+	const rows: { session: SessionEntry; profile?: ConnectionProfile }[] = [];
+	for (const session of sessions) {
+		if (!isLiveSessionState(session.state)) continue;
+		const profile = profilesById.get(session.profileId);
+		const matchesProfileNameOrHost = profile
+			? matchesProfile(profile, matches)
+			: matches(session.profileName);
+		if (matchesProfileNameOrHost || matchesSession(session, matches)) {
+			rows.push({ session, profile });
+		}
+	}
+	return rows;
 }
 
 // ─── Group order ──────────────────────────────────────────

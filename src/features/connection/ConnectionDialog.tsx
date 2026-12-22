@@ -3,13 +3,20 @@
 // Multi-user redesign: Server section (name/host/port) + Users section
 // (collapsible user cards with username + auth method + default toggle).
 
-import { useState, useEffect, useRef } from "react";
+import { useCallback, useState, useEffect, useRef } from "react";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { Dialog } from "../../components/ui/Dialog";
 import { Input } from "../../components/ui/Input";
 import { Select } from "../../components/ui/Select";
 import { Button } from "../../components/ui/Button";
-import { useProfileStore } from "../../stores/profileStore";
+import {
+  ProfileCredentialWriteError,
+  ProfileSaveCancelled,
+  useProfileStore,
+  type ProfileCredentialWrite,
+} from "../../stores/profileStore";
+import { useToastStore } from "../../stores/toastStore";
+import { isVaultLockedError } from "../../stores/profileErrors";
 import { tauriInvoke } from "../../lib/tauri";
 import { DEFAULT_SSH_PORT } from "../../lib/constants";
 import { useI18n } from "../../lib/i18n";
@@ -22,8 +29,13 @@ import type {
   ProxyJumpConfig,
   EnvironmentTag,
 } from "../../lib/types";
-import { classifyTestResult, type TestTone } from "./testResult";
+import {
+  classifyTestResult,
+  TEST_FAILURE_LABELS,
+  type TestTone,
+} from "./testResult";
 import { normalizeStartupCommands } from "./startupCommands";
+import { targetFromProfile, type ExpectedConnectionTarget } from "./connectionTarget";
 import { KeygenDialog } from "./KeygenDialog";
 
 interface ConnectionDialogProps {
@@ -34,6 +46,7 @@ interface ConnectionDialogProps {
     profileId: string,
     password?: string,
     userId?: string,
+    expectedTarget?: ExpectedConnectionTarget,
   ) => void;
 }
 
@@ -206,16 +219,38 @@ function newProfile(): ConnectionProfile {
   };
 }
 
+/** Which vault entry the secret typed for `user` belongs to. */
+function secretType(user: UserCredential): "password" | "passphrase" {
+  return user.authMethod.type === "publicKey" ? "passphrase" : "password";
+}
+
 export function ConnectionDialog({
   open,
   onClose,
   editProfileId,
+  onConnectAfterSave,
 }: ConnectionDialogProps) {
   const { t } = useI18n();
-  const { profiles, saveProfile, storeCredential } = useProfileStore();
+  const { profiles, saveProfile } = useProfileStore();
   const [profile, setProfile] = useState<ConnectionProfile>(newProfile);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  function reportSaveError(
+    formSession: symbol,
+    error: unknown,
+  ) {
+    if (error instanceof ProfileSaveCancelled) return;
+    const credentialFailure = error instanceof ProfileCredentialWriteError;
+    const locked = isVaultLockedError(credentialFailure ? error.cause : error);
+    const message = t(locked ? "vault.unlockToContinue"
+      : credentialFailure ? "vault.storeCredentialFailed" : "connection.saveFailed");
+    if (formSession === formSessionRef.current) {
+      if (credentialFailure) setProfile((p) => ({ ...p, id: error.profileId }));
+      setSaveError(message);
+    } else useToastStore.getState().showToast("error", message);
+  }
   // Per-user password map: userId -> password string
   const [passwords, setPasswords] = useState<Record<string, string>>({});
   // Per-user test state
@@ -249,15 +284,21 @@ export function ConnectionDialog({
   // `profiles` change while the dialog is open (a save from inside the dialog)
   // reloads the form and discards everything the user typed.
   const loadedTargetRef = useRef<string | null>(null);
+  // Changes whenever the form closes or loads another target. Async work must
+  // compare it before touching the form: it may now show a different profile.
+  const formSessionRef = useRef(Symbol());
 
   useEffect(() => {
     if (!open) {
       loadedTargetRef.current = null;
+      formSessionRef.current = Symbol();
       return;
     }
     const target = editProfileId ?? "__new__";
     if (loadedTargetRef.current === target) return;
     loadedTargetRef.current = target;
+    formSessionRef.current = Symbol();
+    setSaving(false);
 
     if (editProfileId) {
       const existing = profiles.find((p) => p.id === editProfileId);
@@ -281,6 +322,7 @@ export function ConnectionDialog({
       setJumpHost(defaultJumpHost());
     }
     setErrors({});
+    setSaveError(null);
     setPasswords({});
     setJumpPassword("");
     setJumpPassphrase("");
@@ -299,17 +341,27 @@ export function ConnectionDialog({
     setTestResults({});
     setManualKeyUserIds(new Set());
     loadedTargetRef.current = null;
+    formSessionRef.current = Symbol();
     onClose();
   }
 
-  // Pre-fetch available SSH keys independently of profile changes.
-  // Separated to avoid re-running when `profiles` reference changes on save.
+  const latestKeyRequest = useRef(0);
+  const refreshKeys = useCallback(async () => {
+    const formSession = formSessionRef.current;
+    const request = ++latestKeyRequest.current;
+    const keys = await tauriInvoke<KeyInfo[]>("list_ssh_keys").catch(() => []);
+    if (formSession === formSessionRef.current && request === latestKeyRequest.current) {
+      setAvailableKeys(keys);
+    }
+  }, []);
+
+  // List keys once per form target, not whenever the profile store refreshes.
   useEffect(() => {
     if (!open) return;
-    void tauriInvoke<KeyInfo[]>("list_ssh_keys")
-      .then(setAvailableKeys)
-      .catch(() => setAvailableKeys([]));
-  }, [open]);
+    setAvailableKeys([]);
+    void refreshKeys();
+    return () => { formSessionRef.current = Symbol(); };
+  }, [open, editProfileId, refreshKeys]);
 
   // ─── User management helpers ─────────────────────────
 
@@ -327,7 +379,8 @@ export function ConnectionDialog({
     });
   }
 
-  function setUserAuthType(userId: string, type: string) {
+  function setUserAuthType(userId: string, type: AuthMethodConfig["type"]) {
+    if (profile.users.find((user) => user.id === userId)?.authMethod.type === type) return;
     let authMethod: AuthMethodConfig;
     if (type === "publicKey") {
       authMethod = {
@@ -336,9 +389,7 @@ export function ConnectionDialog({
         passphraseInKeychain: false,
       };
       // Fetch (or refresh) available keys when switching to publicKey auth
-      void tauriInvoke<KeyInfo[]>("list_ssh_keys")
-        .then(setAvailableKeys)
-        .catch(() => setAvailableKeys([]));
+      void refreshKeys();
     } else if (type === "keyboardInteractive") {
       authMethod = { type: "keyboardInteractive" };
     } else if (type === "agent") {
@@ -347,6 +398,18 @@ export function ConnectionDialog({
       authMethod = { type: "password" };
     }
     updateUser(userId, { authMethod });
+    // A server password must never be reused as a key passphrase, or vice versa
+    updateSecret(userId, "");
+  }
+
+  function updateSecret(userId: string, value: string) {
+    setPasswords((prev) => ({ ...prev, [userId]: value }));
+    setTestResults((prev) => {
+      if (!(userId in prev)) return prev;
+      const next = { ...prev };
+      delete next[userId];
+      return next;
+    });
   }
 
   function addUser() {
@@ -445,51 +508,44 @@ export function ConnectionDialog({
 
   // ─── Save / Save & Connect ───────────────────────────
 
-  async function handleSave() {
+  function profileForSave(): ConnectionProfile {
+    return {
+      ...profile,
+      startupCommands: normalizeStartupCommands(profile.startupCommands ?? []),
+    };
+  }
+
+  async function handleSave(connectAfter = false) {
+    setSaveError(null);
     if (!validate()) return;
     setSaving(true);
+    const formSession = formSessionRef.current;
+    const isCurrent = () => formSession === formSessionRef.current;
     try {
-      const normalized = normalizeStartupCommands(
-        profile.startupCommands ?? [],
-      );
-      const profileToSave: ConnectionProfile = {
-        ...profile,
-        startupCommands: normalized,
-        jumpHost: enableJumpHost ? jumpHost : undefined,
-      };
-      const id = await saveProfile(profileToSave);
-      // Store ALL passwords that have content in vault
+      const profileToSave = { ...profileForSave(), jumpHost: enableJumpHost ? jumpHost : undefined };
+      const target = connectAfter ? profile.users.find((u) => u.isDefault) ?? profile.users[0] : undefined;
+      const credentials: ProfileCredentialWrite[] = [];
       for (const user of profile.users) {
-        const pw = passwords[user.id];
-        if (pw?.trim()) {
-          await storeCredential(id, user.id, pw);
-        }
+        if (user.id === target?.id) continue; // Remember the override only after successful auth.
+        const value = passwords[user.id];
+        if (value) credentials.push({ userId: user.id, value, type: secretType(user) });
       }
-      if (enableJumpHost) {
-        if (jumpHost.authMethod.type === "password" && jumpPassword.trim()) {
-          await tauriInvoke("store_credential", {
-            profileId: jumpHost.id,
-            userId: null,
-            credentialType: "password",
-            value: jumpPassword.trim(),
-          });
-        } else if (
-          jumpHost.authMethod.type === "publicKey" &&
-          jumpPassphrase.trim()
-        ) {
-          await tauriInvoke("store_credential", {
-            profileId: jumpHost.id,
-            userId: null,
-            credentialType: "passphrase",
-            value: jumpPassphrase.trim(),
-          });
-        }
+      if (profileToSave.jumpHost) {
+        const usesKey = profileToSave.jumpHost.authMethod.type === "publicKey";
+        const value = usesKey ? jumpPassphrase : jumpPassword;
+        if (value) credentials.push({ userId: null, value, type: usesKey ? "passphrase" : "password" });
       }
+      const id = await saveProfile(profileToSave, { credentials });
+      if (!isCurrent()) return; // Cancelled while saving: nothing to close or connect.
       handleClose();
-    } catch {
-      // Error handled by store
+      if (target) {
+        const password = passwords[target.id] || undefined;
+        onConnectAfterSave?.(id, password, target.id, password ? targetFromProfile(profileToSave, target) : undefined);
+      }
+    } catch (error) {
+      reportSaveError(formSession, error);
     } finally {
-      setSaving(false);
+      if (isCurrent()) setSaving(false);
     }
   }
 
@@ -501,7 +557,10 @@ export function ConnectionDialog({
     const user = profile.users.find((u) => u.id === userId);
     if (!user || !profile.host.trim() || !user.username.trim()) return;
 
+    setSaveError(null);
     setTestingUser(userId);
+    const formSession = formSessionRef.current;
+    const isCurrent = () => formSession === formSessionRef.current;
     setTestResults((prev) => {
       const next = { ...prev };
       delete next[userId];
@@ -517,7 +576,7 @@ export function ConnectionDialog({
           port: profile.port,
           username: user.username,
           authMethodType: user.authMethod.type,
-          password: pw.trim() || null,
+          password: pw || null,
           privateKeyPath:
             user.authMethod.type === "publicKey"
               ? user.authMethod.privateKeyPath
@@ -525,42 +584,38 @@ export function ConnectionDialog({
         },
       );
 
+      if (!isCurrent()) return; // Cancelled while testing: save nothing.
+
       const cls = classifyTestResult(result);
 
       // Save profile + credential ONLY when authentication was confirmed
       if (cls.shouldSave) {
         try {
-          const id = await saveProfile({
-            ...profile,
-            startupCommands: normalizeStartupCommands(
-              profile.startupCommands ?? [],
-            ),
-          });
-          if (pw.trim()) {
-            await storeCredential(id, user.id, pw);
-          }
-          // Update profile ID for subsequent saves (new profile case)
-          setProfile((p) => ({ ...p, id }));
-        } catch {
-          // Save failed but connection worked — still show success
+          const credentials = pw ? [{ userId: user.id, value: pw, type: secretType(user) }] : [];
+          const id = await saveProfile(profileForSave(), { credentials, isCurrent });
+          if (isCurrent()) setProfile((p) => ({ ...p, id }));
+        } catch (error) {
+          reportSaveError(formSession, error);
         }
       }
 
+      if (!isCurrent()) return;
       setTestResults((prev) => ({
         ...prev,
         [userId]: { tone: cls.tone, message: result.message },
       }));
     } catch (err) {
-      // Genuine network/unreachable error — Rust returned Err(AppError)
+      if (!isCurrent()) return;
+      // The test never reached authentication (network, unreadable key…)
       setTestResults((prev) => ({
         ...prev,
         [userId]: {
-          tone: "danger" as TestTone,
+          tone: "error" as TestTone,
           message: err instanceof Error ? err.message : String(err),
         },
       }));
     } finally {
-      setTestingUser(null);
+      if (isCurrent()) setTestingUser(null);
     }
   }
 
@@ -746,6 +801,9 @@ export function ConnectionDialog({
                     value={jumpHost.authMethod.type}
                     onChange={(e) => {
                       const type = e.target.value;
+                      if (type === jumpHost.authMethod.type) return;
+                      setJumpPassword("");
+                      setJumpPassphrase("");
                       if (type === "publicKey") {
                         setJumpHost((j) => ({
                           ...j,
@@ -854,7 +912,7 @@ export function ConnectionDialog({
                             j.authMethod.type === "publicKey"
                               ? j.authMethod.privateKeyPath
                               : "",
-                          passphraseInKeychain: phrase.trim().length > 0,
+                          passphraseInKeychain: phrase.length > 0,
                         },
                       }));
                     }}
@@ -885,6 +943,7 @@ export function ConnectionDialog({
             {profile.users.map((user) => {
               const usernameError = errors[`user-${user.id}-username`];
               const keyPathError = errors[`user-${user.id}-keyPath`];
+              const testResult = testResults[user.id];
               return (
                 <div key={user.id} className="cd-user-row">
                   <div className="cd-user-row-line">
@@ -944,18 +1003,7 @@ export function ConnectionDialog({
                           hideLabel={t("vault.hidePassword")}
                           aria-label={t("connection.password")}
                           value={passwords[user.id] ?? ""}
-                          onChange={(e) => {
-                            setPasswords((prev) => ({
-                              ...prev,
-                              [user.id]: e.target.value,
-                            }));
-                            setTestResults((prev) => {
-                              if (!(user.id in prev)) return prev;
-                              const next = { ...prev };
-                              delete next[user.id];
-                              return next;
-                            });
-                          }}
+                          onChange={(e) => updateSecret(user.id, e.target.value)}
                           placeholder={t("connection.passwordPlaceholder")}
                         />
                       ) : user.authMethod.type === "publicKey" ? (
@@ -1091,6 +1139,21 @@ export function ConnectionDialog({
                                   </button>
                                 </div>
                               )}
+                              <Input
+                                className="cd-user-row-password"
+                                type="password"
+                                reveal
+                                revealLabel={t("passwords.reveal")}
+                                hideLabel={t("passwords.hide")}
+                                aria-label={t("connection.keyPassphrase")}
+                                value={passwords[user.id] ?? ""}
+                                onChange={(e) =>
+                                  updateSecret(user.id, e.target.value)
+                                }
+                                placeholder={t(
+                                  "connection.keyPassphrasePlaceholder",
+                                )}
+                              />
                             </div>
                           );
                         })()
@@ -1117,19 +1180,15 @@ export function ConnectionDialog({
                               ? "cd-user-row-connect-untrusted"
                               : tr?.tone === "authFailed"
                                 ? "cd-user-row-connect-auth-failed"
-                                : tr?.tone === "danger"
+                                : tr
                                   ? "cd-user-row-connect-fail"
                                   : "";
                         const connTitle =
                           tr?.tone === "success"
                             ? t("connection.testSuccess")
-                            : tr?.tone === "authFailed"
-                              ? `${t("connection.testAuthFailed")}: ${tr.message}`
-                              : tr?.tone === "untrusted"
-                                ? `${t("connection.testUntrusted")}: ${tr.message}`
-                                : tr?.tone === "danger"
-                                  ? `${t("connection.testMitm")}: ${tr.message}`
-                                  : t("connection.testUser");
+                            : tr
+                              ? `${t(TEST_FAILURE_LABELS[tr.tone])}: ${tr.message}`
+                              : t("connection.testUser");
                         return (
                           <button
                             type="button"
@@ -1240,6 +1299,11 @@ export function ConnectionDialog({
                   {keyPathError && (
                     <div className="cd-field-error">{keyPathError}</div>
                   )}
+                  {testResult && testResult.tone !== "success" && (
+                    <div className="cd-field-error" role="alert">
+                      {t(TEST_FAILURE_LABELS[testResult.tone])}: {testResult.message}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -1277,15 +1341,26 @@ export function ConnectionDialog({
         </div>
       </div>
 
+      {saveError && <div className="cd-error-message" role="alert">{saveError}</div>}
+
       {/* ─── Footer Actions ─── */}
       <div className="cd-actions">
         <Button variant="ghost" onClick={handleClose}>
           {t("connection.cancel")}
         </Button>
         <div className="cd-actions-right">
-          <Button onClick={handleSave} disabled={saving}>
+          <Button
+            variant={onConnectAfterSave ? "ghost" : undefined}
+            onClick={() => void handleSave()}
+            disabled={saving}
+          >
             {t("connection.save")}
           </Button>
+          {onConnectAfterSave && (
+            <Button onClick={() => void handleSave(true)} disabled={saving}>
+              {t("connection.saveConnect")}
+            </Button>
+          )}
         </div>
       </div>
 
@@ -1308,9 +1383,7 @@ export function ConnectionDialog({
           }
           setKeygenForUserId(null);
           // Refresh the key list so the new key appears in the dropdown
-          void tauriInvoke<KeyInfo[]>("list_ssh_keys")
-            .then(setAvailableKeys)
-            .catch(() => {});
+          void refreshKeys();
         }}
       />
     </Dialog>

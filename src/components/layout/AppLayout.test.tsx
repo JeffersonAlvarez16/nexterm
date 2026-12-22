@@ -63,6 +63,11 @@ vi.mock("./StatusBar", () => ({
   StatusBar: () => <footer className="statusbar" data-testid="status-bar" />,
 }));
 
+vi.mock("../../features/settings/SettingsDialog", () => ({ SettingsDialog: () => null }));
+vi.mock("../../lib/tauri", () => ({
+  tauriInvoke: vi.fn().mockRejectedValue(new Error("Desktop IPC unavailable in this test")),
+}));
+
 import {
   AppLayout,
   SIDEBAR_WIDTH_DEFAULT,
@@ -294,4 +299,11 @@ describe("AppLayout — sidebar resize handle", () => {
     // Collapsed must defer to the CSS var, not the persisted px width.
     expect(layout.style.getPropertyValue("--sidebar-width")).toBe("");
   });
+});
+
+it("never hides the connect button behind hover", () => {
+  for (const css of [globalsCss, shellCss]) {
+    const hiding = [...css.matchAll(/([^{}]+)\{[^{}]*opacity:\s*0;[^{}]*\}/g)].map(([, selector]) => selector);
+    expect(hiding.filter((selector) => selector?.includes(".lp-action-btn-connect"))).toEqual([]);
+  }
 });

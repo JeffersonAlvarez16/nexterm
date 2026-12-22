@@ -1,6 +1,6 @@
 [package]
 name = "nexterm"
-version = "0.5.0"
+version = "0.6.0"
 description = "NexTerm — Cross-platform SSH client with terminal, SFTP, and tunneling"
 authors = ["Jefferson Alvarez"]
 edition = "2021"
@@ -14,9 +14,17 @@ path = "src/main.rs"
 name = "nexterm-remote-bridge"
 path = "src/bin/nexterm-remote-bridge.rs"
 
+[[bin]]
+name = "nexterm-mcp"
+path = "src/bin/nexterm-mcp.rs"
+
 [[test]]
 name = "remote_bridge"
 path = "src/remote/bridge_process.rs"
+
+[[test]]
+name = "mcp_process"
+path = "src/mcp/process_tests.rs"
 
 [lib]
 name = "nexterm_lib"

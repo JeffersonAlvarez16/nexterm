@@ -8,8 +8,12 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
+import { SettingsDialog } from "../../features/settings/SettingsDialog";
+import { tauriInvoke } from "../../lib/tauri";
+import type { AgentRegistry } from "../../lib/types";
 import { Sidebar } from "./Sidebar";
 import { StatusBar } from "./StatusBar";
+import { AgentsButton } from "./sidebar/AgentsButton";
 
 interface AppLayoutProps {
   children: ReactNode;
@@ -65,6 +69,25 @@ export function AppLayout({
   const [sidebarWidth, setSidebarWidth] = useState(readStoredSidebarWidth);
   const [resizing, setResizing] = useState(false);
   const dragRef = useRef<{ startX: number; startWidth: number } | null>(null);
+  const [settingsEntry, setSettingsEntry] = useState<"settings" | "agents" | null>(null);
+  const [agentsEnabled, setAgentsEnabled] = useState(false);
+  const accessRevision = useRef(0);
+
+  const refreshAgentAccess = useCallback(() => {
+    const revision = ++accessRevision.current;
+    // Omitting the optional enabled argument reads status without changing it.
+    void tauriInvoke<Pick<AgentRegistry, "enabled" | "kill_switch">>("agent_access_enabled").then(
+      ({ enabled, kill_switch }) => {
+        if (revision === accessRevision.current) setAgentsEnabled(enabled && !kill_switch);
+      },
+      () => { if (revision === accessRevision.current) setAgentsEnabled(false); },
+    );
+  }, []);
+
+  useEffect(() => {
+    refreshAgentAccess();
+    return () => { accessRevision.current++; };
+  }, [refreshAgentAccess]);
 
   useEffect(() => {
     window.localStorage.setItem(
@@ -143,6 +166,8 @@ export function AppLayout({
         onClearError={onClearError}
         collapsed={sidebarCollapsed}
         onToggleCollapsed={() => setSidebarCollapsed((prev) => !prev)}
+        agentsAction={<AgentsButton compact={sidebarCollapsed} enabled={agentsEnabled}
+          onOpen={() => setSettingsEntry("agents")} />}
       />
       {!sidebarCollapsed && (
         <div
@@ -164,10 +189,12 @@ export function AppLayout({
       <div className="shell-workspace">
         <div className="shell-main-panel">
           <main className="app-content">{children}</main>
-          <StatusBar onStartTour={onStartTour} />
+          <StatusBar onStartTour={onStartTour} onOpenSettings={() => setSettingsEntry("settings")} />
         </div>
         {sidePanel}
       </div>
+      <SettingsDialog open={settingsEntry !== null} startInAgents={settingsEntry === "agents"}
+        onClose={() => setSettingsEntry(null)} onAgentAccessChanged={refreshAgentAccess} />
     </div>
   );
 }

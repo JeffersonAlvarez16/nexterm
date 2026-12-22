@@ -50,7 +50,7 @@ export function SidebarActions({
 
 	return (
 		<div className="sidebar-search">
-			<div className="sidebar-search-wrapper">
+			<div className="sidebar-search-wrapper" role="search">
 				<SearchIcon />
 				<input
 					ref={searchInputRef}

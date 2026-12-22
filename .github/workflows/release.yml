@@ -157,6 +157,15 @@ jobs:
             echo 'EOF'
           } >> "$GITHUB_OUTPUT"
 
+      # The hook runs before Tauri's bundler would import APPLE_CERTIFICATE.
+      # Make the identity available to both the hook and Tauri via the keychain.
+      - name: Import macOS signing certificate
+        if: matrix.target == 'universal-apple-darwin'
+        uses: apple-actions/import-codesign-certs@v3
+        with:
+          p12-file-base64: ${{ secrets.APPLE_CERTIFICATE }}
+          p12-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+
       # macOS only: write the App Store Connect API private key (.p8) to disk
       # so that the notarization tooling can read it via APPLE_API_KEY_PATH.
       # The conventional location (~/.private_keys/) is searched automatically
@@ -164,8 +173,14 @@ jobs:
       - name: Write App Store Connect API key
         if: matrix.platform == 'macos-latest'
         id: apple_api_key
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         shell: bash
         run: |
+          if [ -z "$APPLE_SIGNING_IDENTITY" ] || [ "$APPLE_SIGNING_IDENTITY" = "-" ]; then
+            echo "A Developer ID APPLE_SIGNING_IDENTITY is required for the macOS release (ad-hoc '-' is not allowed)." >&2
+            exit 1
+          fi
           mkdir -p ~/.private_keys
           KEY_PATH="${HOME}/.private_keys/AuthKey_${{ secrets.APPLE_API_KEY }}.p8"
           printf '%s' "${{ secrets.APPLE_API_KEY_CONTENT }}" > "${KEY_PATH}"
@@ -179,9 +194,7 @@ jobs:
           # Tauri updater signing
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # macOS code signing (Apple Developer ID certificate as base64 .p12)
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          # Reuse the imported Developer ID in the hook and the bundler.
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           # macOS notarization (App Store Connect API key)
@@ -197,3 +210,25 @@ jobs:
           releaseDraft: true
           prerelease: false
           args: --target ${{ matrix.target }}
+
+      # Tauri bundles the Cargo binaries natively (no externalBin staging).
+      # Verify all three executables, including the MCP path used by setup snippets.
+      - name: Verify bundled macOS MCP executable
+        if: matrix.target == 'universal-apple-darwin'
+        shell: bash
+        run: |
+          MACOS="src-tauri/target/${{ matrix.target }}/release/bundle/macos/NexTerm.app/Contents/MacOS"
+          APP="${MACOS%/Contents/MacOS}"
+          codesign --verify --deep --strict --all-architectures --verbose=2 "$APP"
+          for name in nexterm nexterm-mcp nexterm-remote-bridge; do
+            binary="$MACOS/$name"
+            test -x "$binary"
+            lipo "$binary" -verify_arch arm64 x86_64
+            codesign --verify --strict --all-architectures --verbose=2 \
+              -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$binary"
+            for arch in arm64 x86_64; do
+              details="$(codesign -d --verbose=4 --arch "$arch" "$binary" 2>&1)"
+              grep -q 'flags=.*runtime' <<< "$details"
+              grep -q '^Timestamp=' <<< "$details"
+            done
+          done

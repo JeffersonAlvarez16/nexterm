@@ -29,6 +29,8 @@ import { CriticalUpdateScreen } from "./features/updater/CriticalUpdateScreen";
 import { TerminalTabs } from "./features/terminal/TerminalTabs";
 import { SessionViewToggle } from "./features/terminal/SessionViewToggle";
 import { PairingApprovalDialog } from "./features/remote/PairingApprovalDialog";
+import { AgentApprovalDialog } from "./features/agents/AgentApprovalDialog";
+import "./styles/agents.css";
 import { RemoteEditCoordinator } from "./features/sftp/RemoteEditCoordinator";
 import { FileEditor } from "./features/editor/FileEditor";
 import { OnboardingTour } from "./components/ui/OnboardingTour";
@@ -41,6 +43,7 @@ import { useWorkspaceStore, buildWorkspaceKey } from "./stores/workspaceStore";
 import { SftpBrowser } from "./features/sftp/SftpBrowser";
 import type { SessionEntry, StartupPreview } from "./stores/sessionStore";
 import { useConnection } from "./features/connection/useConnection";
+import type { ExpectedConnectionTarget } from "./features/connection/connectionTarget";
 import { useUpdater } from "./features/updater/useUpdater";
 import { useI18n } from "./lib/i18n";
 import {
@@ -302,6 +305,16 @@ function hasLiveSession(profileId: string, userId: string): boolean {
 }
 
 function App() {
+	const [agentApprovalOpen, setAgentApprovalOpen] = useState(false);
+	return (
+		<>
+			<AppContent agentApprovalOpen={agentApprovalOpen} />
+			<AgentApprovalDialog onPendingChange={setAgentApprovalOpen} />
+		</>
+	);
+}
+
+function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 	const {
 		sessions,
 		activeSessionId,
@@ -323,7 +336,7 @@ function App() {
 	const [vaultReady, setVaultReady] = useState(false);
 	const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
 
-	useGlobalShortcuts(vaultReady);
+	useGlobalShortcuts(vaultReady && !agentApprovalOpen);
 
 	const handleVaultLocked = useCallback(() => {
 		setVaultReady(false);
@@ -344,6 +357,7 @@ function App() {
 		hostKeyRequest,
 		mfaChallenge,
 		needsPassword,
+		pendingHost,
 		pendingProfileId,
 		pendingUser,
 		connect,
@@ -507,9 +521,9 @@ function App() {
 	);
 
 	const handleSaveAndConnect = useCallback(
-		(profileId: string, password?: string, userId?: string) => {
+		(profileId: string, password?: string, userId?: string, expectedTarget?: ExpectedConnectionTarget) => {
 			setPasswordsViewOpen(false);
-			void connect(profileId, password, userId);
+			void connect(profileId, password, userId, true, expectedTarget);
 		},
 		[connect, setPasswordsViewOpen],
 	);
@@ -589,11 +603,6 @@ function App() {
 			? (s.workspaces[activeWorkspaceKey]?.mainView ?? "terminal")
 			: "terminal",
 	);
-
-	// Find profile info for auth prompt
-	const pendingProfile = pendingProfileId
-		? profiles.find((p) => p.id === pendingProfileId)
-		: null;
 
 	// ── Show vault screen if not ready ───────────────────
 	if (!vaultReady) {
@@ -748,9 +757,10 @@ function App() {
 
 			<AuthPrompt
 				open={needsPassword}
-				host={pendingProfile ? `${pendingProfile.host}:${pendingProfile.port}` : ""}
+				host={pendingHost}
 				username={pendingUser?.username ?? ""}
 				profileId={pendingProfileId}
+				keyPassphrase={pendingUser?.authMethod.type === "publicKey"}
 				onSubmit={submitPassword}
 				onCancel={cancelConnect}
 			/>

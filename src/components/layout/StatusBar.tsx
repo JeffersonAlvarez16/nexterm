@@ -6,18 +6,17 @@ import { useUpdateStore } from "../../stores/updateStore";
 import { useI18n, type Locale } from "../../lib/i18n";
 import { ThemePicker } from "../theme/ThemePicker";
 import { AboutDialog } from "../../features/about/AboutDialog";
-import { SettingsDialog } from "../../features/settings/SettingsDialog";
 
 interface StatusBarProps {
   onStartTour?: () => void;
+  onOpenSettings: () => void;
 }
 
-export function StatusBar({ onStartTour }: StatusBarProps) {
+export function StatusBar({ onStartTour, onOpenSettings }: StatusBarProps) {
   const { t, locale, setLocale } = useI18n();
   const { sessions, activeSessionId } = useSessionStore();
   const { status, isCritical } = useUpdateStore();
   const [aboutOpen, setAboutOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
 
   // Show badge when user dismissed a normal update
   const showUpdateBadge = status === "dismissed" && !isCritical;
@@ -105,7 +104,7 @@ export function StatusBar({ onStartTour }: StatusBarProps) {
 
           <button
             className="statusbar-settings-btn"
-            onClick={() => setSettingsOpen(true)}
+            onClick={onOpenSettings}
             aria-label={t("settings.open")}
             title={t("settings.open")}
           >
@@ -135,10 +134,6 @@ export function StatusBar({ onStartTour }: StatusBarProps) {
       </footer>
 
       <AboutDialog open={aboutOpen} onClose={() => setAboutOpen(false)} />
-      <SettingsDialog
-        open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-      />
     </Fragment>
   );
 }

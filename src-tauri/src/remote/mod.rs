@@ -16,6 +16,8 @@ use uuid::Uuid;
 
 use crate::{error::AppError, profile::ConnectionProfile, state::SharedSessions, vault::Vault};
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod agent;
 mod auth_peer;
 mod desktop;
 mod device_store;
@@ -154,33 +156,7 @@ impl RemoteAccess {
             desktop::Desktop::new(pairing_changed),
         ));
         let path = socket_path(data)?;
-        let parent = parent_for(&path);
-        check_parent(parent, true)?;
-
-        // The desktop single-instance lock plus this state lock serialize bind and cleanup.
-        match owned_socket(&path) {
-            Ok(meta) => match timeout(CONNECT_TIMEOUT, UnixStream::connect(&path)).await {
-                Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                    unlink_socket(&path, &meta)?
-                }
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AddrInUse,
-                        "Remote control socket may still be in use",
-                    )
-                    .into())
-                }
-            },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-
-        let listener = UnixListener::bind(&path)?;
-        let file = SocketFile {
-            identity: owned_socket(&path)?,
-            path,
-        };
-        fs::set_permissions(&file.path, fs::Permissions::from_mode(0o600))?;
+        let (listener, file) = bind_socket(path).await?;
         if persist {
             save_setting(parent_for(&file.path), true)?;
         }
@@ -355,6 +331,36 @@ fn save_setting(parent: &Path, enabled: bool) -> io::Result<()> {
         tracing::warn!(%error, "Remote settings are visible, but durability is unconfirmed");
     }
     Ok(())
+}
+
+async fn bind_socket(path: PathBuf) -> io::Result<(UnixListener, SocketFile)> {
+    let parent = parent_for(&path);
+    check_parent(parent, true)?;
+
+    // The desktop single-instance lock plus this state lock serialize bind and cleanup.
+    match owned_socket(&path) {
+        Ok(meta) => match timeout(CONNECT_TIMEOUT, UnixStream::connect(&path)).await {
+            Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                unlink_socket(&path, &meta)?
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "Remote control socket may still be in use",
+                ))
+            }
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    let listener = UnixListener::bind(&path)?;
+    let file = SocketFile {
+        identity: owned_socket(&path)?,
+        path,
+    };
+    fs::set_permissions(&file.path, fs::Permissions::from_mode(0o600))?;
+    Ok((listener, file))
 }
 
 struct SocketFile {

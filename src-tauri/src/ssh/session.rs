@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::error::AppError;
 use crate::profile::{
@@ -20,7 +21,7 @@ use crate::profile::{
 use crate::ssh::handler::SshClientHandler;
 use crate::ssh::keys;
 use crate::state::{
-    AutoLockState, HostKeyStatus, HostKeyVerificationRequest, HostKeyVerificationResponse,
+    HostKeyStatus, HostKeyVerificationRequest, HostKeyVerificationResponse,
     KeyboardInteractiveChallengeRequest, KeyboardInteractivePrompt, KeyboardInteractiveResponse,
     SessionHandle, SessionState,
 };
@@ -224,54 +225,24 @@ pub(crate) fn bastion_untrusted_message(host: &str, port: u16, status: &HostKeyS
     }
 }
 
-/// Resolve the bastion auth method from its persisted [`JumpAuthConfig`].
-///
-/// Mirrors [`resolve_auth_method`] for the main host but keyed by the bastion's
-/// stable [`ProxyJumpConfig::id`] (used as the vault profile-id namespace) so
-/// the bastion's stored password/passphrase never collides with the target's.
-/// Returns `Ok(None)` when a credential must be prompted (caller surfaces an
-/// auth error). Credentials are read as `Zeroizing` and dropped promptly.
-pub fn resolve_jump_auth(
+/// Resolve bastion auth from the attempt's captured vault input.
+fn resolve_jump_auth(
     jump: &ProxyJumpConfig,
-    vault: Option<&crate::vault::Vault>,
-    auto_lock: Option<&AutoLockState>,
+    stored: StoredAuthSecret,
 ) -> Result<Option<AuthMethod>, AppError> {
     match &jump.auth_method {
-        JumpAuthConfig::Password => {
-            if let Some(v) = vault {
-                // Vault key namespace = bastion id; no per-"user" sub-id.
-                if let Some(stored) =
-                    read_vault_credential(v, auto_lock, &jump.id, None, "password")?
-                {
-                    return Ok(Some(AuthMethod::Password(stored)));
-                }
-            }
-            Ok(None)
-        }
+        JumpAuthConfig::Password => Ok(stored?.map(AuthMethod::Password)),
         JumpAuthConfig::PublicKey {
-            private_key_path,
-            passphrase_in_keychain,
+            private_key_path, ..
         } => {
             let path = std::path::PathBuf::from(shellexpand::tilde(private_key_path).to_string());
-            match keys::load_private_key(&path, None) {
-                Ok(key) => Ok(Some(AuthMethod::PublicKey { key: Box::new(key) })),
-                Err(_) => {
-                    if *passphrase_in_keychain {
-                        if let Some(v) = vault {
-                            if let Some(passphrase) =
-                                read_vault_credential(v, auto_lock, &jump.id, None, "passphrase")?
-                            {
-                                let key = keys::load_private_key(&path, Some(passphrase.as_str()))?;
-                                // Wipe the plaintext passphrase from the heap as
-                                // soon as the key is decrypted.
-                                drop(passphrase);
-                                return Ok(Some(AuthMethod::PublicKey { key: Box::new(key) }));
-                            }
-                        }
-                    }
-                    Ok(None)
-                }
-            }
+            let key = match keys::load_key_or_needs_passphrase(&path)? {
+                Some(key) => Some(key),
+                None => stored?
+                    .map(|passphrase| keys::load_private_key(&path, Some(passphrase.as_str())))
+                    .transpose()?,
+            };
+            Ok(key.map(|key| AuthMethod::PublicKey { key: Box::new(key) }))
         }
     }
 }
@@ -293,12 +264,11 @@ pub fn resolve_jump_auth(
 ///    here so nothing leaks.
 /// 4. Open a `direct-tcpip` channel to `(target_host, target_port)` and convert
 ///    it into an AsyncRead+AsyncWrite stream.
-pub async fn prepare_bastion_channel(
+pub(crate) async fn prepare_bastion_channel(
     jump: &ProxyJumpConfig,
     target_host: &str,
     target_port: u16,
-    vault: Option<&crate::vault::Vault>,
-    auto_lock: Option<&AutoLockState>,
+    stored: StoredAuthSecret,
 ) -> Result<BastionConnection, AppError> {
     let config = build_client_config();
     let addr = (jump.host.as_str(), jump.port);
@@ -337,7 +307,7 @@ pub async fn prepare_bastion_channel(
     };
 
     // ── Step 3: Authenticate to the bastion (credentials zeroized) ──
-    let auth = resolve_jump_auth(jump, vault, auto_lock)?.ok_or_else(|| {
+    let auth = resolve_jump_auth(jump, stored)?.ok_or_else(|| {
         AppError::AuthFailed(format!(
             "Bastion {}:{} requires a stored password or key passphrase — none found in vault",
             jump.host, jump.port
@@ -1016,116 +986,39 @@ where
     Ok(false)
 }
 
-/// Read a stored credential for auth, routing through
-/// [`crate::commands::vault::get_credential_for_auth`] when an `auto_lock`
-/// recorder is present so a genuine read resets the idle timer. When no
-/// recorder is supplied (callers that never auto-lock, e.g. `test_connection`),
-/// it falls back to the plain read.
-fn read_vault_credential(
-    vault: &crate::vault::Vault,
-    auto_lock: Option<&AutoLockState>,
-    profile_id: &Uuid,
-    user_id: Option<&Uuid>,
-    credential_type: &str,
-) -> Result<Option<zeroize::Zeroizing<String>>, AppError> {
-    match auto_lock {
-        Some(al) => crate::commands::vault::get_credential_for_auth(
-            vault,
-            al,
-            profile_id,
-            user_id,
-            credential_type,
-        ),
-        None => crate::commands::vault::get_credential_from_vault(
-            vault,
-            profile_id,
-            user_id,
-            credential_type,
-        ),
-    }
-}
+/// A pre-network vault read. Keep its error until the auth method actually needs
+/// the credential, so e.g. a locked vault cannot block an unencrypted key.
+pub(crate) type StoredAuthSecret = Result<Option<Zeroizing<String>>, AppError>;
 
-/// Resolve the auth method from a user credential, fetching credentials as needed.
-/// Returns None if the password/passphrase needs to be prompted from the user.
-///
-/// `user` is the resolved `UserCredential` from the profile's `users` array.
-/// `profile_id` is needed for vault key construction.
-///
-/// `auto_lock`, when supplied, has its idle timer reset on a genuine stored-
-/// credential read so an actively-connecting user is not auto-locked mid-use.
-/// It is `None` for callers that never read the vault (e.g. `test_connection`).
-///
-/// Priority order:
-/// 1. Explicitly provided password/passphrase (from connect command)
-/// 2. Encrypted vault lookup
-pub fn resolve_auth_method(
+/// Resolve authentication from the attempt's captured input, without vault access.
+pub(crate) fn resolve_auth_method(
     user: &UserCredential,
-    profile_id: &Uuid,
-    password: Option<&str>,
-    vault: Option<&crate::vault::Vault>,
-    auto_lock: Option<&AutoLockState>,
+    password: Option<Zeroizing<String>>,
+    stored: StoredAuthSecret,
 ) -> Result<Option<AuthMethod>, AppError> {
     match &user.auth_method {
-        AuthMethodConfig::Password => {
-            // Prefer explicitly-provided password
-            if let Some(pw) = password {
-                return Ok(Some(AuthMethod::Password(zeroize::Zeroizing::new(
-                    pw.to_string(),
-                ))));
-            }
-            // Fall back to vault. A successful read resets the idle timer (only
-            // an actual hit counts as use — see `get_credential_for_auth`).
-            if let Some(v) = vault {
-                if let Some(stored) =
-                    read_vault_credential(v, auto_lock, profile_id, Some(&user.id), "password")?
-                {
-                    return Ok(Some(AuthMethod::Password(stored)));
-                }
-            }
-            // Need to prompt
-            Ok(None)
-        }
+        AuthMethodConfig::Password => Ok(match password {
+            Some(typed) => Some(AuthMethod::Password(typed)),
+            None => stored?.map(AuthMethod::Password),
+        }),
         AuthMethodConfig::PublicKey {
-            private_key_path,
-            passphrase_in_keychain,
+            private_key_path, ..
         } => {
             let path = std::path::PathBuf::from(shellexpand::tilde(private_key_path).to_string());
-
-            // Try loading without passphrase first
-            match keys::load_private_key(&path, None) {
-                Ok(key) => Ok(Some(AuthMethod::PublicKey { key: Box::new(key) })),
-                Err(_) => {
-                    // Key is encrypted — prefer explicitly-provided passphrase
-                    if let Some(pp) = password {
-                        let key = keys::load_private_key(&path, Some(pp))?;
-                        return Ok(Some(AuthMethod::PublicKey { key: Box::new(key) }));
-                    }
-                    // Fall back to vault passphrase. A successful read resets the
-                    // idle timer (only an actual hit counts as use).
-                    if *passphrase_in_keychain {
-                        if let Some(v) = vault {
-                            if let Some(passphrase) = read_vault_credential(
-                                v,
-                                auto_lock,
-                                profile_id,
-                                Some(&user.id),
-                                "passphrase",
-                            )? {
-                                // `passphrase` is a `Zeroizing<String>`; pass it as
-                                // `&str` (deref coercion does not reach through
-                                // `Option`, so call `.as_str()` explicitly), then
-                                // drop it so the plaintext is wiped from the heap
-                                // immediately after the key is decrypted.
-                                let key = keys::load_private_key(&path, Some(passphrase.as_str()))?;
-                                drop(passphrase);
-                                return Ok(Some(AuthMethod::PublicKey { key: Box::new(key) }));
-                            }
-                        }
-                    }
-                    // Need to prompt for passphrase
-                    Ok(None)
-                }
+            if let Some(key) = keys::load_key_or_needs_passphrase(&path)? {
+                return Ok(Some(AuthMethod::PublicKey { key: Box::new(key) }));
             }
+            if let Some(typed) = password {
+                let key = keys::load_private_key(&path, Some(typed.as_str()))?;
+                return Ok(Some(AuthMethod::PublicKey { key: Box::new(key) }));
+            }
+
+            // A stale stored passphrase prompts again so the user can replace it.
+            Ok(stored?
+                .and_then(|passphrase| {
+                    keys::load_private_key(&path, Some(passphrase.as_str())).ok()
+                })
+                .map(|key| AuthMethod::PublicKey { key: Box::new(key) }))
         }
         AuthMethodConfig::KeyboardInteractive => {
             // No stored secret to resolve: the answers are gathered per challenge
@@ -1562,7 +1455,7 @@ mod tests {
             is_default: true,
         };
         let resolved =
-            resolve_auth_method(&user, &Uuid::nil(), None, None, None).expect("must resolve");
+            resolve_auth_method(&user, None, Err(AppError::VaultLocked)).expect("must resolve");
         match resolved {
             Some(AuthMethod::KeyboardInteractive(name)) => assert_eq!(name, "alice"),
             _ => panic!("expected KeyboardInteractive auth method carrying the username"),
@@ -1650,6 +1543,89 @@ mod tests {
         assert!(selected.is_empty());
     }
 
+    /// A profile user with an encrypted key and captured passphrase inputs.
+    fn resolve_encrypted_key(
+        stored: Option<&str>,
+        typed: Option<&str>,
+    ) -> Result<Option<AuthMethod>, AppError> {
+        use crate::profile::{AuthMethodConfig, UserCredential};
+        use russh::keys::ssh_key::{rand_core::OsRng, Algorithm, LineEnding};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("id_encrypted");
+        let pem = russh::keys::PrivateKey::random(&mut OsRng, Algorithm::Ed25519)
+            .unwrap()
+            .encrypt(&mut OsRng, "right")
+            .unwrap()
+            .to_openssh(LineEnding::LF)
+            .unwrap();
+        std::fs::write(&path, pem.as_bytes()).unwrap();
+        let user = UserCredential {
+            id: Uuid::new_v4(),
+            username: "bob".to_string(),
+            auth_method: AuthMethodConfig::PublicKey {
+                private_key_path: path.display().to_string(),
+                passphrase_in_keychain: false,
+            },
+            is_default: true,
+        };
+        resolve_auth_method(
+            &user,
+            typed.map(|value| Zeroizing::new(value.to_owned())),
+            Ok(stored.map(|value| Zeroizing::new(value.to_owned()))),
+        )
+    }
+
+    #[test]
+    fn stored_passphrase_unlocks_an_encrypted_key() {
+        assert!(matches!(
+            resolve_encrypted_key(Some("right"), None),
+            Ok(Some(AuthMethod::PublicKey { .. }))
+        ));
+    }
+
+    #[test]
+    fn wrong_stored_passphrase_asks_again() {
+        assert!(matches!(
+            resolve_encrypted_key(Some("wrong"), None),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn encrypted_key_without_stored_passphrase_asks_for_it() {
+        assert!(matches!(resolve_encrypted_key(None, None), Ok(None)));
+    }
+
+    #[test]
+    fn typed_passphrase_wins_and_a_wrong_one_is_an_error() {
+        assert!(matches!(
+            resolve_encrypted_key(Some("wrong"), Some("right")),
+            Ok(Some(AuthMethod::PublicKey { .. }))
+        ));
+        assert!(matches!(
+            resolve_encrypted_key(Some("right"), Some("wrong")),
+            Err(AppError::KeyError(_))
+        ));
+    }
+
+    #[test]
+    fn password_resolution_preserves_a_locked_vault_error_without_an_override() {
+        let user = UserCredential {
+            id: Uuid::nil(),
+            username: "fixture".into(),
+            auth_method: AuthMethodConfig::Password,
+            is_default: true,
+        };
+        assert!(matches!(
+            resolve_auth_method(&user, None, Err(AppError::VaultLocked)),
+            Err(AppError::VaultLocked)
+        ));
+        assert!(matches!(
+            resolve_auth_method(&user, None, Ok(None)),
+            Ok(None)
+        ));
+    }
+
     #[test]
     fn resolve_auth_method_returns_agent_without_pin() {
         use crate::profile::{AuthMethodConfig, UserCredential};
@@ -1660,7 +1636,7 @@ mod tests {
             is_default: true,
         };
         let resolved =
-            resolve_auth_method(&user, &Uuid::nil(), None, None, None).expect("must resolve");
+            resolve_auth_method(&user, None, Err(AppError::VaultLocked)).expect("must resolve");
         match resolved {
             Some(AuthMethod::Agent { key_id }) => assert_eq!(key_id, None),
             _ => panic!("expected Agent auth method"),
@@ -1678,8 +1654,7 @@ mod tests {
             },
             is_default: true,
         };
-        let resolved =
-            resolve_auth_method(&user, &Uuid::nil(), None, None, None).expect("must resolve");
+        let resolved = resolve_auth_method(&user, None, Ok(None)).expect("must resolve");
         match resolved {
             Some(AuthMethod::Agent { key_id }) => {
                 assert_eq!(key_id, Some("SHA256:pinned".to_string()));

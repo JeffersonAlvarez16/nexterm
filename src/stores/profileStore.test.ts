@@ -1,7 +1,4 @@
-// stores/profileStore.test.ts — Credential storage must never fail silently.
-//
-// Regression: a locked or broken vault only produced a console.error plus an
-// unrendered `error` field, so the user believed the password was saved.
+// Credential writes let each caller report a failure in its own UI.
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
@@ -13,20 +10,131 @@ vi.mock("../lib/tauri", () => ({
   tauriInvoke: mockTauriInvoke,
 }));
 
-import { useProfileStore } from "./profileStore";
-import { useToastStore } from "./toastStore";
-import { en } from "../lib/i18n/en";
-import { es } from "../lib/i18n/es";
+import type { ConnectionProfile } from "../lib/types";
+import { ProfileCredentialWriteError, useProfileStore } from "./profileStore";
+
+const oldProfile: ConnectionProfile = {
+  id: "p1", name: "Fixture", host: "old.example", port: 22,
+  users: [{ id: "u1", username: "admin", authMethod: { type: "password" }, isDefault: true }],
+  tunnels: [], createdAt: "2026-01-01", updatedAt: "2026-01-01",
+};
+
+it.each(["p1", "p2"])("serializes saves to p1 and %s without swallowing failures", async (id) => {
+  const first = { ...oldProfile, host: "first.example" };
+  const second = { ...oldProfile, id, host: "second.example" };
+  const error = new Error("Vault is locked");
+  let rejectFirst!: (error: Error) => void;
+  const firstSave = new Promise<string>((_, reject) => { rejectFirst = reject; });
+  const saved = id === first.id ? [second] : [oldProfile, second];
+  mockTauriInvoke.mockReset().mockImplementation(async (cmd, args) =>
+    cmd === "load_profiles" ? saved : args?.profileData === first ? firstSave : id);
+  useProfileStore.setState({ profiles: [oldProfile] });
+
+  const { saveProfile } = useProfileStore.getState();
+  const failure = expect(saveProfile(first)).rejects.toBe(error);
+  const next = saveProfile(second);
+  const attemptedSaves = () => mockTauriInvoke.mock.calls
+    .filter(([cmd]) => cmd === "save_profile").map(([, args]) => args.profileData);
+  await Promise.resolve();
+  const beforeRejection = attemptedSaves();
+  rejectFirst(error);
+  await failure;
+  await expect(next).resolves.toBe(id);
+
+  expect(beforeRejection).toEqual([first]);
+  expect(attemptedSaves()).toEqual([first, second]);
+  expect(useProfileStore.getState()).toMatchObject({ profiles: saved, error: null });
+});
+
+it("reconciles a credential write failure before the next form starts saving", async () => {
+  const edited = { ...oldProfile, host: "edited.example" };
+  const persisted = { ...edited, updatedAt: "2026-06-01" };
+  const next = { ...oldProfile, id: "p2" };
+  const failure = new Error("vault write rejected");
+  let finishReload!: (profiles: ConnectionProfile[]) => void;
+  let reloading!: () => void;
+  const reload = new Promise<ConnectionProfile[]>((resolve) => { finishReload = resolve; });
+  const started = new Promise<void>((resolve) => { reloading = resolve; });
+  let saves = 0;
+  mockTauriInvoke.mockReset().mockImplementation(async (cmd, args) => {
+    if (cmd === "save_profile") { saves++; return args.profileData.id; }
+    if (cmd === "store_credential") throw failure;
+    if (saves === 1) { reloading(); return reload; }
+    return [persisted, next];
+  });
+  useProfileStore.setState({ profiles: [oldProfile] });
+  const { saveProfile } = useProfileStore.getState();
+  const failed = saveProfile(edited, { credentials: [
+    { userId: "u1", value: "first fixture", type: "password" },
+    { userId: "u2", value: "not written", type: "password" },
+  ] }).catch((error) => error);
+  const otherSave = saveProfile(next);
+  await started;
+  expect(mockTauriInvoke.mock.calls).toEqual([
+    ["save_profile", { profileData: edited }],
+    ["store_credential", { profileId: edited.id, userId: "u1", value: "first fixture", credentialType: "password" }],
+    ["load_profiles"],
+  ]);
+  finishReload([persisted]);
+  const error = await failed;
+  expect(error).toBeInstanceOf(ProfileCredentialWriteError);
+  expect(error).toMatchObject({ profileId: edited.id, cause: failure });
+  await expect(otherSave).resolves.toBe(next.id);
+  expect(mockTauriInvoke.mock.calls.slice(3)).toEqual([["save_profile", { profileData: next }], ["load_profiles"]]);
+  expect(useProfileStore.getState()).toMatchObject({ profiles: [persisted, next], error: null });
+});
+
+it("publishes the saved profile before refresh and does not restore an older snapshot", async () => {
+  const edited = { ...oldProfile, host: "new.example" };
+  const canonical = { ...edited, updatedAt: "2026-02-02", displayOrder: 4 };
+  let finishOldLoad!: (profiles: ConnectionProfile[]) => void;
+  let finishRefresh!: (profiles: ConnectionProfile[]) => void;
+  mockTauriInvoke.mockReset()
+    .mockReturnValueOnce(new Promise<ConnectionProfile[]>((resolve) => { finishOldLoad = resolve; }))
+    .mockResolvedValueOnce("p1")
+    .mockReturnValueOnce(new Promise<ConnectionProfile[]>((resolve) => { finishRefresh = resolve; }));
+  useProfileStore.setState({ profiles: [oldProfile] });
+
+  const oldLoad = useProfileStore.getState().loadProfiles();
+  await expect(useProfileStore.getState().saveProfile(edited)).resolves.toBe("p1");
+  expect(useProfileStore.getState().profiles).toEqual([edited]);
+  expect(mockTauriInvoke.mock.calls).toEqual([
+    ["load_profiles"], ["save_profile", { profileData: edited }], ["load_profiles"],
+  ]);
+
+  finishOldLoad([oldProfile]);
+  await oldLoad;
+  expect(useProfileStore.getState().profiles).toEqual([edited]);
+  finishRefresh([canonical]);
+  await Promise.resolve();
+  expect(useProfileStore.getState().profiles).toEqual([canonical]);
+});
+
+
+describe("profileStore.storeCredential types", () => {
+  it.each([
+    [undefined, "password"],
+    ["passphrase", "passphrase"],
+  ] as const)("stores %s as %s", async (type, credentialType) => {
+    mockTauriInvoke.mockResolvedValue(undefined);
+    await useProfileStore.getState().storeCredential("p1", "u1", "x", type);
+    expect(mockTauriInvoke).toHaveBeenCalledWith("store_credential", {
+      profileId: "p1",
+      userId: "u1",
+      credentialType,
+      value: "x",
+    });
+  });
+});
 
 describe("profileStore.storeCredential", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
     useProfileStore.setState({ error: null });
-    useToastStore.setState({ toasts: [] });
   });
 
-  it("stores the credential without a toast on success", async () => {
+  it("stores a password by default", async () => {
     mockTauriInvoke.mockResolvedValue(undefined);
 
     await useProfileStore.getState().storeCredential("p1", "u1", "hunter2");
@@ -37,40 +145,19 @@ describe("profileStore.storeCredential", () => {
       credentialType: "password",
       value: "hunter2",
     });
-    expect(useToastStore.getState().toasts).toHaveLength(0);
   });
 
-  it("surfaces an error toast when the vault rejects the write", async () => {
-    vi.spyOn(console, "error").mockImplementation(() => {});
-    mockTauriInvoke.mockRejectedValue(new Error("vault is locked"));
-
-    await useProfileStore.getState().storeCredential("p1", "u1", "hunter2");
-
-    const toasts = useToastStore.getState().toasts;
-    expect(toasts).toHaveLength(1);
-    expect(toasts[0]?.kind).toBe("error");
-    expect(toasts[0]?.message).toBe(en["vault.storeCredentialFailed"]);
-    expect(useProfileStore.getState().error).toContain("vault is locked");
+  it("preserves the bastion ID, null user ID, and exact secret", async () => {
+    mockTauriInvoke.mockResolvedValue(undefined);
+    await useProfileStore.getState().storeCredential("jump-id", null, "  ", "passphrase");
+    expect(mockTauriInvoke).toHaveBeenCalledExactlyOnceWith("store_credential", {
+      profileId: "jump-id", userId: null, credentialType: "passphrase", value: "  ",
+    });
   });
 
-  it("translates the failure toast for the selected locale", async () => {
-    vi.spyOn(console, "error").mockImplementation(() => {});
-    localStorage.setItem("locale", "es");
-    mockTauriInvoke.mockRejectedValue(new Error("vault is locked"));
-
-    await useProfileStore.getState().storeCredential("p1", "u1", "hunter2");
-
-    expect(useToastStore.getState().toasts[0]?.message).toBe(
-      es["vault.storeCredentialFailed"],
-    );
-  });
-
-  it("does not reject the caller — connection flow stays unblocked", async () => {
-    vi.spyOn(console, "error").mockImplementation(() => {});
-    mockTauriInvoke.mockRejectedValue(new Error("boom"));
-
-    await expect(
-      useProfileStore.getState().storeCredential("p1", "u1", "pw"),
-    ).resolves.toBeUndefined();
+  it("propagates the original failure to the caller", async () => {
+    const error = new Error("Vault is locked");
+    mockTauriInvoke.mockRejectedValue(error);
+    await expect(useProfileStore.getState().storeCredential("p1", "u1", "fixture")).rejects.toBe(error);
   });
 });

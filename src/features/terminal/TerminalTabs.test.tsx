@@ -216,6 +216,7 @@ describe("TerminalTabs — Rules-of-Hooks fix", () => {
 
   it("keeps the three view controls and the selected tab legible when the viewport is hidden", async () => {
     const session = makeSession("sid-1");
+    session.terminals.push({ id: "term-2", label: "Terminal 2", sessionId: session.id, reactKey: "rk-2" });
     useSessionStore.setState({ sessions: new Map([[session.id, session]]) });
     const globalsCss = readFileSync(resolve(process.cwd(), "src/styles/globals.css"), "utf8");
     const shellCss = readFileSync(resolve(process.cwd(), "src/styles/shell.css"), "utf8");
@@ -235,23 +236,43 @@ describe("TerminalTabs — Rules-of-Hooks fix", () => {
         );
       });
 
+      const viewSwitch = screen.getByRole("radiogroup", { name: "view.label" });
+      expect(getComputedStyle(viewSwitch).height).toBe("28px");
+      expect(getComputedStyle(viewSwitch).borderRadius).toBe("8px");
+      expect(getComputedStyle(viewSwitch).borderTopWidth).toBe("1px");
       for (const view of ["terminal", "files", "editor"]) {
         const label = `view.${view}`;
-        const button = screen.getByRole("button", { name: label, pressed: view === "files" });
+        const button = within(viewSwitch).getByRole("radio", { name: label, checked: view === "files" });
         const icon = button.querySelector("svg");
         expect(button).toHaveAttribute("title", label);
-        expect(getComputedStyle(button).width).toBe("28px");
-        expect(getComputedStyle(button).height).toBe("28px");
+        const caption = within(button).getByText(label);
+        expect(caption).toBeVisible();
+        expect(caption).toHaveClass("session-view-toggle-label");
         expect(icon).toHaveAttribute("width", "16");
         expect(icon).toHaveAttribute("height", "16");
         expect(icon).toHaveAttribute("stroke-width", "1.75");
         expect(icon).toHaveAttribute("aria-hidden", "true");
       }
+      // jsdom does not apply media queries; verify that compact mode hides only
+      // the label while the accessible name and native tooltip stay on the radio.
+      expect(globalsCss).toMatch(/@media \(max-width: 1100px\)\s*\{[^}]*\.session-view-toggle-label\s*\{\s*display: none;/);
       const tab = screen.getByRole("tab", { name: "Terminal 1", selected: true });
+      const inactiveTab = screen.getByRole("tab", { name: "Terminal 2", selected: false });
       expect(tab).toHaveTextContent("Terminal 1");
       expect(getComputedStyle(tab).height).toBe("28px");
+      expect(getComputedStyle(tab).borderRadius).toBe("6px");
+      expect(getComputedStyle(tab).fontSize).toBe("12.5px");
+      expect(getComputedStyle(tab).paddingInline).toBe("10px");
+      expect(getComputedStyle(tab.querySelector(".terminal-tab-close")!).opacity).toBe("1");
+      expect(getComputedStyle(inactiveTab.querySelector(".terminal-tab-close")!).opacity).toBe("0");
+      const rightControls = document.querySelector<HTMLElement>(".terminal-tabbar-info")!;
+      const actions = rightControls.querySelector(".terminal-tabbar-actions")!;
+      expect(getComputedStyle(rightControls).gap).toBe("8px");
+      const divider = actions.nextElementSibling!;
+      expect(divider).toHaveAttribute("aria-hidden", "true");
+      expect(getComputedStyle(divider).width).toBe("1px");
       for (const label of ["terminal.newTab", "terminal.splitHorizontal", "terminal.moreActions"]) {
-        const control = screen.getByRole("button", { name: label });
+        const control = within(rightControls).getByRole("button", { name: label });
         const icon = control.querySelector("svg");
         expect(control).toBeVisible();
         expect(control).toHaveAttribute("title", label);
@@ -261,18 +282,33 @@ describe("TerminalTabs — Rules-of-Hooks fix", () => {
         expect(icon).toHaveAttribute("height", "16");
         expect(icon).toHaveAttribute("aria-hidden", "true");
       }
-      expect(getComputedStyle(screen.getByText("Test Server")).textOverflow).toBe("ellipsis");
-      expect(getComputedStyle(screen.getByText("admin@192.168.1.1:22")).textOverflow).not.toBe("ellipsis");
-      expect(getComputedStyle(screen.getByText("admin@192.168.1.1:22")).whiteSpace).toBe("nowrap");
-      const summary = screen.getByRole("button", { name: /^terminal\.connectionDetails/ });
-      expect(getComputedStyle(summary).pointerEvents).toBe("auto");
-      expect(getComputedStyle(summary.closest(".terminal-tabbar")!).pointerEvents).toBe("none");
+      const profileStyle = getComputedStyle(screen.getByText("Test Server"));
+      const targetStyle = getComputedStyle(screen.getByText("admin@192.168.1.1:22"));
+      expect(parseFloat(profileStyle.minWidth)).toBe(0);
+      expect(profileStyle.textOverflow).toBe("ellipsis");
+      expect(targetStyle.flexShrink).toBe("0");
+      expect(targetStyle.whiteSpace).toBe("nowrap");
+      const summary = within(rightControls).getByRole("button", { name: /^terminal\.connectionDetails/ });
+      expect(getComputedStyle(summary).height).toBe("28px");
+      expect(getComputedStyle(summary).flexDirection).toBe("row");
+      expect(getComputedStyle(summary).alignItems).toBe("center");
+      for (const control of [within(viewSwitch).getByRole("radio", { checked: true }), tab, summary]) {
+        expect(getComputedStyle(control).pointerEvents).toBe("auto");
+        expect(control.closest("[data-tauri-drag-region]")).toBeNull();
+      }
+      for (const gap of [viewSwitch, rightControls, divider, summary.closest(".terminal-tabbar")!]) {
+        expect(getComputedStyle(gap).pointerEvents).toBe("none");
+      }
       fireEvent.click(summary);
       expect(getComputedStyle(screen.getByRole("dialog")).pointerEvents).toBe("auto");
-      expect(screen.getByTestId("terminal-view")).not.toBeVisible();
-      expect(globalsCss).toMatch(/\.session-view-toggle-btn-active\s*\{\s*background-color: var\(--accent-wash\);\s*color: var\(--accent\);\s*\}/);
-      expect(shellCss).toMatch(/\.shell-main-panel \.terminal-tab-active\s*\{[^}]*background: var\(--accent-wash\)/);
-      for (const control of ["session-view-toggle-btn", "terminal-tab", "terminal-connection-pill"]) {
+      for (const viewport of screen.getAllByTestId("terminal-view")) {
+        expect(viewport).not.toBeVisible();
+      }
+      expect(globalsCss).toMatch(/\.session-view-toggle-btn\[aria-checked="true"\]\s*\{[^}]*background-color: var\(--bg-raised-2\)/);
+      expect(globalsCss).toMatch(/\.terminal-tab-active\s*\{[^}]*background-color: var\(--bg-raised\)/);
+      expect(globalsCss).toMatch(/\.terminal-tab::after\s*\{[^}]*bottom: 0;[^}]*height: 2px;[^}]*background-color: var\(--accent\)/);
+      expect(globalsCss).toMatch(/\.terminal-toolbar-icon:not\(:disabled\):active,[^{]*\{[^}]*background-color: var\(--bg-raised-2\)/);
+      for (const control of ["session-view-toggle-btn", "terminal-tab", "terminal-toolbar-icon", "terminal-connection-pill"]) {
         expect(globalsCss).toMatch(new RegExp(`\\.${control}:focus-visible\\s*\\{\\s*outline: 2px solid var\\(--focus-ring\\)`));
       }
     } finally {
@@ -411,16 +447,18 @@ describe("TerminalTabs — info bar", () => {
   const pill = () => screen.getByRole("button", { name: /^terminal\.connectionDetails/ });
   const details = () => screen.getByRole("dialog", { name: "terminal.connectionDetails" });
 
-  it("shows the profile, full target and textual status; connection time lives in the details", () => {
+  it("shows the dot, profile and full target inline, with status in the tooltip and accessible name", () => {
     vi.useFakeTimers();
     vi.setSystemTime(connectedAt + 29_000);
     try {
       const trigger = pill();
       expect(trigger).toHaveAccessibleName(`terminal.connectionDetails: ${profileName}, ${target}, session.connected`);
       expect(trigger).toHaveAttribute("title", `${profileName}\n${target}\nsession.connected`);
+      expect(trigger.textContent).toBe(`${profileName}·${target}`);
+      expect(trigger.querySelector("[data-status='connected']")).toHaveAttribute("aria-hidden", "true");
       expect(within(trigger).getByText(profileName)).toBeVisible();
+      expect(within(trigger).getByText("·")).toHaveAttribute("aria-hidden", "true");
       expect(within(trigger).getByText(target)).toBeVisible();
-      expect(within(trigger).getByText("session.connected")).toBeVisible();
       expect(trigger).toHaveAttribute("aria-expanded", "false");
       expect(screen.queryByText(/^\d+\s*[smh](?:\s*\d+\s*m)?$/)).not.toBeInTheDocument();
 
@@ -456,7 +494,9 @@ describe("TerminalTabs — info bar", () => {
     [{ error: { message: "Transport closed" } }, "session.disconnected"],
   ] as const)("shows the correct status for %j", (state, label) => {
     act(() => useSessionStore.getState().updateSessionState(sessionId, state));
-    expect(within(pill()).getByText(label)).toBeVisible();
+    const status = label === "session.connected" ? "connected" : label === "session.connecting" ? "connecting" : "disconnected";
+    expect(pill().querySelector(".terminal-connection-dot")).toHaveAttribute("data-status", status);
+    expect(pill()).toHaveAttribute("title", `${profileName}\n${target}\n${label}`);
     expect(pill()).toHaveAccessibleName(`terminal.connectionDetails: ${profileName}, ${target}, ${label}`);
     fireEvent.click(pill());
     expect(within(details()).queryByRole("button", { name: "terminal.connectionOpenFiles" }) !== null)
@@ -482,10 +522,10 @@ describe("TerminalTabs — info bar", () => {
   });
 
   it("opens the workspace's Files view through the quick action", () => {
-    expect(screen.getByRole("button", { name: "view.terminal", pressed: true })).toBeVisible();
+    expect(screen.getByRole("radio", { name: "view.terminal", checked: true })).toBeVisible();
     fireEvent.click(pill());
     fireEvent.click(within(details()).getByRole("button", { name: "terminal.connectionOpenFiles" }));
-    expect(screen.getByRole("button", { name: "view.files", pressed: true })).toBeVisible();
+    expect(screen.getByRole("radio", { name: "view.files", checked: true })).toBeVisible();
     expect(pill()).toHaveAttribute("aria-expanded", "false");
     expect(pill()).toHaveFocus();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();

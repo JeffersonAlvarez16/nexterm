@@ -3,16 +3,17 @@
 // Orchestrator only: owns sidebar-wide state (search, expansion, keyboard focus,
 // delete confirmation) and delegates rendering to ./sidebar/*.
 
-import { useEffect, useMemo, useState, useCallback, useRef } from "react";
+import { useEffect, useId, useMemo, useState, useCallback, useRef, type ReactNode } from "react";
 import type { DragEndEvent } from "@dnd-kit/core";
 import { useProfileStore } from "../../stores/profileStore";
 import { useSessionStore, type SessionEntry } from "../../stores/sessionStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { useI18n } from "../../lib/i18n";
 import { FOCUS_SEARCH_EVENT } from "../../lib/useGlobalShortcuts";
-import { groupProfiles, type ProfileGroup } from "./sidebarGrouping";
+import { groupProfiles } from "./sidebarGrouping";
 import { PadlockIcon, PlusIcon } from "./sidebar/icons";
 import { ProfileList } from "./sidebar/ProfileList";
+import { LiveSessionList } from "./sidebar/LiveSessionList";
 import { SidebarActions } from "./sidebar/SidebarActions";
 import { SidebarRail } from "./sidebar/SidebarRail";
 import {
@@ -24,6 +25,7 @@ import {
 import {
 	computeReorderedGroupKeys,
 	computeReorderedIds,
+	filterLiveSessions,
 	filterProfiles,
 	fromGroupDndId,
 	isLiveSessionState,
@@ -43,6 +45,7 @@ interface SidebarProps {
 	onClearError: () => void;
 	collapsed: boolean;
 	onToggleCollapsed: () => void;
+	agentsAction?: ReactNode;
 }
 
 // ─── Component ────────────────────────────────────────────
@@ -57,8 +60,10 @@ export function Sidebar({
 	onClearError,
 	collapsed,
 	onToggleCollapsed,
+	agentsAction,
 }: SidebarProps) {
 	const { t } = useI18n();
+	const directoryHeadingId = useId();
 	const {
 		profiles,
 		loading,
@@ -89,15 +94,25 @@ export function Sidebar({
 	const [searchQuery, setSearchQuery] = useState("");
 	const searchInputRef = useRef<HTMLInputElement>(null);
 	const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
+	const [collapsedSearchGroups, setCollapsedSearchGroups] = useState<Set<string>>(new Set());
+	const searching = Boolean(searchQuery.trim());
+	const hiddenGroups = searching ? collapsedSearchGroups : collapsedGroups;
 
-	const handleToggleGroup = useCallback((key: string) => {
-		setCollapsedGroups((prev) => {
-			const next = new Set(prev);
+	function handleToggleGroup(key: string) {
+		const setGroups = searching ? setCollapsedSearchGroups : setCollapsedGroups;
+		setGroups((previous) => {
+			const next = new Set(previous);
 			if (next.has(key)) next.delete(key);
 			else next.add(key);
 			return next;
 		});
-	}, []);
+	}
+
+	function handleSearchChange(query: string) {
+		setSearchQuery(query);
+		// Expose matches without changing which folders were open before search.
+		setCollapsedSearchGroups(new Set());
+	}
 
 	useEffect(() => {
 		function focusSearch() {
@@ -111,9 +126,8 @@ export function Sidebar({
 		new Set(),
 	);
 
-	// Keyboard navigation: focused row index within filteredProfiles
-	const [focusedIndex, setFocusedIndex] = useState<number | null>(null);
-	const listRef = useRef<HTMLDivElement>(null);
+	// Keep keyboard selection tied to the profile across filtering or reordering.
+	const [focusedProfileId, setFocusedProfileId] = useState<string | null>(null);
 
 	// Delete confirmation dialog state
 	const [deleteConfirm, setDeleteConfirm] = useState<DeleteConfirmState | null>(
@@ -152,52 +166,23 @@ export function Sidebar({
 		return map;
 	}, [sessions]);
 
-	// Track which profiles we've already auto-expanded
-	const autoExpandedRef = useRef<Set<string>>(new Set());
-
-	useEffect(() => {
-		const profilesWithSessions = new Set<string>();
-		for (const [profileId, sess] of profileSessionMap) {
-			if (sess.some((s) => isLiveSessionState(s.state))) {
-				profilesWithSessions.add(profileId);
-			}
-		}
-		const toExpand: string[] = [];
-		for (const id of profilesWithSessions) {
-			if (!autoExpandedRef.current.has(id)) {
-				toExpand.push(id);
-				autoExpandedRef.current.add(id);
-			}
-		}
-		for (const id of autoExpandedRef.current) {
-			if (!profilesWithSessions.has(id)) {
-				autoExpandedRef.current.delete(id);
-			}
-		}
-		if (toExpand.length > 0) {
-			setExpandedProfiles((prev) => {
-				const next = new Set(prev);
-				for (const id of toExpand) next.add(id);
-				return next;
-			});
-		}
-	}, [profileSessionMap]);
-
 	const filteredProfiles = useMemo(
 		() => filterProfiles(profiles, searchQuery, profileSessionMap),
 		[profiles, searchQuery, profileSessionMap],
 	);
 
-	// Group the filtered profiles (only group when not searching)
-	const profileGroups = useMemo(() => {
-		if (searchQuery.trim()) {
-			// When searching, show flat list under the generic "PROFILES" bucket
-			return filteredProfiles.length > 0
-				? [{ key: "other", profiles: filteredProfiles } satisfies ProfileGroup]
-				: [];
-		}
-		return orderGroups(groupProfiles(filteredProfiles), sidebarGroupOrder);
-	}, [filteredProfiles, searchQuery, sidebarGroupOrder]);
+	const profileGroups = useMemo(
+		() => orderGroups(groupProfiles(filteredProfiles), sidebarGroupOrder),
+		[filteredProfiles, sidebarGroupOrder],
+	);
+	const visibleProfiles = useMemo(
+		() => profileGroups.flatMap((group) => hiddenGroups.has(group.key) ? [] : group.profiles),
+		[profileGroups, hiddenGroups],
+	);
+	const liveRows = useMemo(
+		() => filterLiveSessions(sessions.values(), profiles, searchQuery),
+		[profiles, searchQuery, sessions],
+	);
 
 	// DnD handler
 	const handleDragEnd = useCallback(
@@ -226,7 +211,7 @@ export function Sidebar({
 				filteredProfiles,
 				active.id as string,
 				over.id as string,
-				!!searchQuery.trim(),
+				searching,
 			);
 			if (reordered) void reorderProfiles(reordered);
 		},
@@ -234,7 +219,7 @@ export function Sidebar({
 			filteredProfiles,
 			profiles,
 			profileGroups,
-			searchQuery,
+			searching,
 			reorderProfiles,
 			sidebarGroupOrder,
 			setSidebarGroupOrder,
@@ -301,43 +286,35 @@ export function Sidebar({
 			}
 			return next;
 		});
-		// Also move keyboard focus to this profile
-		const idx = filteredProfiles.findIndex((p) => p.id === profileId);
-		if (idx !== -1) setFocusedIndex(idx);
+		setFocusedProfileId(profileId);
 	}
 
-	// Keyboard navigation on the list container
 	function handleListKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
-		const len = filteredProfiles.length;
-		if (len === 0) return;
+		// Disclosure buttons, popup controls and drag handles own their keys.
+		if (e.target !== e.currentTarget || visibleProfiles.length === 0) return;
+		const index = visibleProfiles.findIndex((profile) => profile.id === focusedProfileId);
 
-		if (e.key === "ArrowDown") {
+		if (e.key === "ArrowDown" || e.key === "ArrowUp") {
 			e.preventDefault();
-			setFocusedIndex((prev) => {
-				if (prev === null) return 0;
-				return Math.min(prev + 1, len - 1);
-			});
-		} else if (e.key === "ArrowUp") {
+			const last = visibleProfiles.length - 1;
+			const next = e.key === "ArrowDown"
+				? Math.min(index + 1, last)
+				: index === -1 ? last : Math.max(index - 1, 0);
+			setFocusedProfileId(visibleProfiles[next]?.id ?? null);
+			return;
+		}
+
+		const profile = visibleProfiles[index];
+		if (!profile) return;
+		if (e.key === "Enter") {
 			e.preventDefault();
-			setFocusedIndex((prev) => {
-				if (prev === null) return len - 1;
-				return Math.max(prev - 1, 0);
-			});
-		} else if (e.key === "Enter" && focusedIndex !== null) {
+			onConnect(profile.id);
+		} else if (e.key === "e") {
 			e.preventDefault();
-			const p = filteredProfiles[focusedIndex];
-			if (p) onConnect(p.id);
-		} else if (e.key === "e" && focusedIndex !== null) {
+			onEditProfile(profile.id);
+		} else if (e.key === "Delete" || e.key === "Backspace") {
 			e.preventDefault();
-			const p = filteredProfiles[focusedIndex];
-			if (p) onEditProfile(p.id);
-		} else if (
-			(e.key === "Delete" || e.key === "Backspace") &&
-			focusedIndex !== null
-		) {
-			e.preventDefault();
-			const p = filteredProfiles[focusedIndex];
-			if (p) handleDeleteClick(p.id, p.name);
+			handleDeleteClick(profile.id, profile.name);
 		}
 	}
 
@@ -357,6 +334,7 @@ export function Sidebar({
 					onExportClick={handleExportClick}
 					onConnect={onConnect}
 					onSelectSession={handleSelectSession}
+					agentsAction={agentsAction}
 					t={t}
 				/>
 			) : (
@@ -388,20 +366,26 @@ export function Sidebar({
 					{/* ── Search and profile actions ── */}
 					<SidebarActions
 						searchQuery={searchQuery}
-						onSearchChange={setSearchQuery}
+						onSearchChange={handleSearchChange}
 						searchInputRef={searchInputRef}
 						onImportClick={() => void handleImportClick()}
 						onExportClick={handleExportClick}
 						t={t}
 					/>
 
-					{/* ── Profiles Section ── */}
-					<div className="sidebar-section">
-						<div className="sidebar-section-content">
-							{/* Loading state */}
+					<div className="sidebar-browser">
+						<LiveSessionList
+							rows={liveRows}
+							activeSessionId={activeSessionId}
+							onSelectSession={handleSelectSession}
+							onDisconnect={onDisconnect}
+							onEditProfile={onEditProfile}
+							t={t}
+						/>
+						<section className="sidebar-directory" aria-labelledby={directoryHeadingId}>
+							<h2 className="sidebar-heading" id={directoryHeadingId}>{t("sidebar.directory")}</h2>
 							{loading && <div className="sidebar-empty">{t("sidebar.loading")}</div>}
 
-							{/* Empty: no profiles at all */}
 							{!loading && profiles.length === 0 && (
 								<div className="sidebar-empty-state">
 									{t("sidebar.noProfiles")}{" "}
@@ -415,23 +399,19 @@ export function Sidebar({
 								</div>
 							)}
 
-							{/* Empty: search returned no results */}
 							{!loading && profiles.length > 0 && filteredProfiles.length === 0 && (
-								<div className="sidebar-empty-state">{t("sidebar.noResults")}</div>
+								<div className="sidebar-empty-state" role="status">{t("sidebar.noResults")}</div>
 							)}
 
-							{/* Profile list with groups and keyboard navigation */}
 							{!loading && filteredProfiles.length > 0 && (
 								<ProfileList
-									filteredProfiles={filteredProfiles}
 									profileGroups={profileGroups}
 									profileSessionMap={profileSessionMap}
 									expandedProfiles={expandedProfiles}
-									collapsedGroups={collapsedGroups}
+									collapsedGroups={hiddenGroups}
+									canReorderGroups={!searching && profileGroups.length > 1}
 									onToggleGroup={handleToggleGroup}
-									activeSessionId={activeSessionId}
-									focusedIndex={focusedIndex}
-									listRef={listRef}
+									focusedProfileId={focusedProfileId}
 									isProfileConnected={isProfileConnected}
 									isProfileConnecting={isProfileConnecting}
 									onDragEnd={handleDragEnd}
@@ -441,14 +421,14 @@ export function Sidebar({
 									onEditProfile={onEditProfile}
 									onDeleteClick={handleDeleteClick}
 									onSetActiveSession={handleSelectSession}
-									onDisconnect={onDisconnect}
 									t={t}
 								/>
 							)}
-						</div>
+						</section>
 					</div>
 
-					<div className="sidebar-footer">
+					<div className="sidebar-footer" role="group" aria-label={t("sidebar.quickActions")}>
+						{agentsAction}
 						<button
 							type="button"
 							className={`sidebar-footer-btn${passwordsViewOpen ? " sidebar-footer-btn-active" : ""}`}
@@ -488,7 +468,7 @@ export function Sidebar({
 					}}
 					tabIndex={0}
 					title={t("general.close")}
-					role="status"
+					role={banner.type === "error" ? "alert" : "status"}
 				>
 					{banner.type === "success" ? "✓ " : ""}
 					{banner.message}
@@ -528,6 +508,7 @@ export function Sidebar({
 				setPasswordConfirm={transfer.setExportPasswordConfirm}
 				error={transfer.exportError}
 				setError={transfer.setExportError}
+				permissionWarningCount={transfer.exportPermissionWarningCount}
 				loading={transfer.exportLoading}
 				onClose={() => {
 					if (!transfer.exportLoading) transfer.closeExportDialog();

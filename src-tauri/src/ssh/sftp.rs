@@ -34,12 +34,23 @@ mod bulk;
 #[path = "sftp_listing.rs"]
 pub(crate) mod listing;
 
+#[path = "sftp_overwrite.rs"]
+pub(crate) mod overwrite;
+
+#[cfg(test)]
+#[path = "sftp_overwrite_tests.rs"]
+mod overwrite_tests;
+
 use bulk::BulkSession;
-use russh_sftp::client::{fs::File as SftpFile, SftpSession};
-use russh_sftp::protocol::OpenFlags;
+use overwrite::Files;
+use russh_sftp::client::{
+    error::Error as SftpError, fs::File as SftpFile, RawSftpSession, SftpSession,
+};
+use russh_sftp::protocol::{FileAttributes, OpenFlags};
 
 const TRANSFER_CHUNK_SIZE: usize = 64 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(125);
+const UPLOAD_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct Progress<'a> {
     channel: &'a Channel<TransferEvent>,
@@ -697,16 +708,27 @@ impl<'a> TransferFile<'a> {
         flags: OpenFlags,
         cancel: &CancellationToken,
     ) -> Result<Self, AppError> {
+        Self::open_with_attrs(sftp, bulk, path, flags, FileAttributes::empty(), cancel).await
+    }
+
+    async fn open_with_attrs(
+        sftp: &SftpSession,
+        bulk: Option<&'a BulkSession>,
+        path: &str,
+        flags: OpenFlags,
+        attrs: FileAttributes,
+        cancel: &CancellationToken,
+    ) -> Result<Self, AppError> {
         check_transfer_cancelled(cancel)?;
         // Once OPEN has been sent, collect its reply even on cancellation:
         // if the server created a handle, the caller must still close it.
         match bulk {
             Some(session) => session
-                .open(path, flags)
+                .open_with_attrs(path, flags, attrs)
                 .await
                 .map(|handle| Self::Pipeline(session, handle)),
             None => sftp
-                .open_with_flags(path, flags)
+                .open_with_flags_and_attributes(path, flags, attrs)
                 .await
                 .map(Self::Sequential),
         }
@@ -750,7 +772,7 @@ impl<'a> TransferFile<'a> {
         mut local: tokio::fs::File,
         progress: &Progress<'_>,
         cancel: &CancellationToken,
-    ) -> Result<(), AppError> {
+    ) -> Result<u64, AppError> {
         match self {
             Self::Pipeline(session, handle) => {
                 session
@@ -759,13 +781,14 @@ impl<'a> TransferFile<'a> {
             }
             Self::Sequential(remote) => {
                 let mut buf = vec![0; TRANSFER_CHUNK_SIZE];
+                let mut bytes = 0;
                 loop {
                     let n = cancellable(cancel, async {
                         local.read(&mut buf).await.map_err(AppError::Io)
                     })
                     .await?;
                     if n == 0 {
-                        return Ok(());
+                        return Ok(bytes);
                     }
                     let mut chunk = &buf[..n];
                     while !chunk.is_empty() {
@@ -777,12 +800,23 @@ impl<'a> TransferFile<'a> {
                         if written == 0 {
                             return Err(AppError::Io(io::ErrorKind::WriteZero.into()));
                         }
+                        bytes += written as u64;
                         progress.add(written as u64);
                         chunk = &chunk[written..];
                     }
                 }
             }
         }
+    }
+
+    async fn stamp(&self) -> Option<overwrite::FileStamp> {
+        // Snapshot the handle, not its possibly reassigned pathname. This is
+        // deliberately before CLOSE; LSTAT will verify the pathname after it.
+        let attrs = match self {
+            Self::Sequential(remote) => remote.metadata().await,
+            Self::Pipeline(session, handle) => session.fstat(handle).await,
+        };
+        overwrite::FileStamp::from_attrs(&attrs.ok()?)
     }
 
     async fn finish_after(
@@ -837,8 +871,254 @@ async fn upload_open_file(
     progress: &Progress<'_>,
     cancel: &CancellationToken,
 ) -> Result<(), AppError> {
-    let result = remote.upload(local, progress, cancel).await;
+    let result = remote.upload(local, progress, cancel).await.map(drop);
     remote.finish_after(result, true, cancel).await
+}
+
+enum UploadPaths<'a> {
+    Shared(&'a SftpSession),
+    Raw(&'a RawSftpSession),
+}
+
+impl Files for UploadPaths<'_> {
+    async fn rename(&self, from: &str, to: &str) -> Result<(), SftpError> {
+        match self {
+            Self::Shared(sftp) => Files::rename(*sftp, from, to).await,
+            Self::Raw(sftp) => Files::rename(*sftp, from, to).await,
+        }
+    }
+
+    async fn remove(&self, path: &str) -> Result<(), SftpError> {
+        match self {
+            Self::Shared(sftp) => Files::remove(*sftp, path).await,
+            Self::Raw(sftp) => Files::remove(*sftp, path).await,
+        }
+    }
+
+    async fn lstat(&self, path: &str) -> Result<FileAttributes, SftpError> {
+        match self {
+            Self::Shared(sftp) => Files::lstat(*sftp, path).await,
+            Self::Raw(sftp) => Files::lstat(*sftp, path).await,
+        }
+    }
+}
+
+/// russh-sftp's high-level session hides VERSION and cannot send POSIX RENAME.
+/// Probe lazily once per shared SFTP session, reusing the negotiated channel
+/// for operations that need it. A completed failed probe is also cached.
+#[derive(Default)]
+pub(crate) struct UploadChannelCache(tokio::sync::OnceCell<Option<BulkSession>>);
+
+struct UploadBackend<'a, Open> {
+    cache: &'a UploadChannelCache,
+    open: Open,
+}
+
+impl<Open, Opened> UploadBackend<'_, Open>
+where
+    Open: Fn(CancellationToken) -> Opened,
+    Opened: std::future::Future<Output = Result<Option<BulkSession>, AppError>>,
+{
+    async fn bulk(&self, cancel: &CancellationToken) -> Result<Option<&BulkSession>, AppError> {
+        cancellable(cancel, async {
+            self.cache
+                .0
+                .get_or_try_init(|| async {
+                    match tokio::time::timeout(UPLOAD_PROBE_TIMEOUT, (self.open)(cancel.clone()))
+                        .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => {
+                            tracing::debug!("Upload SFTP capability probe timed out");
+                            Ok(None)
+                        }
+                    }
+                })
+                .await
+                .map(Option::as_ref)
+        })
+        .await
+    }
+
+    async fn upload(
+        &self,
+        sftp: &SftpSession,
+        path: &str,
+        local: tokio::fs::File,
+        size: u64,
+        progress: &Progress<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<UploadOutcome, AppError> {
+        check_transfer_cancelled(cancel)?;
+        // Small new files never wait on the optional subsystem, even while
+        // another upload is negotiating it. Still check again before publish.
+        let absent =
+            size <= TRANSFER_CHUNK_SIZE as u64 && upload_destination(sftp, path).await?.is_none();
+        let bulk = if absent {
+            None
+        } else {
+            self.bulk(cancel).await?
+        };
+        upload_to_destination(sftp, bulk, path, local, progress, cancel, absent).await
+    }
+}
+
+const RENAME_UNAVAILABLE: &str = "SFTP rename capabilities are unavailable; upload to a different name or reconnect to retry negotiation";
+
+#[derive(Debug, PartialEq, Eq)]
+enum UploadOutcome {
+    Uploaded,
+    RenameUnavailable,
+}
+
+impl UploadOutcome {
+    fn into_result(self, path: &str) -> Result<(), AppError> {
+        match self {
+            Self::Uploaded => Ok(()),
+            Self::RenameUnavailable => Err(AppError::Sftp(format!(
+                "Cannot safely overwrite '{path}': {RENAME_UNAVAILABLE}"
+            ))),
+        }
+    }
+}
+
+async fn upload_destination(
+    paths: &impl Files,
+    path: &str,
+) -> Result<Option<FileAttributes>, AppError> {
+    match paths.lstat(path).await {
+        Ok(attrs) if attrs.file_type().is_file() => Ok(Some(attrs)),
+        Ok(_) => Err(AppError::Sftp(format!(
+            "Upload destination '{path}' is not a regular file"
+        ))),
+        Err(error) if is_no_such_file(&error) => Ok(None),
+        Err(error) => Err(AppError::Sftp(format!(
+            "Failed to inspect upload destination '{path}': {error}"
+        ))),
+    }
+}
+
+async fn upload_to_destination(
+    sftp: &SftpSession,
+    bulk: Option<&BulkSession>,
+    remote_path: &str,
+    local: tokio::fs::File,
+    progress: &Progress<'_>,
+    cancel: &CancellationToken,
+    known_absent_on_shared: bool,
+) -> Result<UploadOutcome, AppError> {
+    // Inspect and mutate names on the same subsystem that opened the stage.
+    let paths = bulk.map_or(UploadPaths::Shared(sftp), |bulk| {
+        UploadPaths::Raw(bulk.raw())
+    });
+    let destination = || upload_destination(&paths, remote_path);
+    check_transfer_cancelled(cancel)?;
+    let existed = !known_absent_on_shared && destination().await?.is_some();
+    let rename = bulk.map(BulkSession::rename_capabilities);
+    if existed && rename.is_none() {
+        return Ok(UploadOutcome::RenameUnavailable);
+    }
+    let _slot = match bulk {
+        Some(bulk) => Some(bulk.reserve_upload(cancel).await?),
+        None => None,
+    };
+    let stage = overwrite::sibling(remote_path, "upload");
+    let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+    let attrs = FileAttributes {
+        // Do not give a replacement wider access than the old inode.
+        permissions: existed.then_some(0o600),
+        ..FileAttributes::empty()
+    };
+    let mut remote =
+        TransferFile::open_with_attrs(sftp, bulk, &stage, flags, attrs, cancel).await?;
+    let written = remote.upload(local, progress, cancel).await;
+    let stamp = remote.stamp().await;
+    let mut keep_stage = false;
+    let result = async {
+        let bytes = written.as_ref().copied().unwrap_or_default();
+        remote.finish_after(written.map(drop), true, cancel).await?;
+        let original = destination().await?;
+        check_transfer_cancelled(cancel)?;
+        if original.is_some() && !existed {
+            return Err(AppError::Sftp(format!(
+                "Upload destination '{remote_path}' appeared during transfer"
+            )));
+        }
+        let Some(stamp) = stamp.filter(|stamp| stamp.has_size(bytes)) else {
+            keep_stage = true;
+            return Err(AppError::Sftp(format!(
+                "Could not verify the temporary file '{stage}' for upload to '{remote_path}'"
+            )));
+        };
+        let atomic = rename.is_some_and(|rename| rename.posix);
+        if original.is_none() || atomic {
+            if !stamp.matches(&paths, &stage).await {
+                keep_stage = true;
+                return Err(AppError::Sftp(format!(
+                    "Upload outcome uncertain for '{remote_path}': temporary file '{stage}' changed or could not be verified"
+                )));
+            }
+            check_transfer_cancelled(cancel)?;
+            if let Some(bulk) = bulk.filter(|_| atomic && original.is_some()) {
+                return overwrite::posix_rename(bulk.raw(), &stage, remote_path)
+                    .await
+                    .map_err(|error| {
+                        if overwrite::uncertain(&error) {
+                            keep_stage = true;
+                            AppError::Sftp(format!(
+                                "Upload outcome uncertain for '{remote_path}': {error}"
+                            ))
+                        } else {
+                            AppError::Sftp(format!(
+                                "Failed to replace remote file '{remote_path}': {error}"
+                            ))
+                        }
+                    });
+            }
+            return paths.rename(&stage, remote_path).await.map_err(|error| {
+                AppError::Sftp(format!("Failed to rename '{stage}' to '{remote_path}': {error}"))
+            });
+        }
+        let original = original
+            .as_ref()
+            .and_then(overwrite::FileStamp::from_attrs)
+            .ok_or_else(|| {
+                AppError::Sftp(format!(
+                    "Could not verify the original file '{remote_path}' before replacement"
+                ))
+            })?;
+        let rename = rename.expect("existing destination requires known rename capabilities");
+        match overwrite::replace(&paths, &stage, stamp, remote_path, original, rename, || {
+            check_transfer_cancelled(cancel)
+        })
+        .await
+        {
+            Ok(cleanup_failed) => {
+                if cleanup_failed {
+                    tracing::warn!("SFTP replacement published but backup cleanup failed");
+                }
+                Ok(())
+            }
+            Err(overwrite::SwapError::Stopped(error)) => Err(error),
+            Err(overwrite::SwapError::Rejected(error)) => Err(AppError::Sftp(format!(
+                "Failed to replace remote file '{remote_path}': {error}"
+            ))),
+            Err(overwrite::SwapError::Uncertain { backup }) => Err(AppError::Sftp(format!(
+                "Upload outcome uncertain for '{remote_path}'; check the recovery backup '{backup}' before retrying"
+            ))),
+            Err(overwrite::SwapError::Changed { backup, entry }) => {
+                keep_stage = true;
+                Err(AppError::Sftp(format!(
+                    "Upload outcome uncertain for '{remote_path}': {entry} changed or could not be verified; check the recovery backup '{backup}' before retrying"
+                )))
+            }
+        }
+    }
+    .await;
+    if result.is_err() && !keep_stage && overwrite::cleanup_stage(&paths, &stage, stamp).await {
+        tracing::warn!("SFTP upload temporary-file cleanup failed");
+    }
+    result.map(|()| UploadOutcome::Uploaded)
 }
 
 async fn download_open_file(
@@ -900,20 +1180,22 @@ pub async fn upload(
     });
     let progress = Progress::new(&on_progress, transfer_id, total_bytes);
     let result = async {
-        let bulk = if total_bytes > TRANSFER_CHUNK_SIZE as u64 {
-            BulkSession::try_open(ssh, &cancel_token).await?
-        } else {
-            None
+        let opening = ssh.sftp_opening(sftp).ok_or(AppError::NotConnected)?;
+        let backend = UploadBackend {
+            cache: &opening.upload,
+            open: |cancel| async move { BulkSession::try_open(ssh, &cancel).await },
         };
-        let remote = TransferFile::open(
-            sftp,
-            bulk.as_ref(),
-            remote_path,
-            UPLOAD_FLAGS,
-            &cancel_token,
-        )
-        .await?;
-        upload_open_file(remote, local, &progress, &cancel_token).await
+        backend
+            .upload(
+                sftp,
+                remote_path,
+                local,
+                total_bytes,
+                &progress,
+                &cancel_token,
+            )
+            .await?
+            .into_result(remote_path)
     }
     .await;
     progress.flush();
@@ -1640,12 +1922,14 @@ async fn walk_local_dir(
 /// Cancellation is honored both between files and inside chunk loops.
 ///
 /// Remote directories are created parent-first, and an already-existing directory is
-/// not an error. On failure or cancellation, partial remote files are left in place
-/// for the user to inspect.
+/// not an error. Overwrite stages each file before publication; Skip retains
+/// the existing direct-upload behavior for new files.
 ///
 /// `conflict_policy` controls what happens when a remote file already exists at the
 /// target path:
-/// - `Overwrite` (default, None) — truncate and overwrite.
+/// - `Overwrite` (default, None) — stage and replace regular files. If rename
+///   capabilities are unavailable, continue with new files and list refused
+///   replacements in the terminal failure event.
 /// - `Skip` — leave the existing remote file; advance the progress counter
 ///   synthetically so the overall progress still reaches 100 %.
 #[allow(clippy::too_many_arguments)]
@@ -1659,6 +1943,41 @@ pub async fn upload_dir(
     cancel_token: CancellationToken,
     conflict_policy: ConflictPolicy,
 ) -> Result<TransferId, AppError> {
+    let Some(opening) = ssh.sftp_opening(sftp) else {
+        return finish_transfer(Err(AppError::NotConnected), transfer_id, &on_progress);
+    };
+    let backend = UploadBackend {
+        cache: &opening.upload,
+        open: |cancel| async move { BulkSession::try_open(ssh, &cancel).await },
+    };
+    upload_dir_using(
+        sftp,
+        &backend,
+        local_path,
+        remote_path,
+        transfer_id,
+        on_progress,
+        cancel_token,
+        conflict_policy,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_dir_using<Open, Opened>(
+    sftp: &SftpSession,
+    backend: &UploadBackend<'_, Open>,
+    local_path: &Path,
+    remote_path: &str,
+    transfer_id: TransferId,
+    on_progress: Channel<TransferEvent>,
+    cancel_token: CancellationToken,
+    conflict_policy: ConflictPolicy,
+) -> Result<TransferId, AppError>
+where
+    Open: Fn(CancellationToken) -> Opened,
+    Opened: std::future::Future<Output = Result<Option<BulkSession>, AppError>>,
+{
     let result = async {
         let (dirs, files, total_bytes) =
             cancellable(&cancel_token, walk_local_dir(local_path, remote_path)).await?;
@@ -1688,16 +2007,20 @@ pub async fn upload_dir(
                 Ok(new_root)
             })
             .await?;
-            let bulk = if files.is_empty() {
-                None
+            let bulk = if files
+                .iter()
+                .any(|(_, _, size)| *size > TRANSFER_CHUNK_SIZE as u64)
+            {
+                backend.bulk(&cancel_token).await?
             } else {
-                BulkSession::try_open(ssh, &cancel_token).await?
+                None
             };
             let parallel = (new_root || conflict_policy == ConflictPolicy::Skip)
                 && distinct_parallel_paths(files.iter().map(|(_, path, _)| path.as_str()));
-            let concurrency = folder_concurrency(bulk.as_ref(), parallel);
-            let (bulk, progress) = (bulk.as_ref(), &progress);
-            run_folder_files(
+            let concurrency = folder_concurrency(bulk, parallel);
+            let refusals = Mutex::new(Vec::new());
+            let (progress, refused) = (&progress, &refusals);
+            let result = run_folder_files(
                 files,
                 concurrency,
                 &cancel_token,
@@ -1714,12 +2037,39 @@ pub async fn upload_dir(
                     let local = tokio::fs::File::open(local_path)
                         .await
                         .map_err(AppError::Io)?;
-                    let remote =
-                        TransferFile::open(sftp, bulk, &remote_path, UPLOAD_FLAGS, &stop).await?;
-                    upload_open_file(remote, local, progress, &stop).await
+                    if conflict_policy == ConflictPolicy::Overwrite {
+                        if backend
+                            .upload(sftp, &remote_path, local, size, progress, &stop)
+                            .await?
+                            == UploadOutcome::RenameUnavailable
+                        {
+                            refused.lock().unwrap().push(remote_path);
+                        }
+                        Ok(())
+                    } else {
+                        let _slot = match bulk {
+                            Some(bulk) => Some(bulk.reserve_upload(&stop).await?),
+                            None => None,
+                        };
+                        let remote =
+                            TransferFile::open(sftp, bulk, &remote_path, UPLOAD_FLAGS, &stop)
+                                .await?;
+                        upload_open_file(remote, local, progress, &stop).await
+                    }
                 },
             )
-            .await
+            .await;
+            let mut refusals = refusals.into_inner().unwrap();
+            if refusals.is_empty() || matches!(result, Err(AppError::TransferCancelled)) {
+                return result;
+            }
+            refusals.sort_unstable();
+            let paths = refusals.join(", ");
+            let mut message = format!("Cannot safely overwrite: {paths}. {RENAME_UNAVAILABLE}");
+            if let Err(error) = result {
+                message.push_str(&format!(". Folder transfer stopped: {error}"));
+            }
+            Err(AppError::Sftp(message))
         }
         .await;
         progress.flush();

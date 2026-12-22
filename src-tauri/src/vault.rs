@@ -17,7 +17,7 @@
 // Legacy version 1 files (no `kdf`, no `verifier`) are still readable; the
 // first successful unlock transparently re-encrypts them as version 2.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -372,6 +372,31 @@ impl Vault {
                 .any(|prefix| key.starts_with(prefix.as_ref()))
         });
         self.commit_credentials(credentials)
+    }
+
+    /// Sweep per-user credentials for one profile, leaving two-part legacy
+    /// and bastion keys alone. Skip the disk write when nothing needs cleanup.
+    pub(crate) fn delete_orphaned_user_credentials(
+        &mut self,
+        profile_id: uuid::Uuid,
+        active_users: &HashSet<uuid::Uuid>,
+    ) -> Result<(), AppError> {
+        let prefix = format!("{profile_id}:");
+        let stale: Vec<_> = self
+            .credentials
+            .keys()
+            .filter(|key| {
+                key.strip_prefix(&prefix)
+                    .and_then(|rest| rest.split_once(':'))
+                    .and_then(|(user, _)| uuid::Uuid::parse_str(user).ok())
+                    .is_some_and(|user| !active_users.contains(&user))
+            })
+            .cloned()
+            .collect();
+        if stale.is_empty() {
+            return Ok(());
+        }
+        self.delete_keys(stale.iter().map(String::as_str))
     }
 
     /// Change the master password — re-derive key and re-encrypt all credentials.

@@ -13,7 +13,9 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::AppError;
-use crate::profile::UserCredential;
+use crate::profile::{
+    AuthMethodConfig, ConnectionProfile, JumpAuthConfig, ProxyJumpConfig, UserCredential,
+};
 use crate::ssh::session;
 use crate::state::{
     AppState, HostKeyVerificationRequest, HostKeyVerificationResponse,
@@ -81,25 +83,82 @@ fn pending_ki() -> &'static PendingKeyboardInteractiveResponses {
 
 // ─── Commands ───────────────────────────────────────────
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpectedConnectionTarget {
+    host: String,
+    port: u16,
+    username: String,
+    auth_method: AuthMethodConfig,
+    jump_host: Option<ProxyJumpConfig>,
+}
+
+impl ExpectedConnectionTarget {
+    pub(super) fn matches(&self, profile: &ConnectionProfile, user: &UserCredential) -> bool {
+        self.host == profile.host
+            && self.port == profile.port
+            && self.username == user.username
+            && self.auth_method == user.auth_method
+            && self.jump_host == profile.jump_host
+    }
+}
+
 #[tauri::command]
 pub async fn connect(
     state: State<'_, AppState>,
     profile_id: Uuid,
     user_id: Option<Uuid>,
     password: Option<String>,
+    expected_target: Option<ExpectedConnectionTarget>,
     on_event: Channel<SessionStateEvent>,
 ) -> Result<SessionId, AppError> {
-    // Wrap password in Zeroizing so it's wiped from memory when dropped
-    let password: Option<Zeroizing<String>> = password.map(Zeroizing::new);
-    // Find the profile
-    let profile = {
-        let profiles = state.profiles.lock().await;
-        profiles
-            .iter()
-            .find(|p| p.id == profile_id)
-            .cloned()
-            .ok_or_else(|| AppError::ProfileError(format!("Profile not found: {profile_id}")))?
+    connect_profile(
+        &state,
+        profile_id,
+        user_id,
+        password,
+        expected_target,
+        on_event,
+    )
+    .await
+}
+
+async fn connect_profile(
+    state: &AppState,
+    profile_id: Uuid,
+    user_id: Option<Uuid>,
+    password: Option<String>,
+    expected_target: Option<ExpectedConnectionTarget>,
+    on_event: Channel<SessionStateEvent>,
+) -> Result<SessionId, AppError> {
+    // Zeroize even rejected overrides. Empty means no override; whitespace is a value.
+    let password = password
+        .map(Zeroizing::new)
+        .filter(|secret| !secret.is_empty());
+    let expected_target = if password.is_some() {
+        Some(expected_target.ok_or(AppError::ConnectionTargetChanged)?)
+    } else {
+        None
     };
+    let target_error = |err| {
+        if expected_target.is_some() {
+            AppError::ConnectionTargetChanged
+        } else {
+            err
+        }
+    };
+    // Capture credentials against the same profile that passes the target
+    // check. Writers also acquire profiles before the vault.
+    let profiles = state.profiles.lock().await;
+    let profile = profiles
+        .iter()
+        .find(|p| p.id == profile_id)
+        .cloned()
+        .ok_or_else(|| {
+            target_error(AppError::ProfileError(format!(
+                "Profile not found: {profile_id}"
+            )))
+        })?;
 
     // Resolve which user to connect as
     let resolved_user: UserCredential = match user_id {
@@ -108,15 +167,56 @@ pub async fn connect(
             .iter()
             .find(|u| u.id == uid)
             .cloned()
-            .ok_or(AppError::UserNotFound(uid))?,
+            .ok_or_else(|| target_error(AppError::UserNotFound(uid)))?,
         None => {
             if profile.users.len() == 1 {
                 profile.users[0].clone()
             } else {
-                return Err(AppError::UserSelectionRequired);
+                return Err(target_error(AppError::UserSelectionRequired));
             }
         }
     };
+
+    // Check the owned snapshot this entire attempt will use, before opening
+    // either SSH connection. A later profile save cannot retarget this attempt.
+    if expected_target.is_some_and(|expected| !expected.matches(&profile, &resolved_user)) {
+        return Err(AppError::ConnectionTargetChanged);
+    }
+
+    let user_credential_type = match (&resolved_user.auth_method, &password) {
+        (AuthMethodConfig::Password, None) => Some("password"),
+        (AuthMethodConfig::PublicKey { .. }, None) => Some("passphrase"),
+        _ => None,
+    };
+    let jump_credential = profile.jump_host.as_ref().and_then(|jump| {
+        let credential_type = match jump.auth_method {
+            JumpAuthConfig::Password => "password",
+            JumpAuthConfig::PublicKey {
+                passphrase_in_keychain: true,
+                ..
+            } => "passphrase",
+            JumpAuthConfig::PublicKey { .. } => return None,
+        };
+        Some((&jump.id, credential_type))
+    });
+    let (user_secret, jump_secret) = if user_credential_type.is_some() || jump_credential.is_some()
+    {
+        let vault = state.vault.lock().await;
+        let capture = |id: &Uuid, user: Option<&Uuid>, kind: &str| match vault.as_ref() {
+            Some(vault) => {
+                super::vault::get_credential_for_auth(vault, &state.auto_lock, id, user, kind)
+            }
+            None => Ok(None),
+        };
+        let user = user_credential_type.map_or(Ok(None), |kind| {
+            capture(&profile.id, Some(&resolved_user.id), kind)
+        });
+        let jump = jump_credential.map_or(Ok(None), |(id, kind)| capture(id, None, kind));
+        (user, jump)
+    } else {
+        (Ok(None), Ok(None))
+    };
+    drop(profiles);
 
     // ── Phase 0: Bastion / jump host (ssh -J equivalent, SINGLE hop) ──
     // When the profile carries a jump_host, reach the target THROUGH the
@@ -130,17 +230,9 @@ pub async fn connect(
     // leaks. SCOPE: a single hop only — a bastion does not carry its own jump.
     let bastion: Option<session::BastionConnection> = match profile.jump_host.as_ref() {
         Some(jump) => {
-            let vault_guard = state.vault.lock().await;
-            let vault_ref = vault_guard.as_ref();
-            let result = session::prepare_bastion_channel(
-                jump,
-                &profile.host,
-                profile.port,
-                vault_ref,
-                Some(&state.auto_lock),
-            )
-            .await;
-            drop(vault_guard);
+            let result =
+                session::prepare_bastion_channel(jump, &profile.host, profile.port, jump_secret)
+                    .await;
 
             match result {
                 Ok(conn) => Some(conn),
@@ -285,24 +377,7 @@ pub async fn connect(
     });
 
     let auth_result: Result<(), AppError> = async {
-        // Resolve authentication method (pass vault reference for credential
-        // lookup). The `auto_lock` reference lets `resolve_auth_method` reset the
-        // idle timer on a genuine stored-credential read, so a user who is
-        // actively (re)connecting with vault credentials is not auto-locked
-        // mid-use — which would make the next connection needing a stored
-        // credential hit `VaultLocked`.
-        let vault_guard = state.vault.lock().await;
-        let vault_ref = vault_guard.as_ref();
-        let auth_method = session::resolve_auth_method(
-            &resolved_user,
-            &profile.id,
-            password.as_ref().map(|z| z.as_str()),
-            vault_ref,
-            Some(&state.auto_lock),
-        )?;
-        drop(vault_guard);
-
-        match auth_method {
+        match session::resolve_auth_method(&resolved_user, password, user_secret)? {
             Some(auth) => {
                 // Notify: Authenticating
                 let _ = on_event.send(SessionStateEvent::StateChanged {
@@ -630,7 +705,6 @@ pub async fn test_connection(
         auth_method,
         is_default: true,
     };
-    let temp_profile_id = Uuid::nil();
 
     // ── TCP + SSH handshake with a known_hosts-verifying handler ──
     // The handler captures the verification result; we inspect it AFTER the
@@ -698,15 +772,8 @@ pub async fn test_connection(
     };
 
     // ── Resolve auth method and authenticate ──
-    // test_connection uses a temp user — no vault lookup needed (password always
-    // explicit), so no vault and no auto-lock recorder are passed.
-    let auth = session::resolve_auth_method(
-        &temp_user,
-        &temp_profile_id,
-        password.as_ref().map(|z| z.as_str()),
-        None,
-        None,
-    )?;
+    // This temporary user has only the explicit form input, never vault data.
+    let auth = session::resolve_auth_method(&temp_user, password, Ok(None))?;
 
     let result: Result<TestConnectionResult, AppError> = match auth {
         Some(session::AuthMethod::Password(pw)) => {
@@ -783,6 +850,280 @@ pub async fn test_connection(
 mod tests {
     use super::*;
     use crate::state::HostKeyStatus;
+    use serde_json::{json, Value};
+    use std::{future::Future, task::Poll};
+
+    async fn poll_connection_preflight(
+        password: Option<&str>,
+        expected_target: Option<Value>,
+    ) -> Poll<Result<SessionId, AppError>> {
+        let state = AppState::default();
+        let user = UserCredential {
+            id: Uuid::new_v4(),
+            username: "admin".into(),
+            auth_method: AuthMethodConfig::PublicKey {
+                private_key_path: "/fixture-key".into(),
+                passphrase_in_keychain: false,
+            },
+            is_default: true,
+        };
+        let (user_id, profile_id) = (user.id, Uuid::new_v4());
+        state.profiles.lock().await.push(ConnectionProfile {
+            id: profile_id,
+            host: "saved.example".into(),
+            port: 2200,
+            users: vec![user],
+            jump_host: Some(ProxyJumpConfig {
+                id: Uuid::nil(),
+                host: "bastion.example".into(),
+                port: 2222,
+                user: "relay".into(),
+                auth_method: JumpAuthConfig::Password,
+            }),
+            ..Default::default()
+        });
+        // Block Phase 0 on the in-memory vault mutex. No socket or real vault
+        // is used: a pending future reached Phase 0; a rejection must precede it.
+        let _vault = state.vault.lock().await;
+        let mut connection = std::pin::pin!(connect_profile(
+            &state,
+            profile_id,
+            Some(user_id),
+            password.map(str::to_owned),
+            expected_target.map(|target| serde_json::from_value(target).unwrap()),
+            Channel::new(|_| panic!("preflight must not emit a connection event")),
+        ));
+        let result = std::future::poll_fn(|cx| Poll::Ready(connection.as_mut().poll(cx))).await;
+        assert!(state.sessions.lock().await.is_empty());
+        result
+    }
+
+    #[test]
+    fn stored_auth_uses_the_vault_snapshot_taken_before_network_io() {
+        // Isolate known_hosts without modifying HOME in the parallel test process.
+        let home = tempfile::tempdir().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "commands::connection::tests::vault_snapshot_loopback_peer",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("HOME", home.path())
+            .env("NEXTERM_VAULT_SNAPSHOT_TEST_HOME", home.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "isolated SSH test failed: {stdout}\n{}",
+            String::from_utf8_lossy(&child.stderr),
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "spawned by stored_auth_uses_the_vault_snapshot_taken_before_network_io"]
+    async fn vault_snapshot_loopback_peer() {
+        const ORIGINAL: &str = "original synthetic password";
+        const REPLACEMENT: &str = "replacement synthetic password";
+
+        struct Peer(Option<oneshot::Sender<bool>>);
+        impl russh::server::Handler for Peer {
+            type Error = russh::Error;
+
+            async fn auth_password(
+                &mut self,
+                user: &str,
+                password: &str,
+            ) -> Result<russh::server::Auth, Self::Error> {
+                let matched = user == "fixture" && password == ORIGINAL;
+                self.0.take().unwrap().send(matched).unwrap();
+                Ok(if matched {
+                    russh::server::Auth::Accept
+                } else {
+                    russh::server::Auth::Reject {
+                        proceed_with_methods: None,
+                    }
+                })
+            }
+        }
+
+        let home = std::path::PathBuf::from(
+            std::env::var_os("NEXTERM_VAULT_SNAPSHOT_TEST_HOME").expect("isolated child only"),
+        );
+        assert_eq!(
+            crate::ssh::known_hosts::known_hosts_path(),
+            home.join(".ssh/known_hosts")
+        );
+        for bastion in [false, true] {
+            let state = AppState::default();
+            let vault_dir = tempfile::tempdir_in(&home).unwrap();
+            let mut vault =
+                crate::vault::Vault::create(vault_dir.path(), "synthetic vault key").unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let host = address.ip().to_string();
+            let key = russh::keys::PrivateKey::random(
+                &mut rand::rngs::OsRng,
+                russh::keys::Algorithm::Ed25519,
+            )
+            .unwrap();
+            crate::ssh::known_hosts::add_host_key(&host, address.port(), key.public_key()).unwrap();
+            let profile_id = Uuid::new_v4();
+            let jump_id = Uuid::new_v4();
+            let user_id = Uuid::new_v4();
+            let vault_key = if bastion {
+                super::super::vault::vault_key(&jump_id, None, "password")
+            } else {
+                super::super::vault::vault_key(&profile_id, Some(&user_id), "password")
+            };
+            vault.store(&vault_key, ORIGINAL).unwrap();
+            *state.vault.lock().await = Some(vault);
+            state.profiles.lock().await.push(ConnectionProfile {
+                id: profile_id,
+                host: if bastion {
+                    "target.example".into()
+                } else {
+                    host.clone()
+                },
+                port: address.port(),
+                users: vec![UserCredential {
+                    id: user_id,
+                    username: "fixture".into(),
+                    auth_method: AuthMethodConfig::Password,
+                    is_default: true,
+                }],
+                jump_host: bastion.then(|| ProxyJumpConfig {
+                    id: jump_id,
+                    host,
+                    port: address.port(),
+                    user: "fixture".into(),
+                    auth_method: JumpAuthConfig::Password,
+                }),
+                ..Default::default()
+            });
+
+            let (auth_tx, auth_rx) = oneshot::channel();
+            let connect = connect_profile(
+                &state,
+                profile_id,
+                Some(user_id),
+                None,
+                None,
+                Channel::new(|_| Ok(())),
+            );
+            let server = async {
+                let (socket, _) = listener.accept().await.unwrap();
+                // TCP has started, but the peer hasn't started its SSH handshake.
+                // Neither application mutex may be held while waiting for it.
+                let profiles = state
+                    .profiles
+                    .try_lock()
+                    .expect("profiles locked during TCP");
+                state
+                    .vault
+                    .try_lock()
+                    .expect("vault locked during TCP")
+                    .as_mut()
+                    .unwrap()
+                    .store(&vault_key, REPLACEMENT)
+                    .unwrap();
+                drop(profiles);
+                let config = russh::server::Config {
+                    keys: vec![key],
+                    ..Default::default()
+                };
+                let _peer =
+                    russh::server::run_stream(Arc::new(config), socket, Peer(Some(auth_tx)))
+                        .await
+                        .unwrap();
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(connect, server)
+            })
+            .await
+            .unwrap();
+            assert!(
+                auth_rx.await.unwrap(),
+                "SSH peer received the later vault value (bastion={bastion})"
+            );
+            if bastion {
+                // The fixture does not open a forwarding channel. It must get
+                // that far rather than fail password authentication.
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Bastion connection failed"));
+            } else {
+                assert!(result.is_ok(), "{result:?}");
+            }
+        }
+    }
+
+    fn matching_target() -> Value {
+        json!({
+            "host": "saved.example",
+            "port": 2200,
+            "username": "admin",
+            "authMethod": { "type": "publicKey", "privateKeyPath": "/fixture-key", "passphraseInKeychain": false },
+            "jumpHost": { "id": Uuid::nil(), "host": "bastion.example", "port": 2222, "user": "relay", "authMethod": { "type": "password" } },
+        })
+    }
+
+    #[tokio::test]
+    async fn typed_secret_rejects_mismatched_target_before_bastion() {
+        for (field, value) in [
+            ("/host", json!("previous.example")),
+            ("/port", json!(22)),
+            ("/username", json!("other")),
+            ("/authMethod", json!({"type": "password"})),
+            ("/authMethod/privateKeyPath", json!("/other-fixture-key")),
+            ("/authMethod/passphraseInKeychain", json!(true)),
+            ("/jumpHost", Value::Null),
+            ("/jumpHost/id", json!(Uuid::from_u128(1))),
+            ("/jumpHost/host", json!("other-bastion.example")),
+            ("/jumpHost/port", json!(22)),
+            ("/jumpHost/user", json!("other")),
+            (
+                "/jumpHost/authMethod",
+                json!({"type": "publicKey", "privateKeyPath": "/fixture-key"}),
+            ),
+        ] {
+            let mut expected = matching_target();
+            *expected.pointer_mut(field).unwrap() = value;
+            let result = poll_connection_preflight(Some("  fixture  "), Some(expected)).await;
+            assert!(
+                matches!(result, Poll::Ready(Err(ref err)) if err.to_string() == "Connection target changed or could not be confirmed. Start the connection again."),
+                "changed field reached the network phase or returned an unexpected error: {field} ({result:?})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_secret_requires_an_expected_target() {
+        let result = poll_connection_preflight(Some("  "), None).await;
+        assert!(
+            matches!(result, Poll::Ready(Err(err)) if err.to_string() == "Connection target changed or could not be confirmed. Start the connection again.")
+        );
+    }
+
+    #[tokio::test]
+    async fn matching_target_and_no_override_connections_can_proceed() {
+        assert!(
+            poll_connection_preflight(Some("  "), Some(matching_target()))
+                .await
+                .is_pending()
+        );
+        assert!(poll_connection_preflight(None, None).await.is_pending());
+        let mut stale = matching_target();
+        stale["host"] = json!("previous.example");
+        assert!(poll_connection_preflight(None, Some(stale.clone()))
+            .await
+            .is_pending());
+        assert!(poll_connection_preflight(Some(""), Some(stale))
+            .await
+            .is_pending());
+    }
 
     #[test]
     fn may_authenticate_allows_trusted() {

@@ -951,6 +951,28 @@ impl server::Handler for TestServer {
         s.channel_success(id)
     }
 
+    async fn exec_request(
+        &mut self,
+        id: ChannelId,
+        command: &[u8],
+        s: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        let _ = self.events.send("exec");
+        s.channel_success(id)?;
+        if command != b"stall" {
+            let data: &[u8] = if command == b"fixture-token" {
+                b"AKIAABCDEFGHIJKLMNOP"
+            } else {
+                b"PASSWORD=example\nhello\n"
+            };
+            s.data(id, CryptoVec::from_slice(data))?;
+            s.extended_data(id, 1, CryptoVec::from_slice(b"error output"))?;
+            s.exit_status_request(id, 7)?;
+            s.eof(id)?;
+        }
+        Ok(())
+    }
+
     async fn shell_request(
         &mut self,
         id: ChannelId,
@@ -1000,25 +1022,11 @@ impl server::Handler for TestServer {
     }
 }
 
-async fn fixture(
-    desktop: &Desktop,
-    environment: Option<crate::profile::Environment>,
-    stall: bool,
-) -> (
-    Uuid,
-    mpsc::UnboundedReceiver<&'static str>,
-    oneshot::Sender<()>,
-) {
-    fixture_with_flow_control(desktop, environment, stall, false).await
-}
-
-async fn fixture_with_flow_control(
-    desktop: &Desktop,
-    environment: Option<crate::profile::Environment>,
+pub(super) async fn make_test_ssh(
     stall: bool,
     interleave_flow_control: bool,
 ) -> (
-    Uuid,
+    TestSsh,
     mpsc::UnboundedReceiver<&'static str>,
     oneshot::Sender<()>,
 ) {
@@ -1049,6 +1057,39 @@ async fn fixture_with_flow_control(
     .unwrap();
     let mut client = client.unwrap();
     assert!(client.authenticate_none("fixture").await.unwrap().success());
+    (
+        TestSsh {
+            client: Arc::new(Mutex::new(client)),
+            interleave_flow_control,
+        },
+        rx,
+        send,
+    )
+}
+
+async fn fixture(
+    desktop: &Desktop,
+    environment: Option<crate::profile::Environment>,
+    stall: bool,
+) -> (
+    Uuid,
+    mpsc::UnboundedReceiver<&'static str>,
+    oneshot::Sender<()>,
+) {
+    fixture_with_flow_control(desktop, environment, stall, false).await
+}
+
+async fn fixture_with_flow_control(
+    desktop: &Desktop,
+    environment: Option<crate::profile::Environment>,
+    stall: bool,
+    interleave_flow_control: bool,
+) -> (
+    Uuid,
+    mpsc::UnboundedReceiver<&'static str>,
+    oneshot::Sender<()>,
+) {
+    let (ssh, rx, send) = make_test_ssh(stall, interleave_flow_control).await;
     let id = Uuid::new_v4();
     let mut session = crate::state::test_connected_session(id);
     session.profile.id = Uuid::new_v4();
@@ -1061,13 +1102,7 @@ async fn fixture_with_flow_control(
         desktop.app.remote.sync_profiles(&profiles).await;
     }
     let gate = desktop.app.remote.gate().await.unwrap();
-    gate.policy.fixture.lock().unwrap().insert(
-        id,
-        TestSsh {
-            client: Arc::new(Mutex::new(client)),
-            interleave_flow_control,
-        },
-    );
+    gate.policy.fixture.lock().unwrap().insert(id, ssh);
     desktop.app.sessions.lock().await.insert(id, session);
     (id, rx, send)
 }
