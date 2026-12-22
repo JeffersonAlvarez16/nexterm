@@ -763,6 +763,7 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 				host={pendingProfile ? `${pendingProfile.host}:${pendingProfile.port}` : ""}
 				username={pendingUser?.username ?? ""}
 				profileId={pendingProfileId}
+				keyPassphrase={pendingUser?.authMethod.type === "publicKey"}
 				onSubmit={submitPassword}
 				onCancel={cancelConnect}
 			/>

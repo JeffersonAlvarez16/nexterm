@@ -1086,8 +1086,7 @@ pub fn resolve_auth_method(
             Ok(None)
         }
         AuthMethodConfig::PublicKey {
-            private_key_path,
-            passphrase_in_keychain,
+            private_key_path, ..
         } => {
             let path = std::path::PathBuf::from(shellexpand::tilde(private_key_path).to_string());
 
@@ -1101,23 +1100,20 @@ pub fn resolve_auth_method(
                         return Ok(Some(AuthMethod::PublicKey { key: Box::new(key) }));
                     }
                     // Fall back to vault passphrase. A successful read resets the
-                    // idle timer (only an actual hit counts as use).
-                    if *passphrase_in_keychain {
-                        if let Some(v) = vault {
-                            if let Some(passphrase) = read_vault_credential(
-                                v,
-                                auto_lock,
-                                profile_id,
-                                Some(&user.id),
-                                "passphrase",
-                            )? {
-                                // `passphrase` is a `Zeroizing<String>`; pass it as
-                                // `&str` (deref coercion does not reach through
-                                // `Option`, so call `.as_str()` explicitly), then
-                                // drop it so the plaintext is wiped from the heap
-                                // immediately after the key is decrypted.
-                                let key = keys::load_private_key(&path, Some(passphrase.as_str()))?;
-                                drop(passphrase);
+                    // idle timer (only an actual hit counts as use). A stored
+                    // passphrase that no longer opens the key falls through to the
+                    // prompt, so the user can replace it.
+                    if let Some(v) = vault {
+                        if let Some(passphrase) = read_vault_credential(
+                            v,
+                            auto_lock,
+                            profile_id,
+                            Some(&user.id),
+                            "passphrase",
+                        )? {
+                            if let Ok(key) =
+                                keys::load_private_key(&path, Some(passphrase.as_str()))
+                            {
                                 return Ok(Some(AuthMethod::PublicKey { key: Box::new(key) }));
                             }
                         }
@@ -1648,6 +1644,75 @@ mod tests {
             (20u8..23).map(|i| agent_pubkey([i; 32])).collect();
         let selected = select_agent_identities(&keys, Some("SHA256:nope"));
         assert!(selected.is_empty());
+    }
+
+    /// A profile user with an encrypted key, plus a vault holding `stored` as
+    /// the key passphrase.
+    fn resolve_encrypted_key(
+        stored: Option<&str>,
+        typed: Option<&str>,
+    ) -> Result<Option<AuthMethod>, AppError> {
+        use crate::profile::{AuthMethodConfig, UserCredential};
+        use russh::keys::ssh_key::{rand_core::OsRng, Algorithm, LineEnding};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("id_encrypted");
+        let pem = russh::keys::PrivateKey::random(&mut OsRng, Algorithm::Ed25519)
+            .unwrap()
+            .encrypt(&mut OsRng, "right")
+            .unwrap()
+            .to_openssh(LineEnding::LF)
+            .unwrap();
+        std::fs::write(&path, pem.as_bytes()).unwrap();
+        let user = UserCredential {
+            id: Uuid::new_v4(),
+            username: "bob".to_string(),
+            auth_method: AuthMethodConfig::PublicKey {
+                private_key_path: path.display().to_string(),
+                passphrase_in_keychain: false,
+            },
+            is_default: true,
+        };
+        let profile = Uuid::new_v4();
+        let mut vault = crate::vault::Vault::create(dir.path(), "master").unwrap();
+        if let Some(value) = stored {
+            vault
+                .store(&format!("{profile}:{}:passphrase", user.id), value)
+                .unwrap();
+        }
+        resolve_auth_method(&user, &profile, typed, Some(&vault), None)
+    }
+
+    #[test]
+    fn stored_passphrase_unlocks_an_encrypted_key() {
+        assert!(matches!(
+            resolve_encrypted_key(Some("right"), None),
+            Ok(Some(AuthMethod::PublicKey { .. }))
+        ));
+    }
+
+    #[test]
+    fn wrong_stored_passphrase_asks_again() {
+        assert!(matches!(
+            resolve_encrypted_key(Some("wrong"), None),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn encrypted_key_without_stored_passphrase_asks_for_it() {
+        assert!(matches!(resolve_encrypted_key(None, None), Ok(None)));
+    }
+
+    #[test]
+    fn typed_passphrase_wins_and_a_wrong_one_is_an_error() {
+        assert!(matches!(
+            resolve_encrypted_key(Some("wrong"), Some("right")),
+            Ok(Some(AuthMethod::PublicKey { .. }))
+        ));
+        assert!(matches!(
+            resolve_encrypted_key(Some("right"), Some("wrong")),
+            Err(AppError::KeyError(_))
+        ));
     }
 
     #[test]

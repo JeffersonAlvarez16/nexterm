@@ -18,6 +18,22 @@ import { useToastStore } from "./toastStore";
 import { en } from "../lib/i18n/en";
 import { es } from "../lib/i18n/es";
 
+describe("profileStore.storeCredential types", () => {
+  it.each([
+    [undefined, "password"],
+    ["passphrase", "passphrase"],
+  ] as const)("stores %s as %s", async (type, credentialType) => {
+    mockTauriInvoke.mockResolvedValue(undefined);
+    await useProfileStore.getState().storeCredential("p1", "u1", "x", type);
+    expect(mockTauriInvoke).toHaveBeenCalledWith("store_credential", {
+      profileId: "p1",
+      userId: "u1",
+      credentialType,
+      value: "x",
+    });
+  });
+});
+
 describe("profileStore.storeCredential", () => {
   beforeEach(() => {
     vi.clearAllMocks();

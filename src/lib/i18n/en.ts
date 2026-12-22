@@ -76,6 +76,8 @@ export const en = {
   "connection.port": "Port",
   "connection.username": "Username",
   "connection.auth": "Authentication",
+  "connection.keyPassphrase": "Key passphrase",
+  "connection.keyPassphrasePlaceholder": "Only if the key is encrypted",
   "connection.password": "Password",
   "connection.publicKey": "Public Key",
   "connection.passwordPlaceholder": "Optional — will prompt on connect",
@@ -169,6 +171,8 @@ export const en = {
   // Auth prompt
   "auth.title": "Authentication Required",
   "auth.enterPassword": "Enter password for {user}",
+  "auth.enterPassphrase": "Enter the key passphrase for {user}",
+  "auth.rememberPassphrase": "Remember passphrase",
   "auth.password": "Password",
   "auth.rememberKeychain": "Remember password",
   "auth.cancel": "Cancel",

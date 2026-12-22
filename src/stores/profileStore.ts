@@ -41,7 +41,8 @@ interface ProfileStoreState {
   storeCredential: (
     profileId: string,
     userId: string,
-    password: string,
+    value: string,
+    type?: "password" | "passphrase",
   ) => Promise<void>;
   reorderProfiles: (ids: string[]) => Promise<void>;
   exportProfiles: (
@@ -103,14 +104,15 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
   storeCredential: async (
     profileId: string,
     userId: string,
-    password: string,
+    value: string,
+    type: "password" | "passphrase" = "password",
   ) => {
     try {
       await tauriInvoke<void>("store_credential", {
         profileId,
         userId,
-        credentialType: "password",
-        value: password,
+        credentialType: type,
+        value,
       });
     } catch (err) {
       // Non-blocking for the connection, but the user must know the password was

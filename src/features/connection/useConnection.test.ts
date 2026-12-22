@@ -462,6 +462,24 @@ describe("useConnection — waitForPendingPassword gates sequential restores", (
 		expect(state.done).toBe(true);
 	});
 
+	it.each([
+		[{ type: "password" }, "password"],
+		[{ type: "publicKey", privateKeyPath: "/k", passphraseInKeychain: false }, "passphrase"],
+	] as const)("remembers the secret for %o as a %s", async (authMethod, credentialType) => {
+		mockPasswordRequiredFor("profile-a");
+		const profile = makeProfile("profile-a");
+		useProfileStore.setState({
+			profiles: [{ ...profile, users: profile.users.map((u) => ({ ...u, authMethod })) }],
+		});
+		const { result } = renderConnection();
+		await act(async () => { await result.current.connect("profile-a", undefined, "user-1"); });
+		await act(async () => { result.current.submitPassword("secret", true); });
+		expect(tauriInvoke).toHaveBeenCalledWith(
+			"store_credential",
+			expect.objectContaining({ credentialType, value: "secret" }),
+		);
+	});
+
 	it("releases the next connect when the prompt is cancelled", async () => {
 		const calls = mockPasswordRequiredFor("profile-a");
 		const { result } = renderConnection();

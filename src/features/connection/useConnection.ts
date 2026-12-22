@@ -361,7 +361,12 @@ export function useConnection(
 			attempt.phase = "retryingPassword";
 			setNeedsPassword(false);
 			if (remember && password.trim()) {
-				void storeCredential(attempt.profile.id, attempt.user.id, password);
+				void storeCredential(
+					attempt.profile.id,
+					attempt.user.id,
+					password,
+					attempt.user.authMethod.type === "publicKey" ? "passphrase" : "password",
+				);
 			}
 			void runAttempt(attempt, password);
 		},

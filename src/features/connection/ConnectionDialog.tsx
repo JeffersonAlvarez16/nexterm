@@ -210,6 +210,11 @@ function newProfile(): ConnectionProfile {
   };
 }
 
+/** Which vault entry the secret typed for `user` belongs to. */
+function secretType(user: UserCredential): "password" | "passphrase" {
+  return user.authMethod.type === "publicKey" ? "passphrase" : "password";
+}
+
 export function ConnectionDialog({
   open,
   onClose,
@@ -351,6 +356,18 @@ export function ConnectionDialog({
       authMethod = { type: "password" };
     }
     updateUser(userId, { authMethod });
+    // A server password must never be reused as a key passphrase, or vice versa
+    updateSecret(userId, "");
+  }
+
+  function updateSecret(userId: string, value: string) {
+    setPasswords((prev) => ({ ...prev, [userId]: value }));
+    setTestResults((prev) => {
+      if (!(userId in prev)) return prev;
+      const next = { ...prev };
+      delete next[userId];
+      return next;
+    });
   }
 
   function addUser() {
@@ -466,7 +483,7 @@ export function ConnectionDialog({
       for (const user of profile.users) {
         const pw = passwords[user.id];
         if (pw?.trim()) {
-          await storeCredential(id, user.id, pw);
+          await storeCredential(id, user.id, pw, secretType(user));
         }
       }
       if (enableJumpHost) {
@@ -541,7 +558,7 @@ export function ConnectionDialog({
             ),
           });
           if (pw.trim()) {
-            await storeCredential(id, user.id, pw);
+            await storeCredential(id, user.id, pw, secretType(user));
           }
           // Update profile ID for subsequent saves (new profile case)
           setProfile((p) => ({ ...p, id }));
@@ -949,18 +966,7 @@ export function ConnectionDialog({
                           hideLabel={t("vault.hidePassword")}
                           aria-label={t("connection.password")}
                           value={passwords[user.id] ?? ""}
-                          onChange={(e) => {
-                            setPasswords((prev) => ({
-                              ...prev,
-                              [user.id]: e.target.value,
-                            }));
-                            setTestResults((prev) => {
-                              if (!(user.id in prev)) return prev;
-                              const next = { ...prev };
-                              delete next[user.id];
-                              return next;
-                            });
-                          }}
+                          onChange={(e) => updateSecret(user.id, e.target.value)}
                           placeholder={t("connection.passwordPlaceholder")}
                         />
                       ) : user.authMethod.type === "publicKey" ? (
@@ -1096,6 +1102,21 @@ export function ConnectionDialog({
                                   </button>
                                 </div>
                               )}
+                              <Input
+                                className="cd-user-row-password"
+                                type="password"
+                                reveal
+                                revealLabel={t("passwords.reveal")}
+                                hideLabel={t("passwords.hide")}
+                                aria-label={t("connection.keyPassphrase")}
+                                value={passwords[user.id] ?? ""}
+                                onChange={(e) =>
+                                  updateSecret(user.id, e.target.value)
+                                }
+                                placeholder={t(
+                                  "connection.keyPassphrasePlaceholder",
+                                )}
+                              />
                             </div>
                           );
                         })()

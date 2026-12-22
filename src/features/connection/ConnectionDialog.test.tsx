@@ -257,6 +257,76 @@ describe("ConnectionDialog — test result message", () => {
   });
 });
 
+// ─── Key passphrase ───────────────────────────────────────────────────────────
+
+describe("ConnectionDialog — key passphrase", () => {
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    currentMockProfiles = STABLE_PROFILES;
+    vi.mocked(STABLE_SAVE).mockResolvedValue("new-id");
+    mockTauriInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_ssh_keys") return Promise.resolve(MOCK_KEYS);
+      if (cmd === "test_connection")
+        return Promise.resolve({ authenticated: true, hostKey: "trusted", message: "ok" });
+      return Promise.resolve(undefined);
+    });
+    await renderDialogAndWaitForKeys();
+    for (const [label, value] of [
+      ["connection.name", "srv"],
+      ["connection.host", "10.0.0.1"],
+      ["connection.username", "dev"],
+    ] as const) {
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    }
+  });
+
+  async function enterPassphrase() {
+    await switchToPublicKeyAuth();
+    fireEvent.change(screen.getByTestId("key-picker-select"), {
+      target: { value: "/Users/dev/.ssh/id_ed25519" },
+    });
+    fireEvent.change(screen.getByLabelText("connection.keyPassphrase"), {
+      target: { value: "s3cret" },
+    });
+  }
+
+  it("tests with the passphrase and stores it as a passphrase", async () => {
+    await enterPassphrase();
+    await act(async () => {
+      fireEvent.click(screen.getByTitle("connection.testUser"));
+    });
+    expect(mockTauriInvoke).toHaveBeenCalledWith(
+      "test_connection",
+      expect.objectContaining({ authMethodType: "publicKey", password: "s3cret" }),
+    );
+    await waitFor(() =>
+      expect(STABLE_STORE_CRED).toHaveBeenCalledWith(
+        "new-id", expect.any(String), "s3cret", "passphrase",
+      ),
+    );
+  });
+
+  it("stores the passphrase on save", async () => {
+    await enterPassphrase();
+    await act(async () => {
+      fireEvent.click(screen.getByText("connection.save"));
+    });
+    await waitFor(() =>
+      expect(STABLE_STORE_CRED).toHaveBeenCalledWith(
+        "new-id", expect.any(String), "s3cret", "passphrase",
+      ),
+    );
+  });
+
+  it("does not reuse a typed password as the key passphrase", async () => {
+    fireEvent.change(screen.getByPlaceholderText("connection.passwordPlaceholder"), {
+      target: { value: "server-password" },
+    });
+    await switchToPublicKeyAuth();
+    expect(screen.getByLabelText("connection.keyPassphrase")).toHaveValue("");
+  });
+});
+
 // ─── Folder input ─────────────────────────────────────────────────────────────
 
 describe("ConnectionDialog — folder field", () => {

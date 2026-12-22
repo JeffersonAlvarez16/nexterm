@@ -82,6 +82,8 @@ export const es: Record<TranslationKey, string> = {
   "connection.port": "Puerto",
   "connection.username": "Usuario",
   "connection.auth": "Autenticación",
+  "connection.keyPassphrase": "Frase de la clave",
+  "connection.keyPassphrasePlaceholder": "Solo si la clave está cifrada",
   "connection.password": "Contraseña",
   "connection.publicKey": "Clave Pública",
   "connection.passwordPlaceholder": "Opcional — se pedirá al conectar",
@@ -178,6 +180,8 @@ export const es: Record<TranslationKey, string> = {
   // Auth prompt
   "auth.title": "Autenticación Requerida",
   "auth.enterPassword": "Ingresa la contraseña para {user}",
+  "auth.enterPassphrase": "Ingresa la frase de la clave para {user}",
+  "auth.rememberPassphrase": "Guardar frase",
   "auth.password": "Contraseña",
   "auth.rememberKeychain": "Guardar contraseña",
   "auth.cancel": "Cancelar",
