@@ -29,6 +29,7 @@ interface SidebarRailProps {
 	onConnect: (id: string) => void;
 	onSelectSession: (id: string) => void;
 	agentsAction?: ReactNode;
+	settingsAction?: ReactNode;
 	t: Translate;
 }
 
@@ -46,6 +47,7 @@ export function SidebarRail({
 	onConnect,
 	onSelectSession,
 	agentsAction,
+	settingsAction,
 	t,
 }: SidebarRailProps) {
 	const activeRailProfiles = profiles
@@ -141,6 +143,7 @@ export function SidebarRail({
 				>
 					<PadlockIcon />
 				</button>
+				{settingsAction}
 				<button
 					type="button"
 					className="sidebar-rail-btn sidebar-rail-btn-primary"

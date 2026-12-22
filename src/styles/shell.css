@@ -542,6 +542,7 @@
 
 .sidebar .sidebar-footer {
   display: flex;
+  flex-wrap: wrap;
   align-items: stretch;
   gap: 2px;
   padding: 5px 6px;
@@ -570,6 +571,10 @@
   overflow: visible;
   overflow-wrap: anywhere;
   white-space: normal;
+}
+
+.sidebar .sidebar-footer-new {
+  flex-basis: 100%;
 }
 
 .sidebar :is(.sidebar-footer-new, .sidebar-rail-btn-primary) {
