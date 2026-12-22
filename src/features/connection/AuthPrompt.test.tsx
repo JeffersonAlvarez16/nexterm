@@ -38,6 +38,21 @@ describe("AuthPrompt secret hygiene", () => {
     vi.clearAllMocks();
   });
 
+  it.each([false, true])("accepts whitespace-only input (key passphrase: %s), but not empty input", (keyPassphrase) => {
+    const onSubmit = vi.fn();
+    render(<AuthPrompt open {...BASE_PROPS} keyPassphrase={keyPassphrase} onSubmit={onSubmit} />);
+    const input = screen.getByLabelText(keyPassphrase ? "connection.keyPassphrase" : "auth.password");
+    const connect = screen.getByRole("button", { name: "auth.connect" });
+    expect(connect).toBeDisabled();
+    fireEvent.submit(connect.closest("form")!);
+    expect(onSubmit).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: "  " } });
+    expect(connect).toBeEnabled();
+    fireEvent.click(connect);
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith("  ", false);
+    expect(input).toHaveValue("");
+  });
+
   it("wipes the password after submit", () => {
     const onSubmit = vi.fn();
     render(<AuthPrompt open {...BASE_PROPS} onSubmit={onSubmit} />);

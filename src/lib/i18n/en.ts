@@ -39,7 +39,7 @@ export const en = {
   "sidebar.noProfilesToExport": "No profiles to export",
   "sidebar.exportDialog.title": "Export Profiles",
   "sidebar.exportDialog.subtitle": "Export your connection profiles to a file",
-  "sidebar.exportDialog.includePasswords": "Include saved passwords",
+  "sidebar.exportDialog.includePasswords": "Include saved passwords and key passphrases",
   "sidebar.exportDialog.exportPassword": "Export Password",
   "sidebar.exportDialog.confirmPassword": "Confirm Password",
   "sidebar.exportDialog.exportPasswordHint":

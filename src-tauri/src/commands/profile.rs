@@ -50,7 +50,15 @@ async fn save_profile_at(
 
     // Check if updating existing or creating new.
     let mut updated = profiles.clone();
+    let mut removed_prefixes = Vec::new();
     if let Some(existing) = updated.iter_mut().find(|p| p.id == profile_data.id) {
+        removed_prefixes.extend(
+            existing
+                .users
+                .iter()
+                .filter(|user| !profile_data.users.iter().any(|saved| saved.id == user.id))
+                .map(|user| format!("{}:{}:", profile_data.id, user.id)),
+        );
         // Preserve display_order on update unless explicitly changed
         if profile_data.display_order == 0 && existing.display_order != 0 {
             profile_data.display_order = existing.display_order;
@@ -64,11 +72,34 @@ async fn save_profile_at(
         updated.push(profile_data.clone());
     }
 
-    profile::save_profiles_to_disk(&updated, app_data_dir)?;
+    // Match delete_profile_at: profiles first, then the vault, and only
+    // remove credentials once the profile write has succeeded.
+    let cleanup = if removed_prefixes.is_empty() {
+        profile::save_profiles_to_disk(&updated, app_data_dir)?;
+        Ok(())
+    } else {
+        let mut vault = state.vault.lock().await;
+        let unlocked = vault.as_mut().filter(|vault| vault.is_unlocked());
+        if unlocked.is_none() && app_data_dir.is_some_and(|dir| Vault::exists(dir)) {
+            return Err(AppError::VaultLocked);
+        }
+        profile::save_profiles_to_disk(&updated, app_data_dir)?;
+        if let Some(vault) = unlocked {
+            vault.delete_by_prefixes(&removed_prefixes).map_err(|e| {
+                AppError::ProfileError(format!(
+                    "Profile saved, but failed to delete vault credentials: {e}"
+                ))
+            })
+        } else {
+            Ok(())
+        }
+    };
+
     #[cfg(all(desktop, unix))]
     state.remote.sync_profiles(&updated).await;
     *profiles = updated;
 
+    cleanup?;
     Ok(profile_data.id)
 }
 
@@ -233,9 +264,11 @@ struct ExportedUser {
     private_key_path: Option<String>,
     #[serde(default)]
     is_default: bool,
-    /// Password — only present in encrypted exports.
+    /// Active password or passphrase — only present in encrypted exports.
     #[serde(skip_serializing_if = "Option::is_none")]
     password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    passphrase: Option<String>,
 }
 
 /// A single exported profile — safe metadata only, no secrets.
@@ -312,6 +345,7 @@ impl From<&ConnectionProfile> for ExportedProfile {
                     private_key_path,
                     is_default: u.is_default,
                     password: None,
+                    passphrase: None,
                 }
             })
             .collect();
@@ -343,6 +377,21 @@ pub async fn export_profiles(
     include_credentials: bool,
     export_password: Option<String>,
 ) -> Result<ExportResult, AppError> {
+    export_profiles_at(
+        &state,
+        Path::new(&export_path),
+        include_credentials,
+        export_password,
+    )
+    .await
+}
+
+async fn export_profiles_at(
+    state: &AppState,
+    export_path: &Path,
+    include_credentials: bool,
+    export_password: Option<String>,
+) -> Result<ExportResult, AppError> {
     let profiles = state.profiles.lock().await;
 
     if profiles.is_empty() {
@@ -358,25 +407,24 @@ pub async fn export_profiles(
     let mut exported: Vec<ExportedProfile> = profiles.iter().map(ExportedProfile::from).collect();
     let count = exported.len() as u32;
 
-    // If including credentials, read passwords from vault (per user)
     if include_credentials {
         let vault_guard = state.vault.lock().await;
-        if let Some(ref vault) = *vault_guard {
-            for (i, profile) in profiles.iter().enumerate() {
-                for (j, user) in profile.users.iter().enumerate() {
-                    // Try new key format first, then legacy
-                    if let Ok(Some(password)) = crate::commands::vault::get_credential_from_vault(
+        if let Some(vault) = vault_guard.as_ref() {
+            for (profile, exported) in profiles.iter().zip(&mut exported) {
+                for (user, row) in profile.users.iter().zip(&mut exported.users) {
+                    let (kind, field) = match user.auth_method {
+                        AuthMethodConfig::Password => ("password", &mut row.password),
+                        AuthMethodConfig::PublicKey { .. } => ("passphrase", &mut row.passphrase),
+                        _ => continue,
+                    };
+                    // Prefer the per-user entry, with legacy fallback.
+                    if let Ok(Some(value)) = super::vault::get_credential_from_vault(
                         vault,
                         &profile.id,
                         Some(&user.id),
-                        "password",
+                        kind,
                     ) {
-                        if j < exported[i].users.len() {
-                            // `password` is a `Zeroizing<String>`; the export format
-                            // requires a plain `String`, so deref into one here (the
-                            // export path intentionally materializes plaintext).
-                            exported[i].users[j].password = Some(password.to_string());
-                        }
+                        *field = Some(value.to_string());
                     }
                 }
             }
@@ -399,7 +447,7 @@ pub async fn export_profiles(
         json.into_bytes()
     };
     write_profile_export(
-        Path::new(&export_path),
+        export_path,
         &bytes,
         count,
         crate::fs_secure::best_effort_harden,
@@ -475,7 +523,7 @@ async fn import_profiles_at(
     let mut imported: u32 = 0;
     let mut skipped: u32 = 0;
     let mut errors: Vec<String> = Vec::new();
-    let mut credentials_to_store: Vec<(Uuid, Option<Uuid>, String)> = Vec::new();
+    let mut credentials_to_store = Vec::new();
 
     for ep in &envelope.profiles {
         // Duplicate check: same name + host
@@ -506,7 +554,10 @@ async fn import_profiles_at(
                                 .private_key_path
                                 .clone()
                                 .unwrap_or_else(|| "~/.ssh/id_rsa".to_string()),
-                            passphrase_in_keychain: false,
+                            passphrase_in_keychain: eu
+                                .passphrase
+                                .as_ref()
+                                .is_some_and(|value| !value.is_empty()),
                         },
                         "keyboard-interactive" => AuthMethodConfig::KeyboardInteractive,
                         "agent" => AuthMethodConfig::Agent { key_id: None },
@@ -582,24 +633,21 @@ async fn import_profiles_at(
             updated_at: now,
         };
 
-        // Queue credential storage if passwords are present (v2: per-user, v1: single)
-        for user in &users {
-            // Check v2 user passwords
-            if let Some(eu) = ep.users.iter().find(|eu| eu.username == user.username) {
-                if let Some(ref password) = eu.password {
-                    if !password.is_empty() {
-                        credentials_to_store.push((new_id, Some(user.id), password.clone()));
-                    }
-                }
+        // Pair by row, not username: users are constructed in export order.
+        for (user, row) in users.iter().zip(&ep.users) {
+            let (kind, value) = match user.auth_method {
+                AuthMethodConfig::Password => ("password", row.password.as_deref()),
+                AuthMethodConfig::PublicKey { .. } => ("passphrase", row.passphrase.as_deref()),
+                _ => continue,
+            };
+            if let Some(value) = value.filter(|value| !value.is_empty()) {
+                credentials_to_store.push((new_id, user.id, kind, value));
             }
         }
-        // Also check v1 legacy password
         if ep.users.is_empty() {
-            if let Some(ref password) = ep.password {
-                if !password.is_empty() {
-                    if let Some(user) = users.first() {
-                        credentials_to_store.push((new_id, Some(user.id), password.clone()));
-                    }
+            if let (Some(user), Some(password)) = (users.first(), ep.password.as_deref()) {
+                if matches!(user.auth_method, AuthMethodConfig::Password) && !password.is_empty() {
+                    credentials_to_store.push((new_id, user.id, "password", password));
                 }
             }
         }
@@ -613,19 +661,14 @@ async fn import_profiles_at(
         *profiles = updated;
     }
 
-    // Drop profiles lock before acquiring vault lock (avoid deadlock)
-    drop(profiles);
-
-    // Store imported credentials in vault
+    // Match save/delete lock order so a newly imported user cannot be
+    // removed in between publishing the profile and writing its credential.
     if !credentials_to_store.is_empty() {
         let mut vault_guard = state.vault.lock().await;
-        if let Some(ref mut vault) = *vault_guard {
-            for (profile_id, user_id, password) in &credentials_to_store {
-                let key = match user_id {
-                    Some(uid) => format!("{profile_id}:{uid}:password"),
-                    None => format!("{profile_id}:password"),
-                };
-                if let Err(e) = vault.store(&key, password) {
+        if let Some(vault) = vault_guard.as_mut() {
+            for (profile_id, user_id, kind, value) in credentials_to_store {
+                let key = super::vault::vault_key(&profile_id, Some(&user_id), kind);
+                if let Err(e) = vault.store(&key, value) {
                     errors.push(format!("Failed to store credential: {e}"));
                 }
             }
@@ -893,6 +936,117 @@ mod tests {
         assert!(state.vault.lock().await.as_ref().unwrap().has(&key));
     }
 
+    fn profile_with_removable_user() -> ConnectionProfile {
+        let mut profile = test_profile("multi-user");
+        profile.users.push(UserCredential {
+            id: Uuid::new_v4(),
+            username: "remove-me".into(),
+            auth_method: AuthMethodConfig::Password,
+            is_default: false,
+        });
+        profile
+    }
+
+    #[tokio::test]
+    async fn saving_after_user_removal_only_deletes_that_users_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_owned();
+        let state = AppState::default();
+        let mut profile = profile_with_removable_user();
+        let id = save_profile_at(&state, Some(&data_dir), profile.clone())
+            .await
+            .unwrap();
+        let retained_id = profile.users[0].id;
+        let removed_id = profile.users.pop().unwrap().id;
+        let removed =
+            ["password", "passphrase", "other"].map(|kind| format!("{id}:{removed_id}:{kind}"));
+        let kept = [
+            format!("{id}:{retained_id}:password"),
+            format!("{id}:password"),
+            format!("{}:{removed_id}:passphrase", Uuid::new_v4()),
+        ];
+        let mut vault = Vault::create(&data_dir, "test-master").unwrap();
+        for key in removed.iter().chain(&kept) {
+            vault.store(key, "test-value").unwrap();
+        }
+        *state.vault.lock().await = Some(vault);
+
+        // A failed profile write must not trigger any credential cleanup.
+        let blocker = data_dir.join("profiles.json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        assert!(matches!(
+            save_profile_at(&state, Some(&data_dir), profile.clone()).await,
+            Err(AppError::ProfileError(message)) if message.starts_with("Failed to write profiles: ")
+        ));
+        assert_eq!(get_profile_for(&state, id).await.unwrap().users.len(), 2);
+        let reopened = Vault::unlock(&data_dir, "test-master").unwrap();
+        assert!(removed.iter().chain(&kept).all(|key| reopened.has(key)));
+        std::fs::remove_dir(&blocker).unwrap();
+
+        assert_eq!(
+            save_profile_at(&state, Some(&data_dir), profile)
+                .await
+                .unwrap(),
+            id
+        );
+        let saved = profile::load_profiles_from_disk(Some(&data_dir)).unwrap();
+        assert_eq!(
+            saved[0]
+                .users
+                .iter()
+                .map(|user| user.id)
+                .collect::<Vec<_>>(),
+            [retained_id]
+        );
+        let reopened = Vault::unlock(&data_dir, "test-master").unwrap();
+        assert!(removed.iter().all(|key| !reopened.has(key)));
+        assert!(kept.iter().all(|key| reopened.has(key)));
+    }
+
+    #[tokio::test]
+    async fn saving_with_locked_vault_is_blocked_only_when_users_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_owned();
+        let state = AppState::default();
+        let mut profile = profile_with_removable_user();
+        let id = save_profile_at(&state, Some(&data_dir), profile.clone())
+            .await
+            .unwrap();
+        let removed_id = profile.users[1].id;
+        let key = format!("{id}:{removed_id}:password");
+        let mut vault = Vault::create(&data_dir, "test-master").unwrap();
+        vault.store(&key, "test-value").unwrap();
+        vault.lock();
+        *state.vault.lock().await = Some(vault);
+
+        profile.name = "renamed".into();
+        assert_eq!(
+            save_profile_at(&state, Some(&data_dir), profile.clone())
+                .await
+                .unwrap(),
+            id
+        );
+        let disk_path = data_dir.join("profiles.json");
+        let disk_before = std::fs::read(&disk_path).unwrap();
+        let vault_path = data_dir.join("vault.json");
+        let vault_before = std::fs::read(&vault_path).unwrap();
+        let memory_before =
+            serde_json::to_value(get_profile_for(&state, id).await.unwrap()).unwrap();
+        profile.users.pop();
+
+        assert!(matches!(
+            save_profile_at(&state, Some(&data_dir), profile).await,
+            Err(AppError::VaultLocked)
+        ));
+        assert!(std::fs::read(&disk_path).unwrap() == disk_before);
+        assert!(std::fs::read(&vault_path).unwrap() == vault_before);
+        assert_eq!(
+            serde_json::to_value(get_profile_for(&state, id).await.unwrap()).unwrap(),
+            memory_before
+        );
+        assert!(Vault::unlock(&data_dir, "test-master").unwrap().has(&key));
+    }
+
     #[tokio::test]
     async fn audit_locked_vault_is_reported_without_deleting_profile() {
         let dir = tempfile::tempdir().unwrap();
@@ -1068,6 +1222,170 @@ mod tests {
             assert!(!vault.has(&last_key));
             assert!(!vault.has(&jump_password), "orphaned bastion password");
             assert!(!vault.has(&jump_passphrase), "orphaned bastion passphrase");
+        }
+    }
+
+    #[tokio::test]
+    async fn exports_and_restores_only_the_active_secret_types() {
+        use crate::commands::vault::get_credential_from_vault;
+        let source = tempfile::tempdir().unwrap();
+        let export_dir = tempfile::tempdir().unwrap();
+        let source_dir = source.path().to_owned();
+        let destination = tempfile::tempdir().unwrap();
+        let target_dir = destination.path().to_owned();
+        let exporting = AppState::default();
+        let importing = AppState::default();
+        let mut saved = profile_with_removable_user();
+        // Same account may have more than one auth entry; credentials belong to
+        // the exact user row, not the first matching username.
+        saved.users[1].username = saved.users[0].username.clone();
+        saved.users[1].auth_method = AuthMethodConfig::PublicKey {
+            private_key_path: "/fixture-key".into(),
+            passphrase_in_keychain: true,
+        };
+        saved.users.push(UserCredential {
+            id: Uuid::new_v4(),
+            username: "agent".into(),
+            auth_method: AuthMethodConfig::Agent { key_id: None },
+            is_default: false,
+        });
+        let id = save_profile_at(&exporting, Some(&source_dir), saved.clone())
+            .await
+            .unwrap();
+        let mut vault = Vault::create(&source_dir, "test-master").unwrap();
+        let secrets = [
+            (" active-password ", "stale-passphrase"),
+            ("stale-password", "  "),
+            ("stale-agent-password", "stale-agent-passphrase"),
+        ];
+        for (user, (password, passphrase)) in saved.users.iter().zip(secrets) {
+            vault
+                .store(&format!("{id}:{}:password", user.id), password)
+                .unwrap();
+            vault
+                .store(&format!("{id}:{}:passphrase", user.id), passphrase)
+                .unwrap();
+        }
+        *exporting.vault.lock().await = Some(vault);
+        *importing.vault.lock().await = Some(Vault::create(&target_dir, "test-master").unwrap());
+
+        let plain = export_dir.path().join("plain.json");
+        assert_eq!(
+            export_profiles_at(&exporting, &plain, false, None)
+                .await
+                .unwrap()
+                .count,
+            1
+        );
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(plain).unwrap()).unwrap();
+        for row in envelope["profiles"][0]["users"].as_array().unwrap() {
+            assert!(row.get("password").is_none());
+            assert!(row.get("passphrase").is_none());
+        }
+
+        let encrypted = export_dir.path().join("encrypted");
+        assert_eq!(
+            export_profiles_at(&exporting, &encrypted, true, Some("test-export".into()))
+                .await
+                .unwrap()
+                .count,
+            1
+        );
+        let bytes = std::fs::read(&encrypted).unwrap();
+        assert!(bytes.starts_with(ENCRYPTED_EXPORT_MAGIC));
+        let decoded = decrypt_export_data(&bytes, "test-export").unwrap();
+        let envelope: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+        let rows = envelope["profiles"][0]["users"].as_array().unwrap();
+        assert!(
+            rows[0]["password"].as_str() == Some(secrets[0].0),
+            "missing or changed active password"
+        );
+        assert!(rows[0].get("passphrase").is_none());
+        assert!(
+            rows[1].get("password").is_none(),
+            "exported inactive password for key user"
+        );
+        assert!(
+            rows[1]["passphrase"].as_str() == Some(secrets[1].1),
+            "missing or changed active passphrase"
+        );
+        assert!(rows[2].get("password").is_none());
+        assert!(rows[2].get("passphrase").is_none());
+
+        let result = import_profiles_at(
+            &importing,
+            Some(&target_dir),
+            &encrypted,
+            Some("test-export".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!((result.imported, result.skipped), (1, 0));
+        assert!(result.errors.is_empty());
+        let target = &profile::load_profiles_from_disk(Some(&target_dir)).unwrap()[0];
+        assert_ne!(target.id, id);
+        let vault = Vault::unlock(&target_dir, "test-master").unwrap();
+        for (i, (user, original)) in target.users.iter().zip(&saved.users).enumerate() {
+            assert_ne!(user.id, original.id);
+            for (kind, expected) in [
+                ("password", (i == 0).then_some(secrets[0].0)),
+                ("passphrase", (i == 1).then_some(secrets[1].1)),
+            ] {
+                let got =
+                    get_credential_from_vault(&vault, &target.id, Some(&user.id), kind).unwrap();
+                assert!(
+                    got.as_deref().map(String::as_str) == expected,
+                    "unexpected imported credential for row {i}, type {kind}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn imports_v1_and_older_v2_password_exports() {
+        use crate::commands::vault::get_credential_from_vault;
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_owned();
+        let state = AppState::default();
+        *state.vault.lock().await = Some(Vault::create(&data_dir, "test-master").unwrap());
+        let import = data_dir.join("import");
+        for (version, entry) in [
+            (
+                1,
+                serde_json::json!({"name":"v1","host":"legacy.example","port":22,"username":"ops","password":"old-v1"}),
+            ),
+            (
+                2,
+                serde_json::json!({"name":"v2","host":"legacy.example","port":22,"users":[{"username":"ops","auth_method":"password","password":"old-v2"}]}),
+            ),
+        ] {
+            let json = serde_json::json!({"version":version,"app":"NexTerm","exported_at":"","profiles":[entry]}).to_string();
+            std::fs::write(
+                &import,
+                encrypt_export_data(json.as_bytes(), "test-export").unwrap(),
+            )
+            .unwrap();
+            let result =
+                import_profiles_at(&state, Some(&data_dir), &import, Some("test-export".into()))
+                    .await
+                    .unwrap();
+            assert_eq!((result.imported, result.skipped), (1, 0));
+            assert!(result.errors.is_empty());
+        }
+        let vault = Vault::unlock(&data_dir, "test-master").unwrap();
+        for profile in profile::load_profiles_from_disk(Some(&data_dir)).unwrap() {
+            let got = get_credential_from_vault(
+                &vault,
+                &profile.id,
+                Some(&profile.users[0].id),
+                "password",
+            )
+            .unwrap();
+            assert!(
+                got.as_deref().map(String::as_str)
+                    == Some(format!("old-{}", profile.name).as_str())
+            );
         }
     }
 

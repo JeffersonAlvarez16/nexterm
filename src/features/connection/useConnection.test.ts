@@ -480,6 +480,69 @@ describe("useConnection — waitForPendingPassword gates sequential restores", (
 		);
 	});
 
+	it.each([
+		[{ type: "password" }, "password"],
+		[{ type: "publicKey", privateKeyPath: "/k", passphraseInKeychain: false }, "passphrase"],
+	] as const)("waits for authentication before storing the exact %s secret as %s", async (authMethod, credentialType) => {
+		const retry = deferConnect();
+		vi.mocked(tauriInvoke).mockReset()
+			.mockRejectedValueOnce(new Error("Password or passphrase required"))
+			.mockImplementationOnce(() => retry.promise)
+			.mockResolvedValue(undefined);
+		const profile = makeProfile("profile-a");
+		useProfileStore.setState({
+			profiles: [{ ...profile, users: profile.users.map((u) => ({ ...u, authMethod })) }],
+		});
+		const { result } = renderConnection();
+		await act(async () => { await result.current.connect("profile-a", undefined, "user-1"); });
+		await act(async () => { result.current.submitPassword("  ", true); });
+		expect(vi.mocked(tauriInvoke).mock.calls.map(([cmd]) => cmd)).toEqual(["connect", "connect"]);
+		await act(async () => { retry.resolve("authenticated"); });
+		expect(vi.mocked(tauriInvoke).mock.calls.map(([cmd]) => cmd)).toEqual([
+			"connect", "connect", "store_credential",
+		]);
+		expect(tauriInvoke).toHaveBeenLastCalledWith("store_credential", {
+			profileId: "profile-a", userId: "user-1", credentialType, value: "  ",
+		});
+	});
+
+	it("does not remember a rejected secret", async () => {
+		vi.mocked(tauriInvoke).mockReset()
+			.mockImplementation(async (cmd, args) => {
+				if (cmd !== "connect") return undefined as never;
+				throw new Error(args?.password === null ? "Password or passphrase required" : "Authentication failed");
+			});
+		const { result } = renderConnection();
+		await act(async () => { await result.current.connect("profile-a"); });
+		await act(async () => { result.current.submitPassword("rejected", true); });
+		act(() => {
+			const { toasts, dismissToast } = useToastStore.getState();
+			for (const toast of toasts) dismissToast(toast.id);
+		});
+		expect(vi.mocked(tauriInvoke).mock.calls.map(([cmd]) => cmd)).toEqual(["connect", "connect"]);
+		expect(useSessionStore.getState().sessions.size).toBe(0);
+	});
+
+	it("does not remember a cancelled secret even if the native retry succeeds", async () => {
+		const retry = deferConnect();
+		vi.mocked(tauriInvoke).mockReset()
+			.mockRejectedValueOnce(new Error("Password or passphrase required"))
+			.mockImplementation(async (cmd) => {
+				if (cmd === "connect") return retry.promise as never;
+				return undefined as never;
+			});
+		const { result } = renderConnection();
+		await act(async () => { await result.current.connect("profile-a"); });
+		await act(async () => { result.current.submitPassword("cancelled", true); });
+		act(() => result.current.cancelConnect());
+		await act(async () => { retry.resolve("late-session"); });
+		expect(vi.mocked(tauriInvoke).mock.calls.map(([cmd]) => cmd)).toEqual([
+			"connect", "connect", "disconnect",
+		]);
+		expect(tauriInvoke).toHaveBeenLastCalledWith("disconnect", { sessionId: "late-session" });
+		expect(useSessionStore.getState().sessions.size).toBe(0);
+	});
+
 	it("releases the next connect when the prompt is cancelled", async () => {
 		const calls = mockPasswordRequiredFor("profile-a");
 		const { result } = renderConnection();

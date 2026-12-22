@@ -154,7 +154,7 @@ export function useConnection(
 	}, []);
 
 	const runAttempt = useCallback(
-		async (attempt: ConnectionAttempt, password?: string) => {
+		async (attempt: ConnectionAttempt, password?: string, remember = false) => {
 			const { profile, user } = attempt;
 			let running = true;
 			let connected = false;
@@ -207,6 +207,14 @@ export function useConnection(
 				}
 
 				connected = true;
+				if (remember && password) {
+					void storeCredential(
+						profile.id,
+						user.id,
+						password,
+						user.authMethod.type === "publicKey" ? "passphrase" : "password",
+					);
+				}
 				addSession({
 					id: sessionId,
 					profileId: profile.id,
@@ -260,6 +268,7 @@ export function useConnection(
 			disposeSessionTerminals,
 			onVaultLocked,
 			finishAttempt,
+			storeCredential,
 		],
 	);
 
@@ -360,17 +369,9 @@ export function useConnection(
 			if (attempt?.phase !== "password" || attempt !== connectionTarget) return;
 			attempt.phase = "retryingPassword";
 			setNeedsPassword(false);
-			if (remember && password.trim()) {
-				void storeCredential(
-					attempt.profile.id,
-					attempt.user.id,
-					password,
-					attempt.user.authMethod.type === "publicKey" ? "passphrase" : "password",
-				);
-			}
-			void runAttempt(attempt, password);
+			void runAttempt(attempt, password, remember);
 		},
-		[connectionTarget, runAttempt, storeCredential],
+		[connectionTarget, runAttempt],
 	);
 
 	const cancelConnect = useCallback(() => {

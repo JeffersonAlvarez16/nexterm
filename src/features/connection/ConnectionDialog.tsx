@@ -336,7 +336,8 @@ export function ConnectionDialog({
     });
   }
 
-  function setUserAuthType(userId: string, type: string) {
+  function setUserAuthType(userId: string, type: AuthMethodConfig["type"]) {
+    if (profile.users.find((user) => user.id === userId)?.authMethod.type === type) return;
     let authMethod: AuthMethodConfig;
     if (type === "publicKey") {
       authMethod = {
@@ -479,30 +480,21 @@ export function ConnectionDialog({
         jumpHost: enableJumpHost ? jumpHost : undefined,
       };
       const id = await saveProfile(profileToSave);
-      // Store ALL passwords that have content in vault
       for (const user of profile.users) {
         const pw = passwords[user.id];
-        if (pw?.trim()) {
+        if (pw) {
           await storeCredential(id, user.id, pw, secretType(user));
         }
       }
       if (enableJumpHost) {
-        if (jumpHost.authMethod.type === "password" && jumpPassword.trim()) {
+        const usesKey = jumpHost.authMethod.type === "publicKey";
+        const value = usesKey ? jumpPassphrase : jumpPassword;
+        if (value) {
           await tauriInvoke("store_credential", {
             profileId: jumpHost.id,
             userId: null,
-            credentialType: "password",
-            value: jumpPassword.trim(),
-          });
-        } else if (
-          jumpHost.authMethod.type === "publicKey" &&
-          jumpPassphrase.trim()
-        ) {
-          await tauriInvoke("store_credential", {
-            profileId: jumpHost.id,
-            userId: null,
-            credentialType: "passphrase",
-            value: jumpPassphrase.trim(),
+            credentialType: usesKey ? "passphrase" : "password",
+            value,
           });
         }
       }
@@ -538,7 +530,7 @@ export function ConnectionDialog({
           port: profile.port,
           username: user.username,
           authMethodType: user.authMethod.type,
-          password: pw.trim() || null,
+          password: pw || null,
           privateKeyPath:
             user.authMethod.type === "publicKey"
               ? user.authMethod.privateKeyPath
@@ -557,7 +549,7 @@ export function ConnectionDialog({
               profile.startupCommands ?? [],
             ),
           });
-          if (pw.trim()) {
+          if (pw) {
             await storeCredential(id, user.id, pw, secretType(user));
           }
           // Update profile ID for subsequent saves (new profile case)
@@ -767,6 +759,9 @@ export function ConnectionDialog({
                     value={jumpHost.authMethod.type}
                     onChange={(e) => {
                       const type = e.target.value;
+                      if (type === jumpHost.authMethod.type) return;
+                      setJumpPassword("");
+                      setJumpPassphrase("");
                       if (type === "publicKey") {
                         setJumpHost((j) => ({
                           ...j,
@@ -875,7 +870,7 @@ export function ConnectionDialog({
                             j.authMethod.type === "publicKey"
                               ? j.authMethod.privateKeyPath
                               : "",
-                          passphraseInKeychain: phrase.trim().length > 0,
+                          passphraseInKeychain: phrase.length > 0,
                         },
                       }));
                     }}

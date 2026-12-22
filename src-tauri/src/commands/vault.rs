@@ -43,7 +43,11 @@ fn get_app_data_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
 
 /// Build vault key in the new format: `{profile_id}:{user_id}:{cred_type}`.
 /// If `user_id` is None, falls back to the legacy format `{profile_id}:{cred_type}`.
-fn vault_key(profile_id: &Uuid, user_id: Option<&Uuid>, credential_type: &str) -> String {
+pub(super) fn vault_key(
+    profile_id: &Uuid,
+    user_id: Option<&Uuid>,
+    credential_type: &str,
+) -> String {
     match user_id {
         Some(uid) => format!("{profile_id}:{uid}:{credential_type}"),
         None => format!("{profile_id}:{credential_type}"),
@@ -227,6 +231,7 @@ pub async fn store_credential(
     credential_type: String,
     value: String,
 ) -> Result<(), AppError> {
+    let value = Zeroizing::new(value);
     let mut vault_guard = state.vault.lock().await;
     let vault = vault_guard.as_mut().ok_or(AppError::VaultLocked)?;
 
@@ -338,6 +343,24 @@ mod tests {
     use super::*;
     use crate::state::AutoLockState;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn store_credential_takes_zeroizing_ownership_before_the_first_await() {
+        // The suspended future's ownership is not observable through IPC.
+        // Check the source ordering without inspecting plaintext heap memory.
+        let source = include_str!("vault.rs");
+        let before_await = source
+            .split_once("pub async fn store_credential(")
+            .unwrap()
+            .1
+            .split_once(".await")
+            .unwrap()
+            .0;
+        assert!(
+            before_await.contains("let value = Zeroizing::new(value);"),
+            "store_credential must wrap the incoming value before it can suspend"
+        );
+    }
 
     #[tokio::test]
     async fn audit_create_waits_for_vault_lock_before_touching_disk() {

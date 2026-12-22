@@ -62,7 +62,7 @@ export function AuthPrompt({
 
 	function handleSubmit(e: React.FormEvent) {
 		e.preventDefault();
-		if (password.trim()) {
+		if (password) {
 			onSubmit(password, rememberPassword);
 			setPassword("");
 			setRememberPassword(false);
@@ -125,7 +125,7 @@ export function AuthPrompt({
 					<Button variant="ghost" type="button" onClick={handleCancel}>
 						{t("auth.cancel")}
 					</Button>
-					<Button type="submit" disabled={!password.trim()}>
+					<Button type="submit" disabled={!password}>
 						{t("auth.connect")}
 					</Button>
 				</div>

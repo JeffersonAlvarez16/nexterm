@@ -280,15 +280,97 @@ describe("ConnectionDialog — key passphrase", () => {
     }
   });
 
-  async function enterPassphrase() {
+  async function enterPassphrase(value = "s3cret") {
     await switchToPublicKeyAuth();
     fireEvent.change(screen.getByTestId("key-picker-select"), {
       target: { value: "/Users/dev/.ssh/id_ed25519" },
     });
     fireEvent.change(screen.getByLabelText("connection.keyPassphrase"), {
-      target: { value: "s3cret" },
+      target: { value },
     });
   }
+
+  it.each([
+    ["password", "  "],
+    ["password", " secret "],
+    ["passphrase", "  "],
+    ["passphrase", " secret "],
+  ])("tests and saves the exact user %s (%j)", async (type, value) => {
+    if (type === "passphrase") await enterPassphrase(value);
+    else fireEvent.change(screen.getByPlaceholderText("connection.passwordPlaceholder"), { target: { value } });
+
+    await act(async () => { fireEvent.click(screen.getByTitle("connection.testUser")); });
+    expect(mockTauriInvoke).toHaveBeenCalledWith("test_connection", expect.objectContaining({ password: value }));
+    expect(STABLE_STORE_CRED).toHaveBeenCalledExactlyOnceWith("new-id", expect.any(String), value, type);
+
+    STABLE_STORE_CRED.mockClear();
+    await act(async () => { fireEvent.click(screen.getByText("connection.save")); });
+    expect(STABLE_STORE_CRED).toHaveBeenCalledExactlyOnceWith("new-id", expect.any(String), value, type);
+  });
+
+  it("sends null and does not store an empty user secret", async () => {
+    await act(async () => { fireEvent.click(screen.getByTitle("connection.testUser")); });
+    expect(mockTauriInvoke).toHaveBeenCalledWith("test_connection", expect.objectContaining({ password: null }));
+    await act(async () => { fireEvent.click(screen.getByText("connection.save")); });
+    expect(STABLE_STORE_CRED).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["password", "  "],
+    ["password", " secret "],
+    ["passphrase", "  "],
+    ["passphrase", " secret "],
+  ])("saves the exact bastion %s (%j)", async (type, value) => {
+    fireEvent.click(screen.getByLabelText("connection.jumpHostEnable"));
+    fireEvent.change(document.querySelector("#jump-host")!, { target: { value: "bastion.test" } });
+    fireEvent.change(document.querySelector("#jump-user")!, { target: { value: "ops" } });
+    if (type === "passphrase") {
+      fireEvent.change(document.querySelector("#jump-auth-type")!, { target: { value: "publicKey" } });
+      fireEvent.change(document.querySelector("#jump-key-path")!, { target: { value: "/test-key" } });
+    }
+    fireEvent.change(document.querySelector(`#jump-${type}`)!, { target: { value } });
+    await act(async () => { fireEvent.click(screen.getByText("connection.save")); });
+    const { jumpHost } = STABLE_SAVE.mock.lastCall![0];
+    if (type === "passphrase") expect(jumpHost.authMethod.passphraseInKeychain).toBe(true);
+    expect(mockTauriInvoke.mock.calls.filter(([cmd]) => cmd === "store_credential")).toEqual([
+      ["store_credential", { profileId: jumpHost.id, userId: null, credentialType: type, value }],
+    ]);
+  });
+
+  it("clears bastion secrets when switching auth methods in either direction", () => {
+    fireEvent.click(screen.getByLabelText("connection.jumpHostEnable"));
+    const auth = document.querySelector("#jump-auth-type")!;
+    fireEvent.change(document.querySelector("#jump-password")!, { target: { value: "test-password" } });
+    fireEvent.change(auth, { target: { value: "publicKey" } });
+    const passphrase = document.querySelector("#jump-passphrase")!;
+    expect(passphrase).toHaveValue("");
+    fireEvent.change(passphrase, { target: { value: "test-passphrase" } });
+    fireEvent.change(auth, { target: { value: "password" } });
+    expect(document.querySelector("#jump-password")).toHaveValue("");
+    fireEvent.change(auth, { target: { value: "publicKey" } });
+    expect(document.querySelector("#jump-passphrase")).toHaveValue("");
+  });
+
+  it("keeps a typed password when pressing the active password method", () => {
+    const password = screen.getByPlaceholderText("connection.passwordPlaceholder");
+    fireEvent.change(password, { target: { value: "typed-password" } });
+    fireEvent.click(screen.getByTitle("connection.password"));
+    expect(password).toHaveValue("typed-password");
+  });
+
+  it("keeps a typed passphrase and key path when pressing the active key method", async () => {
+    await enterPassphrase();
+    await switchToPublicKeyAuth();
+    const passphrase = screen.queryByLabelText("connection.keyPassphrase");
+    expect(passphrase).toHaveValue("s3cret");
+    expect(screen.getByTestId("key-picker-select")).toHaveValue("/Users/dev/.ssh/id_ed25519");
+  });
+
+  it("does not reuse a typed passphrase as the password", async () => {
+    await enterPassphrase();
+    fireEvent.click(screen.getByTitle("connection.password"));
+    expect(screen.getByPlaceholderText("connection.passwordPlaceholder")).toHaveValue("");
+  });
 
   it("tests with the passphrase and stores it as a passphrase", async () => {
     await enterPassphrase();

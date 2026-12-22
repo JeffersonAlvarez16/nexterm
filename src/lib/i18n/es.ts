@@ -43,7 +43,7 @@ export const es: Record<TranslationKey, string> = {
   "sidebar.exportDialog.title": "Exportar Perfiles",
   "sidebar.exportDialog.subtitle":
     "Exporta tus perfiles de conexión a un archivo",
-  "sidebar.exportDialog.includePasswords": "Incluir contraseñas guardadas",
+  "sidebar.exportDialog.includePasswords": "Incluir contraseñas y frases de paso de claves guardadas",
   "sidebar.exportDialog.exportPassword": "Contraseña de Exportación",
   "sidebar.exportDialog.confirmPassword": "Confirmar Contraseña",
   "sidebar.exportDialog.exportPasswordHint":
