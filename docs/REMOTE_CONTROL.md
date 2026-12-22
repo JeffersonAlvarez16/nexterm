@@ -156,6 +156,15 @@ is sent over a previously open connection that bypassed verification.
   the registry before deleting the vault. If vault deletion fails, it restores the
   registry and leaves access off. An interruption may lose pairings but cannot carry
   them into a new vault.
+  If access cannot be saved as off, the reset stops before deleting anything and the app
+  offers to retry turning it off.
+- **Manual recovery after a failed rollback.** "Could not restore the phone registry after
+  reset failed" means that both the reset and its rollback failed. The vault was not deleted
+  and access stays off. In the `remote` folder of the app data, look for a folder whose name starts
+  with `devices.json.rollback-` (vault reset) or `devices.json.rejected-` (repair of a
+  damaged file). Quit NexTerm and give the `remote` folder mode `0700`. Move a rollback copy
+  back to `remote/devices.json`. A rejected copy is damaged: keep it only for diagnosis, use
+  **Reset phone access** and link the phones again.
 - The listener holds up to 32 UID-checked peers. N2 replaces N1's EOF watcher with
   the client-initiated `hello` / `hello.ok` negotiation below; it does not authenticate
   peers or activate channels. Pairing, the vault lock/reset and suspend lifecycle,

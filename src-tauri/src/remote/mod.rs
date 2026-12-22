@@ -397,6 +397,15 @@ impl RemoteAccess {
                 None => commit(),
             }
         })();
+        // A failure before the preference was replaced can leave access enabled
+        // on disk with the listener stopped. Offer the retry unless it is known
+        // to be off; damaged settings have their own recovery action.
+        if result.is_err()
+            && !matches!(load_setting(&audit.parent), Ok(false))
+            && !matches!(settings_damaged(&audit.parent), Ok(true))
+        {
+            self.disable_pending.store(true, Relaxed);
+        }
         audit.record(Event::Disable, None, None, local_result(&result));
         audit.drain().await;
         result

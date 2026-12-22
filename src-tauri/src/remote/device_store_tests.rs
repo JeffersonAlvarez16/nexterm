@@ -486,6 +486,59 @@ async fn immutable_registry_blocks_vault_reset_without_destroying_either_file() 
     assert_eq!(fs::read(registry_path(&data)).unwrap(), bytes);
 }
 
+async fn assert_failed_reset(data: &Path, enabled: bool, block: impl Fn(&Path, bool)) {
+    let parent = data.join("remote");
+    let remote = RemoteAccess::with_store(file_store(data, Arc::default()));
+    let bytes = paired(Uuid::new_v4());
+    remote.store().write(&bytes).unwrap();
+    save_setting(&parent, enabled).unwrap();
+    block(&parent, true);
+    let committed = std::cell::Cell::new(false);
+    let result = remote
+        .reset_for_vault(data, || {
+            committed.set(true);
+            Ok(())
+        })
+        .await;
+    block(&parent, false);
+    assert!(result.is_err());
+    assert!(!committed.get(), "vault was deleted after a failed disable");
+    assert_eq!(fs::read(registry_path(data)).unwrap(), bytes);
+    assert_eq!(load_setting(&parent).unwrap(), enabled);
+    assert_eq!(remote.disable_pending.load(Relaxed), enabled);
+
+    remote.disable(data).await.unwrap();
+    assert!(!load_setting(&parent).unwrap());
+    assert!(!remote.disable_pending.load(Relaxed));
+}
+
+#[tokio::test]
+async fn reset_in_a_read_only_folder_offers_the_disable_retry() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, data) = data();
+    assert_failed_reset(&data, true, |parent, blocked| {
+        let mode = if blocked { 0o500 } else { 0o700 };
+        fs::set_permissions(parent, fs::Permissions::from_mode(mode)).unwrap();
+    })
+    .await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn reset_in_a_locked_folder_offers_the_disable_retry_only_while_enabled() {
+    use std::os::fd::AsRawFd;
+    for enabled in [true, false] {
+        let (_dir, data) = data();
+        assert_failed_reset(&data, enabled, |parent, blocked| {
+            let dir = fs::File::open(parent).unwrap();
+            let flags = if blocked { libc::UF_IMMUTABLE } else { 0 };
+            // SAFETY: the descriptor refers to the test-owned folder and stays open.
+            assert_eq!(unsafe { libc::fchflags(dir.as_raw_fd(), flags) }, 0);
+        })
+        .await;
+    }
+}
+
 #[tokio::test]
 async fn registry_is_already_invalid_when_vault_deletion_starts_and_rolls_back_on_error() {
     let (_dir, data) = data();
