@@ -69,6 +69,7 @@ export const en = {
   // Connection dialog
   "connection.errorProfileNotFound": "Profile not found",
   "connection.errorUserNotFound": "User not found in profile",
+  "connection.errorTargetChanged": "Connection target changed or could not be confirmed. Start the connection again.",
   "connection.newTitle": "New Connection",
   "connection.editTitle": "Edit Profile",
   "connection.name": "Name",

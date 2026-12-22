@@ -43,6 +43,7 @@ import { useWorkspaceStore, buildWorkspaceKey } from "./stores/workspaceStore";
 import { SftpBrowser } from "./features/sftp/SftpBrowser";
 import type { SessionEntry, StartupPreview } from "./stores/sessionStore";
 import { useConnection } from "./features/connection/useConnection";
+import type { ExpectedConnectionTarget } from "./features/connection/connectionTarget";
 import { useUpdater } from "./features/updater/useUpdater";
 import { useI18n } from "./lib/i18n";
 import {
@@ -520,9 +521,9 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 	);
 
 	const handleSaveAndConnect = useCallback(
-		(profileId: string, password?: string, userId?: string) => {
+		(profileId: string, password?: string, userId?: string, expectedTarget?: ExpectedConnectionTarget) => {
 			setPasswordsViewOpen(false);
-			void connect(profileId, password, userId, true);
+			void connect(profileId, password, userId, true, expectedTarget);
 		},
 		[connect, setPasswordsViewOpen],
 	);

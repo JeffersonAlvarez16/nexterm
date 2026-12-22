@@ -75,6 +75,7 @@ export const es: Record<TranslationKey, string> = {
   // Connection dialog
   "connection.errorProfileNotFound": "Perfil no encontrado",
   "connection.errorUserNotFound": "Usuario no encontrado en el perfil",
+  "connection.errorTargetChanged": "El destino de la conexión cambió o no se pudo confirmar. Inicia la conexión de nuevo.",
   "connection.newTitle": "Nueva Conexión",
   "connection.editTitle": "Editar Perfil",
   "connection.name": "Nombre",

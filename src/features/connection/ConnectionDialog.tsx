@@ -30,6 +30,7 @@ import {
   type TestTone,
 } from "./testResult";
 import { normalizeStartupCommands } from "./startupCommands";
+import { targetFromProfile, type ExpectedConnectionTarget } from "./connectionTarget";
 import { KeygenDialog } from "./KeygenDialog";
 
 interface ConnectionDialogProps {
@@ -40,6 +41,7 @@ interface ConnectionDialogProps {
     profileId: string,
     password?: string,
     userId?: string,
+    expectedTarget?: ExpectedConnectionTarget,
   ) => void;
 }
 
@@ -523,7 +525,10 @@ export function ConnectionDialog({
       }
       if (!isCurrent()) return; // Cancelled while saving: nothing to close or connect.
       handleClose();
-      if (target) onConnectAfterSave?.(id, passwords[target.id] || undefined, target.id);
+      if (target) {
+        const password = passwords[target.id] || undefined;
+        onConnectAfterSave?.(id, password, target.id, password ? targetFromProfile(profileToSave, target) : undefined);
+      }
     } catch (error) {
       reportSaveError(formSession, error, errorKind);
     } finally {

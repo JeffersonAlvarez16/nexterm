@@ -13,7 +13,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::AppError;
-use crate::profile::UserCredential;
+use crate::profile::{AuthMethodConfig, ProxyJumpConfig, UserCredential};
 use crate::ssh::session;
 use crate::state::{
     AppState, HostKeyVerificationRequest, HostKeyVerificationResponse,
@@ -81,16 +81,60 @@ fn pending_ki() -> &'static PendingKeyboardInteractiveResponses {
 
 // ─── Commands ───────────────────────────────────────────
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpectedConnectionTarget {
+    host: String,
+    port: u16,
+    username: String,
+    auth_method: AuthMethodConfig,
+    jump_host: Option<ProxyJumpConfig>,
+}
+
 #[tauri::command]
 pub async fn connect(
     state: State<'_, AppState>,
     profile_id: Uuid,
     user_id: Option<Uuid>,
     password: Option<String>,
+    expected_target: Option<ExpectedConnectionTarget>,
     on_event: Channel<SessionStateEvent>,
 ) -> Result<SessionId, AppError> {
-    // Wrap password in Zeroizing so it's wiped from memory when dropped
-    let password: Option<Zeroizing<String>> = password.map(Zeroizing::new);
+    connect_profile(
+        &state,
+        profile_id,
+        user_id,
+        password,
+        expected_target,
+        on_event,
+    )
+    .await
+}
+
+async fn connect_profile(
+    state: &AppState,
+    profile_id: Uuid,
+    user_id: Option<Uuid>,
+    password: Option<String>,
+    expected_target: Option<ExpectedConnectionTarget>,
+    on_event: Channel<SessionStateEvent>,
+) -> Result<SessionId, AppError> {
+    // Zeroize even rejected overrides. Empty means no override; whitespace is a value.
+    let password = password
+        .map(Zeroizing::new)
+        .filter(|secret| !secret.is_empty());
+    let expected_target = if password.is_some() {
+        Some(expected_target.ok_or(AppError::ConnectionTargetChanged)?)
+    } else {
+        None
+    };
+    let target_error = |err| {
+        if expected_target.is_some() {
+            AppError::ConnectionTargetChanged
+        } else {
+            err
+        }
+    };
     // Find the profile
     let profile = {
         let profiles = state.profiles.lock().await;
@@ -98,7 +142,11 @@ pub async fn connect(
             .iter()
             .find(|p| p.id == profile_id)
             .cloned()
-            .ok_or_else(|| AppError::ProfileError(format!("Profile not found: {profile_id}")))?
+            .ok_or_else(|| {
+                target_error(AppError::ProfileError(format!(
+                    "Profile not found: {profile_id}"
+                )))
+            })?
     };
 
     // Resolve which user to connect as
@@ -108,15 +156,27 @@ pub async fn connect(
             .iter()
             .find(|u| u.id == uid)
             .cloned()
-            .ok_or(AppError::UserNotFound(uid))?,
+            .ok_or_else(|| target_error(AppError::UserNotFound(uid)))?,
         None => {
             if profile.users.len() == 1 {
                 profile.users[0].clone()
             } else {
-                return Err(AppError::UserSelectionRequired);
+                return Err(target_error(AppError::UserSelectionRequired));
             }
         }
     };
+
+    // Check the owned snapshot this entire attempt will use, before opening
+    // either SSH connection. A later profile save cannot retarget this attempt.
+    if expected_target.is_some_and(|expected| {
+        expected.host != profile.host
+            || expected.port != profile.port
+            || expected.username != resolved_user.username
+            || expected.auth_method != resolved_user.auth_method
+            || expected.jump_host != profile.jump_host
+    }) {
+        return Err(AppError::ConnectionTargetChanged);
+    }
 
     // ── Phase 0: Bastion / jump host (ssh -J equivalent, SINGLE hop) ──
     // When the profile carries a jump_host, reach the target THROUGH the
@@ -782,7 +842,120 @@ pub async fn test_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::{ConnectionProfile, JumpAuthConfig};
     use crate::state::HostKeyStatus;
+    use serde_json::{json, Value};
+    use std::{future::Future, task::Poll};
+
+    async fn poll_connection_preflight(
+        password: Option<&str>,
+        expected_target: Option<Value>,
+    ) -> Poll<Result<SessionId, AppError>> {
+        let state = AppState::default();
+        let user = UserCredential {
+            id: Uuid::new_v4(),
+            username: "admin".into(),
+            auth_method: AuthMethodConfig::PublicKey {
+                private_key_path: "/fixture-key".into(),
+                passphrase_in_keychain: false,
+            },
+            is_default: true,
+        };
+        let (user_id, profile_id) = (user.id, Uuid::new_v4());
+        state.profiles.lock().await.push(ConnectionProfile {
+            id: profile_id,
+            host: "saved.example".into(),
+            port: 2200,
+            users: vec![user],
+            jump_host: Some(ProxyJumpConfig {
+                id: Uuid::nil(),
+                host: "bastion.example".into(),
+                port: 2222,
+                user: "relay".into(),
+                auth_method: JumpAuthConfig::Password,
+            }),
+            ..Default::default()
+        });
+        // Block Phase 0 on the in-memory vault mutex. No socket or real vault
+        // is used: a pending future reached Phase 0; a rejection must precede it.
+        let _vault = state.vault.lock().await;
+        let mut connection = std::pin::pin!(connect_profile(
+            &state,
+            profile_id,
+            Some(user_id),
+            password.map(str::to_owned),
+            expected_target.map(|target| serde_json::from_value(target).unwrap()),
+            Channel::new(|_| panic!("preflight must not emit a connection event")),
+        ));
+        let result = std::future::poll_fn(|cx| Poll::Ready(connection.as_mut().poll(cx))).await;
+        assert!(state.sessions.lock().await.is_empty());
+        result
+    }
+
+    fn matching_target() -> Value {
+        json!({
+            "host": "saved.example",
+            "port": 2200,
+            "username": "admin",
+            "authMethod": { "type": "publicKey", "privateKeyPath": "/fixture-key", "passphraseInKeychain": false },
+            "jumpHost": { "id": Uuid::nil(), "host": "bastion.example", "port": 2222, "user": "relay", "authMethod": { "type": "password" } },
+        })
+    }
+
+    #[tokio::test]
+    async fn typed_secret_rejects_mismatched_target_before_bastion() {
+        for (field, value) in [
+            ("/host", json!("previous.example")),
+            ("/port", json!(22)),
+            ("/username", json!("other")),
+            ("/authMethod", json!({"type": "password"})),
+            ("/authMethod/privateKeyPath", json!("/other-fixture-key")),
+            ("/authMethod/passphraseInKeychain", json!(true)),
+            ("/jumpHost", Value::Null),
+            ("/jumpHost/id", json!(Uuid::from_u128(1))),
+            ("/jumpHost/host", json!("other-bastion.example")),
+            ("/jumpHost/port", json!(22)),
+            ("/jumpHost/user", json!("other")),
+            (
+                "/jumpHost/authMethod",
+                json!({"type": "publicKey", "privateKeyPath": "/fixture-key"}),
+            ),
+        ] {
+            let mut expected = matching_target();
+            *expected.pointer_mut(field).unwrap() = value;
+            let result = poll_connection_preflight(Some("  fixture  "), Some(expected)).await;
+            assert!(
+                matches!(result, Poll::Ready(Err(ref err)) if err.to_string() == "Connection target changed or could not be confirmed. Start the connection again."),
+                "changed field reached the network phase or returned an unexpected error: {field} ({result:?})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_secret_requires_an_expected_target() {
+        let result = poll_connection_preflight(Some("  "), None).await;
+        assert!(
+            matches!(result, Poll::Ready(Err(err)) if err.to_string() == "Connection target changed or could not be confirmed. Start the connection again.")
+        );
+    }
+
+    #[tokio::test]
+    async fn matching_target_and_no_override_connections_can_proceed() {
+        assert!(
+            poll_connection_preflight(Some("  "), Some(matching_target()))
+                .await
+                .is_pending()
+        );
+        assert!(poll_connection_preflight(None, None).await.is_pending());
+        let mut stale = matching_target();
+        stale["host"] = json!("previous.example");
+        assert!(poll_connection_preflight(None, Some(stale.clone()))
+            .await
+            .is_pending());
+        assert!(poll_connection_preflight(Some(""), Some(stale))
+            .await
+            .is_pending());
+    }
 
     #[test]
     fn may_authenticate_allows_trusted() {

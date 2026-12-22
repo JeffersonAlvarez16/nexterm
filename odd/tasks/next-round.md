@@ -47,7 +47,7 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - T7 — S14 — parent: visible connect button, double click, Save & Connect
 - T8 — S15-S22 — worker: fix the second review findings — f4727df; third review rejected it (B1, B2)
 - T9 — S14, S23, S24 — parent: third and fourth review fixes and the connect button — b220912; two follow-ups open, see L11
-- T10 — S23, S25 — in progress: a password prompt opened while the profile reload is pending or failed names the previous server; a second Save & Connect queued for the same profile is ignored and prompts again
+- T10 — S23, S25 — implemented, review pending: a password prompt opened while the profile reload is pending or failed names the previous server; a second Save & Connect queued for the same profile is ignored and prompts again
 
 ## Log
 

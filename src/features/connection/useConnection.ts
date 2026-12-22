@@ -12,6 +12,7 @@ import { useToastStore } from "../../stores/toastStore";
 import { useTerminal } from "../terminal/useTerminal";
 import { useI18n } from "../../lib/i18n";
 import { normalizeStartupCommands } from "./startupCommands";
+import { targetFromProfile, sameConnectionTarget, type ExpectedConnectionTarget } from "./connectionTarget";
 import type {
 	ConnectionProfile,
 	SessionId,
@@ -38,7 +39,8 @@ const TARGET_CHANGED = "Connection target changed or could not be confirmed. Sta
 
 interface ConnectRequest {
 	userId?: string;
-	targetKey: string;
+	resolvedUserId: string;
+	target: ExpectedConnectionTarget;
 	revision: number;
 	password?: string;
 	remember: boolean;
@@ -107,6 +109,7 @@ interface UseConnectionReturn {
 		password?: string,
 		userId?: string,
 		remember?: boolean,
+		expectedTarget?: ExpectedConnectionTarget,
 	) => Promise<void>;
 	disconnect: (sessionId: string) => Promise<void>;
 	respondHostKey: (response: HostKeyVerificationResponse) => void;
@@ -121,20 +124,11 @@ interface UseConnectionReturn {
 	runStartupCommands: (sessionId: string, commands: string[]) => Promise<void>;
 }
 
-function connectionTargetKey({ host, port, jumpHost: jump }: ConnectionProfile, user: UserCredential): string {
-	const auth = (method: UserCredential["authMethod"] | NonNullable<ConnectionProfile["jumpHost"]>["authMethod"]) =>
-		[method.type, "privateKeyPath" in method ? method.privateKeyPath : null];
-	return JSON.stringify([
-		host, port, user.id, user.username, auth(user.authMethod),
-		jump ? [jump.id, jump.host, jump.port, jump.user, auth(jump.authMethod)] : null,
-	]);
-}
-
 function isAttemptTargetCurrent({ profile, user }: ConnectionAttempt): boolean {
 	if (isProfileTargetUnconfirmed(profile.id)) return false;
 	const current = useProfileStore.getState().profiles.find((p) => p.id === profile.id);
 	const currentUser = current?.users.find((u) => u.id === user.id);
-	return !!(current && currentUser && connectionTargetKey(current, currentUser) === connectionTargetKey(profile, user));
+	return !!(current && currentUser && sameConnectionTarget(targetFromProfile(current, currentUser), targetFromProfile(profile, user)));
 }
 
 /** Only remember a successful secret for the same target and login, and never
@@ -230,7 +224,8 @@ export function useConnection(
 				const sessionId = await tauriInvoke<SessionId>("connect", {
 					profileId: profile.id,
 					userId: user.id,
-					password: password ?? null,
+					password: password || null,
+					...(password ? { expectedTarget: targetFromProfile(profile, user) } : {}),
 					onEvent,
 				});
 
@@ -285,9 +280,11 @@ export function useConnection(
 					setConnectError(null);
 					finishAttempt(attempt);
 					onVaultLocked?.();
+				} else if ((err instanceof Error ? err.message : msg) === TARGET_CHANGED) {
+					notifyConnectFailure(profile, t("connection.errorTargetChanged"));
 				} else if (msg.includes("Password or passphrase required")) {
 					if (!isAttemptTargetCurrent(attempt)) {
-						notifyConnectFailure(profile, TARGET_CHANGED);
+						notifyConnectFailure(profile, t("connection.errorTargetChanged"));
 						return;
 					}
 					attempt.phase = "password";
@@ -318,7 +315,7 @@ export function useConnection(
 	);
 
 	const connect = useCallback(
-		async (profileId: string, password?: string, userId?: string, remember = false) => {
+		async (profileId: string, password?: string, userId?: string, remember = false, expectedTarget?: ExpectedConnectionTarget) => {
 			if (activeAttemptRef.current?.profile.id === profileId) return;
 
 			function resolveTarget(requestedUserId?: string) {
@@ -339,7 +336,16 @@ export function useConnection(
 
 			const target = resolveTarget(userId);
 			if (!target) return;
-			const request = { userId, targetKey: connectionTargetKey(target.profile, target.user), revision: target.revision, password, remember };
+			const requestedTarget = targetFromProfile(target.profile, target.user);
+			// Save & Connect binds the secret to the form that collected it, even
+			// if the store was refreshed while saving other users' credentials.
+			if (password && expectedTarget && !sameConnectionTarget(expectedTarget, requestedTarget)) {
+				notifyConnectFailure(target.profile, t("connection.errorTargetChanged"));
+				return;
+			}
+			const request = {
+				userId, resolvedUserId: target.user.id, target: requestedTarget, revision: target.revision, password, remember,
+			};
 			const queued = queuedConnects.current.get(profileId);
 			if (queued) {
 				// Replace the request in place: keep its position and let all callers
@@ -373,11 +379,12 @@ export function useConnection(
 				if (!latest) return;
 				const { profile, user, revision } = latest;
 				if (isProfileTargetUnconfirmed(profileId)) {
-					notifyConnectFailure(profile, TARGET_CHANGED);
+					notifyConnectFailure(profile, t("connection.errorTargetChanged"));
 					return;
 				}
 				// Discard an override if a newer save superseded it while queued.
-				const unchanged = revision === winner.revision && connectionTargetKey(profile, user) === winner.targetKey;
+				const unchanged = revision === winner.revision && user.id === winner.resolvedUserId
+					&& sameConnectionTarget(targetFromProfile(profile, user), winner.target);
 				let release!: () => void;
 				const finished = new Promise<void>((resolve) => { release = resolve; });
 				const attempt: ConnectionAttempt = {
@@ -452,16 +459,11 @@ export function useConnection(
 		(password: string, remember: boolean) => {
 			const attempt = activeAttemptRef.current;
 			if (attempt?.phase !== "password" || attempt !== connectionTarget) return;
-			if (!isAttemptTargetCurrent(attempt)) {
-				cancelAttempt(attempt);
-				notifyConnectFailure(attempt.profile, TARGET_CHANGED);
-				return;
-			}
 			attempt.phase = "retryingPassword";
 			setNeedsPassword(false);
 			void runAttempt(attempt, password, remember);
 		},
-		[cancelAttempt, connectionTarget, runAttempt],
+		[connectionTarget, runAttempt],
 	);
 
 	const cancelConnect = useCallback(() => {

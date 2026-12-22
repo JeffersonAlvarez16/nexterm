@@ -442,7 +442,9 @@ describe("ConnectionDialog — save and connect", () => {
     });
     expect(STABLE_SAVE).toHaveBeenCalledOnce();
     expect(onClose).toHaveBeenCalledOnce();
-    expect(onConnect).toHaveBeenCalledExactlyOnceWith("new-id", "pw", expect.any(String));
+    expect(onConnect).toHaveBeenCalledExactlyOnceWith("new-id", "pw", expect.any(String), {
+      host: "10.0.0.1", port: 22, username: "dev", authMethod: { type: "password" },
+    });
     expect(STABLE_STORE_CRED).not.toHaveBeenCalled();
   });
 
@@ -455,7 +457,9 @@ describe("ConnectionDialog — save and connect", () => {
       target: { value: "  " },
     });
     await act(async () => fireEvent.click(screen.getByText("connection.saveConnect")));
-    expect(onConnect).toHaveBeenCalledExactlyOnceWith("new-id", "pw", expect.any(String));
+    expect(onConnect).toHaveBeenCalledExactlyOnceWith("new-id", "pw", expect.any(String), {
+      host: "10.0.0.1", port: 22, username: "dev", authMethod: { type: "password" },
+    });
     const [, , targetId] = onConnect.mock.calls[0]!;
     const savedUsers = STABLE_SAVE.mock.calls[0]?.[0]?.users;
     const otherId = savedUsers.find((user: { username: string }) => user.username === "other").id;

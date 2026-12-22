@@ -70,6 +70,9 @@ pub enum AppError {
     #[error("Connection timeout")]
     ConnectionTimeout,
 
+    #[error("Connection target changed or could not be confirmed. Start the connection again.")]
+    ConnectionTargetChanged,
+
     #[error("Exec timeout")]
     ExecTimeout,
 
@@ -198,6 +201,7 @@ mod tests {
             AppError::TransferCancelled,
             AppError::KeyError("test".into()),
             AppError::ConnectionTimeout,
+            AppError::ConnectionTargetChanged,
             AppError::ExecTimeout,
             AppError::ExecCancelled,
             AppError::UserSelectionRequired,

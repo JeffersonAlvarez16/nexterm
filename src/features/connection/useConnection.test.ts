@@ -8,6 +8,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, renderHook, act, fireEvent, screen } from "@testing-library/react";
 import { AuthPrompt } from "./AuthPrompt";
+import type { ExpectedConnectionTarget } from "./connectionTarget";
 import { ConnectionDialog } from "./ConnectionDialog";
 import { MfaChallengeDialog } from "./MfaChallengeDialog";
 import { en } from "../../lib/i18n/en";
@@ -1189,7 +1190,7 @@ it("a late Save & Connect cannot replace a newer password", async () => {
   const edit = async (value: string, connect: boolean) => {
     const view = render(createElement(I18nProvider, null, createElement(ConnectionDialog, {
       open: true, editProfileId: "p", onClose: vi.fn(),
-      onConnectAfterSave: (id, pw, uid) => void result.current.connect(id, pw, uid, true),
+      onConnectAfterSave: (id, pw, uid, expected) => void result.current.connect(id, pw, uid, true, expected),
     })));
     fireEvent.change(view.container.querySelector("#profile-host")!, { target: {value: connect ? "a.example" : "b.example"} });
     fireEvent.change(view.container.querySelector('input[type="password"]')!, {target: {value}});
@@ -1387,8 +1388,8 @@ describe("secrets saved while another connection is pending", () => {
 
 		const { result } = renderConnection();
 		const settled = vi.fn();
-		const saveAndConnect = vi.fn((id: string, password?: string, uid?: string) => {
-			void result.current.connect(id, password, uid, true).then(settled);
+		const saveAndConnect = vi.fn((id: string, password?: string, uid?: string, expected?: ExpectedConnectionTarget) => {
+			void result.current.connect(id, password, uid, true, expected).then(settled);
 		});
 		async function editAndConnect(host: string, password: string) {
 			const editor = render(createElement(I18nProvider, null, createElement(ConnectionDialog, {
@@ -1401,7 +1402,9 @@ describe("secrets saved while another connection is pending", () => {
 		}
 		act(() => void result.current.connect("q"));
 		const first = await editAndConnect("first.example", "first fixture");
-		expect(saveAndConnect).toHaveBeenCalledExactlyOnceWith("p", "first fixture", userId);
+		expect(saveAndConnect).toHaveBeenCalledExactlyOnceWith("p", "first fixture", userId, {
+			host: "first.example", port: 22, username: "admin", authMethod: { type: "password" },
+		});
 		first.unmount();
 		const second = await editAndConnect("second.example", "  latest fixture  ");
 		expect(calls("connect").map(({ profileId }) => profileId)).toEqual(["q"]);
@@ -1412,6 +1415,10 @@ describe("secrets saved while another connection is pending", () => {
 			["q", null], ["p", "  latest fixture  "],
 		]);
 		expect(targets).toEqual(["second.example"]);
+		expect(calls("connect")[0]).not.toHaveProperty("expectedTarget");
+		expect(calls("connect")[1]).toMatchObject({ expectedTarget: {
+			host: "second.example", port: 22, username: "admin", authMethod: { type: "password" },
+		} });
 		expect(saveAndConnect).toHaveBeenCalledTimes(2);
 		expect(result.current.needsPassword).toBe(false);
 		expect(settled).not.toHaveBeenCalled();
@@ -1424,13 +1431,23 @@ describe("secrets saved while another connection is pending", () => {
 		second.unmount();
 	});
 
-	it.each(["in flight", "acknowledged"] as const)("refuses a password for an open prompt when a server change is %s", async (saveState) => {
+	it.each(["in flight", "acknowledged"] as const)("binds an open prompt to its original server when a server change is %s", async (saveState) => {
 		const save = deferConnect();
-		const edited = { ...makeProfile("p"), host: "new.example" };
+		const original = makeProfile("p");
+		const edited = { ...original, host: "new.example" };
+		let backendHost = original.host;
 		vi.mocked(tauriInvoke).mockImplementation(async (cmd, args) => {
-			if (cmd === "save_profile") return save.promise;
+			if (cmd === "save_profile") {
+				backendHost = edited.host;
+				return save.promise;
+			}
 			if (cmd === "load_profiles") return [edited, makeProfile("q")];
-			if (cmd === "connect" && args!.password === null) throw new Error("Password or passphrase required");
+			if (cmd === "connect") {
+				if (args!.password === null) throw new Error("Password or passphrase required");
+				if ((args!.expectedTarget as ExpectedConnectionTarget)?.host !== backendHost) {
+					throw new Error("Connection target changed or could not be confirmed. Start the connection again.");
+				}
+			}
 			return "unexpected-session";
 		});
 		const { result } = renderConnection();
@@ -1441,12 +1458,55 @@ describe("secrets saved while another connection is pending", () => {
 		if (saveState === "acknowledged") await act(async () => save.resolve("p"));
 		await act(async () => result.current.submitPassword("original fixture", true));
 
-		expect(calls("connect").map(({ password }) => password)).toEqual([null]);
+		expect(calls("connect").map(({ password }) => password)).toEqual([null, "original fixture"]);
+		expect(calls("connect")[1]).toMatchObject({ expectedTarget: { host: original.host } });
 		expect(calls("store_credential")).toEqual([]);
 		expect(useSessionStore.getState().sessions.size).toBe(0);
 		expect(result.current.needsPassword).toBe(false);
 		expect(toaster.getByRole("status")).toHaveTextContent("Test Profile: Connection target changed or could not be confirmed. Start the connection again.");
 		if (saveState === "in flight") await act(async () => save.resolve("p"));
+	});
+
+	it("sends the prompt's passphrase target and reports a native mismatch in Spanish without remembering it", async () => {
+		const profile = makeProfile("p");
+		profile.users[0]!.authMethod = { type: "publicKey", privateKeyPath: "/fixture-key", passphraseInKeychain: false };
+		profile.jumpHost = { id: "jump-fixture", host: "jump.example", port: 2222, user: "relay", authMethod: { type: "password" } };
+		useProfileStore.setState({ profiles: [profile] });
+		vi.mocked(tauriInvoke).mockImplementation(async (cmd, args) => {
+			if (cmd !== "connect") return;
+			throw new Error(args!.password === null
+				? "Password or passphrase required"
+				: "Connection target changed or could not be confirmed. Start the connection again.");
+		});
+
+		const previousLocale = localStorage.getItem("locale");
+		localStorage.setItem("locale", "es");
+		try {
+			const { result } = renderConnection();
+			const toaster = render(createElement(I18nProvider, null, createElement(Toaster)));
+			await startConnect(result, "p");
+			expect(result.current.needsPassword).toBe(true);
+			await act(async () => result.current.submitPassword("  fixture  ", true));
+
+			const [probe, retry] = calls("connect");
+			expect(probe).not.toHaveProperty("expectedTarget");
+			expect(retry).toMatchObject({
+				profileId: "p", userId, password: "  fixture  ", expectedTarget: {
+					host: profile.host, port: profile.port, username: "admin",
+					authMethod: profile.users[0]!.authMethod, jumpHost: profile.jumpHost,
+				},
+			});
+			expect(calls("connect")).toHaveLength(2);
+			expect(calls("store_credential")).toEqual([]);
+			expect(useSessionStore.getState().sessions.size).toBe(0);
+			expect(result.current.needsPassword).toBe(false);
+			expect(toaster.getByRole("status")).toHaveTextContent(
+				"Test Profile: El destino de la conexión cambió o no se pudo confirmar. Inicia la conexión de nuevo.",
+			);
+		} finally {
+			if (previousLocale === null) localStorage.removeItem("locale");
+			else localStorage.setItem("locale", previousLocale);
+		}
 	});
 
 	it("a queued connect keeps its secret when nothing changed", async () => {
