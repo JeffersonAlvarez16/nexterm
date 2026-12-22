@@ -6,7 +6,7 @@
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
-import { save } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 
 // ── i18n mock ─────────────────────────────────────────────────────────────────
 vi.mock("../../lib/i18n", () => ({
@@ -37,6 +37,7 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
 // ── profileStore mock ───────────────────────────────────────────────────────────
 const mockLoadProfiles = vi.fn();
 const mockExportProfiles = vi.fn();
+const mockImportProfiles = vi.fn();
 let _profiles: ConnectionProfile[] = [];
 vi.mock("../../stores/profileStore", () => ({
   useProfileStore: vi.fn(() => ({
@@ -46,7 +47,7 @@ vi.mock("../../stores/profileStore", () => ({
     deleteProfile: vi.fn(),
     reorderProfiles: vi.fn(),
     exportProfiles: mockExportProfiles,
-    importProfiles: vi.fn(),
+    importProfiles: mockImportProfiles,
   })),
 }));
 
@@ -258,6 +259,32 @@ describe("Sidebar profile export", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(screen.getByText(/Exported 1 profiles$/)).toBeVisible();
     expect(screen.queryByText("sidebar.exportDialog.permissionsWarning")).toBeNull();
+  });
+});
+
+describe("Sidebar profile import", () => {
+  it("shows partial import errors rather than reporting unqualified success", async () => {
+    vi.mocked(open).mockResolvedValue("/import.json");
+    mockImportProfiles.mockResolvedValue({
+      imported: 1, skipped: 2, errors: ["Skipped invalid profile: 'fixture'"],
+    });
+    renderSidebar();
+    fireEvent.click(screen.getByRole("button", { name: "sidebar.moreActions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "sidebar.import" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("sidebar.importSuccess");
+    expect(alert).toHaveTextContent("Skipped invalid profile: 'fixture'");
+    expect(mockImportProfiles).toHaveBeenCalledExactlyOnceWith("/import.json");
+  });
+
+  it("tells the user to unlock the vault when unencrypted import contains credentials", async () => {
+    vi.mocked(open).mockResolvedValue("/import.json");
+    mockImportProfiles.mockRejectedValue(new Error("Vault is locked — unlock with master password first"));
+    renderSidebar();
+    fireEvent.click(screen.getByRole("button", { name: "sidebar.moreActions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "sidebar.import" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("vault.unlockToContinue");
+    expect(mockImportProfiles).toHaveBeenCalledExactlyOnceWith("/import.json");
   });
 });
 

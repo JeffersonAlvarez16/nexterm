@@ -10,6 +10,7 @@ import { Input } from "../../components/ui/Input";
 import { Select } from "../../components/ui/Select";
 import { Button } from "../../components/ui/Button";
 import { useProfileStore } from "../../stores/profileStore";
+import { isVaultLockedError } from "../../stores/profileErrors";
 import { tauriInvoke } from "../../lib/tauri";
 import { DEFAULT_SSH_PORT } from "../../lib/constants";
 import { useI18n } from "../../lib/i18n";
@@ -226,6 +227,11 @@ export function ConnectionDialog({
   const [profile, setProfile] = useState<ConnectionProfile>(newProfile);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  function reportSaveError(error: unknown, kind: "connection.saveFailed" | "vault.storeCredentialFailed") {
+    setSaveError(t(isVaultLockedError(error) ? "vault.unlockToContinue" : kind));
+  }
   // Per-user password map: userId -> password string
   const [passwords, setPasswords] = useState<Record<string, string>>({});
   // Per-user test state
@@ -291,6 +297,7 @@ export function ConnectionDialog({
       setJumpHost(defaultJumpHost());
     }
     setErrors({});
+    setSaveError(null);
     setPasswords({});
     setJumpPassword("");
     setJumpPassphrase("");
@@ -469,8 +476,10 @@ export function ConnectionDialog({
   // ─── Save / Save & Connect ───────────────────────────
 
   async function handleSave(connectAfter = false) {
+    setSaveError(null);
     if (!validate()) return;
     setSaving(true);
+    let errorKind: "connection.saveFailed" | "vault.storeCredentialFailed" = "connection.saveFailed";
     try {
       const normalized = normalizeStartupCommands(
         profile.startupCommands ?? [],
@@ -481,31 +490,25 @@ export function ConnectionDialog({
         jumpHost: enableJumpHost ? jumpHost : undefined,
       };
       const id = await saveProfile(profileToSave);
+      setProfile((p) => ({ ...p, id }));
+      const target = connectAfter ? profile.users.find((u) => u.isDefault) ?? profile.users[0] : undefined;
+      errorKind = "vault.storeCredentialFailed";
       for (const user of profile.users) {
+        if (user.id === target?.id) continue; // Remember the override only after successful auth.
         const pw = passwords[user.id];
-        if (pw) {
-          await storeCredential(id, user.id, pw, secretType(user));
-        }
+        if (pw) await storeCredential(id, user.id, pw, secretType(user));
       }
       if (enableJumpHost) {
         const usesKey = jumpHost.authMethod.type === "publicKey";
         const value = usesKey ? jumpPassphrase : jumpPassword;
         if (value) {
-          await tauriInvoke("store_credential", {
-            profileId: jumpHost.id,
-            userId: null,
-            credentialType: usesKey ? "passphrase" : "password",
-            value,
-          });
+          await storeCredential(jumpHost.id, null, value, usesKey ? "passphrase" : "password");
         }
       }
       handleClose();
-      const target = profile.users.find((u) => u.isDefault) ?? profile.users[0];
-      if (connectAfter && target) {
-        onConnectAfterSave?.(id, passwords[target.id] || undefined, target.id);
-      }
-    } catch {
-      // Error handled by store
+      if (target) onConnectAfterSave?.(id, passwords[target.id] || undefined, target.id);
+    } catch (error) {
+      reportSaveError(error, errorKind);
     } finally {
       setSaving(false);
     }
@@ -519,6 +522,7 @@ export function ConnectionDialog({
     const user = profile.users.find((u) => u.id === userId);
     if (!user || !profile.host.trim() || !user.username.trim()) return;
 
+    setSaveError(null);
     setTestingUser(userId);
     setTestResults((prev) => {
       const next = { ...prev };
@@ -547,6 +551,7 @@ export function ConnectionDialog({
 
       // Save profile + credential ONLY when authentication was confirmed
       if (cls.shouldSave) {
+        let errorKind: "connection.saveFailed" | "vault.storeCredentialFailed" = "connection.saveFailed";
         try {
           const id = await saveProfile({
             ...profile,
@@ -554,13 +559,12 @@ export function ConnectionDialog({
               profile.startupCommands ?? [],
             ),
           });
-          if (pw) {
-            await storeCredential(id, user.id, pw, secretType(user));
-          }
-          // Update profile ID for subsequent saves (new profile case)
+          // Keep the saved ID even if the following credential write fails.
           setProfile((p) => ({ ...p, id }));
-        } catch {
-          // Save failed but connection worked — still show success
+          errorKind = "vault.storeCredentialFailed";
+          if (pw) await storeCredential(id, user.id, pw, secretType(user));
+        } catch (error) {
+          reportSaveError(error, errorKind);
         }
       }
 
@@ -1303,6 +1307,8 @@ export function ConnectionDialog({
           />
         </div>
       </div>
+
+      {saveError && <div className="cd-error-message" role="alert">{saveError}</div>}
 
       {/* ─── Footer Actions ─── */}
       <div className="cd-actions">

@@ -77,10 +77,12 @@ fn is_encrypted_private_key(data: &str) -> bool {
             .encrypted()
             .is_some_and(|bytes| !bytes.is_empty());
     }
-    let mut lines = data.trim_end().lines();
+    let mut lines = pem_start(data).trim_end().lines();
     match lines.next() {
         Some("-----BEGIN ENCRYPTED PRIVATE KEY-----") => is_encrypted_pkcs8(lines),
-        Some("-----BEGIN RSA PRIVATE KEY-----") => is_encrypted_rsa_pem(lines).is_some(),
+        Some("-----BEGIN RSA PRIVATE KEY-----") => {
+            encrypted_pem_cipher("RSA PRIVATE KEY", lines) == Some("AES-128-CBC")
+        }
         Some(header) if header.starts_with("PuTTY-User-Key-File-") => {
             is_encrypted_ppk(header, lines).is_some()
         }
@@ -122,16 +124,57 @@ fn is_hex(value: &str, len: usize) -> bool {
     value.len() == len && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn is_encrypted_rsa_pem(mut lines: Lines<'_>) -> Option<()> {
+// OpenSSL can prefix PEM files with blank lines and metadata such as Bag Attributes.
+// Keep the original input for OpenSSH and PuTTY rather than normalizing their formats.
+fn pem_start(data: &str) -> &str {
+    let mut rest = data;
+    while let Some(line) = rest.lines().next() {
+        match line {
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----"
+            | "-----BEGIN RSA PRIVATE KEY-----"
+            | "-----BEGIN EC PRIVATE KEY-----"
+            | "-----BEGIN DSA PRIVATE KEY-----"
+            | "-----BEGIN PRIVATE KEY-----" => return rest,
+            header
+                if header.starts_with("-----BEGIN ")
+                    || header.starts_with("PuTTY-User-Key-File-") =>
+            {
+                break
+            }
+            _ => match rest.split_once('\n') {
+                Some((_, tail)) => rest = tail,
+                None => break,
+            },
+        }
+    }
+    data
+}
+
+fn encrypted_pem_cipher<'a>(kind: &str, mut lines: Lines<'a>) -> Option<&'a str> {
     if lines.next()? != "Proc-Type: 4,ENCRYPTED" {
         return None;
     }
-    let iv = lines.next()?.strip_prefix("DEK-Info: AES-128-CBC,")?;
-    if !is_hex(iv, 32) || !lines.next()?.is_empty() {
+    let (cipher, iv) = lines.next()?.strip_prefix("DEK-Info: ")?.split_once(',')?;
+    // Only report a cipher-shaped token, not arbitrary key-file text.
+    if cipher.is_empty()
+        || cipher.len() > 32
+        || !cipher
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+        || iv.is_empty()
+        || !iv.len().is_multiple_of(2)
+        || !is_hex(iv, iv.len())
+        || !lines.next()?.is_empty()
+    {
         return None;
     }
-    let bytes = decode_pem_body(lines, "-----END RSA PRIVATE KEY-----")?;
-    is_aes_ciphertext(&bytes).then_some(())
+    let bytes = decode_pem_body(lines, &format!("-----END {kind}-----"))?;
+    if bytes.is_empty()
+        || (cipher == "AES-128-CBC" && (iv.len() != 32 || !is_aes_ciphertext(&bytes)))
+    {
+        return None;
+    }
+    Some(cipher)
 }
 
 fn ppk_field<'a>(lines: &mut Lines<'a>, prefix: &str) -> Option<&'a str> {
@@ -223,6 +266,19 @@ fn decode_private_key(
 
     // PEM / PKCS#1 / PKCS#8 / SEC1 (and their encrypted variants) via
     // russh-keys. Returns the same `ssh_key::PrivateKey` type.
+    let data = pem_start(data);
+    let mut lines = data.trim_end().lines();
+    if let Some(kind @ ("RSA PRIVATE KEY" | "EC PRIVATE KEY" | "DSA PRIVATE KEY")) = lines
+        .next()
+        .and_then(|line| line.strip_prefix("-----BEGIN "))
+        .and_then(|line| line.strip_suffix("-----"))
+    {
+        if let Some(cipher) = encrypted_pem_cipher(kind, lines).filter(|c| *c != "AES-128-CBC") {
+            return Err(AppError::KeyError(format!(
+                "Unsupported PEM cipher {cipher} for key {label}; convert the key with ssh-keygen -p"
+            )));
+        }
+    }
     russh::keys::decode_secret_key(data, passphrase).map_err(|e| {
         use russh::keys::{ssh_key, Error};
         let reason = match e {
@@ -607,6 +663,50 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66
         for contents in [openssh.as_str(), std::str::from_utf8(&pkcs8).unwrap()] {
             let (_dir, path) = write_key("id_encrypted", contents);
             assert!(load_key_or_needs_passphrase(&path).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn encrypted_pem_and_pkcs8_with_preambles_still_prompt() {
+        let key = PrivateKey::random(
+            &mut russh::keys::ssh_key::rand_core::OsRng,
+            russh::keys::ssh_key::Algorithm::Ed25519,
+        )
+        .unwrap();
+        let mut pkcs8 = Vec::new();
+        russh::keys::encode_pkcs8_pem_encrypted(&key, b"fixture", 10, &mut pkcs8).unwrap();
+
+        for (format, contents, password) in [
+            ("pem", AES128_PEM_FIXTURE, "12345"),
+            ("pkcs8", std::str::from_utf8(&pkcs8).unwrap(), "fixture"),
+        ] {
+            for prefix in [
+                "\n\n",
+                "Bag Attributes\n    localKeyID: 01\nKey Attributes: <No Attributes>\n",
+            ] {
+                let (_dir, path) = write_key(format, &format!("{prefix}{contents}"));
+                assert!(
+                    matches!(load_key_or_needs_passphrase(&path), Ok(None)),
+                    "{format} did not prompt with prefix {prefix:?}"
+                );
+                assert!(
+                    load_private_key(&path, Some(password)).is_ok(),
+                    "{format} failed to load with prefix {prefix:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_encrypted_pem_cipher_reports_conversion_instead_of_prompting() {
+        let contents = AES128_PEM_FIXTURE.replacen("AES-128-CBC", "AES-256-CBC", 1);
+        let (_dir, path) = write_key("unsupported-pem", &contents);
+        for result in [
+            load_key_or_needs_passphrase(&path),
+            load_private_key(&path, Some("fixture")).map(Some),
+        ] {
+            assert!(matches!(result, Err(AppError::KeyError(message))
+                if message.contains("AES-256-CBC") && message.contains("ssh-keygen -p")));
         }
     }
 

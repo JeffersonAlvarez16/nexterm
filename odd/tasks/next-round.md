@@ -40,7 +40,7 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 
 - T6 — S6-S13 — worker: fix the credential review findings — 38ea6b8; second review pending
 - T7 — S14 — parent: visible connect button, double click, Save & Connect
-- T8 — S15-S22 — worker: fix the second review findings — pending
+- T8 — S15-S22 — worker: fix the second review findings — done, third review pending
 
 ## Log
 
@@ -51,3 +51,4 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - L5 (verifier, cc17f59): not approved. High: remember stores before auth, test trims the passphrase, export/remove-user ignore passphrases (pre-existing). Medium: truncated headers prompt, permission error shown as not found, non-Zeroizing value. Low: re-pressing the active method clears the secret. Specs S6-S13.
 - L6 (user, verbatim): "No sale nada el error ni muestra nada o que debo hacer" / "No se conecta nada desde el programa desde la terminal ya se conectó" / "Ahora se conectó directo". Cause: clicking a profile only expands it and the connect button was hidden until hover (user drives the Mac from a phone). Engine verified against a local sshd with an encrypted RSA-4096 key.
 - L7 (verifier, d000bc7): not approved. Root cause of the silent failure found: Dialog.tsx calls onClose on the native close event after a programmatic close, so submitting AuthPrompt ran cancelConnect and the session was dropped without a message (pre-existing, also in 0.5.0). This corrects L6: the hidden connect button was a separate usability problem. Specs S15-S22.
+- L8 (decision, parent): S16 covers the target user only. The bastion secret is still stored on save, as before, because connect resolves it from the vault only; deferring it is a follow-up (commands/connection.rs, ssh/session.rs).

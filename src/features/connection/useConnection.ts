@@ -4,9 +4,10 @@
 
 import { useCallback, useRef, useState } from "react";
 import { Channel } from "@tauri-apps/api/core";
-import { AppError, tauriInvoke } from "../../lib/tauri";
+import { tauriInvoke } from "../../lib/tauri";
 import { useSessionStore } from "../../stores/sessionStore";
 import { useProfileStore } from "../../stores/profileStore";
+import { isVaultLockedError } from "../../stores/profileErrors";
 import { useToastStore } from "../../stores/toastStore";
 import { useTerminal } from "../terminal/useTerminal";
 import { useI18n } from "../../lib/i18n";
@@ -88,6 +89,7 @@ interface UseConnectionReturn {
 		profileId: string,
 		password?: string,
 		userId?: string,
+		remember?: boolean,
 	) => Promise<void>;
 	disconnect: (sessionId: string) => Promise<void>;
 	respondHostKey: (response: HostKeyVerificationResponse) => void;
@@ -100,13 +102,6 @@ interface UseConnectionReturn {
 	 *  not overwrite the prompt the user is still looking at. */
 	waitForPendingPassword: () => Promise<void>;
 	runStartupCommands: (sessionId: string, commands: string[]) => Promise<void>;
-}
-
-function isVaultLockedError(err: unknown): boolean {
-	return (
-		(err instanceof AppError && err.isVaultLocked) ||
-		String(err).includes("Vault is locked")
-	);
 }
 
 export function useConnection(
@@ -213,7 +208,11 @@ export function useConnection(
 						user.id,
 						password,
 						user.authMethod.type === "publicKey" ? "passphrase" : "password",
-					);
+					).catch((err) => {
+						useToastStore.getState().showToast("error", t(
+							isVaultLockedError(err) ? "vault.unlockToContinue" : "vault.storeCredentialFailed",
+						));
+					});
 				}
 				addSession({
 					id: sessionId,
@@ -269,11 +268,12 @@ export function useConnection(
 			onVaultLocked,
 			finishAttempt,
 			storeCredential,
+			t,
 		],
 	);
 
 	const connect = useCallback(
-		async (profileId: string, password?: string, userId?: string) => {
+		async (profileId: string, password?: string, userId?: string, remember = false) => {
 			for (;;) {
 				const active = activeAttemptRef.current;
 				if (active?.profile.id === profileId) return;
@@ -312,7 +312,7 @@ export function useConnection(
 				setConnectError(null);
 				// Cancellation releases callers immediately; runAttempt still drains
 				// the native result and closes any session that arrives afterwards.
-				await Promise.race([runAttempt(attempt, password), finished]);
+				await Promise.race([runAttempt(attempt, password, remember), finished]);
 				return;
 			}
 		},

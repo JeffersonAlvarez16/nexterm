@@ -332,9 +332,7 @@ describe("ConnectionDialog — key passphrase", () => {
     await act(async () => { fireEvent.click(screen.getByText("connection.save")); });
     const { jumpHost } = STABLE_SAVE.mock.lastCall![0];
     if (type === "passphrase") expect(jumpHost.authMethod.passphraseInKeychain).toBe(true);
-    expect(mockTauriInvoke.mock.calls.filter(([cmd]) => cmd === "store_credential")).toEqual([
-      ["store_credential", { profileId: jumpHost.id, userId: null, credentialType: type, value }],
-    ]);
+    expect(STABLE_STORE_CRED).toHaveBeenCalledExactlyOnceWith(jumpHost.id, null, value, type);
   });
 
   it("clears bastion secrets when switching auth methods in either direction", () => {
@@ -445,6 +443,59 @@ describe("ConnectionDialog — save and connect", () => {
     expect(STABLE_SAVE).toHaveBeenCalledOnce();
     expect(onClose).toHaveBeenCalledOnce();
     expect(onConnect).toHaveBeenCalledExactlyOnceWith("new-id", "pw", expect.any(String));
+    expect(STABLE_STORE_CRED).not.toHaveBeenCalled();
+  });
+
+  it("stores other users' secrets on Save & Connect", async () => {
+    const onConnect = vi.fn();
+    await fillAndRender(onConnect);
+    fireEvent.click(screen.getByText("connection.addUser"));
+    fireEvent.change(screen.getAllByLabelText("connection.username")[1]!, { target: { value: "other" } });
+    fireEvent.change(screen.getAllByPlaceholderText("connection.passwordPlaceholder")[1]!, {
+      target: { value: "  " },
+    });
+    await act(async () => fireEvent.click(screen.getByText("connection.saveConnect")));
+    expect(onConnect).toHaveBeenCalledExactlyOnceWith("new-id", "pw", expect.any(String));
+    const [, , targetId] = onConnect.mock.calls[0]!;
+    const savedUsers = STABLE_SAVE.mock.calls[0]?.[0]?.users;
+    const otherId = savedUsers.find((user: { username: string }) => user.username === "other").id;
+    expect(otherId).not.toBe(targetId);
+    expect(STABLE_STORE_CRED).toHaveBeenCalledExactlyOnceWith("new-id", otherId, "  ", "password");
+  });
+
+  it("reports a failed store for another user, keeps values, and does not connect", async () => {
+    const onConnect = vi.fn();
+    const onClose = await fillAndRender(onConnect);
+    fireEvent.click(screen.getByText("connection.addUser"));
+    fireEvent.change(screen.getAllByLabelText("connection.username")[1]!, { target: { value: "other" } });
+    fireEvent.change(screen.getAllByPlaceholderText("connection.passwordPlaceholder")[1]!, {
+      target: { value: "other-value" },
+    });
+    STABLE_STORE_CRED.mockRejectedValueOnce(new Error("disk"));
+    await act(async () => fireEvent.click(screen.getByText("connection.saveConnect")));
+    expect(STABLE_STORE_CRED).toHaveBeenCalledTimes(1);
+    expect(onConnect).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toHaveTextContent(/^vault\.storeCredentialFailed$/);
+    expect(screen.getAllByPlaceholderText("connection.passwordPlaceholder")[0]).toHaveValue("pw");
+    expect(screen.getAllByPlaceholderText("connection.passwordPlaceholder")[1]).toHaveValue("other-value");
+  });
+
+  it.each([
+    ["disk", "connection.saveFailed"],
+    ["Vault is locked — unlock with master password first", "vault.unlockToContinue"],
+  ])("shows a visible alert and preserves form values when saving fails: %s", async (message, key) => {
+    const onConnect = vi.fn();
+    const onClose = await fillAndRender(onConnect);
+    STABLE_SAVE.mockRejectedValueOnce(new Error(message));
+    await act(async () => fireEvent.click(screen.getByText("connection.saveConnect")));
+    expect(screen.getByRole("alert")).toHaveTextContent(key);
+    expect(screen.getByRole("alert")).toBeVisible();
+    expect(screen.getByLabelText("connection.name")).toHaveValue("srv");
+    expect(screen.getByPlaceholderText("connection.passwordPlaceholder")).toHaveValue("pw");
+    expect(STABLE_STORE_CRED).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onConnect).not.toHaveBeenCalled();
   });
 
   it("does not connect when the save fails or with plain save", async () => {

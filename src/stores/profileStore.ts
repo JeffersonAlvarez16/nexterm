@@ -5,20 +5,6 @@
 import { create } from "zustand";
 import type { ConnectionProfile } from "../lib/types";
 import { tauriInvoke } from "../lib/tauri";
-import { useToastStore } from "./toastStore";
-import { en } from "../lib/i18n/en";
-import { es } from "../lib/i18n/es";
-import type { TranslationKey } from "../lib/i18n/en";
-
-// Stores live outside the React tree, so the i18n context hook is unavailable.
-// Mirrors the provider's locale detection: explicit choice, then browser language.
-function translate(key: TranslationKey): string {
-  const stored = localStorage.getItem("locale");
-  if (stored === "es") return es[key];
-  if (stored === "en") return en[key];
-  return navigator.language?.split("-")[0] === "es" ? es[key] : en[key];
-}
-
 export interface ExportResult {
   count: number;
   permissionsWarning: boolean;
@@ -40,7 +26,7 @@ interface ProfileStoreState {
   deleteProfile: (id: string) => Promise<void>;
   storeCredential: (
     profileId: string,
-    userId: string,
+    userId: string | null,
     value: string,
     type?: "password" | "passphrase",
   ) => Promise<void>;
@@ -103,26 +89,16 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
 
   storeCredential: async (
     profileId: string,
-    userId: string,
+    userId: string | null,
     value: string,
     type: "password" | "passphrase" = "password",
   ) => {
-    try {
-      await tauriInvoke<void>("store_credential", {
-        profileId,
-        userId,
-        credentialType: type,
-        value,
-      });
-    } catch (err) {
-      // Non-blocking for the connection, but the user must know the password was
-      // NOT persisted — otherwise they trust a save that silently failed.
-      console.error("Failed to store credential:", err);
-      set({ error: `Vault error: ${String(err)}` });
-      useToastStore
-        .getState()
-        .showToast("error", translate("vault.storeCredentialFailed"));
-    }
+    await tauriInvoke<void>("store_credential", {
+      profileId,
+      userId,
+      credentialType: type,
+      value,
+    });
   },
 
   reorderProfiles: async (ids: string[]) => {

@@ -2,18 +2,92 @@
 // from an aria-labelledby (and/or aria-label) prop, so assistive tech and
 // getByRole('dialog', { name }) can identify it.
 
-import { describe, it, expect, beforeAll } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { describe, it, expect, beforeAll, vi } from "vitest";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { useState } from "react";
 import { Dialog } from "./Dialog";
+import { escapeNativeDialog, flushNativeDialogEvents, installNativeDialog } from "../../test/nativeDialog";
 
-// jsdom does not implement the native <dialog> modal API.
-beforeAll(() => {
-  HTMLDialogElement.prototype.showModal = function showModal() {
-    this.open = true;
-  };
-  HTMLDialogElement.prototype.close = function close() {
-    this.open = false;
-  };
+beforeAll(installNativeDialog);
+
+describe("Dialog dismissal", () => {
+  it("does not report a parent-driven close", async () => {
+    const onClose = vi.fn();
+    const { container, rerender } = render(
+      <Dialog open onClose={onClose} title="Example">Content</Dialog>,
+    );
+    const dialog = container.querySelector("dialog")!;
+    const nativeClose = vi.fn();
+    dialog.addEventListener("close", nativeClose);
+    rerender(<Dialog open={false} onClose={onClose} title="Example">Content</Dialog>);
+    expect(dialog.open).toBe(false);
+    await act(flushNativeDialogEvents);
+    expect(nativeClose).toHaveBeenCalledOnce();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it.each(["Escape", "backdrop", "close button"])("reports %s dismissal exactly once", async (action) => {
+    const onClose = vi.fn();
+    function ControlledDialog() {
+      const [open, setOpen] = useState(true);
+      return <Dialog open={open} title="Example" onClose={() => { onClose(); setOpen(false); }}>Content</Dialog>;
+    }
+    const { container } = render(<ControlledDialog />);
+    const dialog = container.querySelector("dialog")!;
+    if (action === "Escape") act(() => escapeNativeDialog(dialog));
+    else if (action === "backdrop") fireEvent.click(dialog);
+    else fireEvent.click(screen.getByRole("button", { name: "×" }));
+    await act(flushNativeDialogEvents);
+    expect(dialog.open).toBe(false);
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("ignores a delayed close event after reopening", async () => {
+    const onClose = vi.fn();
+    const makeDialog = (open: boolean) => <Dialog open={open} title="Example" onClose={onClose}>Content</Dialog>;
+    const { container, rerender } = render(makeDialog(true));
+    rerender(makeDialog(false));
+    rerender(makeDialog(true));
+    await act(flushNativeDialogEvents);
+    expect(container.querySelector("dialog")?.open).toBe(true);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("dismisses only the inner dialog on Escape", async () => {
+    const onOuterClose = vi.fn();
+    const onInnerClose = vi.fn();
+    function Nested() {
+      const [open, setOpen] = useState(true);
+      return (
+        <Dialog open title="Parent" onClose={onOuterClose} dismissable={false}>
+          <Dialog open={open} title="Child" onClose={() => { onInnerClose(); setOpen(false); }}>Content</Dialog>
+        </Dialog>
+      );
+    }
+    const { container } = render(<Nested />);
+    const [outer, inner] = Array.from(container.querySelectorAll("dialog"));
+    act(() => escapeNativeDialog(inner!));
+    await act(flushNativeDialogEvents);
+    expect(inner?.open).toBe(false);
+    expect(outer?.open).toBe(true);
+    expect(onInnerClose).toHaveBeenCalledOnce();
+    expect(onOuterClose).not.toHaveBeenCalled();
+  });
+
+  it("keeps blocking Escape and backdrop clicks for a non-dismissable dialog", async () => {
+    const onClose = vi.fn();
+    const { container } = render(
+      <Dialog open dismissable={false} onClose={onClose} title="Example">Content</Dialog>,
+    );
+    const dialog = container.querySelector("dialog")!;
+    act(() => escapeNativeDialog(dialog));
+    fireEvent.click(dialog);
+    await act(flushNativeDialogEvents);
+    expect(dialog.open).toBe(true);
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "×" }));
+    expect(onClose).toHaveBeenCalledOnce();
+  });
 });
 
 describe("Dialog — focus management", () => {

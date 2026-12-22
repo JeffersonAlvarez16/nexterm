@@ -4,7 +4,7 @@
 // When title is empty string, header is hidden (for custom headers).
 // `className` prop merges onto `.dialog-content` for per-dialog tweaks.
 
-import { useEffect, useRef, type ReactNode } from "react";
+import { useLayoutEffect, useRef, type ReactNode } from "react";
 
 interface DialogProps {
         open: boolean;
@@ -19,8 +19,8 @@ interface DialogProps {
         /** Literal accessible name, used when there is no visible labelling element. */
         "aria-label"?: string;
         /**
-         * When false, the dialog only closes via the X button or a programmatic
-         * onClose. Backdrop clicks and the Escape key are ignored. Default true.
+         * When false, the dialog only closes via the X button or a change to
+         * the open prop. Backdrop clicks and the Escape key are ignored. Default true.
          */
         dismissable?: boolean;
 }
@@ -39,8 +39,9 @@ export function Dialog({
         const dialogRef = useRef<HTMLDialogElement>(null);
 
         // Sync the `open` prop with the native <dialog> modal state.
-        // The dialog stays mounted so useEffect always has a valid ref.
-        useEffect(() => {
+        // Sync in the same commit: a queued native close event from a previous
+        // close must see the dialog reopened if the parent has reopened it.
+        useLayoutEffect(() => {
                 const dialog = dialogRef.current;
                 if (!dialog) return;
 
@@ -115,13 +116,15 @@ export function Dialog({
                         aria-labelledby={ariaLabelledby}
                         aria-label={ariaLabel}
                         onCancel={(e) => {
-                                // Escape key. Block dismissal when the dialog must stay open.
-                                if (!dismissable) e.preventDefault();
+                                // Don't intercept Escape intended for a nested dialog.
+                                if (e.target === e.currentTarget && !dismissable) e.preventDefault();
                         }}
                         onClose={(e) => {
-                                // Native close event (Escape key, .close() call) — sync back to React state
-                                e.preventDefault();
-                                onClose();
+                                // Escape closes the native dialog while React still wants it
+                                // open. Ignore our own .close() event (including after reopening).
+                                if (e.target === e.currentTarget && open && !e.currentTarget.open) {
+                                        onClose();
+                                }
                         }}
                         onClick={(e) => {
                                 // Close on backdrop click, unless dismissal is disabled.

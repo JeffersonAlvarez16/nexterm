@@ -11,6 +11,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::AppError;
+use crate::profile::{AuthMethodConfig, JumpAuthConfig};
 use crate::state::{AppState, AutoLockState};
 use crate::vault::Vault;
 
@@ -232,11 +233,56 @@ pub async fn store_credential(
     value: String,
 ) -> Result<(), AppError> {
     let value = Zeroizing::new(value);
+    store_credential_for(&state, profile_id, user_id, &credential_type, &value).await
+}
+
+async fn store_credential_for(
+    state: &AppState,
+    profile_id: Uuid,
+    user_id: Option<Uuid>,
+    credential_type: &str,
+    value: &str,
+) -> Result<(), AppError> {
+    // Hold profiles through the write so a save/delete cannot invalidate the
+    // credential after validation. Match the profile commands' lock order.
+    let profiles = state.profiles.lock().await;
+    let valid = match user_id {
+        Some(user_id) => profiles
+            .iter()
+            .filter(|p| p.id == profile_id)
+            .any(|profile| {
+                profile.users.iter().any(|user| {
+                    user.id == user_id
+                        && matches!(
+                            (&user.auth_method, credential_type),
+                            (AuthMethodConfig::Password, "password")
+                                | (AuthMethodConfig::PublicKey { .. }, "passphrase")
+                        )
+                })
+            }),
+        None => profiles
+            .iter()
+            .filter_map(|p| p.jump_host.as_ref())
+            .any(|jump| {
+                jump.id == profile_id
+                    && matches!(
+                        (&jump.auth_method, credential_type),
+                        (JumpAuthConfig::Password, "password")
+                            | (JumpAuthConfig::PublicKey { .. }, "passphrase")
+                    )
+            }),
+    };
+    if !valid {
+        return Err(AppError::ProfileError(
+            "Credential target no longer exists or its authentication method changed".into(),
+        ));
+    }
+
     let mut vault_guard = state.vault.lock().await;
     let vault = vault_guard.as_mut().ok_or(AppError::VaultLocked)?;
 
-    let key = vault_key(&profile_id, user_id.as_ref(), &credential_type);
-    let result = vault.store(&key, &value);
+    let key = vault_key(&profile_id, user_id.as_ref(), credential_type);
+    let result = vault.store(&key, value);
     state.auto_lock.record_activity();
     result
 }
@@ -360,6 +406,76 @@ mod tests {
             before_await.contains("let value = Zeroizing::new(value);"),
             "store_credential must wrap the incoming value before it can suspend"
         );
+    }
+
+    #[tokio::test]
+    async fn credential_store_requires_a_current_matching_user_or_bastion() {
+        use crate::profile::{ConnectionProfile, ProxyJumpConfig, UserCredential};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::default();
+        let user = UserCredential {
+            id: Uuid::new_v4(),
+            username: "ops".into(),
+            auth_method: AuthMethodConfig::Password,
+            is_default: true,
+        };
+        let mut jump: ProxyJumpConfig = serde_json::from_value(serde_json::json!({
+            "host": "relay.example", "user": "ops"
+        }))
+        .unwrap();
+        jump.auth_method = JumpAuthConfig::PublicKey {
+            private_key_path: "/fixture".into(),
+            passphrase_in_keychain: false,
+        };
+        let profile = ConnectionProfile {
+            users: vec![user.clone()],
+            jump_host: Some(jump.clone()),
+            ..ConnectionProfile::default()
+        };
+        *state.profiles.lock().await = vec![profile.clone()];
+        *state.vault.lock().await = Some(Vault::create(dir.path(), "test-master").unwrap());
+
+        for (id, user_id, kind) in [
+            (profile.id, Some(user.id), "password"),
+            (jump.id, None, "passphrase"),
+        ] {
+            store_credential_for(&state, id, user_id, kind, "fixture")
+                .await
+                .unwrap();
+            let vault = state.vault.lock().await;
+            assert!(vault
+                .as_ref()
+                .unwrap()
+                .has(&vault_key(&id, user_id.as_ref(), kind)));
+        }
+
+        let path = dir.path().join("vault.json");
+        let before = std::fs::read(&path).unwrap();
+        state
+            .auto_lock
+            .record_activity_at(Instant::now() - Duration::from_secs(30));
+        for (id, user_id, kind) in [
+            (Uuid::new_v4(), Some(user.id), "password"),
+            (profile.id, Some(Uuid::new_v4()), "password"),
+            (profile.id, Some(user.id), "passphrase"),
+            (profile.id, None, "password"),
+            (jump.id, Some(user.id), "passphrase"),
+            (jump.id, None, "password"),
+            (Uuid::new_v4(), None, "passphrase"),
+        ] {
+            assert!(matches!(
+                store_credential_for(&state, id, user_id, kind, "fixture").await,
+                Err(AppError::ProfileError(_))
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(state.auto_lock.idle_seconds() >= 30);
+            let vault = state.vault.lock().await;
+            assert!(!vault
+                .as_ref()
+                .unwrap()
+                .has(&vault_key(&id, user_id.as_ref(), kind)));
+        }
     }
 
     #[tokio::test]

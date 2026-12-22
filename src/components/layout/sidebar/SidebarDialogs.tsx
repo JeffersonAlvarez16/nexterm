@@ -195,7 +195,7 @@ export function ExportDialog({
 								</div>
 							</>
 						)}
-						{error && <div className="cd-error-message">{error}</div>}
+						{error && <div className="cd-error-message" role="alert">{error}</div>}
 					</div>
 					<div className="cd-actions">
 						<button
@@ -271,7 +271,7 @@ export function ImportPasswordDialog({
 						autoFocus
 					/>
 				</div>
-				{error && <div className="cd-error-message">{error}</div>}
+				{error && <div className="cd-error-message" role="alert">{error}</div>}
 			</div>
 			<div className="cd-actions">
 				<button

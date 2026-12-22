@@ -5,6 +5,7 @@
 //
 // Credential storage is now handled by commands/vault.rs via the encrypted vault.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -50,15 +51,12 @@ async fn save_profile_at(
 
     // Check if updating existing or creating new.
     let mut updated = profiles.clone();
-    let mut removed_prefixes = Vec::new();
+    let mut removed_user = false;
     if let Some(existing) = updated.iter_mut().find(|p| p.id == profile_data.id) {
-        removed_prefixes.extend(
-            existing
-                .users
-                .iter()
-                .filter(|user| !profile_data.users.iter().any(|saved| saved.id == user.id))
-                .map(|user| format!("{}:{}:", profile_data.id, user.id)),
-        );
+        removed_user = existing
+            .users
+            .iter()
+            .any(|user| !profile_data.users.iter().any(|saved| saved.id == user.id));
         // Preserve display_order on update unless explicitly changed
         if profile_data.display_order == 0 && existing.display_order != 0 {
             profile_data.display_order = existing.display_order;
@@ -74,22 +72,28 @@ async fn save_profile_at(
 
     // Match delete_profile_at: profiles first, then the vault, and only
     // remove credentials once the profile write has succeeded.
-    let cleanup = if removed_prefixes.is_empty() {
-        profile::save_profiles_to_disk(&updated, app_data_dir)?;
-        Ok(())
-    } else {
-        let mut vault = state.vault.lock().await;
-        let unlocked = vault.as_mut().filter(|vault| vault.is_unlocked());
-        if unlocked.is_none() && app_data_dir.is_some_and(|dir| Vault::exists(dir)) {
+    let cleanup = {
+        let mut guard = state.vault.lock().await;
+        if removed_user
+            && !guard.as_ref().is_some_and(Vault::is_unlocked)
+            && (guard.is_some() || app_data_dir.is_some_and(|dir| Vault::exists(dir)))
+        {
             return Err(AppError::VaultLocked);
         }
         profile::save_profiles_to_disk(&updated, app_data_dir)?;
-        if let Some(vault) = unlocked {
-            vault.delete_by_prefixes(&removed_prefixes).map_err(|e| {
-                AppError::ProfileError(format!(
-                    "Profile saved, but failed to delete vault credentials: {e}"
-                ))
-            })
+        if let Some(vault) = guard.as_mut().filter(|vault| vault.is_unlocked()) {
+            let active_users: HashSet<_> = updated
+                .iter()
+                .filter(|row| row.id == profile_data.id)
+                .flat_map(|row| row.users.iter().map(|user| user.id))
+                .collect();
+            vault
+                .delete_orphaned_user_credentials(profile_data.id, &active_users)
+                .map_err(|e| {
+                    AppError::ProfileError(format!(
+                        "Profile saved, but failed to delete vault credentials: {e}"
+                    ))
+                })
         } else {
             Ok(())
         }
@@ -409,23 +413,25 @@ async fn export_profiles_at(
 
     if include_credentials {
         let vault_guard = state.vault.lock().await;
-        if let Some(vault) = vault_guard.as_ref() {
-            for (profile, exported) in profiles.iter().zip(&mut exported) {
-                for (user, row) in profile.users.iter().zip(&mut exported.users) {
-                    let (kind, field) = match user.auth_method {
-                        AuthMethodConfig::Password => ("password", &mut row.password),
-                        AuthMethodConfig::PublicKey { .. } => ("passphrase", &mut row.passphrase),
-                        _ => continue,
-                    };
-                    // Prefer the per-user entry, with legacy fallback.
-                    if let Ok(Some(value)) = super::vault::get_credential_from_vault(
-                        vault,
-                        &profile.id,
-                        Some(&user.id),
-                        kind,
-                    ) {
-                        *field = Some(value.to_string());
-                    }
+        let vault = vault_guard
+            .as_ref()
+            .filter(|vault| vault.is_unlocked())
+            .ok_or(AppError::VaultLocked)?;
+        for (profile, exported) in profiles.iter().zip(&mut exported) {
+            for (user, row) in profile.users.iter().zip(&mut exported.users) {
+                let (kind, field) = match user.auth_method {
+                    AuthMethodConfig::Password => ("password", &mut row.password),
+                    AuthMethodConfig::PublicKey { .. } => ("passphrase", &mut row.passphrase),
+                    _ => continue,
+                };
+                // Prefer the per-user entry, with legacy fallback.
+                if let Some(value) = super::vault::get_credential_from_vault(
+                    vault,
+                    &profile.id,
+                    Some(&user.id),
+                    kind,
+                )? {
+                    *field = Some(value.to_string());
                 }
             }
         }
@@ -508,8 +514,14 @@ async fn import_profiles_at(
             .map_err(|e| AppError::ProfileError(format!("Invalid file encoding: {e}")))?
     };
 
-    let envelope: ExportEnvelope = serde_json::from_str(&contents)
-        .map_err(|e| AppError::ProfileError(format!("Invalid import file format: {e}")))?;
+    let envelope: ExportEnvelope = serde_json::from_str(&contents).map_err(|e| {
+        // Deserialization errors may quote input values, including credentials.
+        AppError::ProfileError(format!(
+            "Invalid import file format at line {}, column {}",
+            e.line(),
+            e.column()
+        ))
+    })?;
 
     if envelope.app != "NexTerm" {
         return Err(AppError::ProfileError(
@@ -517,9 +529,30 @@ async fn import_profiles_at(
         ));
     }
 
-    let mut profiles = state.profiles.lock().await;
-    let mut updated = profiles.clone();
+    let has_secret = |value: Option<&str>| value.is_some_and(|s| !s.is_empty());
+    let contains_credentials = envelope.profiles.iter().any(|row| {
+        has_secret(row.password.as_deref())
+            || row.users.iter().any(|user| {
+                has_secret(user.password.as_deref()) || has_secret(user.passphrase.as_deref())
+            })
+    });
 
+    let mut profiles = state.profiles.lock().await;
+    // Lock before changing any profile, and hold through credential writes.
+    let mut vault_guard = if contains_credentials {
+        Some(state.vault.lock().await)
+    } else {
+        None
+    };
+    let vault = vault_guard
+        .as_deref_mut()
+        .and_then(Option::as_mut)
+        .filter(|vault| vault.is_unlocked());
+    if contains_credentials && vault.is_none() {
+        return Err(AppError::VaultLocked);
+    }
+
+    let mut updated = profiles.clone();
     let mut imported: u32 = 0;
     let mut skipped: u32 = 0;
     let mut errors: Vec<String> = Vec::new();
@@ -661,16 +694,11 @@ async fn import_profiles_at(
         *profiles = updated;
     }
 
-    // Match save/delete lock order so a newly imported user cannot be
-    // removed in between publishing the profile and writing its credential.
-    if !credentials_to_store.is_empty() {
-        let mut vault_guard = state.vault.lock().await;
-        if let Some(vault) = vault_guard.as_mut() {
-            for (profile_id, user_id, kind, value) in credentials_to_store {
-                let key = super::vault::vault_key(&profile_id, Some(&user_id), kind);
-                if let Err(e) = vault.store(&key, value) {
-                    errors.push(format!("Failed to store credential: {e}"));
-                }
+    if let Some(vault) = vault {
+        for (profile_id, user_id, kind, value) in credentials_to_store {
+            let key = super::vault::vault_key(&profile_id, Some(&user_id), kind);
+            if let Err(e) = vault.store(&key, value) {
+                errors.push(format!("Failed to store credential: {e}"));
             }
         }
     }
@@ -1001,6 +1029,80 @@ mod tests {
         let reopened = Vault::unlock(&data_dir, "test-master").unwrap();
         assert!(removed.iter().all(|key| !reopened.has(key)));
         assert!(kept.iter().all(|key| reopened.has(key)));
+    }
+
+    #[tokio::test]
+    async fn saving_sweeps_orphaned_users_with_no_new_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_owned();
+        let state = AppState::default();
+        let mut profile = profile_with_removable_user();
+        let id = save_profile_at(&state, Some(&data_dir), profile.clone())
+            .await
+            .unwrap();
+        let orphan = profile.users.pop().unwrap().id;
+        let removed = [
+            format!("{id}:{orphan}:password"),
+            format!("{id}:{orphan}:passphrase"),
+        ];
+        let kept = [
+            format!("{id}:password"),
+            format!("{id}:{}:password", profile.users[0].id),
+            format!("{}:{orphan}:password", Uuid::new_v4()),
+        ];
+        let mut vault = Vault::create(&data_dir, "test-master").unwrap();
+        for key in removed.iter().chain(&kept) {
+            vault.store(key, "fixture").unwrap();
+        }
+        *state.vault.lock().await = Some(vault);
+
+        let blocker = data_dir.join("vault.json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        assert!(matches!(
+            save_profile_at(&state, Some(&data_dir), profile.clone()).await,
+            Err(AppError::ProfileError(message)) if message.starts_with("Profile saved, but failed to delete vault credentials:")
+        ));
+        assert_eq!(get_profile_for(&state, id).await.unwrap().users.len(), 1);
+        assert!(removed.iter().all(|key| state
+            .vault
+            .try_lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .has(key)));
+        std::fs::remove_dir(&blocker).unwrap();
+
+        save_profile_at(&state, Some(&data_dir), profile)
+            .await
+            .unwrap();
+        let live = state.vault.lock().await;
+        let reopened = Vault::unlock(&data_dir, "test-master").unwrap();
+        for vault in [live.as_ref().unwrap(), &reopened] {
+            assert!(removed.iter().all(|key| !vault.has(key)));
+            assert!(kept.iter().all(|key| vault.has(key)));
+        }
+    }
+
+    #[tokio::test]
+    async fn saving_preserves_credentials_of_users_in_duplicate_profile_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_owned();
+        let state = AppState::default();
+        let mut profile = profile_with_removable_user();
+        let mut duplicate = profile.clone();
+        duplicate.name = "duplicate".into();
+        let key = format!("{}:{}:passphrase", profile.id, profile.users[1].id);
+        let mut vault = Vault::create(&data_dir, "test-master").unwrap();
+        vault.store(&key, "fixture").unwrap();
+        *state.vault.lock().await = Some(vault);
+        *state.profiles.lock().await = vec![profile.clone(), duplicate];
+        profile.users.pop();
+
+        save_profile_at(&state, Some(&data_dir), profile)
+            .await
+            .unwrap();
+        assert!(state.vault.lock().await.as_ref().unwrap().has(&key));
+        assert!(Vault::unlock(&data_dir, "test-master").unwrap().has(&key));
     }
 
     #[tokio::test]
@@ -1386,6 +1488,74 @@ mod tests {
                 got.as_deref().map(String::as_str)
                     == Some(format!("old-{}", profile.name).as_str())
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn locked_vault_rejects_credential_export_without_touching_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_owned();
+        let state = AppState::default();
+        save_profile_at(&state, Some(&data_dir), test_profile("existing"))
+            .await
+            .unwrap();
+        let mut vault = Vault::create(&data_dir, "test-master").unwrap();
+        vault.lock();
+        let path = data_dir.join("export");
+        for locked in [Some(vault), None] {
+            *state.vault.lock().await = locked;
+            std::fs::write(&path, b"unchanged").unwrap();
+            assert!(matches!(
+                export_profiles_at(&state, &path, true, Some("test-export".into())).await,
+                Err(AppError::VaultLocked)
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), b"unchanged");
+        }
+        assert_eq!(
+            export_profiles_at(&state, &path, false, None)
+                .await
+                .unwrap()
+                .count,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn locked_vault_rejects_plain_and_encrypted_credential_import_without_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_owned();
+        let state = AppState::default();
+        save_profile_at(&state, Some(&data_dir), test_profile("existing"))
+            .await
+            .unwrap();
+        let mut vault = Vault::create(&data_dir, "test-master").unwrap();
+        vault.lock();
+        let profiles = data_dir.join("profiles.json");
+        let vault_path = data_dir.join("vault.json");
+        let profiles_before = std::fs::read(&profiles).unwrap();
+        let vault_before = std::fs::read(&vault_path).unwrap();
+        let memory_before = serde_json::to_value(&*state.profiles.lock().await).unwrap();
+        let json = br#"{"version":2,"app":"NexTerm","exported_at":"","profiles":[{"name":"A","host":"a.example","port":22,"username":"ops"},{"name":"B","host":"b.example","port":22,"users":[{"username":"ops","auth_method":"publickey","passphrase":"fixture"}]}]}"#;
+        let encrypted = encrypt_export_data(json, "test-export").unwrap();
+        let path = data_dir.join("import");
+        for locked in [Some(vault), None] {
+            *state.vault.lock().await = locked;
+            for (bytes, password) in [
+                (json.as_slice(), None),
+                (encrypted.as_slice(), Some("test-export".into())),
+            ] {
+                std::fs::write(&path, bytes).unwrap();
+                assert!(matches!(
+                    import_profiles_at(&state, Some(&data_dir), &path, password).await,
+                    Err(AppError::VaultLocked)
+                ));
+                assert_eq!(std::fs::read(&profiles).unwrap(), profiles_before);
+                assert_eq!(std::fs::read(&vault_path).unwrap(), vault_before);
+                assert_eq!(
+                    serde_json::to_value(&*state.profiles.lock().await).unwrap(),
+                    memory_before
+                );
+            }
         }
     }
 

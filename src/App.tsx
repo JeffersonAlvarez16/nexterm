@@ -521,7 +521,7 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 	const handleSaveAndConnect = useCallback(
 		(profileId: string, password?: string, userId?: string) => {
 			setPasswordsViewOpen(false);
-			void connect(profileId, password, userId);
+			void connect(profileId, password, userId, true);
 		},
 		[connect, setPasswordsViewOpen],
 	);

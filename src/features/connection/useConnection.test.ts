@@ -6,7 +6,11 @@
 // Fix: disconnect() calls disposeSessionTerminals(sessionId) before removeSession().
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, renderHook, act } from "@testing-library/react";
+import { render, renderHook, act, fireEvent, screen } from "@testing-library/react";
+import { AuthPrompt } from "./AuthPrompt";
+import { MfaChallengeDialog } from "./MfaChallengeDialog";
+import { en } from "../../lib/i18n/en";
+import { escapeNativeDialog, flushNativeDialogEvents, installNativeDialog } from "../../test/nativeDialog";
 import { createElement, type ReactNode } from "react";
 import { I18nProvider } from "../../lib/i18n";
 import { Toaster } from "../../components/ui/Toaster";
@@ -612,6 +616,130 @@ function mfaEvent(sessionId: string) {
 		},
 	};
 }
+
+describe("connection dialogs with native close events", () => {
+	beforeEach(() => {
+		installNativeDialog();
+		vi.mocked(tauriInvoke).mockReset().mockResolvedValue(undefined);
+		resetStore();
+		const profile = makeProfile("profile-a");
+		profile.users[0]!.authMethod = { type: "publicKey", privateKeyPath: "/fixture", passphraseInKeychain: false };
+		useProfileStore.setState({ profiles: [profile] });
+	});
+
+	function renderPrompts() {
+		function Prompts() {
+			const c = useConnection();
+			return createElement("div", null,
+				createElement("button", { onClick: () => void c.connect("profile-a") }, "Start attempt"),
+				createElement(AuthPrompt, {
+					open: c.needsPassword, host: "test.example", username: "test",
+					profileId: c.pendingProfileId, keyPassphrase: true,
+					onSubmit: c.submitPassword, onCancel: c.cancelConnect,
+				}),
+				createElement(MfaChallengeDialog, {
+					open: c.mfaChallenge !== null, challenge: c.mfaChallenge,
+					onSubmit: c.respondMfa, onCancel: c.cancelConnect,
+				}),
+			);
+		}
+		return render(createElement(I18nProvider, null, createElement(Prompts)));
+	}
+
+	it("adds the retried session after AuthPrompt submits and its native close event fires", async () => {
+		const retry = deferConnect();
+		vi.mocked(tauriInvoke).mockRejectedValueOnce(new Error("Password or passphrase required"))
+			.mockImplementationOnce(() => retry.promise);
+		const { container } = renderPrompts();
+		fireEvent.click(screen.getByText("Start attempt"));
+		const field = await screen.findByLabelText(en["connection.keyPassphrase"]);
+		const dialog = container.querySelector("dialog")!;
+		const nativeClose = vi.fn();
+		dialog.addEventListener("close", nativeClose);
+		expect(dialog.open).toBe(true);
+		fireEvent.change(field, { target: { value: "  " } });
+		fireEvent.click(screen.getByRole("button", { name: en["auth.connect"] }));
+		await act(flushNativeDialogEvents);
+		expect(dialog.open).toBe(false);
+		expect(nativeClose).toHaveBeenCalledOnce();
+		expect(tauriInvoke).toHaveBeenLastCalledWith("connect", expect.objectContaining({ password: "  " }));
+		await act(async () => { retry.resolve("retried-session"); });
+		expect(vi.mocked(tauriInvoke).mock.calls.map(([cmd]) => cmd)).toEqual(["connect", "connect"]);
+		expect(useSessionStore.getState().sessions.get("retried-session")?.state).toBe("connected");
+	});
+
+	it("cancels an AuthPrompt on Escape without retrying or storing a secret", async () => {
+		vi.mocked(tauriInvoke).mockRejectedValueOnce(new Error("Password or passphrase required"));
+		const { container } = renderPrompts();
+		fireEvent.click(screen.getByText("Start attempt"));
+		await screen.findByLabelText(en["connection.keyPassphrase"]);
+		act(() => escapeNativeDialog(container.querySelector("dialog")!));
+		await act(flushNativeDialogEvents);
+		expect(screen.queryByLabelText(en["connection.keyPassphrase"])).toBeNull();
+		expect(vi.mocked(tauriInvoke).mock.calls.map(([cmd]) => cmd)).toEqual(["connect"]);
+		expect(useSessionStore.getState().sessions.size).toBe(0);
+	});
+
+	it("keeps the connection attempt running after MFA submission", async () => {
+		const pending = deferConnect();
+		vi.mocked(tauriInvoke).mockImplementationOnce(() => pending.promise);
+		renderPrompts();
+		fireEvent.click(screen.getByText("Start attempt"));
+		act(() => fireChannelEvent(mfaEvent("mfa-session")));
+		fireEvent.change(screen.getByLabelText("Code:"), { target: { value: "fixture-code" } });
+		fireEvent.click(screen.getByRole("button", { name: en["mfa.submit"] }));
+		await act(flushNativeDialogEvents);
+		await act(async () => { pending.resolve("mfa-session"); });
+		expect(tauriInvoke).toHaveBeenLastCalledWith("respond_keyboard_interactive_challenge", {
+			sessionId: "mfa-session", responses: { responses: ["fixture-code"] },
+		});
+		expect(useSessionStore.getState().sessions.get("mfa-session")?.state).toBe("connected");
+	});
+});
+
+describe("useConnection — remember a Save & Connect override", () => {
+	it.each([true, false])("stores the exact secret only after success (success=%s)", async (succeeds) => {
+		const attempt = deferConnect();
+		vi.mocked(tauriInvoke).mockReset().mockImplementationOnce(() => attempt.promise).mockResolvedValue(undefined);
+		resetStore();
+		seedProfile("profile-a");
+		useToastStore.setState({ toasts: [] });
+		const { result } = renderConnection();
+		let connection!: Promise<void>;
+		act(() => { connection = result.current.connect("profile-a", "  ", "user-1", true); });
+		expect(vi.mocked(tauriInvoke).mock.calls.map(([cmd]) => cmd)).toEqual(["connect"]);
+		await act(async () => {
+			if (succeeds) attempt.resolve("authenticated");
+			else attempt.reject(new Error("Authentication failed"));
+			await connection;
+		});
+		expect(useSessionStore.getState().sessions.has("authenticated")).toBe(succeeds);
+		expect(vi.mocked(tauriInvoke).mock.calls.map(([cmd]) => cmd)).toEqual(succeeds ? ["connect", "store_credential"] : ["connect"]);
+		if (succeeds) expect(tauriInvoke).toHaveBeenLastCalledWith("store_credential", {
+			profileId: "profile-a", userId: "user-1", credentialType: "password", value: "  ",
+		});
+	});
+
+	it.each([
+		["Vault is locked", en["vault.unlockToContinue"]],
+		["Credential target no longer exists", en["vault.storeCredentialFailed"]],
+	])("reports a post-auth store failure without losing the authenticated session: %s", async (error, message) => {
+		vi.mocked(tauriInvoke).mockReset().mockResolvedValueOnce("authenticated")
+			.mockRejectedValueOnce(new Error(error));
+		resetStore();
+		seedProfile("profile-a");
+		const { result } = renderConnection();
+		await act(async () => { await result.current.connect("profile-a", "fixture", "user-1", true); });
+		expect(useSessionStore.getState().sessions.get("authenticated")?.state).toBe("connected");
+		expect(vi.mocked(tauriInvoke).mock.calls.map(([cmd]) => cmd)).toEqual(["connect", "store_credential"]);
+		expect(useToastStore.getState().toasts.map((toast) => [toast.kind, toast.message])).toEqual([["error", message]]);
+	});
+
+	afterEach(() => {
+		const { toasts, dismissToast } = useToastStore.getState();
+		for (const toast of toasts) dismissToast(toast.id);
+	});
+});
 
 describe("useConnection — attempt lifecycle", () => {
 	beforeEach(() => {

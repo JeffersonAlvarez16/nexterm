@@ -468,7 +468,7 @@ export function Sidebar({
 					}}
 					tabIndex={0}
 					title={t("general.close")}
-					role="status"
+					role={banner.type === "error" ? "alert" : "status"}
 				>
 					{banner.type === "success" ? "✓ " : ""}
 					{banner.message}

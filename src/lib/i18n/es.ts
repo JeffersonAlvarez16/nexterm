@@ -93,6 +93,7 @@ export const es: Record<TranslationKey, string> = {
   "connection.browseKey": "Elegir un archivo de clave privada",
   "connection.save": "Guardar",
   "connection.saveConnect": "Guardar y Conectar",
+  "connection.saveFailed": "No se pudo completar el guardado del perfil. Inténtalo de nuevo.",
   "connection.cancel": "Cancelar",
   "connection.test": "Probar",
   "connection.testing": "Probando\u2026",
@@ -721,7 +722,8 @@ export const es: Record<TranslationKey, string> = {
   "vault.hidePassword": "Ocultar contraseña",
   "vault.capsLockOn": "Bloq Mayús está activado",
   "vault.storeCredentialFailed":
-    "No se pudo guardar la contraseña en la bóveda. No quedó almacenada.",
+    "No se pudo guardar la contraseña o la frase de paso en la bóveda.",
+  "vault.unlockToContinue": "Desbloquea la bóveda y vuelve a intentarlo.",
 
   // About dialog
   "about.button": "Acerca de NexTerm",

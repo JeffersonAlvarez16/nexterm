@@ -87,6 +87,7 @@ export const en = {
   "connection.browseKey": "Choose a private key file",
   "connection.save": "Save",
   "connection.saveConnect": "Save & Connect",
+  "connection.saveFailed": "Could not finish saving the profile. Please try again.",
   "connection.cancel": "Cancel",
   "connection.test": "Test",
   "connection.testing": "Testing\u2026",
@@ -704,7 +705,8 @@ export const en = {
   "vault.hidePassword": "Hide password",
   "vault.capsLockOn": "Caps Lock is on",
   "vault.storeCredentialFailed":
-    "Could not save the password to the vault. It was not stored.",
+    "Could not save the password or passphrase to the vault.",
+  "vault.unlockToContinue": "Unlock the vault, then try again.",
 
   // About dialog
   "about.button": "About NexTerm",
