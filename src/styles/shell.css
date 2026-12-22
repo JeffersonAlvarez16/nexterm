@@ -544,22 +544,30 @@
   display: flex;
   flex-wrap: wrap;
   align-items: stretch;
-  gap: 2px;
-  padding: 5px 6px;
+  gap: 6px;
+  padding: 8px;
   border-top-color: var(--shell-border);
 }
 
 .sidebar .sidebar-footer-btn {
   flex: 1 1 auto;
   justify-content: center;
-  gap: 4px;
+  gap: 5px;
   min-width: 0;
   width: auto;
-  min-height: 30px;
-  padding: 3px;
+  min-height: 32px;
+  padding: 3px 6px;
   font-size: var(--fs-small);
   font-weight: var(--fw-regular);
-  border-color: transparent;
+}
+
+.sidebar .sidebar-footer-btn:not(.sidebar-footer-btn-active) {
+  background: var(--bg-raised);
+  border: 1px solid var(--shell-border);
+}
+
+.sidebar .sidebar-footer-btn:not(.sidebar-footer-btn-active):hover {
+  background: var(--bg-raised-2);
 }
 
 .sidebar .sidebar-footer-icon > svg {
@@ -575,6 +583,15 @@
 
 .sidebar .sidebar-footer-new {
   flex-basis: 100%;
+}
+
+.sidebar .sidebar-footer-new:not(.sidebar-footer-btn-active) {
+  background: var(--accent-wash);
+  border-color: var(--drag-accent-border);
+}
+
+.sidebar .sidebar-footer-new:not(.sidebar-footer-btn-active):hover {
+  background: color-mix(in srgb, var(--accent) 25%, var(--bg-panel));
 }
 
 .sidebar :is(.sidebar-footer-new, .sidebar-rail-btn-primary) {

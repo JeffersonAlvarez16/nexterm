@@ -431,6 +431,18 @@ export function Sidebar({
 					</div>
 
 					<div className="sidebar-footer" role="group" aria-label={t("sidebar.quickActions")}>
+						<button
+							type="button"
+							className="sidebar-footer-btn sidebar-footer-new"
+							onClick={onNewProfile}
+							title={t("sidebar.newProfile")}
+							aria-label={t("sidebar.newProfile")}
+						>
+							<span className="sidebar-footer-icon" aria-hidden="true">
+								<PlusIcon size={14} strokeWidth={2} hidden />
+							</span>
+							<span className="sidebar-footer-label">{t("sidebar.newProfile")}</span>
+						</button>
 						{agentsAction}
 						<button
 							type="button"
@@ -446,18 +458,6 @@ export function Sidebar({
 							<span className="sidebar-footer-label">{t("sidebar.passwords")}</span>
 						</button>
 						{settingsAction}
-						<button
-							type="button"
-							className="sidebar-footer-btn sidebar-footer-new"
-							onClick={onNewProfile}
-							title={t("sidebar.newProfile")}
-							aria-label={t("sidebar.newProfile")}
-						>
-							<span className="sidebar-footer-icon" aria-hidden="true">
-								<PlusIcon size={14} strokeWidth={2} hidden />
-							</span>
-							<span className="sidebar-footer-label">{t("sidebar.newProfile")}</span>
-						</button>
 					</div>
 				</>
 			)}
