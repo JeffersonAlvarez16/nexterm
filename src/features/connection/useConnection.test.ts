@@ -16,7 +16,7 @@ import { escapeNativeDialog, flushNativeDialogEvents, installNativeDialog } from
 import { createElement, type ReactNode } from "react";
 import { I18nProvider } from "../../lib/i18n";
 import { Toaster } from "../../components/ui/Toaster";
-import { useToastStore } from "../../stores/toastStore";
+import { MAX_TOASTS, useToastStore } from "../../stores/toastStore";
 
 // ─── Mocks ───────────────────────────────────────────────────────────────────
 
@@ -789,6 +789,105 @@ describe("useConnection — attempt lifecycle", () => {
 		fireEvent.click(original.closest('[role="status"]')!.querySelector("button")!);
 		expect(toaster.queryByText(detail)).not.toBeInTheDocument();
 		expect(toaster.getByText(/Unknown fixture failure/)).toBeVisible();
+	});
+
+	function addDead(id: string, displayName?: string) {
+		useSessionStore.getState().addSession({
+			...makeSession(id), profileId: "profile-b", state: "disconnected", displayName,
+		});
+	}
+
+	it("discards a reconnect that finishes after its original closes without remembering credentials", async () => {
+		addDead("dead");
+		const late = deferConnect();
+		vi.mocked(tauriInvoke).mockReturnValueOnce(late.promise);
+		const { result } = renderConnection();
+		act(() => { void result.current.connect("profile-b", "typed", "user-1", true, undefined, undefined, "dead"); });
+		act(() => useSessionStore.getState().removeSession("dead"));
+		await act(async () => { late.resolve("late"); });
+		expect(useSessionStore.getState().sessions.size).toBe(0);
+		expect(tauriInvoke).toHaveBeenCalledWith("disconnect", { sessionId: "late" });
+		expect(vi.mocked(tauriInvoke).mock.calls.map(([command]) => command)).not.toContain("store_credential");
+	});
+
+	it("rejects a reconnect host key prompt when its original closes", async () => {
+		addDead("dead");
+		const pending = deferConnect();
+		vi.mocked(tauriInvoke).mockReturnValueOnce(pending.promise);
+		const { result } = renderConnection();
+		act(() => { void result.current.connect("profile-b", undefined, "user-1", false, undefined, undefined, "dead"); });
+		act(() => lastChannelInstance.onmessage?.(hostKeyEvent("pending-id")));
+		expect(result.current.hostKeyRequest).not.toBeNull();
+		act(() => useSessionStore.getState().removeSession("dead"));
+		expect(result.current.hostKeyRequest).toBeNull();
+		expect(tauriInvoke).toHaveBeenCalledWith("respond_host_key_verification", { sessionId: "pending-id", response: "reject" });
+		await act(async () => { pending.resolve("late"); });
+		expect(tauriInvoke).toHaveBeenCalledWith("disconnect", { sessionId: "late" });
+		expect(useSessionStore.getState().sessions.size).toBe(0);
+	});
+
+	it("cancels a reconnect at the credential prompt and ignores subsequent submission", async () => {
+		addDead("dead");
+		vi.mocked(tauriInvoke).mockRejectedValueOnce(new Error("Password or passphrase required"));
+		const { result } = renderConnection();
+		await act(async () => result.current.connect("profile-b", undefined, "user-1", false, undefined, undefined, "dead"));
+		expect(result.current.needsPassword).toBe(true);
+		act(() => useSessionStore.getState().removeSession("dead"));
+		expect(result.current.needsPassword).toBe(false);
+		await act(async () => result.current.submitPassword("fixture", true));
+		expect(tauriInvoke).toHaveBeenCalledTimes(1);
+	});
+
+	it("settles a closed queued reconnect without waiting for another session's handshake", async () => {
+		vi.useFakeTimers();
+		addDead("dead");
+		const blocking = deferConnect();
+		const closed = vi.fn();
+		vi.mocked(tauriInvoke).mockReturnValueOnce(blocking.promise);
+		const { result } = renderConnection();
+		act(() => {
+			void result.current.connect("profile-a");
+			void result.current.connect("profile-b", undefined, "user-1", false, undefined, undefined, "dead").then(closed);
+		});
+		await act(async () => { useSessionStore.getState().removeSession("dead"); });
+		expect(closed).toHaveBeenCalledOnce();
+		expect(tauriInvoke).toHaveBeenCalledTimes(1);
+		await act(async () => { await vi.advanceTimersByTimeAsync(180_000); });
+		expect(result.current.connectingProfileId).toBe("profile-a");
+		await act(async () => { blocking.resolve("other"); });
+		expect(tauriInvoke).toHaveBeenCalledTimes(1);
+		expect([...useSessionStore.getState().sessions.keys()]).toEqual(["other"]);
+	});
+
+	it.each(["new name", ""])("publishes the original's latest reconnect name (%j)", async (name) => {
+		addDead("dead", "stale name");
+		const pending = deferConnect();
+		vi.mocked(tauriInvoke).mockReturnValueOnce(pending.promise);
+		const { result } = renderConnection();
+		let connected!: Promise<void>;
+		act(() => {
+			connected = result.current.connect("profile-b", undefined, "user-1", false, undefined, "stale name", "dead");
+			useSessionStore.getState().renameSession("dead", name);
+		});
+		await act(async () => { pending.resolve("replacement"); await connected; });
+		expect(useSessionStore.getState().sessions.get("replacement")?.displayName).toBe(name || undefined);
+		expect(useSessionStore.getState().sessions.has("dead")).toBe(false);
+	});
+
+	it("bounds repeated persistent connection failures and moves the same profile's notice to newest", async () => {
+		const diagnostic = "Key error: Key file not found: /fixture";
+		const error = new AppError("connect", diagnostic);
+		vi.mocked(tauriInvoke).mockRejectedValue(error);
+		const { result } = renderConnection();
+		await act(async () => {
+			await result.current.connect("profile-a");
+			await result.current.connect("profile-b");
+			for (let i = 0; i < 20; i++) await result.current.connect("profile-a");
+		});
+		const { toasts } = useToastStore.getState();
+		expect(toasts.length).toBeLessThanOrEqual(MAX_TOASTS);
+		expect(toasts).toHaveLength(2);
+		expect(toasts[toasts.length - 1]).toMatchObject({ message: expect.stringMatching(/^Profile A:/), diagnostic: String(error) });
 	});
 
 	it("reconnects distinct dead entries independently and removes only the accepted original", async () => {

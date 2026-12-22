@@ -2,7 +2,7 @@
 //
 // Manages: connect, disconnect, host key verification, auth prompts
 
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Channel } from "@tauri-apps/api/core";
 import { tauriInvoke } from "../../lib/tauri";
 import { useSessionStore } from "../../stores/sessionStore";
@@ -63,6 +63,8 @@ interface BastionOverride {
 interface QueuedConnect {
 	request: ConnectRequest;
 	result: Promise<void>;
+	originalSessionId?: SessionId;
+	cancel?: () => void;
 }
 
 interface ConnectionAttempt {
@@ -106,6 +108,7 @@ function rejectAuthRequest(request: AuthRequest, fallbackSessionId?: SessionId) 
 function notifyConnectFailure(profile: ConnectionProfile, message: string, diagnostic?: string) {
 	useToastStore.getState().showToast("error", `${profile.name}: ${message}`, {
 		persistent: true, diagnostic,
+		dedupeKey: JSON.stringify([profile.id, diagnostic ?? message]),
 	});
 }
 
@@ -203,6 +206,28 @@ export function useConnection(
 		finishAttempt(attempt);
 	}, [finishAttempt]);
 
+	// Any route that closes the original (including state-driven closes) must
+	// invalidate its reconnect, not just remove the visible entry.
+	useEffect(() => useSessionStore.subscribe(({ sessions }, previous) => {
+		if (sessions === previous.sessions) return;
+		const wasClosed = (id: SessionId) => previous.sessions.has(id) && !sessions.has(id);
+		let removedQueued = false;
+		for (const [key, queued] of queuedConnects.current) {
+			if (queued.originalSessionId && wasClosed(queued.originalSessionId)) {
+				queuedConnects.current.delete(key);
+				queued.cancel?.();
+				removedQueued = true;
+			}
+		}
+		const active = activeAttemptRef.current;
+		if (active?.originalSessionId && wasClosed(active.originalSessionId)) {
+			cancelAttempt(active);
+		} else if (active && removedQueued && queuedConnects.current.size === 0) {
+			clearTimeout(active.queueTimeout);
+			active.queueTimeout = undefined;
+		}
+	}), [cancelAttempt]);
+
 	const waitForPendingPassword = useCallback(async () => {
 		const attempt = activeAttemptRef.current;
 		if (attempt?.phase === "password" || attempt?.phase === "retryingPassword") {
@@ -267,7 +292,9 @@ export function useConnection(
 					onEvent,
 				});
 
-				if (attempt.phase === "cancelled") {
+				const originalId = attempt.originalSessionId;
+				const original = originalId ? useSessionStore.getState().sessions.get(originalId) : undefined;
+				if (attempt.phase === "cancelled" || (originalId && !original)) {
 					// The backend registers the session before returning its id.
 					await tauriInvoke<void>("disconnect", { sessionId }).catch((err) => {
 						console.warn("Failed to close a cancelled connection", err);
@@ -294,11 +321,15 @@ export function useConnection(
 						));
 					});
 				}
+				// Use the live alias, including a deliberately cleared name.
+				const displayName = originalId ? original?.displayName : attempt.displayName;
+				// The removal after successful registration is not a user close.
+				attempt.originalSessionId = undefined;
 				addSession({
 					id: sessionId,
 					profileId: profile.id,
 					profileName: profile.name,
-					...(attempt.displayName ? { displayName: attempt.displayName } : {}),
+					...(displayName ? { displayName } : {}),
 					host: `${profile.host}:${profile.port}`,
 					userId: user.id,
 					username: user.username,
@@ -310,8 +341,8 @@ export function useConnection(
 				});
 
 				// Add first so removing the dead entry cannot discard a shared workspace.
-				if (attempt.originalSessionId && attempt.originalSessionId !== sessionId) {
-					useSessionStore.getState().removeSession(attempt.originalSessionId);
+				if (originalId && originalId !== sessionId) {
+					useSessionStore.getState().removeSession(originalId);
 				}
 
 				// Trigger startup commands preview if the profile has any
@@ -320,7 +351,7 @@ export function useConnection(
 					setStartupPreview({
 						sessionId,
 						commands,
-						profileName: attempt.displayName ?? profile.name,
+						profileName: displayName ?? profile.name,
 					});
 				}
 			} catch (err) {
@@ -371,6 +402,7 @@ export function useConnection(
 
 	const connect = useCallback(
 		async (profileId: string, password?: string, userId?: string, remember = false, destination?: ConnectDestination, displayName?: string, originalSessionId?: SessionId) => {
+			if (originalSessionId && !useSessionStore.getState().sessions.has(originalSessionId)) return;
 			const queueKey = originalSessionId ? `session:${originalSessionId}` : `profile:${profileId}`;
 			const bastionSecret = destination?.bastionSecret;
 			const hasOverride = !!(password || bastionSecret);
@@ -399,15 +431,22 @@ export function useConnection(
 			}
 
 			let settle!: () => void;
+			let cancel: (() => void) | undefined;
+			const cancelled = originalSessionId
+				? new Promise<void>((resolve) => { cancel = resolve; })
+				: undefined;
 			const entry: QueuedConnect = {
-				request,
+				request, originalSessionId, cancel,
 				result: new Promise<void>((resolve) => { settle = resolve; }),
 			};
 			queuedConnects.current.set(queueKey, entry);
 			try {
-				for (;;) {
+				while (queuedConnects.current.get(queueKey) === entry) {
 					const saves = waitForProfileSaves(profileId);
-					if (saves) { await saves; continue; }
+					if (saves) {
+						await (cancelled ? Promise.race([saves, cancelled]) : saves);
+						continue;
+					}
 					const active = activeAttemptRef.current;
 					if (!active) break;
 					// Keep one auth flow at a time, but don't let it hold the queue indefinitely.
@@ -416,8 +455,9 @@ export function useConnection(
 						cancelAttempt(active);
 						notifyConnectFailure(active.profile, "Connection attempt timed out");
 					}, QUEUED_CONNECT_TIMEOUT_MS);
-					await active.finished;
+					await (cancelled ? Promise.race([active.finished, cancelled]) : active.finished);
 				}
+				if (queuedConnects.current.get(queueKey) !== entry) return;
 				queuedConnects.current.delete(queueKey);
 				if (originalSessionId && !useSessionStore.getState().sessions.has(originalSessionId)) return;
 

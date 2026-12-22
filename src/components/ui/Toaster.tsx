@@ -1,5 +1,6 @@
 // components/ui/Toaster.tsx — Bottom-right toast stack
 
+import { useLayoutEffect, useRef } from "react";
 import { useToastStore } from "../../stores/toastStore";
 import { useI18n } from "../../lib/i18n";
 
@@ -7,9 +8,19 @@ export function Toaster() {
   const toasts = useToastStore((s) => s.toasts);
   const dismissToast = useToastStore((s) => s.dismissToast);
   const { t } = useI18n();
+  const stackRef = useRef<HTMLDivElement>(null);
+  const newest = toasts[toasts.length - 1];
+
+  useLayoutEffect(() => {
+    const stack = stackRef.current;
+    const notice = stack?.lastElementChild;
+    if (!newest || !stack || !(notice instanceof HTMLElement)) return;
+    // If one notice is tall, keep its summary and dismiss control visible.
+    stack.scrollTop = notice.offsetHeight > stack.clientHeight ? notice.offsetTop : stack.scrollHeight;
+  }, [newest]);
 
   return (
-    <div className={toasts.some((toast) => toast.persistent) ? "toaster toaster-with-persistent" : "toaster"} aria-live="polite" aria-label={t("toast.region")}>
+    <div ref={stackRef} className="toaster" aria-live="polite" aria-label={t("toast.region")}>
       {toasts.map((toast) => (
         <div
           key={toast.id}

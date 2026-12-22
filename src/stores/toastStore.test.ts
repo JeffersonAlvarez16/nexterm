@@ -65,6 +65,17 @@ describe("toastStore", () => {
     expect(vi.getTimerCount()).toBe(MAX_TOASTS);
   });
 
+  it("counts persistent notices toward the same cap and evicts the oldest regardless of kind", () => {
+    for (let i = 0; i <= MAX_TOASTS; i++) {
+      useToastStore.getState().showToast("error", `persistent ${i}`, { persistent: true });
+    }
+    useToastStore.getState().showToast("info", "newest");
+    const { toasts } = useToastStore.getState();
+    expect(toasts).toHaveLength(MAX_TOASTS);
+    expect(toasts[0]?.message).toBe("persistent 2");
+    expect(toasts[toasts.length - 1]?.message).toBe("newest");
+  });
+
   it("cancels the pending timer when dismissed manually", () => {
     const id = useToastStore.getState().showToast("info", "manual");
     expect(vi.getTimerCount()).toBe(1);

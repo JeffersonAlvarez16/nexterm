@@ -113,19 +113,32 @@ try {
       }
     }).observe({ type: "paint", buffered: true });
     let callback = 0;
+    const callbacks = new Map();
+    let approvalListener;
+    window.fixture.responses = [];
+    window.fixture.approval = (requestId) => approvalListener({ payload: {
+      request_id: requestId, agent_name: "Fixture", host: "Fixture", operation: "read_file",
+      target: "sample.txt", protected: true, expires_at: new Date(Date.now() + 60_000).toISOString(),
+    } });
+    const originalNow = performance.now.bind(performance);
+    window.fixture.clock = null;
+    Object.defineProperty(performance, "now", { value: () => window.fixture.clock ?? originalNow() });
     window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
     window.__TAURI_INTERNALS__ = {
       metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
-      transformCallback() { return ++callback; },
-      unregisterCallback() {},
-      async invoke(command) {
+      transformCallback(fn) { callbacks.set(++callback, fn); return callback; },
+      unregisterCallback(id) { callbacks.delete(id); },
+      async invoke(command, args) {
         switch (command) {
           case "vault_status": return new Promise(done => waits.push(done));
           case "load_profiles": return [host];
           case "connect": return "sample-session";
           case "open_terminal": return "sample-terminal";
           case "agent_access_enabled": return { enabled: false, kill_switch: false };
-          case "plugin:event|listen": return ++callback;
+          case "agent_approval_respond": window.fixture.responses.push(args); return;
+          case "plugin:event|listen":
+            if (args.event === "agent-approval-request") approvalListener = callbacks.get(args.handler);
+            return ++callback;
           case "plugin:app|version": return "0.6.0";
           default: return null;
         }
@@ -157,6 +170,61 @@ try {
   await key("Enter", "Enter", 13);
   await until("document.activeElement.matches('.xterm-helper-textarea') && !document.querySelector('dialog[open]')");
   console.log("Selecting the current session focuses the existing desktop terminal, not sidebar search");
+
+  // Native mouse dispatch on the center of the exact same button, with click
+  // count deliberately reset across prompt removal (the original regression).
+  const approve = "[data-agent-approve]";
+  async function pointerApproval() {
+    const { x, y } = await evaluate(`(() => {
+      const button = document.querySelector('${approve}');
+      for (const animation of button.closest('dialog').getAnimations({ subtree: true })) animation.finish();
+      const box = button.getBoundingClientRect();
+      return {x: box.x + box.width / 2, y: box.y + box.height / 2};
+    })()`);
+    for (const [type, buttons] of [["mousePressed", 1], ["mouseReleased", 0]]) {
+      await cdp("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons, clickCount: 1 });
+    }
+    return { x, y };
+  }
+
+  await evaluate("window.fixture.clock = 1000; window.fixture.approval('one')");
+  await until(`document.querySelector('${approve}')`);
+  const firstPoint = await pointerApproval();
+  await until("window.fixture.responses.length === 1 && !document.querySelector('.agent-approval')");
+  await evaluate("window.fixture.clock = 1244; window.fixture.approval('two')");
+  await until(`document.querySelector('${approve}')?.getAttribute('aria-disabled') === 'true'`);
+  const secondPoint = await pointerApproval();
+  assert.deepEqual(secondPoint, firstPoint);
+  assert.equal(await evaluate("window.fixture.responses.length"), 1);
+  await evaluate("window.fixture.clock = 1500");
+  await until(`document.querySelector('${approve}')?.matches(':not([aria-disabled])')`);
+  await until(`document.activeElement.matches('${approve}')`);
+  await key("Escape", "Escape", 27);
+  await until("window.fixture.responses.length === 2 && !document.querySelector('.agent-approval')");
+
+  await evaluate("window.fixture.approval('three'); window.fixture.approval('four')");
+  await until("document.activeElement.matches('[data-agent-deny]')");
+  await key("Escape", "Escape", 27);
+  await until("window.fixture.responses.length === 3");
+  await evaluate(`document.querySelector('${approve}').click()`);
+  await until("window.fixture.responses.length === 4 && !document.querySelector('.agent-approval')");
+
+  await evaluate("window.fixture.approval('five'); window.fixture.approval('six')");
+  await until("document.activeElement.matches('[data-agent-deny]')");
+  await key("Escape", "Escape", 27);
+  await until("window.fixture.responses.length === 5");
+  await evaluate("window.fixture.clock = 1760");
+  await pointerApproval();
+  await until("window.fixture.responses.length === 6 && !document.querySelector('.agent-approval')");
+  assert.deepEqual(await evaluate("window.fixture.responses"), [
+    { requestId: "one", approve: true },
+    { requestId: "two", approve: false },
+    { requestId: "three", approve: false },
+    { requestId: "four", approve: true },
+    { requestId: "five", approve: false },
+    { requestId: "six", approve: true },
+  ]);
+  console.log("Approval: same-position clicks at 244 ms do not cross an empty queue; Escape, immediate detail-zero activation, and a click at 260 ms after denial work");
 
   await cdp("Page.navigate", { url: `${addr}?storage=blocked` });
   await until("location.search.includes('blocked') && document.querySelector('.startup-screen')");
