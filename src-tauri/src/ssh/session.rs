@@ -225,51 +225,51 @@ pub(crate) fn bastion_untrusted_message(host: &str, port: u16, status: &HostKeyS
     }
 }
 
-/// Resolve bastion auth from the attempt's captured vault input.
+/// Resolve authentication without vault access; report whether it uses the typed secret.
 fn resolve_jump_auth(
     jump: &ProxyJumpConfig,
+    typed: Option<&zeroize::Zeroizing<String>>,
     stored: StoredAuthSecret,
-) -> Result<Option<AuthMethod>, AppError> {
+) -> Result<(Option<AuthMethod>, bool), AppError> {
     match &jump.auth_method {
-        JumpAuthConfig::Password => Ok(stored?.map(AuthMethod::Password)),
+        JumpAuthConfig::Password => {
+            let password = match typed {
+                Some(value) => Some(value.clone()),
+                None => stored?,
+            };
+            Ok((password.map(AuthMethod::Password), typed.is_some()))
+        }
         JumpAuthConfig::PublicKey {
             private_key_path, ..
         } => {
             let path = std::path::PathBuf::from(shellexpand::tilde(private_key_path).to_string());
-            let key = match keys::load_key_or_needs_passphrase(&path)? {
-                Some(key) => Some(key),
-                None => stored?
-                    .map(|passphrase| keys::load_private_key(&path, Some(passphrase.as_str())))
-                    .transpose()?,
+            let (key, used_typed) = match (keys::load_key_or_needs_passphrase(&path)?, typed) {
+                (Some(key), _) => (Some(key), false),
+                (None, Some(value)) => (
+                    Some(keys::load_private_key(&path, Some(value.as_str()))?),
+                    true,
+                ),
+                (None, None) => (
+                    stored?
+                        .map(|value| keys::load_private_key(&path, Some(value.as_str())))
+                        .transpose()?,
+                    false,
+                ),
             };
-            Ok(key.map(|key| AuthMethod::PublicKey { key: Box::new(key) }))
+            Ok((
+                key.map(|key| AuthMethod::PublicKey { key: Box::new(key) }),
+                used_typed,
+            ))
         }
     }
 }
 
-/// Phase 0 (only when `profile.jump_host` is set): connect to the bastion,
-/// verify its host key, authenticate, and open a direct-tcpip channel to the
-/// final target — returning a [`BastionConnection`] whose `stream` the target
-/// SSH handshake then runs over (the `ssh -J` equivalent, SINGLE hop).
-///
-/// Steps:
-/// 1. Connect to the bastion over plain TCP using the SHARED
-///    [`build_client_config`] (so keepalive behaviour matches every other path).
-/// 2. Verify the bastion's host key via the SAME `known_hosts` path used for
-///    normal hosts (MITM-critical — see [`BastionHandler`]). Refuse if not
-///    already `Trusted`.
-/// 3. Authenticate to the bastion, zeroizing its credentials (the
-///    [`AuthMethod`] holds the password in `Zeroizing`; the key passphrase is
-///    wiped in `resolve_jump_auth`). On failure, the bastion handle is dropped
-///    here so nothing leaks.
-/// 4. Open a `direct-tcpip` channel to `(target_host, target_port)` and convert
-///    it into an AsyncRead+AsyncWrite stream.
-pub(crate) async fn prepare_bastion_channel(
+/// Verify the bastion against known_hosts and authenticate without reaching the target.
+pub(crate) async fn authenticate_bastion(
     jump: &ProxyJumpConfig,
-    target_host: &str,
-    target_port: u16,
+    typed: Option<&zeroize::Zeroizing<String>>,
     stored: StoredAuthSecret,
-) -> Result<BastionConnection, AppError> {
+) -> Result<(russh::client::Handle<BastionHandler>, bool), AppError> {
     let config = build_client_config();
     let addr = (jump.host.as_str(), jump.port);
 
@@ -307,7 +307,8 @@ pub(crate) async fn prepare_bastion_channel(
     };
 
     // ── Step 3: Authenticate to the bastion (credentials zeroized) ──
-    let auth = resolve_jump_auth(jump, stored)?.ok_or_else(|| {
+    let (auth, used_typed) = resolve_jump_auth(jump, typed, stored)?;
+    let auth = auth.ok_or_else(|| {
         AppError::AuthFailed(format!(
             "Bastion {}:{} requires a stored password or key passphrase — none found in vault",
             jump.host, jump.port
@@ -367,7 +368,16 @@ pub(crate) async fn prepare_bastion_channel(
         )));
     }
 
-    // ── Step 4: Open direct-tcpip channel to the final target ──
+    Ok((bastion, used_typed))
+}
+
+/// Open the target tunnel only after any accepted bastion secret was remembered.
+pub(crate) async fn prepare_bastion_channel(
+    bastion: russh::client::Handle<BastionHandler>,
+    jump: &ProxyJumpConfig,
+    target_host: &str,
+    target_port: u16,
+) -> Result<BastionConnection, AppError> {
     let channel = bastion
         .channel_open_direct_tcpip(
             target_host,

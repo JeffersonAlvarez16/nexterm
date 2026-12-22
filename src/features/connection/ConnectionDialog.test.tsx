@@ -42,7 +42,7 @@ const STABLE_SAVE = vi.fn().mockResolvedValue("profile-id-1");
 // ─── Mutable store override for edit-mode tests ────────────────────────────
 // The store mock below closes over this variable. Tests can swap it to inject
 // a profile list for a specific render; reset to STABLE_PROFILES in beforeEach.
-let currentMockProfiles: import("../../lib/types").ConnectionProfile[] =
+let currentMockProfiles: ConnectionProfile[] =
   STABLE_PROFILES;
 
 // ─── Mocks ───────────────────────────────────────────────────────────────────
@@ -97,6 +97,7 @@ vi.mock("../../components/ui/Dialog", () => ({
 // ─── Import after mocks ───────────────────────────────────────────────────────
 import { ConnectionDialog } from "./ConnectionDialog";
 import { ProfileCredentialWriteError } from "../../stores/profileStore";
+import type { ConnectionProfile } from "../../lib/types";
 
 function queuedCredentials() {
   return STABLE_SAVE.mock.calls.map(([, options]) => options.credentials);
@@ -307,6 +308,7 @@ describe("ConnectionDialog — key passphrase", () => {
     expect(mockTauriInvoke).toHaveBeenCalledWith("test_connection", expect.objectContaining({ password: value }));
     const expected = [{ userId: expect.any(String), value, type }];
     expect(queuedCredentials()).toEqual([expected]);
+    expect(STABLE_SAVE.mock.calls[0]![1].keepBastion).toBe(true);
 
     await act(async () => { fireEvent.click(screen.getByText("connection.save")); });
     expect(queuedCredentials()).toEqual([expected, expected]);
@@ -442,6 +444,61 @@ describe("ConnectionDialog — save and connect", () => {
       host: "10.0.0.1", port: 22, username: "dev", authMethod: { type: "password" },
     });
     expect(queuedCredentials()).toEqual([[]]);
+  });
+
+  it.each(["password", "publicKey"] as const)("defers the bastion %s on Save & Connect", async (method) => {
+    const onConnect = vi.fn();
+    await fillAndRender(onConnect);
+    fireEvent.change(screen.getByPlaceholderText("connection.passwordPlaceholder"), { target: { value: "" } });
+    fireEvent.click(screen.getByLabelText("connection.jumpHostEnable"));
+    fireEvent.change(document.querySelector("#jump-host")!, { target: { value: "relay.test" } });
+    fireEvent.change(document.querySelector("#jump-user")!, { target: { value: "relay" } });
+    if (method === "publicKey") {
+      fireEvent.change(document.querySelector("#jump-auth-type")!, { target: { value: method } });
+      fireEvent.change(document.querySelector("#jump-key-path")!, { target: { value: "/fixture-key" } });
+    }
+    const value = "  ";
+    fireEvent.change(document.querySelector(method === "password" ? "#jump-password" : "#jump-passphrase")!, {
+      target: { value },
+    });
+    await act(async () => fireEvent.click(screen.getByText("connection.saveConnect")));
+    expect(queuedCredentials().every((writes) => writes?.length === 0)).toBe(true);
+    expect(onConnect).toHaveBeenCalledOnce();
+    const [, password, , target] = onConnect.mock.calls[0]!;
+    expect(password).toBeUndefined();
+    expect(target?.bastionSecret === value).toBe(true);
+    expect(target?.jumpHost.host).toBe("relay.test");
+  });
+
+  it("sends the bastion secret to the bastion shown when saving", async () => {
+    const onConnect = vi.fn();
+    await fillAndRender(onConnect);
+    fireEvent.click(screen.getByLabelText("connection.jumpHostEnable"));
+    fireEvent.change(document.querySelector("#jump-host")!, { target: { value: "relay.test" } });
+    const user = document.querySelector("#jump-user")!;
+    fireEvent.change(user, { target: { value: "previous" } });
+    fireEvent.change(document.querySelector("#jump-password")!, { target: { value: "fixture" } });
+    fireEvent.change(user, { target: { value: "current" } });
+    await act(async () => fireEvent.click(screen.getByText("connection.saveConnect")));
+    expect(onConnect.mock.calls[0]?.[3]).toMatchObject({
+      bastionSecret: "fixture", jumpHost: { user: "current" },
+    });
+  });
+
+  it("connects to the bastion entry the store saved", async () => {
+    const onConnect = vi.fn();
+    await fillAndRender(onConnect);
+    vi.mocked(STABLE_SAVE).mockImplementationOnce(async (profile: ConnectionProfile, options) => {
+      expect(options.bastionTyped).toBe(true);
+      options.onSaved({ ...profile, jumpHost: { ...profile.jumpHost!, id: "saved-entry" } });
+      return "new-id";
+    });
+    fireEvent.click(screen.getByLabelText("connection.jumpHostEnable"));
+    fireEvent.change(document.querySelector("#jump-host")!, { target: { value: "relay.test" } });
+    fireEvent.change(document.querySelector("#jump-user")!, { target: { value: "relay" } });
+    fireEvent.change(document.querySelector("#jump-password")!, { target: { value: "fixture" } });
+    await act(async () => fireEvent.click(screen.getByText("connection.saveConnect")));
+    expect(onConnect.mock.calls[0]?.[3]).toMatchObject({ bastionSecret: "fixture", jumpHost: { id: "saved-entry" } });
   });
 
   it("stores other users' secrets on Save & Connect", async () => {
