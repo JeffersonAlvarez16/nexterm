@@ -45,6 +45,10 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - S32: a remote command reports its exit code when the server sends it after the end of the output (OpenSSH order). A server that never sends one does not hold the result, and complete output is never lost to the timeout.
 - S33: with Save & Connect, a bastion secret typed in the form is used for that attempt and stored only after the bastion accepts it. A rejected, cancelled or unreachable bastion leaves the stored secret as it was. S18, S23, S25 and S28 apply to it as they do to the target user secret. Plain Save keeps storing it on save. If the bastion accepts it but the target server then fails, the bastion secret is stored.
 - S34: the packaged macOS app offers phone linking with Jarvis (Settings, "Acceso remoto"): off by default, turned on by the user, with pairing, connected sessions, terminals, files and revoke working as documented in docs/REMOTE_CONTROL.md. A setting saved by an older development build does not turn it on by itself. Other platforms do not show it.
+- S35: release access needs a new, versioned consent given on this Mac. A settings file without it, whatever its value, means off: no socket, no restored access. Paired devices and revocations are kept and shown before the user turns it on.
+- S36: phone activity is audited on the desktop: pairing decisions, authentication, revoke, enable/disable, terminal open/close and each file operation, with device, session and result. Never content, paths, file names or proofs. Separate from the agent audit; owner-only file, bounded size. An audit failure never crashes the app.
+- S37: settings and device registry reads are bounded and require an owner-only regular file. Anything else fails closed (off) with a visible message, and is never overwritten silently.
+- S38: with the vault locked, the lock screen shows that phone access is on and lets the user turn it off. It never lets them turn it on or pair there.
 
 ## Tasks
 
@@ -61,7 +65,7 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - T10 — S23, S25-S31 — done (9aff48a), reviewed (L14-L16) and checked in the real app (L17): a password prompt opened while the profile reload is pending or failed names the previous server; a second Save & Connect queued for the same profile is ignored and prompts again
 - T11 — S32 — done (f4f1dd2, 2235413), reviewed (L19, L21) and checked against OpenSSH (L20): `exitCode` was null for every agent command on `certificacion`; Docker and Proxmox actions that require exit 0 could report a failure after succeeding
 - T12 — S33 — worker, then independent review: bastion secret stored after the bastion authenticates (follow-up of L8) — in progress
-- T13 — S34 — security review first, then enable, then a real check with the user's phone; own branch and PR after T12 — pending
+- T13 — S34-S38 — security review done (L24); worker on feat/jarvis-linking, then independent review, then a real check with the user's phone; own PR — in progress
 
 ## Log
 
@@ -88,3 +92,4 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - L21 (verifier, 2235413): approved. Accepted low risk: a process still running after it closed its output, with no exit status within 2 s, may be affected when the channel closes; no current caller does this.
 - L22: PR #4 merged (000e284) with CI green. Build 2235413 installed on the user's Mac. T12 starts on fix/bastion-secret-after-auth.
 - L23 (user, verbatim): "y la parte de nextterm para vincular con jarvis que paso". Finding: linking is compiled out of release builds (`EXPERIMENTAL_AVAILABLE` in src-tauri/src/remote/mod.rs, `import.meta.env.DEV` in SettingsDialog.tsx and App.tsx). Decision (user): enable it next, before the UX polish.
+- L24 (verifier, 032956a): not ready. Removing the gate alone would restore access from an old development setting. Also: incomplete audit, unbounded reads, no off switch while the vault is locked, no evidence with a packaged app and a real phone. A linked phone reaches every connected session, production included; the warning and biometrics are on the phone only, as decided before (audit-fixes.md L18). SFTP directory enumeration stays unbounded (documented limit).
