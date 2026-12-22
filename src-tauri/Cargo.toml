@@ -62,6 +62,9 @@ thiserror = "2"
 # JAR/ZIP archive engine
 crc32fast = "1"
 flate2 = "1"
+# Capability-relative, no-follow local archive extraction.
+cap-std = "3"
+cap-fs-ext = "3"
 
 # UUID
 uuid = { version = "1", features = ["v4", "serde"] }

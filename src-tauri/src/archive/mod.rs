@@ -17,14 +17,17 @@
 
 #![forbid(unsafe_code)]
 
+pub(crate) mod editor;
 mod format;
 mod names;
 mod rewrite;
+pub(crate) mod store;
 
 use chrono::NaiveDateTime;
 use std::{borrow::Cow, path::PathBuf};
 
-use format::{Budget, End, Record};
+pub(crate) use format::Budget;
+use format::{End, Record};
 
 /// Exact byte/count ceilings. `total_bytes` bounds cumulative expansion in
 /// each operation, including all levels read and verified by a nested edit.
@@ -140,6 +143,8 @@ pub struct Entry<'a> {
     pub directory: bool,
     pub encrypted: bool,
     pub signature: bool,
+    /// Ambiguous entries can be read by raw identity, but not modified.
+    pub ambiguity: Option<Error>,
 }
 
 /// An atomic edit batch. An original entry can be selected only once and a

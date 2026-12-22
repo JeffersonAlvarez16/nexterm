@@ -78,9 +78,6 @@ pub(super) fn extra_fields(
 ) -> Result<(), Error> {
     while bytes.len() >= 4 {
         let id = word(bytes, 0)?;
-        if id == 1 {
-            return Err(Error::Zip64);
-        }
         let len = add(4, length(bytes, 2)?)?;
         visit(id, view(bytes, 0, len)?);
         bytes = &bytes[len..];
@@ -210,16 +207,69 @@ fn method(id: u16, flags: u16) -> Result<Method, Error> {
     Ok(method)
 }
 
-fn descriptor_end(bytes: &[u8], start: usize, expected: &[u8]) -> Result<usize, Error> {
-    let plain = view(bytes, start, 12) == Ok(expected);
+fn descriptor_end(
+    bytes: &[u8],
+    start: usize,
+    expected: &[u8],
+    local_zip64: bool,
+) -> Result<usize, Error> {
+    let mut wide = [0; 20];
+    wide[..8].copy_from_slice(&expected[..8]);
+    wide[12..16].copy_from_slice(&expected[8..12]);
+    let matching = |descriptor| {
+        if local_zip64 && view(bytes, descriptor, wide.len()) == Ok(&wide[..]) {
+            Some(wide.len())
+        } else if view(bytes, descriptor, expected.len()) == Ok(expected) {
+            Some(expected.len())
+        } else {
+            None
+        }
+    };
     let signed_start = add(start, 4)?;
-    let signed =
-        dword(bytes, start) == Ok(DESCRIPTOR) && view(bytes, signed_start, 12) == Ok(expected);
-    match (plain, signed) {
-        (true, false) => add(start, 12),
-        (false, true) => add(start, 16),
+    let signed = (dword(bytes, start) == Ok(DESCRIPTOR))
+        .then(|| matching(signed_start))
+        .flatten();
+    match (matching(start), signed) {
+        (Some(len), None) => add(start, len),
+        (None, Some(len)) => add(signed_start, len),
         _ => Err(Error::HeaderMismatch),
     }
+}
+
+fn local_zip64(extra: &[u8], streamed: bool, expected: &[u8]) -> Result<bool, Error> {
+    let mut field = None;
+    let mut invalid = false;
+    extra_fields(extra, |id, bytes| {
+        if id != 1 {
+            return;
+        }
+        if !streamed || field.is_some() || bytes.len() != 20 {
+            invalid = true;
+        } else {
+            field = Some((
+                dword(bytes, 4),
+                dword(bytes, 8),
+                dword(bytes, 12),
+                dword(bytes, 16),
+            ));
+        }
+    })?;
+    if invalid {
+        return Err(Error::Zip64);
+    }
+    if let Some((size, size_high, compressed, compressed_high)) = field {
+        if size_high? != 0 || compressed_high? != 0 {
+            return Err(Error::Zip64);
+        }
+        let size = size?;
+        let compressed = compressed?;
+        if (size != 0 && size != dword(expected, 8)?)
+            || (compressed != 0 && compressed != dword(expected, 4)?)
+        {
+            return Err(Error::HeaderMismatch);
+        }
+    }
+    Ok(field.is_some())
 }
 
 fn parse_record<'a>(
@@ -248,7 +298,11 @@ fn parse_record<'a>(
     let raw_name = view(central_bytes, name_at, length(fixed, 28)?)?;
     let extra_at = add(name_at, raw_name.len())?;
     let extra = view(central_bytes, extra_at, length(fixed, 30)?)?;
-    extra_fields(extra, |_, _| {})?;
+    let mut has_zip64 = false;
+    extra_fields(extra, |id, _| has_zip64 |= id == 1)?;
+    if has_zip64 {
+        return Err(Error::Zip64);
+    }
     let comment_at = add(extra_at, extra.len())?;
     let comment = view(central_bytes, comment_at, length(fixed, 32)?)?;
     let central = at..add(comment_at, comment.len())?;
@@ -265,30 +319,35 @@ fn parse_record<'a>(
     let locals = &bytes[..end.start];
     let local_start = add(end.base, classic(dword(fixed, 42)?)?)?;
     let local = view(locals, local_start, LOCAL_LEN)?;
-    if dword(local, 0)? != LOCAL || local[4..14] != fixed[6..16] {
+    // Writers can choose different minimum extraction versions; compare the
+    // actual features, method and timestamp, not that advisory version field.
+    if dword(local, 0)? != LOCAL || local[6..14] != fixed[8..16] {
         return Err(Error::HeaderMismatch);
     }
     let expected = &fixed[16..28];
     let streamed = flags & STREAMED != 0;
-    for offset in [0, 4, 8] {
-        let actual = dword(&local[14..26], offset)?;
-        if offset != 0 && actual == u32::MAX {
-            return Err(Error::Zip64);
-        }
-        if !(streamed && actual == 0) && actual != dword(expected, offset)? {
-            return Err(Error::HeaderMismatch);
-        }
-    }
     let name_at = add(local_start, LOCAL_LEN)?;
     if view(locals, name_at, length(local, 26)?)? != raw_name {
         return Err(Error::HeaderMismatch);
     }
     let extra_at = add(name_at, raw_name.len())?;
     let extra = view(locals, extra_at, length(local, 28)?)?;
-    extra_fields(extra, |_, _| {})?;
+    let local_zip64 = local_zip64(extra, streamed, expected)?;
+    for offset in [0, 4, 8] {
+        let actual = dword(&local[14..26], offset)?;
+        if offset != 0 && actual == u32::MAX {
+            if local_zip64 {
+                continue;
+            }
+            return Err(Error::Zip64);
+        }
+        if !(streamed && actual == 0) && actual != dword(expected, offset)? {
+            return Err(Error::HeaderMismatch);
+        }
+    }
     let data = region(locals, add(extra_at, extra.len())?, compressed_size)?;
     let local_end = if streamed {
-        descriptor_end(locals, data.end, expected)?
+        descriptor_end(locals, data.end, expected, local_zip64)?
     } else {
         data.end
     };
@@ -303,6 +362,7 @@ fn parse_record<'a>(
         directory,
         encrypted: false,
         signature: !directory && names::signature(raw_name),
+        ambiguity: None,
     };
     Ok((
         entry,
@@ -344,7 +404,10 @@ pub(super) fn parse(bytes: &[u8], limits: Limits) -> Result<Archive<'_>, Error> 
         at = range.end;
     }
     check_gap(bytes, at..end.start)?;
-    names::check_names(entries.iter().map(|entry| entry.id.raw_name))?;
+    let ambiguities = names::ambiguities(entries.iter().map(|entry| entry.id.raw_name));
+    for (entry, ambiguity) in entries.iter_mut().zip(ambiguities) {
+        entry.ambiguity = ambiguity;
+    }
     Ok(Archive {
         bytes,
         limits,
@@ -355,14 +418,14 @@ pub(super) fn parse(bytes: &[u8], limits: Limits) -> Result<Archive<'_>, Error> 
     })
 }
 
-pub(super) struct Budget(usize);
+pub(crate) struct Budget(usize);
 
 impl Budget {
     pub fn new(limits: Limits) -> Self {
         Self(limits.total_bytes)
     }
 
-    fn charge(&mut self, len: usize) -> Result<(), Error> {
+    pub(super) fn charge(&mut self, len: usize) -> Result<(), Error> {
         self.0 = self.0.checked_sub(len).ok_or(Error::TotalLimit)?;
         Ok(())
     }

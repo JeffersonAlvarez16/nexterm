@@ -19,6 +19,8 @@ struct File<'a> {
     bytes: &'a [u8],
     method: u16,
     descriptor: Option<bool>,
+    wide: bool,
+    local_only_extra: &'a [u8],
     utf8: bool,
     extra: &'a [u8],
     comment: &'a [u8],
@@ -31,6 +33,8 @@ fn file<'a>(name: &'a [u8], bytes: &'a [u8]) -> File<'a> {
         bytes,
         method: 0,
         descriptor: None,
+        wide: false,
+        local_only_extra: &[],
         utf8: true,
         extra: &[],
         comment: &[],
@@ -102,20 +106,34 @@ fn fixture(files: &[File<'_>], prefix: &[u8], relative: bool, reverse: bool) -> 
         push32(&mut bytes, 0x0403_4b50);
         bytes.extend(&common);
         if file.descriptor.is_some() {
-            bytes.extend([0; 12]);
+            bytes.extend([0; 4]);
+            let placeholder = if file.wide { u32::MAX } else { 0 };
+            push32(&mut bytes, placeholder);
+            push32(&mut bytes, placeholder);
         } else {
             bytes.extend(&sizes);
         }
-        bytes.extend(&lengths);
+        push16(&mut bytes, file.name.len() as u16);
+        push16(
+            &mut bytes,
+            (file.extra.len() + file.local_only_extra.len()) as u16,
+        );
         bytes.extend(file.name);
         bytes.extend(file.extra);
+        bytes.extend(file.local_only_extra);
         data.push(bytes.len());
         bytes.extend(&compressed);
         if let Some(signed) = file.descriptor {
             if signed {
                 push32(&mut bytes, 0x0807_4b50);
             }
-            bytes.extend(&sizes);
+            if file.wide {
+                push32(&mut bytes, crc);
+                bytes.extend((compressed.len() as u64).to_le_bytes());
+                bytes.extend((file.bytes.len() as u64).to_le_bytes());
+            } else {
+                bytes.extend(&sizes);
+            }
         }
         local.push(start..bytes.len());
         bytes.extend(file.gap);
@@ -661,19 +679,10 @@ fn refuses_hostile_structures_and_wrong_payloads() {
     let mut twice = f.bytes.clone();
     twice.extend(&f.bytes);
     rejected(&twice, Error::MultipleEnds);
-    let dup = fixture(&[file(b"abc", b"x"), file(b"abc", b"y")], &[], false, false);
-    rejected(&dup.bytes, Error::DuplicateName);
     let bad_name = fixture(&[file(b"../evil", b"x")], &[], false, false);
     rejected(&bad_name.bytes, Error::UnsafeName);
     let bad_name = fixture(&[file(b"/absolute", b"x")], &[], false, false);
     rejected(&bad_name.bytes, Error::UnsafeName);
-    let collision = fixture(
-        &[file(b"abc", b"x"), file(b"abc/dir", b"y")],
-        &[],
-        false,
-        false,
-    );
-    rejected(&collision.bytes, Error::NameCollision);
     let mut overlap = fixture(&[file(b"abc", b"x"), file(b"xyz", b"y")], &[], false, false);
     let compressed = overlap.local[1].end - overlap.data[0];
     set32(&mut overlap.bytes, 18, compressed as u32);
@@ -855,6 +864,140 @@ fn verification_checks_crc_and_more_than_changed_payloads() {
         archive.verify(&comment, &[put], when()),
         Err(Error::Verification)
     );
+}
+
+#[test]
+fn l5_version_needed_can_differ_without_ignoring_flags() {
+    let mut f = fixture(&[file(b"config", b"text")], &[], false, false);
+    set16(&mut f.bytes, 4, 10);
+    let archive = open(&f.bytes);
+    assert_eq!(archive.apply(&[], when()).unwrap(), f.bytes);
+    set16(&mut f.bytes, 6, 0);
+    assert_eq!(
+        Archive::open(&f.bytes, Limits::default()).unwrap_err(),
+        Error::HeaderMismatch
+    );
+}
+
+#[test]
+fn l5_streamed_local_zip64_is_tolerated_only_with_classic_central_sizes() {
+    let extra = [1, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    for signed in [false, true] {
+        for wide in [false, true] {
+            let f = fixture(
+                &[
+                    File {
+                        method: 8,
+                        descriptor: Some(signed),
+                        wide,
+                        local_only_extra: &extra,
+                        ..file(b"streamed", b"data")
+                    },
+                    file(b"other", b"before"),
+                ],
+                &[],
+                false,
+                false,
+            );
+            let archive = open(&f.bytes);
+            assert_eq!(archive.apply(&[], when()).unwrap(), f.bytes);
+            let next = archive
+                .apply(
+                    &[Change::Replace {
+                        entry: archive.entries()[1].id,
+                        data: b"after",
+                    }],
+                    when(),
+                )
+                .unwrap();
+            assert_eq!(next[f.local[0].clone()], f.bytes[f.local[0].clone()]);
+            assert_eq!(contents(&mut independent(&next), 0), b"data");
+            let next = archive
+                .apply(
+                    &[Change::Replace {
+                        entry: archive.entries()[0].id,
+                        data: b"updated",
+                    }],
+                    when(),
+                )
+                .unwrap();
+            assert_eq!(get16(&next, 28), 0);
+            assert_eq!(get16(&next, 6) & 8, 0);
+            assert_eq!(contents(&mut independent(&next), 0), b"updated");
+            let mut wrong = f.bytes;
+            wrong[f.local[0].end - if wide { 8 } else { 4 }] ^= 1;
+            assert_eq!(
+                Archive::open(&wrong, Limits::default()).unwrap_err(),
+                Error::HeaderMismatch
+            );
+        }
+    }
+}
+
+#[test]
+fn l5_duplicate_or_colliding_entries_can_be_preserved_but_not_changed() {
+    for (entries, error) in [
+        (
+            [file(b"ambiguous", b"a"), file(b"ambiguous", b"b")],
+            Error::DuplicateName,
+        ),
+        (
+            [file(b"ambiguous", b"a"), file(b"ambiguous/sub", b"b")],
+            Error::NameCollision,
+        ),
+    ] {
+        let f = fixture(
+            &[entries[0], entries[1], file(b"clean", b"before")],
+            &[],
+            false,
+            false,
+        );
+        let archive = open(&f.bytes);
+        assert_eq!(archive.entries().len(), 3);
+        for entry in &archive.entries()[..2] {
+            assert_eq!(
+                archive.apply(&[Change::Delete(entry.id)], when()),
+                Err(error)
+            );
+            assert_eq!(
+                archive.apply(
+                    &[Change::Replace {
+                        entry: entry.id,
+                        data: b"other"
+                    }],
+                    when()
+                ),
+                Err(error)
+            );
+        }
+        assert_eq!(archive.apply(&[], when()).unwrap(), f.bytes);
+        assert_eq!(
+            archive.apply(
+                &[Change::Add {
+                    name: "ambiguous/new",
+                    data: b""
+                }],
+                when()
+            ),
+            Err(Error::NameCollision)
+        );
+        let next = archive
+            .apply(
+                &[Change::Replace {
+                    entry: archive.entries()[2].id,
+                    data: b"new",
+                }],
+                when(),
+            )
+            .unwrap();
+        for r in &f.local[..2] {
+            assert_eq!(next[r.clone()], f.bytes[r.clone()]);
+        }
+        assert_eq!(
+            open(&next).read(open(&next).entries()[2].id).unwrap(),
+            b"new"
+        );
+    }
 }
 
 #[test]

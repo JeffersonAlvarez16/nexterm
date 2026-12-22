@@ -1,5 +1,5 @@
 use super::Error;
-use std::{borrow::Cow, collections::BTreeSet, path::PathBuf};
+use std::{borrow::Cow, path::PathBuf};
 
 // PKWARE's default code page when bit 11 is clear. Display/extraction decoding
 // never participates in lookup, duplicate detection or rewriting the name.
@@ -96,27 +96,44 @@ pub(super) fn validate_new(name: &str) -> Result<(), Error> {
     validate_portable(name)
 }
 
-pub(super) fn check_names<'a>(names: impl Iterator<Item = &'a [u8]>) -> Result<(), Error> {
-    let mut set = BTreeSet::new();
-    for name in names {
-        if !set.insert(name) {
-            return Err(Error::DuplicateName);
+pub(super) fn ambiguities<'a>(names: impl Iterator<Item = &'a [u8]>) -> Vec<Option<Error>> {
+    let mut sorted: Vec<_> = names.enumerate().collect();
+    sorted.sort_unstable_by_key(|&(_, name)| name);
+    let mut flags = vec![None; sorted.len()];
+    for pair in sorted.windows(2) {
+        if pair[0].1 == pair[1].1 {
+            flags[pair[0].0] = Some(Error::DuplicateName);
+            flags[pair[1].0] = Some(Error::DuplicateName);
         }
     }
+    // A file and every entry under its same-named folder are ambiguous. Mark
+    // whole intervals in a sweep to avoid walking the subtree per ancestor.
+    let mut delta = vec![0_i32; sorted.len() + 1];
     let mut prefix = Vec::new();
-    for name in set.iter().filter(|name| !name.ends_with(b"/")) {
+    for &(index, name) in &sorted {
+        if name.ends_with(b"/") {
+            continue;
+        }
         prefix.clear();
         prefix.extend_from_slice(name);
         prefix.push(b'/');
-        if set
-            .range(prefix.as_slice()..)
-            .next()
-            .is_some_and(|next| next.starts_with(&prefix))
-        {
-            return Err(Error::NameCollision);
+        let first = sorted.partition_point(|&(_, name)| name < prefix.as_slice());
+        *prefix.last_mut().expect("suffix was just appended") = b'0';
+        let last = sorted.partition_point(|&(_, name)| name < prefix.as_slice());
+        if first < last {
+            flags[index].get_or_insert(Error::NameCollision);
+            delta[first] += 1;
+            delta[last] -= 1;
         }
     }
-    Ok(())
+    let mut active = 0;
+    for ((index, _), change) in sorted.into_iter().zip(delta) {
+        active += change;
+        if active > 0 {
+            flags[index].get_or_insert(Error::NameCollision);
+        }
+    }
+    flags
 }
 
 pub(super) fn signature(name: &[u8]) -> bool {

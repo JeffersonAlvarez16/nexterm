@@ -256,16 +256,20 @@ type TransferOutcome = Option<Result<(), String>>;
 static TRANSFER_OUTCOMES: Mutex<BTreeMap<TransferId, watch::Receiver<TransferOutcome>>> =
     Mutex::new(BTreeMap::new());
 
-struct TransferCompletion {
+pub(crate) struct TransferCompletion {
     id: TransferId,
     sender: watch::Sender<TransferOutcome>,
 }
 
 impl TransferCompletion {
-    fn track(id: TransferId) -> Self {
+    fn track(id: TransferId) -> Result<Self, AppError> {
+        let mut outcomes = TRANSFER_OUTCOMES.lock().unwrap();
+        if outcomes.contains_key(&id) {
+            return Err(AppError::Sftp("Transfer ID is already active".into()));
+        }
         let (sender, receiver) = watch::channel(None);
-        TRANSFER_OUTCOMES.lock().unwrap().insert(id, receiver);
-        Self { id, sender }
+        outcomes.insert(id, receiver);
+        Ok(Self { id, sender })
     }
 
     fn mark_finished(&self, result: &Result<TransferId, AppError>) {
@@ -291,8 +295,24 @@ async fn unregister_transfer(
     completion: TransferCompletion,
     result: Result<TransferId, AppError>,
 ) -> Result<TransferId, AppError> {
-    if let Some(sftp) = state
-        .sessions
+    unregister_transfer_in(
+        &state.sessions,
+        session_id,
+        sftp_session,
+        completion,
+        result,
+    )
+    .await
+}
+
+pub(crate) async fn unregister_transfer_in(
+    sessions: &SharedSessions,
+    session_id: SessionId,
+    sftp_session: &Arc<SftpSession>,
+    completion: TransferCompletion,
+    result: Result<TransferId, AppError>,
+) -> Result<TransferId, AppError> {
+    if let Some(sftp) = sessions
         .lock()
         .await
         .get_mut(&session_id)
@@ -312,7 +332,16 @@ async fn register_transfer(
     sftp_session: &Arc<SftpSession>,
     transfer: TransferState,
 ) -> Result<(SharedSshHandle, TransferCompletion), AppError> {
-    let mut sessions = state.sessions.lock().await;
+    register_transfer_in(&state.sessions, session_id, sftp_session, transfer).await
+}
+
+pub(crate) async fn register_transfer_in(
+    sessions: &SharedSessions,
+    session_id: SessionId,
+    sftp_session: &Arc<SftpSession>,
+    transfer: TransferState,
+) -> Result<(SharedSshHandle, TransferCompletion), AppError> {
+    let mut sessions = sessions.lock().await;
     let session = sessions
         .get_mut(&session_id)
         .ok_or(AppError::SessionNotFound(session_id))?;
@@ -325,7 +354,7 @@ async fn register_transfer(
         .as_mut()
         .filter(|sftp| Arc::ptr_eq(&sftp.session, sftp_session))
         .ok_or(AppError::NotConnected)?;
-    let completion = TransferCompletion::track(transfer.id);
+    let completion = TransferCompletion::track(transfer.id)?;
     sftp.active_transfers.insert(transfer.id, transfer);
     Ok((ssh, completion))
 }
@@ -1038,7 +1067,7 @@ pub async fn sftp_cancel_transfer(
     cancel_transfer_inner(&state, session_id, transfer_id).await
 }
 
-async fn cancel_transfer_inner(
+pub(crate) async fn cancel_transfer_inner(
     state: &AppState,
     session_id: SessionId,
     transfer_id: TransferId,
@@ -1813,7 +1842,7 @@ mod tests {
             .into(),
         });
         state.sessions.lock().await.insert(session_id, session);
-        let completion = TransferCompletion::track(transfer_id);
+        let completion = TransferCompletion::track(transfer_id).unwrap();
         let mut cancel = std::pin::pin!(cancel_transfer_inner(&state, session_id, transfer_id));
         tokio::select! {
             biased;

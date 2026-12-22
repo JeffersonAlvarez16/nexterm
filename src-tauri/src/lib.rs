@@ -249,6 +249,7 @@ pub fn run() {
     init_tracing();
 
     let app_state = AppState::default();
+    let archives_on_close = app_state.archives.clone();
     // Clone the shared handles the background auto-lock task needs *before*
     // `manage` takes ownership of the state.
     let vault_handle = Arc::clone(&app_state.vault);
@@ -332,6 +333,8 @@ pub fn run() {
                 if let Some(window) = app.get_webview_window("main") {
                     let grant = Arc::clone(&pw_reveal_grant_blur);
                     let emit_window = window.clone();
+                    let closing = std::sync::atomic::AtomicBool::new(false);
+                    let archives_on_close = archives_on_close.clone();
                     window.on_window_event(move |event| match event {
                         tauri::WindowEvent::Focused(false) => {
                             *grant.lock().unwrap() = None;
@@ -346,9 +349,17 @@ pub fn run() {
                         // app, so closing the window (red traffic-light / Cmd-W)
                         // must quit the whole app instead of leaving a headless
                         // process holding the single-instance lock.
-                        tauri::WindowEvent::CloseRequested { .. } => {
-                            tracing::info!("Main window close requested — exiting app");
-                            app_handle.exit(0);
+                        tauri::WindowEvent::CloseRequested { api, .. } => {
+                            api.prevent_close();
+                            if !closing.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                                let archives = archives_on_close.clone();
+                                let app = app_handle.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    archives.shutdown().await;
+                                    tracing::info!("Main window close requested — exiting app");
+                                    app.exit(0);
+                                });
+                            }
                         }
                         _ => {}
                     });
@@ -453,6 +464,18 @@ pub fn run() {
             commands::sftp::sftp_write_file,
             commands::sftp::sftp_search,
             commands::sftp::sftp_cancel_transfer,
+            commands::archive::archive_open,
+            commands::archive::archive_level,
+            commands::archive::archive_read_text,
+            commands::archive::archive_write_text,
+            commands::archive::archive_replace,
+            commands::archive::archive_add,
+            commands::archive::archive_delete,
+            commands::archive::archive_extract,
+            commands::archive::archive_revert,
+            commands::archive::archive_discard,
+            commands::archive::archive_save,
+            commands::archive::archive_close,
             commands::sftp::choose_application,
             commands::sftp::sftp_open_external,
             commands::sftp::sftp_open_with_app,

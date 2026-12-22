@@ -105,6 +105,17 @@ impl SshClientHandler {
         (handler, request_rx, response_tx, registry, disconnect_rx)
     }
 
+    #[cfg(test)]
+    pub(crate) fn use_fixture_known_hosts(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Result<(), crate::error::AppError> {
+        self.host_verifier = Some(known_hosts::HostVerifier::load_at(
+            path, &self.host, self.port,
+        )?);
+        Ok(())
+    }
+
     /// Register a data sender for a channel
     pub async fn register_channel_sender(&self, channel_id: ChannelId, sender: ChannelDataSender) {
         let mut senders = self.channel_senders.lock().await;

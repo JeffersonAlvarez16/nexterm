@@ -44,6 +44,9 @@ impl<'a> Plan<'a> {
             .collect();
         let mut prefix = Vec::new();
         let mut target = |index: usize, action: Action<'a>| {
+            if let Some(error) = archive.entries[index].ambiguity {
+                return Err(error);
+            }
             if !matches!(actions[index], Action::Keep) {
                 return Err(Error::ConflictingChange);
             }
@@ -103,10 +106,19 @@ impl<'a> Plan<'a> {
             return Err(Error::CountLimit);
         }
         let count = u16::try_from(count).map_err(|_| Error::CountLimit)?;
-        names::check_names(
-            kept.map(|(e, _)| e.id.raw_name)
-                .chain(additions.iter().map(|put| put.name)),
-        )?;
+        if !additions.is_empty() {
+            let flags = names::ambiguities(
+                kept.map(|(e, _)| e.id.raw_name)
+                    .chain(additions.iter().map(|put| put.name)),
+            );
+            if let Some(error) = flags[flags.len() - additions.len()..]
+                .iter()
+                .flatten()
+                .next()
+            {
+                return Err(*error);
+            }
+        }
         let date =
             if actions.iter().any(|a| matches!(a, Action::Replace(_))) || !additions.is_empty() {
                 zip::encode_date(modified)?
@@ -134,7 +146,7 @@ fn check_input(archive: &Archive<'_>, data: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-fn new_method(name: &[u8]) -> Method {
+pub(super) fn new_method(name: &[u8]) -> Method {
     if [b"BOOT-INF/lib/".as_slice(), b"WEB-INF/lib/"]
         .iter()
         .any(|root| name.starts_with(root))
@@ -173,7 +185,7 @@ fn keep_extra(bytes: &[u8], out: &mut Vec<u8>) -> Result<u16, Error> {
         // Names/comments (and therefore their Unicode extra-field CRCs) persist.
         if !matches!(
             id,
-            0x0000 | 0x000a | 0x000d | 0x5455 | 0x5855 | 0xa11e | 0xd935
+            0x0000 | 0x0001 | 0x000a | 0x000d | 0x5455 | 0x5855 | 0xa11e | 0xd935
         ) {
             out.extend_from_slice(field);
         }
