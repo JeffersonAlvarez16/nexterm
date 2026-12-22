@@ -38,6 +38,11 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - S26: profile saves run one at a time, in order. A connect waits for the saves of its profile already in progress, then uses the resulting profile. A failed or repeated save never leaves a profile unable to connect.
 - S27: for one profile the latest connect request with a typed secret wins, even when an earlier attempt for it is already running: the earlier one is cancelled and the new one connects with its secret. A repeated request without a typed secret does not restart a running attempt.
 
+- S28: the backend reads the stored secrets a connection may need (target user and bastion) together with the profile copy it will use, before any network activity. A running attempt never reads the vault again, so a later edit cannot reach it. Prompts, locked-vault and "no stored secret" behavior stay the same.
+- S29: saving the profile form is one queued operation: the profile and its credential writes finish, or fail, before the next save of any form starts. If the save fails, the operation also reloads the profiles before it ends, so a later connect shows what the backend really holds.
+- S30: a queued typed secret is dropped only when the server, login or bastion it was typed for changed, or a newer secret for that user was saved. Renaming the profile, or a failed save that changed nothing, keeps it.
+- S31: a late key list response of a previous form does not change the key picker of the current one.
+
 ## Tasks
 
 - T1 — S1, S5 — worker: release.yml builds universal extra binaries (lipo) before bundling, signs them, keeps the verify step — pending
@@ -50,7 +55,7 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - T7 — S14 — parent: visible connect button, double click, Save & Connect
 - T8 — S15-S22 — worker: fix the second review findings — f4727df; third review rejected it (B1, B2)
 - T9 — S14, S23, S24 — parent: third and fourth review fixes and the connect button — b220912; two follow-ups open, see L11
-- T10 — S23, S25, S26, S27 — implemented, full review pending: a password prompt opened while the profile reload is pending or failed names the previous server; a second Save & Connect queued for the same profile is ignored and prompts again
+- T10 — S23, S25-S31 — in progress: a password prompt opened while the profile reload is pending or failed names the previous server; a second Save & Connect queued for the same profile is ignored and prompts again
 
 ## Log
 
@@ -67,3 +72,4 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - L11 (verifier, b220912): not approved, two sequences left (T10). Both need another connection pending plus an edit of the queued profile, and both existed before. Decision (parent): hand over the build because it is strictly safer than the one in use, tell the user about the open cases, and fix T10 before merging PR #4. Real-app check of b220912 not possible: the Mac was locked and the window stayed blank; the compiled UI renders in a browser and the connect button has opacity 1 without hover.
 - L12: the user installed b220912; the coworker confirmed it connects ("me dijo que ya funcionaba"). Decision (parent): close the race at its source in the backend (S25) instead of adding more UI cases.
 - L13 (verifier, 0307505, partial): the review stopped before its final report because the provider safety filter flagged it. Two findings reproduced first: overlapping identical saves leave the profile marked unconfirmed and connect is never called (regression); a second Save & Connect is dropped when the queue advances while it still stores the bastion secret (pre-existing). Decision (parent): replace the pending/unconfirmed bookkeeping in profileStore.ts with S26 and S27, relying on the backend check of S25. A complete independent review is still owed.
+- L14 (verifier, d03eb1c): cannot be merged. A replaced attempt could read the newly stored password after its handshake with the previous server (regression of S27); form credential writes were outside the save queue; a rename dropped a queued secret; a partly failed save showed the previous server. Decision (parent): fix the two causes, late vault reads (S28) and split form saves (S29), plus S30 and S31.
