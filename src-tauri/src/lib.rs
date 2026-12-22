@@ -9,6 +9,7 @@
 // - commands: Tauri IPC command handlers
 
 pub mod agent;
+pub mod archive;
 pub mod commands;
 pub mod crypto;
 pub mod error;

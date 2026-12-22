@@ -1,0 +1,141 @@
+use super::Error;
+use std::{borrow::Cow, collections::BTreeSet, path::PathBuf};
+
+// PKWARE's default code page when bit 11 is clear. Display/extraction decoding
+// never participates in lookup, duplicate detection or rewriting the name.
+const CP437: [char; 128] = [
+    'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å', 'É', 'æ', 'Æ',
+    'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ', 'á', 'í', 'ó', 'ú', 'ñ', 'Ñ',
+    'ª', 'º', '¿', '⌐', '¬', '½', '¼', '¡', '«', '»', '░', '▒', '▓', '│', '┤', '╡', '╢', '╖', '╕',
+    '╣', '║', '╗', '╝', '╜', '╛', '┐', '└', '┴', '┬', '├', '─', '┼', '╞', '╟', '╚', '╔', '╩', '╦',
+    '╠', '═', '╬', '╧', '╨', '╤', '╥', '╙', '╘', '╒', '╓', '╫', '╪', '┘', '┌', '█', '▄', '▌', '▐',
+    '▀', 'α', 'ß', 'Γ', 'π', 'Σ', 'σ', 'µ', 'τ', 'Φ', 'Θ', 'Ω', 'δ', '∞', 'φ', 'ε', '∩', '≡', '±',
+    '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²', '■', '\u{a0}',
+];
+
+pub(super) fn validate_raw(name: &[u8]) -> Result<(), Error> {
+    let path = name.strip_suffix(b"/").unwrap_or(name);
+    if path.split(|&b| b == b'/').any(|part| {
+        part.is_empty()
+            || part == b"."
+            || part == b".."
+            || matches!(part, [letter, b':', ..] if letter.is_ascii_alphabetic())
+            || part.iter().any(|b| b.is_ascii_control() || *b == b'\\')
+    }) {
+        return Err(Error::UnsafeName);
+    }
+    Ok(())
+}
+
+pub(super) fn decode(name: &[u8], utf8: bool) -> Result<Cow<'_, str>, Error> {
+    if utf8 || name.is_ascii() {
+        let text = std::str::from_utf8(name).map_err(|_| Error::UnsafeName)?;
+        if text.chars().any(char::is_control) {
+            return Err(Error::UnsafeName);
+        }
+        Ok(Cow::Borrowed(text))
+    } else {
+        Ok(Cow::Owned(
+            name.iter()
+                .map(|&b| {
+                    if b.is_ascii() {
+                        char::from(b)
+                    } else {
+                        CP437[usize::from(b - 128)]
+                    }
+                })
+                .collect(),
+        ))
+    }
+}
+
+fn portable_parts(name: &str) -> impl Iterator<Item = &str> {
+    name.strip_suffix('/').unwrap_or(name).split('/')
+}
+
+fn device(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or(part).trim_end_matches(' ');
+    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+        || stem.get(..3).is_some_and(|prefix| {
+            (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+                && matches!(
+                    &stem[3..],
+                    "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+        })
+}
+
+fn validate_portable(name: &str) -> Result<(), Error> {
+    if portable_parts(name).any(|part| {
+        part.ends_with(['.', ' '])
+            || part.contains([':', '*', '?', '"', '<', '>', '|'])
+            || device(part)
+    }) {
+        return Err(Error::UnsafeName);
+    }
+    Ok(())
+}
+
+pub(super) fn extraction_path(name: &[u8], utf8: bool) -> Result<PathBuf, Error> {
+    validate_raw(name)?;
+    let name = decode(name, utf8)?;
+    validate_portable(&name)?;
+    Ok(portable_parts(&name).collect())
+}
+
+pub(super) fn validate_new(name: &str) -> Result<(), Error> {
+    if name.len() > usize::from(u16::MAX) || name.ends_with('/') {
+        return Err(Error::UnsafeName);
+    }
+    validate_raw(name.as_bytes())?;
+    if name.chars().any(char::is_control) {
+        return Err(Error::UnsafeName);
+    }
+    validate_portable(name)
+}
+
+pub(super) fn check_names<'a>(names: impl Iterator<Item = &'a [u8]>) -> Result<(), Error> {
+    let mut set = BTreeSet::new();
+    for name in names {
+        if !set.insert(name) {
+            return Err(Error::DuplicateName);
+        }
+    }
+    let mut prefix = Vec::new();
+    for name in set.iter().filter(|name| !name.ends_with(b"/")) {
+        prefix.clear();
+        prefix.extend_from_slice(name);
+        prefix.push(b'/');
+        if set
+            .range(prefix.as_slice()..)
+            .next()
+            .is_some_and(|next| next.starts_with(&prefix))
+        {
+            return Err(Error::NameCollision);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn signature(name: &[u8]) -> bool {
+    let Some((parent, file)) = name
+        .iter()
+        .position(|&b| b == b'/')
+        .map(|i| (&name[..i], &name[i + 1..]))
+    else {
+        return false;
+    };
+    parent.eq_ignore_ascii_case(b"META-INF")
+        && !file.contains(&b'/')
+        && (file
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"SIG-"))
+            || [b".SF".as_slice(), b".RSA", b".DSA", b".EC"]
+                .iter()
+                .any(|suffix| {
+                    file.get(file.len().saturating_sub(suffix.len())..)
+                        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+                }))
+}
