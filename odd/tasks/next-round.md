@@ -43,11 +43,12 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - S30: a queued typed secret is dropped only when the server, login or bastion it was typed for changed, or a newer secret for that user was saved. Renaming the profile, or a failed save that changed nothing, keeps it.
 - S31: a late key list response of a previous form does not change the key picker of the current one.
 - S32: a remote command reports its exit code when the server sends it after the end of the output (OpenSSH order). A server that never sends one does not hold the result, and complete output is never lost to the timeout.
+- S33: with Save & Connect, a bastion secret typed in the form is used for that attempt and stored only after the bastion accepts it. A rejected, cancelled or unreachable bastion leaves the stored secret as it was. S18, S23, S25 and S28 apply to it as they do to the target user secret. Plain Save keeps storing it on save. If the bastion accepts it but the target server then fails, the bastion secret is stored.
 
 ## Tasks
 
 - T1 — S1, S5 — worker: release.yml builds universal extra binaries (lipo) before bundling, signs them, keeps the verify step — pending
-- T2 — S1 — parent+user: agent E2E on certificacion as Staging (df -h direct, uptime approval, "df -h; id" not direct, Esc, audit), push feat/header-ux, merge PR #4 — pending
+- T2 — S1 — parent+user: agent E2E on certificacion as Staging (df -h direct, uptime approval, "df -h; id" not direct, Esc, audit), push feat/header-ux, merge PR #4 — done (000e284), see L18 and L20
 - T3 — S2 — user+parent: updater keypair + notarization credentials as GitHub secrets (user creates them; never in agent context), tag v0.6.0 release — pending
 - T4 — S3 — design decisions then workers — pending
 - T5 — S4 — explorer: russh/russh-sftp upgrade feasibility, then workers — pending
@@ -58,6 +59,7 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - T9 — S14, S23, S24 — parent: third and fourth review fixes and the connect button — b220912; two follow-ups open, see L11
 - T10 — S23, S25-S31 — done (9aff48a), reviewed (L14-L16) and checked in the real app (L17): a password prompt opened while the profile reload is pending or failed names the previous server; a second Save & Connect queued for the same profile is ignored and prompts again
 - T11 — S32 — done (f4f1dd2, 2235413), reviewed (L19, L21) and checked against OpenSSH (L20): `exitCode` was null for every agent command on `certificacion`; Docker and Proxmox actions that require exit 0 could report a failure after succeeding
+- T12 — S33 — worker, then independent review: bastion secret stored after the bastion authenticates (follow-up of L8) — in progress
 
 ## Log
 
@@ -82,3 +84,4 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - L19 (verifier, f4f1dd2): not approved. Now that exit code 1 is seen, killing a process without permission was reported as success; repeated EOF extended the wait; successful runs never closed their channel (pre-existing). All three fixed with tests. Follow-up: the interactive terminal shows "Shell session ended" instead of the exit code for the same ordering reason.
 - L20 (no app windows, at the user's request): against a local OpenSSH server 30 of 30 commands returned their exit code (0, 1 and 7), and `kill` without permission is told apart from a missing process. The real approval dialog in headless WebKit denied with Escape for every focus position and with Enter on the initial focus; one Escape denies only the first queued request; only the Approve button approves.
 - L21 (verifier, 2235413): approved. Accepted low risk: a process still running after it closed its output, with no exit status within 2 s, may be affected when the channel closes; no current caller does this.
+- L22: PR #4 merged (000e284) with CI green. Build 2235413 installed on the user's Mac. T12 starts on fix/bastion-secret-after-auth.
