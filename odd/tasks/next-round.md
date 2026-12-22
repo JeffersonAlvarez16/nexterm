@@ -35,6 +35,9 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 
 - S25: when the UI sends a typed secret to `connect`, it also sends the target it was typed for (host, port, username, auth method, bastion). The backend compares it with the profile copy it will use, before opening any connection. On a mismatch it returns a clear error, sends nothing and stores nothing. Calls without a typed secret behave as before.
 
+- S26: profile saves run one at a time, in order. A connect waits for the saves of its profile already in progress, then uses the resulting profile. A failed or repeated save never leaves a profile unable to connect.
+- S27: for one profile the latest connect request with a typed secret wins, even when an earlier attempt for it is already running: the earlier one is cancelled and the new one connects with its secret. A repeated request without a typed secret does not restart a running attempt.
+
 ## Tasks
 
 - T1 — S1, S5 — worker: release.yml builds universal extra binaries (lipo) before bundling, signs them, keeps the verify step — pending
@@ -47,7 +50,7 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - T7 — S14 — parent: visible connect button, double click, Save & Connect
 - T8 — S15-S22 — worker: fix the second review findings — f4727df; third review rejected it (B1, B2)
 - T9 — S14, S23, S24 — parent: third and fourth review fixes and the connect button — b220912; two follow-ups open, see L11
-- T10 — S23, S25 — implemented, review pending: a password prompt opened while the profile reload is pending or failed names the previous server; a second Save & Connect queued for the same profile is ignored and prompts again
+- T10 — S23, S25, S26, S27 — in progress: a password prompt opened while the profile reload is pending or failed names the previous server; a second Save & Connect queued for the same profile is ignored and prompts again
 
 ## Log
 
@@ -63,3 +66,4 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - L10 (verifier, 7fabcab): S24 form retarget fixed; S23 still had two gaps (a queued connect kept an old secret; the reload after a save arrives later than the backend change). Fixed by counting profile and credential saves before the backend call and dropping a queued secret when they changed. Accepted follow-up: Escape pressed in the instant between the native cancel and close events does not yet mark the form as closed.
 - L11 (verifier, b220912): not approved, two sequences left (T10). Both need another connection pending plus an edit of the queued profile, and both existed before. Decision (parent): hand over the build because it is strictly safer than the one in use, tell the user about the open cases, and fix T10 before merging PR #4. Real-app check of b220912 not possible: the Mac was locked and the window stayed blank; the compiled UI renders in a browser and the connect button has opacity 1 without hover.
 - L12: the user installed b220912; the coworker confirmed it connects ("me dijo que ya funcionaba"). Decision (parent): close the race at its source in the backend (S25) instead of adding more UI cases.
+- L13 (verifier, 0307505, partial): the review stopped before its final report because the provider safety filter flagged it. Two findings reproduced first: overlapping identical saves leave the profile marked unconfirmed and connect is never called (regression); a second Save & Connect is dropped when the queue advances while it still stores the bastion secret (pre-existing). Decision (parent): replace the pending/unconfirmed bookkeeping in profileStore.ts with S26 and S27, relying on the backend check of S25. A complete independent review is still owed.
