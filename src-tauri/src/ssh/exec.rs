@@ -14,8 +14,9 @@
 //   after dropping the sessions mutex, and then calls run_on_channel.
 //
 // CRITICAL correctness invariants (from SSH spec):
-// 1. ExitStatus arrives BEFORE Eof — do NOT terminate the loop on ExitStatus.
-//    Only Eof / Close / None terminate the accumulation loop.
+// 1. ExitStatus and Eof arrive in EITHER order. OpenSSH usually sends Eof first
+//    and the status once the process is reaped. The loop ends when both arrived,
+//    on Close / None, or EXIT_STATUS_GRACE after Eof if no status ever comes.
 // 2. ChannelMsg is #[non_exhaustive] — the match MUST have a wildcard arm.
 // 3. Channel opening only holds a read lock on the individual SSH handle.
 // 4. stdout ← ChannelMsg::Data; stderr ← ExtendedData { ext: 1 } (SSH_EXTENDED_DATA_STDERR).
@@ -55,6 +56,10 @@ pub(crate) async fn open_session_channel(
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_OUTPUT_CAP_BYTES: usize = 10 * 1024 * 1024; // 10 MB
+
+/// How long to wait for the exit status once the output is complete. Servers
+/// that send neither a status nor Close must not hold the result.
+const EXIT_STATUS_GRACE: Duration = Duration::from_secs(2);
 
 // ─── ExecOutput ─────────────────────────────────────────
 
@@ -111,7 +116,7 @@ pub enum AccumulatorEvent {
     ExitCode(u32),
     /// Process was killed by a signal (ChannelMsg::ExitSignal).
     ExitSignal(String),
-    /// Channel is done — accumulation should stop (Eof, Close, or None).
+    /// Channel is done — accumulation should stop.
     Done,
 }
 
@@ -190,6 +195,11 @@ impl ExecAccumulator {
                 self.done = true;
             }
         }
+    }
+
+    /// True once the process outcome (exit code or signal) is known.
+    fn has_exit(&self) -> bool {
+        self.exit_code.is_some() || self.exit_signal.is_some()
     }
 
     /// Consume the accumulator and produce the final ExecOutput.
@@ -329,81 +339,57 @@ async fn collect_output(
 ) -> Result<ExecOutput, AppError> {
     use russh::ChannelMsg;
     let mut acc = ExecAccumulator::new(cap);
+    let cancel = cancel_token.unwrap_or_default();
+    let mut eof = false;
 
-    // Wrap the accumulation loop in a timeout.
-    let loop_result = tokio::time::timeout(timeout_dur, async {
+    let wait_for_messages = async {
+        // Pending until Eof, then bounds the wait for the exit status.
+        let grace = tokio::time::sleep(Duration::MAX);
+        tokio::pin!(grace);
         loop {
-            if let Some(ref token) = cancel_token {
-                tokio::select! {
-                    _ = token.cancelled() => {
-                        return Err(AppError::ExecCancelled);
-                    }
-                    msg = channel.wait() => {
-                        match msg {
-                            Some(ChannelMsg::Data { data }) => {
-                                acc.process(AccumulatorEvent::Stdout(data.to_vec()));
-                            }
-                            Some(ChannelMsg::ExtendedData { data, ext }) => {
-                                if ext == 1 {
-                                    acc.process(AccumulatorEvent::Stderr(data.to_vec()));
-                                }
-                                // Other ext types (rare/unknown) — drain but discard.
-                            }
-                            Some(ChannelMsg::ExitStatus { exit_status }) => {
-                                // ExitStatus arrives BEFORE Eof per SSH spec — capture
-                                // it but do NOT terminate; data may still arrive.
-                                acc.process(AccumulatorEvent::ExitCode(exit_status));
-                            }
-                            Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
-                                acc.process(AccumulatorEvent::ExitSignal(
-                                    sig_name(&signal_name),
-                                ));
-                            }
-                            Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
-                                acc.process(AccumulatorEvent::Done);
-                                break;
-                            }
-                            Some(_) => {
-                                // #[non_exhaustive]: WindowAdjusted, Success, etc. — ignore.
-                            }
-                        }
-                    }
+            let msg = tokio::select! {
+                _ = cancel.cancelled() => return Err(AppError::ExecCancelled),
+                _ = &mut grace, if eof => return Ok(()),
+                msg = channel.wait() => msg,
+            };
+            match msg {
+                Some(ChannelMsg::Data { data }) => {
+                    acc.process(AccumulatorEvent::Stdout(data.to_vec()));
                 }
-            } else {
-                match channel.wait().await {
-                    Some(ChannelMsg::Data { data }) => {
-                        acc.process(AccumulatorEvent::Stdout(data.to_vec()));
-                    }
-                    Some(ChannelMsg::ExtendedData { data, ext }) => {
-                        if ext == 1 {
-                            acc.process(AccumulatorEvent::Stderr(data.to_vec()));
-                        }
-                    }
-                    Some(ChannelMsg::ExitStatus { exit_status }) => {
-                        acc.process(AccumulatorEvent::ExitCode(exit_status));
-                    }
-                    Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
-                        acc.process(AccumulatorEvent::ExitSignal(sig_name(&signal_name)));
-                    }
-                    Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
-                        acc.process(AccumulatorEvent::Done);
-                        break;
-                    }
-                    Some(_) => {
-                        // #[non_exhaustive]: ignore unknown variants.
-                    }
+                // Other ext types (rare/unknown) — drain but discard.
+                Some(ChannelMsg::ExtendedData { data, ext: 1 }) => {
+                    acc.process(AccumulatorEvent::Stderr(data.to_vec()));
                 }
+                Some(ChannelMsg::ExitStatus { exit_status }) => {
+                    acc.process(AccumulatorEvent::ExitCode(exit_status));
+                }
+                Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
+                    acc.process(AccumulatorEvent::ExitSignal(sig_name(&signal_name)));
+                }
+                Some(ChannelMsg::Eof) => {
+                    eof = true;
+                    grace
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + EXIT_STATUS_GRACE);
+                }
+                Some(ChannelMsg::Close) | None => return Ok(()),
+                // #[non_exhaustive]: WindowAdjusted, Success, etc. — ignore.
+                Some(_) => {}
+            }
+            if eof && acc.has_exit() {
+                return Ok(());
             }
         }
-        Ok(acc)
-    })
-    .await;
+    };
 
-    match loop_result {
-        Ok(Ok(accumulator)) => Ok(accumulator.finish()),
-        Ok(Err(e)) => Err(e),
-        Err(_timeout) => Err(AppError::ExecTimeout),
+    match tokio::time::timeout(timeout_dur, wait_for_messages).await {
+        Ok(result) => result?,
+        // The output is already complete; only the exit status is missing.
+        Err(_) if eof => {}
+        Err(_) => return Err(AppError::ExecTimeout),
     }
+    acc.process(AccumulatorEvent::Done);
+    Ok(acc.finish())
 }
 
 // ─── Tests ──────────────────────────────────────────────
@@ -535,6 +521,170 @@ mod tests {
         let out = acc.finish();
         assert_eq!(out.stdout, "late data");
         assert_eq!(out.exit_code, Some(0));
+    }
+
+    // ── collect_output against a real russh channel ───────────────────────────
+
+    use tokio::{sync::mpsc, time::Instant};
+
+    struct Peer(mpsc::Sender<russh::ChannelId>);
+
+    impl russh::server::Handler for Peer {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _: &str) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            channel: russh::Channel<russh::server::Msg>,
+            _: &mut russh::server::Session,
+        ) -> Result<bool, Self::Error> {
+            self.0.send(channel.id()).await.unwrap();
+            Ok(true)
+        }
+    }
+
+    struct TestClient(russh::keys::PublicKey);
+
+    impl russh::client::Handler for TestClient {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            key: &russh::keys::PublicKey,
+        ) -> Result<bool, Self::Error> {
+            Ok(key == &self.0)
+        }
+    }
+
+    struct Fixture {
+        server: russh::server::RunningSession<Peer>,
+        _client: russh::client::Handle<TestClient>,
+        channel: russh::Channel<russh::client::Msg>,
+        id: russh::ChannelId,
+    }
+
+    impl Fixture {
+        async fn open() -> Self {
+            use russh::{client, keys, server};
+            let key =
+                keys::PrivateKey::random(&mut rand::rngs::OsRng, keys::Algorithm::Ed25519).unwrap();
+            let handler = TestClient(key.public_key().clone());
+            let config = std::sync::Arc::new(server::Config {
+                keys: vec![key],
+                ..Default::default()
+            });
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (ids_tx, mut ids) = mpsc::channel(1);
+            let (server, client) = tokio::join!(
+                server::run_stream(config, server_io, Peer(ids_tx)),
+                client::connect_stream(Default::default(), client_io, handler),
+            );
+            let mut client = client.unwrap();
+            assert!(client.authenticate_none("test").await.unwrap().success());
+            let channel = client.channel_open_session().await.unwrap();
+            let id = ids.recv().await.unwrap();
+            Self {
+                server: server.unwrap(),
+                _client: client,
+                channel,
+                id,
+            }
+        }
+
+        async fn output_then_eof(&self) {
+            let server = self.server.handle();
+            server
+                .data(self.id, russh::CryptoVec::from_slice(b"done\n"))
+                .await
+                .unwrap();
+            server.eof(self.id).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn exit_status_sent_after_eof_is_captured() {
+        // OpenSSH sends EOF when the output ends and the status once the process
+        // has been reaped, so the status usually comes last.
+        for token in [None, Some(CancellationToken::new())] {
+            let mut fixture = Fixture::open().await;
+            fixture.output_then_eof().await;
+            let (server, id) = (fixture.server.handle(), fixture.id);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                server.exit_status_request(id, 3).await.unwrap();
+                server.close(id).await.unwrap();
+            });
+            let out = collect_output(&mut fixture.channel, 1024, Duration::from_secs(5), token)
+                .await
+                .unwrap();
+            assert_eq!(out.stdout, "done\n");
+            assert_eq!(out.exit_code, Some(3));
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_exit_status_after_eof_does_not_hold_the_output() {
+        let mut fixture = Fixture::open().await;
+        fixture.output_then_eof().await;
+        let start = Instant::now();
+        let out = collect_output(&mut fixture.channel, 1024, Duration::from_secs(30), None)
+            .await
+            .unwrap();
+        assert_eq!((out.stdout.as_str(), out.exit_code), ("done\n", None));
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn deadline_while_waiting_for_the_status_keeps_the_complete_output() {
+        let mut fixture = Fixture::open().await;
+        fixture.output_then_eof().await;
+        let out = collect_output(&mut fixture.channel, 1024, Duration::from_millis(300), None)
+            .await
+            .unwrap();
+        assert_eq!((out.stdout.as_str(), out.exit_code), ("done\n", None));
+    }
+
+    #[tokio::test]
+    async fn exit_status_before_eof_returns_at_eof() {
+        let mut fixture = Fixture::open().await;
+        let server = fixture.server.handle();
+        server.exit_status_request(fixture.id, 7).await.unwrap();
+        fixture.output_then_eof().await;
+        let start = Instant::now();
+        let out = collect_output(&mut fixture.channel, 1024, Duration::from_secs(30), None)
+            .await
+            .unwrap();
+        assert_eq!((out.stdout.as_str(), out.exit_code), ("done\n", Some(7)));
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn timeout_and_cancellation_still_fail() {
+        let mut fixture = Fixture::open().await;
+        let result =
+            collect_output(&mut fixture.channel, 1024, Duration::from_millis(50), None).await;
+        assert!(matches!(result, Err(AppError::ExecTimeout)));
+
+        fixture.output_then_eof().await;
+        let token = CancellationToken::new();
+        let stop = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stop.cancel();
+        });
+        let start = Instant::now();
+        let result = collect_output(
+            &mut fixture.channel,
+            1024,
+            Duration::from_secs(30),
+            Some(token),
+        )
+        .await;
+        assert!(matches!(result, Err(AppError::ExecCancelled)));
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     // ── sig_name tests ────────────────────────────────────────────────────────

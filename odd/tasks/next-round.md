@@ -42,6 +42,7 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - S29: saving the profile form is one queued operation: the profile and its credential writes finish, or fail, before the next save of any form starts. If the save fails, the operation also reloads the profiles before it ends, so a later connect shows what the backend really holds.
 - S30: a queued typed secret is dropped only when the server, login or bastion it was typed for changed, or a newer secret for that user was saved. Renaming the profile, or a failed save that changed nothing, keeps it.
 - S31: a late key list response of a previous form does not change the key picker of the current one.
+- S32: a remote command reports its exit code when the server sends it after the end of the output (OpenSSH order). A server that never sends one does not hold the result, and complete output is never lost to the timeout.
 
 ## Tasks
 
@@ -56,6 +57,7 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - T8 — S15-S22 — worker: fix the second review findings — f4727df; third review rejected it (B1, B2)
 - T9 — S14, S23, S24 — parent: third and fourth review fixes and the connect button — b220912; two follow-ups open, see L11
 - T10 — S23, S25-S31 — done (9aff48a), reviewed (L14-L16) and checked in the real app (L17): a password prompt opened while the profile reload is pending or failed names the previous server; a second Save & Connect queued for the same profile is ignored and prompts again
+- T11 — S32 — implemented, independent review pending: `exitCode` was null for every agent command on `certificacion`; Docker and Proxmox actions that require exit 0 could report a failure after succeeding
 
 ## Log
 
@@ -76,3 +78,4 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - L15 (verifier, 6525698): the backend part (S25, S28) is approved; two UI ordering defects left. Fixed by the parent: remembering the secret of an earlier connection no longer counts as a newer secret, and reorder, delete and import use the same queue as saves.
 - L16 (verifier, 8eb018a): B1 and B2 fixed; queuing the import let a slow file hold a reconnect (regression from L15). Parent: import left the queue again, and only the latest reorder is reapplied; checked with the reviewer probes. Follow-up for T4: delete and reorder failures are not shown in the sidebar (pre-existing).
 - L17 (real app, isolated copy of 9aff48a, local sshd, encrypted RSA-4096 key): connect button visible without hover; a wrong passphrase shows an error; the right one opens the session and is stored; double click connects once with the stored passphrase; Save & Connect with a wrong passphrase leaves the stored one intact; editing the server during a stalled connect opens exactly one session on the new server. Not covered here: password auth and bastion (automated tests only). The last import and reorder change had no independent review. For T4: the wrong-passphrase message is technical and in English.
+- L18 (user at the Mac, certificacion set to Staging, 9aff48a installed): `df -h` ran through the exact rule without asking; `uptime` and `df -h; id` asked for approval and ran after the user approved them; the audit log matches. Rejecting with Escape is still to be checked. The exit code was null in every run (T11).
