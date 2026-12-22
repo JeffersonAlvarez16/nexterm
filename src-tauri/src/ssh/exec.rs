@@ -59,7 +59,7 @@ pub const DEFAULT_OUTPUT_CAP_BYTES: usize = 10 * 1024 * 1024; // 10 MB
 
 /// How long to wait for the exit status once the output is complete. Servers
 /// that send neither a status nor Close must not hold the result.
-const EXIT_STATUS_GRACE: Duration = Duration::from_secs(2);
+pub(super) const EXIT_STATUS_GRACE: Duration = Duration::from_secs(2);
 
 // ─── ExecOutput ─────────────────────────────────────────
 

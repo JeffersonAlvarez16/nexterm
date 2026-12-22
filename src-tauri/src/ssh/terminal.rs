@@ -13,6 +13,7 @@ use tauri::ipc::Channel;
 use tokio::sync::mpsc;
 
 use crate::error::AppError;
+use crate::ssh::exec::EXIT_STATUS_GRACE;
 use crate::ssh::session::{open_ssh_channel, ssh_request, SSH_REQUEST_TIMEOUT};
 use crate::state::{
     SharedSshHandle, TerminalChannelHandle, TerminalCommand, TerminalEvent, TerminalId,
@@ -262,9 +263,15 @@ fn spawn_terminal_task(
             );
             sent
         };
+        let mut waiting_for_status = false;
+        let status_timer = tokio::time::sleep(EXIT_STATUS_GRACE);
+        tokio::pin!(status_timer);
         let reason = loop {
             let deadline = batch.deadline();
             tokio::select! {
+                _ = &mut status_timer, if waiting_for_status => {
+                    break Some("Shell session ended".to_string());
+                }
                 _ = async {
                     match deadline {
                         Some(at) => tokio::time::sleep_until(at).await,
@@ -302,6 +309,14 @@ fn spawn_terminal_task(
                         Some(ChannelMsg::Eof) => {
                             diag!(event = "ssh_eof");
                             tracing::debug!("Terminal {terminal_id} EOF");
+                            // OpenSSH may report the shell's status after output ends.
+                            // Repeated EOF must not extend the wait.
+                            if !waiting_for_status {
+                                status_timer.as_mut().reset(tokio::time::Instant::now() + EXIT_STATUS_GRACE);
+                                waiting_for_status = true;
+                            }
+                        }
+                        Some(ChannelMsg::Close) | None if waiting_for_status => {
                             break Some("Shell session ended".to_string());
                         }
                         Some(ChannelMsg::Close) => {
@@ -324,6 +339,8 @@ fn spawn_terminal_task(
                 // Branch 2: Commands from frontend (write/resize/close)
                 cmd = command_rx.recv() => {
                     match cmd {
+                        Some(TerminalCommand::Write(_) | TerminalCommand::Resize(..))
+                            if waiting_for_status => {}
                         Some(TerminalCommand::Write(data)) => {
                             // Never schedule input behind the output timer; the response
                             // to this input also bypasses the current batch window.
@@ -376,10 +393,12 @@ fn spawn_terminal_task(
                             diag!(event = "ssh_close_requested");
                             tracing::debug!("Terminal {terminal_id} close requested");
                             batch.flush(tokio::time::Instant::now(), FlushReason::Close, &mut send_output);
-                            if let Err(e) = channel.close().await {
-                                tracing::warn!(
-                                    "Terminal {terminal_id} close error (may already be closed): {e}"
-                                );
+                            if !waiting_for_status {
+                                if let Err(e) = channel.close().await {
+                                    tracing::warn!(
+                                        "Terminal {terminal_id} close error (may already be closed): {e}"
+                                    );
+                                }
                             }
                             break Some("Terminal closed by user".to_string());
                         }
@@ -390,7 +409,9 @@ fn spawn_terminal_task(
                                 "Terminal {terminal_id} command channel closed (handle dropped)"
                             );
                             batch.flush(tokio::time::Instant::now(), FlushReason::Close, &mut send_output);
-                            let _ = channel.close().await;
+                            if !waiting_for_status {
+                                let _ = channel.close().await;
+                            }
                             break Some("Terminal handle dropped".to_string());
                         }
                     }
@@ -405,6 +426,10 @@ fn spawn_terminal_task(
             ) {
                 let _ = on_output.send(TerminalEvent::Closed { reason });
             }
+        }
+        if waiting_for_status {
+            // EOF alone leaves the channel open. Do not let cleanup hold up the event.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), channel.close()).await;
         }
         tracing::debug!("Terminal {terminal_id} task exiting");
     })
@@ -601,6 +626,79 @@ mod output_tests {
             close_terminal(&self.commands).await.unwrap();
             self.reader.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn terminal_reports_exit_status_after_eof_and_preserves_output() {
+        let mut terminal = TerminalTest::open().await;
+        let server = terminal.server.handle();
+        let id = terminal.peer.id();
+        let output = b"last shell output\r\n";
+        terminal.peer.data(output.as_slice()).await.unwrap();
+        server.eof(id).await.unwrap();
+        server.exit_status_request(id, 7).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert_eq!(terminal.read_output(output.len()).await, output);
+            assert_eq!(
+                terminal.output.recv().await.unwrap(),
+                serde_json::json!({"event": "closed", "data": {"reason": "Process exited with code 7"}}),
+            );
+            terminal.reader.await.unwrap();
+            assert!(terminal.output.try_recv().is_err());
+        })
+        .await
+        .expect("terminal did not report its exit status");
+    }
+
+    #[tokio::test]
+    async fn terminal_does_not_wait_indefinitely_for_exit_status() {
+        let mut terminal = TerminalTest::open().await;
+        let server = terminal.server.handle();
+        let id = terminal.peer.id();
+        let output = b"last shell output\r\n";
+        terminal.peer.data(output.as_slice()).await.unwrap();
+        server.eof(id).await.unwrap();
+
+        assert_eq!(terminal.read_output(output.len()).await, output);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), terminal.output.recv())
+                .await
+                .is_err(),
+            "terminal closed at EOF without waiting for status",
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        server.eof(id).await.unwrap();
+        let closed = tokio::time::timeout(Duration::from_millis(1700), terminal.output.recv())
+            .await
+            .expect("repeated EOF extended the exit-status wait");
+        assert_eq!(
+            closed.unwrap(),
+            serde_json::json!({"event": "closed", "data": {"reason": "Shell session ended"}}),
+        );
+        terminal.reader.await.unwrap();
+        assert!(terminal.output.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn terminal_still_reports_exit_status_without_eof() {
+        let mut terminal = TerminalTest::open().await;
+        terminal
+            .server
+            .handle()
+            .exit_status_request(terminal.peer.id(), 0)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            assert_eq!(
+                terminal.output.recv().await.unwrap(),
+                serde_json::json!({"event": "closed", "data": {"reason": "Process exited with code 0"}}),
+            );
+            terminal.reader.await.unwrap();
+            assert!(terminal.output.try_recv().is_err());
+        })
+        .await
+        .expect("terminal did not report the exit status before EOF");
     }
 
     #[tokio::test]
