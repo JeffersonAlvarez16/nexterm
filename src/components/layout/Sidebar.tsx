@@ -46,6 +46,7 @@ interface SidebarProps {
 	collapsed: boolean;
 	onToggleCollapsed: () => void;
 	agentsAction?: ReactNode;
+	settingsAction?: ReactNode;
 }
 
 // ─── Component ────────────────────────────────────────────
@@ -61,6 +62,7 @@ export function Sidebar({
 	collapsed,
 	onToggleCollapsed,
 	agentsAction,
+	settingsAction,
 }: SidebarProps) {
 	const { t } = useI18n();
 	const directoryHeadingId = useId();
@@ -335,6 +337,7 @@ export function Sidebar({
 					onConnect={onConnect}
 					onSelectSession={handleSelectSession}
 					agentsAction={agentsAction}
+					settingsAction={settingsAction}
 					t={t}
 				/>
 			) : (
@@ -442,6 +445,7 @@ export function Sidebar({
 							</span>
 							<span className="sidebar-footer-label">{t("sidebar.passwords")}</span>
 						</button>
+						{settingsAction}
 						<button
 							type="button"
 							className="sidebar-footer-btn sidebar-footer-new"

@@ -14,6 +14,7 @@ import type { AgentRegistry } from "../../lib/types";
 import { Sidebar } from "./Sidebar";
 import { StatusBar } from "./StatusBar";
 import { AgentsButton } from "./sidebar/AgentsButton";
+import { SettingsButton } from "./sidebar/SettingsButton";
 
 interface AppLayoutProps {
   children: ReactNode;
@@ -70,6 +71,7 @@ export function AppLayout({
   const [resizing, setResizing] = useState(false);
   const dragRef = useRef<{ startX: number; startWidth: number } | null>(null);
   const [settingsEntry, setSettingsEntry] = useState<"settings" | "agents" | null>(null);
+  const openSettings = () => setSettingsEntry("settings");
   const [agentsEnabled, setAgentsEnabled] = useState(false);
   const accessRevision = useRef(0);
 
@@ -168,6 +170,7 @@ export function AppLayout({
         onToggleCollapsed={() => setSidebarCollapsed((prev) => !prev)}
         agentsAction={<AgentsButton compact={sidebarCollapsed} enabled={agentsEnabled}
           onOpen={() => setSettingsEntry("agents")} />}
+        settingsAction={<SettingsButton compact={sidebarCollapsed} onOpen={openSettings} />}
       />
       {!sidebarCollapsed && (
         <div
@@ -189,7 +192,7 @@ export function AppLayout({
       <div className="shell-workspace">
         <div className="shell-main-panel">
           <main className="app-content">{children}</main>
-          <StatusBar onStartTour={onStartTour} onOpenSettings={() => setSettingsEntry("settings")} />
+          <StatusBar onStartTour={onStartTour} onOpenSettings={openSettings} />
         </div>
         {sidePanel}
       </div>

@@ -3,6 +3,13 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { I18nProvider } from "../../lib/i18n";
 import { AppLayout } from "./AppLayout";
 
+function renderLayout() {
+  return render(<AppLayout onConnect={vi.fn()} onDisconnect={vi.fn()} onNewProfile={vi.fn()}
+    onEditProfile={vi.fn()} connectingProfileId={null} connectError={null} onClearError={vi.fn()}>
+    <div>Workspace</div>
+  </AppLayout>, { wrapper: I18nProvider });
+}
+
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("../../lib/tauri", () => ({ tauriInvoke: invoke }));
 vi.mock("../../features/terminal/useTerminal", () => ({
@@ -36,10 +43,7 @@ it("opens Agents directly in either sidebar layout, reflects effective access, a
       default: throw new Error(`Unexpected IPC: ${command}`);
     }
   });
-  render(<AppLayout onConnect={vi.fn()} onDisconnect={vi.fn()} onNewProfile={vi.fn()}
-    onEditProfile={vi.fn()} connectingProfileId={null} connectError={null} onClearError={vi.fn()}>
-    <div>Workspace</div>
-  </AppLayout>, { wrapper: I18nProvider });
+  renderLayout();
 
   const agents = () => screen.getByRole("button", { name: "Agentes" });
   expect(agents()).toHaveAttribute("title", "Agentes");
@@ -57,8 +61,26 @@ it("opens Agents directly in either sidebar layout, reflects effective access, a
   expect(dialog.getByRole("heading", { name: "Acceso de agentes" })).toBeInTheDocument();
   fireEvent.click(dialog.getByRole("button", { name: "×" }));
 
-  fireEvent.click(screen.getByRole("button", { name: "Ajustes" }));
+  fireEvent.click(within(screen.getByRole("contentinfo")).getByRole("button", { name: "Ajustes" }));
   expect(dialog.getByRole("heading", { name: "Ajustes" })).toBeInTheDocument();
   fireEvent.click(dialog.getByRole("button", { name: "Acceso de agentes" }));
   expect(dialog.getByRole("heading", { name: "Acceso de agentes" })).toBeInTheDocument();
+});
+
+it.each([false, true])("opens Settings from the sidebar footer (collapsed=%s)", async (collapsed) => {
+  localStorage.setItem("nexterm.sidebar.collapsed", String(collapsed));
+  invoke.mockImplementation(async (command) => {
+    if (command === "load_profiles") return [];
+    if (command === "agent_access_enabled") return { enabled: false, kill_switch: false };
+    throw new Error(`Unexpected IPC: ${command}`);
+  });
+  const { container } = renderLayout();
+  const footer = within(container.querySelector<HTMLElement>(collapsed ? ".sidebar-rail-footer" : ".sidebar-footer")!);
+  const settings = footer.getByRole("button", { name: "Ajustes" });
+  expect(settings).toHaveAttribute("title", "Ajustes");
+  expect(settings).toHaveTextContent(collapsed ? /^$/ : /Ajustes/);
+  expect(footer.getByRole("button", { name: "Agentes" })).toBeVisible();
+  expect(footer.getByRole("button", { name: "Contraseñas" })).toBeVisible();
+  fireEvent.click(settings);
+  expect(await within(screen.getByRole("dialog")).findByRole("heading", { name: "Ajustes" })).toBeVisible();
 });

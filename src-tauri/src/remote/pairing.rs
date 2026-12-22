@@ -13,6 +13,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{
+    audit::{Audit, Event, LocalResult},
     desktop::{Desktop, TerminalView},
     device_store::DeviceStore,
     pair_crypto::{encode, random, Key, Transcript},
@@ -35,6 +36,7 @@ pub(super) struct Gate {
     pub(super) stop: CancellationToken,
     pub(super) policy: Policy,
     pub(super) terminal_ui: Arc<Desktop>,
+    pub(super) audit: Arc<Audit>,
     #[cfg(test)]
     pub(super) elapsed_for_test: std::sync::atomic::AtomicU64,
 }
@@ -92,6 +94,15 @@ pub(crate) struct RemoteStatus {
     invite: Option<Uuid>,
     pending: Option<PairingView>,
     devices: Vec<DeviceView>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    revoked: BTreeSet<Uuid>,
+    #[serde(
+        rename = "settingsUnavailable",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    settings_unavailable: bool,
+    #[serde(rename = "disablePending", skip_serializing_if = "std::ops::Not::not")]
+    disable_pending: bool,
     #[serde(
         rename = "devicesUnavailable",
         skip_serializing_if = "std::ops::Not::not"
@@ -194,6 +205,7 @@ impl Gate {
         store: Arc<dyn DeviceStore>,
         policy: Policy,
         terminal_ui: Desktop,
+        audit: Arc<Audit>,
     ) -> Self {
         Self {
             data: Mutex::default(),
@@ -204,6 +216,7 @@ impl Gate {
             stop: CancellationToken::new(),
             policy,
             terminal_ui: Arc::new(terminal_ui),
+            audit,
             #[cfg(test)]
             elapsed_for_test: 0.into(),
         }
@@ -227,9 +240,15 @@ impl Gate {
     pub(super) fn invalidate(&self) {
         let mut state = self.data.lock().unwrap();
         self.stop.cancel();
-        let pending = state.pending.is_some();
+        let pending = state.pending.take();
         *state = State::default();
-        if pending {
+        if let Some(pending) = pending {
+            self.audit.record(
+                Event::Pairing,
+                Some(pending.transcript.device),
+                None,
+                Code::Canceled,
+            );
             self.terminal_ui.pairing_changed();
         }
     }
@@ -239,7 +258,9 @@ impl Gate {
         if !self.live() {
             return Err(Code::Unauthenticated);
         }
-        if data.expire(self.now()) {
+        if let Some(device) = data.expire(self.now()) {
+            self.audit
+                .record(Event::Pairing, Some(device), None, Code::PairingExpired);
             self.terminal_ui.pairing_changed();
         }
         Ok(data)
@@ -282,6 +303,8 @@ impl Gate {
         let mut state = self.state().map_err(local_error)?;
         if !approve && state.invite.as_ref().is_some_and(|i| i.id == id) {
             state.invite = None;
+            self.audit
+                .record(Event::Pairing, None, None, Code::Canceled);
             return Ok(());
         }
         let pending = state
@@ -291,49 +314,69 @@ impl Gate {
             .ok_or_else(|| local_error(Code::PairingExpired))?;
         if !approve {
             let pending = state.pending.take().unwrap();
-            tracing::info!(device_id = %pending.transcript.device, "Remote pairing denied");
+            self.audit.record(
+                Event::Pairing,
+                Some(pending.transcript.device),
+                None,
+                LocalResult::Denied,
+            );
             let _ = pending.reply.send(Err(Code::PairingDenied));
             self.terminal_ui.pairing_changed();
             return Ok(());
         }
-        let mut registry = Registry::load(self.store.as_ref())?.unwrap_or_else(|| Registry {
-            desktop: pending.desktop,
-            devices: BTreeMap::new(),
-            revoked: BTreeSet::new(),
-        });
         let device = pending.transcript.device;
+        let mut registry = Registry::load(self.store.as_ref())
+            .inspect_err(|_| {
+                self.audit
+                    .record(Event::Pairing, Some(device), None, LocalResult::Failed);
+            })?
+            .unwrap_or_else(|| Registry {
+                desktop: pending.desktop,
+                devices: BTreeMap::new(),
+                revoked: BTreeSet::new(),
+            });
         if registry.desktop != pending.desktop || !Registry::can_enroll(Some(&registry), device) {
+            self.audit
+                .record(Event::Pairing, Some(device), None, Code::Unauthenticated);
             return Err(local_error(Code::Unauthenticated));
         }
         // Recheck after storage reads, just before committing one-use approval.
         if !self.live() || self.now() >= pending.expires || pending.reply.is_closed() {
+            self.audit
+                .record(Event::Pairing, Some(device), None, Code::PairingExpired);
             return Err(local_error(Code::PairingExpired));
         }
-        let pending = state.pending.take().unwrap();
-        self.terminal_ui.pairing_changed();
         let proof = pending
             .transcript
             .tag(&pending.key, b"nexterm-v1/pair/accept\0");
         registry.devices.insert(
             device,
             Device {
-                name: pending.view.name,
-                key: pending.key,
+                name: pending.view.name.clone(),
+                key: Key(pending.key.0),
             },
         );
-        if let Err(error) = registry.save(self.store.as_ref()) {
+        let saved = registry.save(self.store.as_ref());
+        // Only resolve the one-use decision once persistence has reported its
+        // result. A write failure still denies this attempt on the wire.
+        let pending = state.pending.take().unwrap();
+        self.terminal_ui.pairing_changed();
+        if let Err(error) = saved {
+            self.audit
+                .record(Event::Pairing, Some(device), None, LocalResult::Failed);
             let _ = pending.reply.send(Err(Code::PairingDenied));
             return Err(error);
         }
         state.peers.insert(device, Arc::downgrade(&pending.link));
-        tracing::info!(device_id = %device, "Remote pairing approved");
+        self.audit
+            .record(Event::Pairing, Some(device), None, LocalResult::Allowed);
         let _ = pending.reply.send(Ok(proof));
         Ok(())
     }
 }
 
 impl State {
-    fn expire(&mut self, now: Instant) -> bool {
+    fn expire(&mut self, now: Instant) -> Option<Uuid> {
         if self
             .invite
             .as_ref()
@@ -345,11 +388,12 @@ impl State {
             .pending
             .as_ref()
             .is_some_and(|p| now >= p.expires || p.reply.is_closed());
-        if pending_expired {
-            self.pending = None;
-        }
         self.peers.retain(|_, link| link.strong_count() > 0);
-        pending_expired
+        if pending_expired {
+            self.pending.take().map(|p| p.transcript.device)
+        } else {
+            None
+        }
     }
 
     pub(super) fn reserve(
@@ -388,17 +432,18 @@ impl State {
 
 pub(super) fn status(
     gate: Option<Arc<Gate>>,
-    store: &dyn DeviceStore,
+    registry: Result<Option<Registry>, AppError>,
+    settings_unavailable: bool,
+    disable_pending: bool,
     unlocked: bool,
 ) -> RemoteStatus {
     let state = gate.as_ref().and_then(|g| g.state().ok());
-    let registry = Registry::load(store);
     let devices_unavailable = registry.is_err();
-    let devices = registry
+    let (devices, revoked) = registry
         .ok()
         .flatten()
         .map(|registry| {
-            registry
+            let devices = registry
                 .devices
                 .into_iter()
                 .map(|(id, device)| DeviceView {
@@ -415,12 +460,16 @@ pub(super) fn status(
                                     .load(std::sync::atomic::Ordering::Relaxed)
                         }),
                 })
-                .collect()
+                .collect();
+            (devices, registry.revoked)
         })
         .unwrap_or_default();
     let live = gate.as_ref().filter(|g| g.live());
     RemoteStatus {
         devices_unavailable,
+        settings_unavailable,
+        disable_pending,
+        revoked,
         terminals: live.map_or_else(Vec::new, |g| g.terminal_ui.terminals()),
         enabled: state.is_some(),
         unlocked,
@@ -450,7 +499,6 @@ pub(super) fn revoke(
         }
         gate.policy.revoke_device(id);
     }
-    tracing::info!(device_id = %id, "Remote device revoked");
     Ok(())
 }
 

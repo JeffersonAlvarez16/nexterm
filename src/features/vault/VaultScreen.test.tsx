@@ -32,6 +32,58 @@ beforeAll(() => {
 
 import { VaultScreen } from "./VaultScreen";
 
+it.each([
+  { available: true, enabled: true },
+  { available: true, enabled: false },
+  { available: false, enabled: true },
+])("only offers turning off available phone access when it is on: %j", async ({ available, enabled }) => {
+  vi.clearAllMocks();
+  mockTauriInvoke.mockImplementation(async (cmd: string) => {
+    if (cmd === "remote_access_available") return available;
+    if (cmd === "remote_status") return { enabled };
+    if (cmd === "disable_remote_access") enabled = false;
+  });
+  render(<VaultScreen vaultExists onUnlocked={vi.fn()} />);
+  if (available && enabled) {
+    const button = await screen.findByRole("button", { name: "remote.turnOff" });
+    expect(screen.getByText("remote.lockedNotice")).toBeVisible();
+    fireEvent.click(button);
+    await waitFor(() => expect(button).not.toBeInTheDocument());
+    expect(mockTauriInvoke).toHaveBeenCalledWith("disable_remote_access");
+    expect(screen.queryByText("remote.lockedNotice")).not.toBeInTheDocument();
+  } else {
+    await waitFor(() => expect(mockTauriInvoke).toHaveBeenCalledWith(available ? "remote_status" : "remote_access_available"));
+    expect(screen.queryByRole("button", { name: "remote.turnOff" })).not.toBeInTheDocument();
+    if (!available) expect(mockTauriInvoke).not.toHaveBeenCalledWith("remote_status");
+  }
+  expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "remote.pair" })).not.toBeInTheDocument();
+  expect(mockTauriInvoke).not.toHaveBeenCalledWith("enable_remote_access");
+});
+
+it("offers to retry saving off after the listener has already stopped", async () => {
+  mockTauriInvoke.mockClear();
+  let enabled = true;
+  let disablePending = false;
+  let attempts = 0;
+  mockTauriInvoke.mockImplementation(async (cmd: string) => {
+    if (cmd === "remote_access_available") return true;
+    if (cmd === "remote_status") return { enabled, disablePending };
+    if (cmd === "disable_remote_access") {
+      enabled = false;
+      disablePending = ++attempts === 1;
+      if (disablePending) throw new Error("Cannot save");
+    }
+  });
+  render(<VaultScreen vaultExists onUnlocked={vi.fn()} />);
+  fireEvent.click(await screen.findByRole("button", { name: "remote.turnOff" }));
+  expect(await screen.findByText("remote.disableError")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "remote.retryDisable" }));
+  await waitFor(() => expect(screen.queryByText("remote.disableError")).not.toBeInTheDocument());
+  expect(attempts).toBe(2);
+  expect(mockTauriInvoke).not.toHaveBeenCalledWith("enable_remote_access");
+});
+
 describe("VaultScreen secret hygiene", () => {
   beforeEach(() => {
     vi.clearAllMocks();

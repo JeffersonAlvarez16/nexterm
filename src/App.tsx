@@ -29,6 +29,7 @@ import { CriticalUpdateScreen } from "./features/updater/CriticalUpdateScreen";
 import { TerminalTabs } from "./features/terminal/TerminalTabs";
 import { SessionViewToggle } from "./features/terminal/SessionViewToggle";
 import { PairingApprovalDialog } from "./features/remote/PairingApprovalDialog";
+import { useRemoteAvailability } from "./features/remote/useRemoteAvailability";
 import { AgentApprovalDialog } from "./features/agents/AgentApprovalDialog";
 import "./styles/agents.css";
 import { RemoteEditCoordinator } from "./features/sftp/RemoteEditCoordinator";
@@ -325,6 +326,7 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 	} = useSessionStore();
 	const { profiles } = useProfileStore();
 	const { t } = useI18n();
+	const remoteAvailable = useRemoteAvailability();
 
 	// App-global passwords section. When open it takes over the main content
 	// area as a full-screen view, independent of any SSH session. Navigating to
@@ -621,7 +623,7 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 
 	return (
 		<>
-			{import.meta.env.DEV && import.meta.env.VITE_EXPERIMENTAL_REMOTE === "1" && <PairingApprovalDialog />}
+			{remoteAvailable && <PairingApprovalDialog />}
 			<AppLayout
 				onConnect={handleConnect}
 				onDisconnect={handleDisconnect}

@@ -28,13 +28,70 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
-it("only mounts the experimental remote controls when selected in development", () => {
-  vi.stubEnv("VITE_EXPERIMENTAL_REMOTE", "1");
+it.each([true, false])("uses backend platform availability in a release build (available=%s)", async available => {
   vi.stubEnv("DEV", false);
+  vi.mocked(invoke).mockImplementation(async cmd => {
+    if (cmd === "remote_access_available") return available;
+    if (cmd === "remote_status") return {
+      enabled: false, unlocked: true, invite: null, pending: null,
+      devices: [{ id: "d1", name: "Previously paired phone", connected: false }],
+      revoked: ["revoked-device"], settingsUnavailable: true,
+    };
+  });
   render(<SettingsDialog open onClose={() => {}} />);
   expect(screen.getByText("settings.theme")).toBeInTheDocument();
-  expect(screen.queryByText("remote.title")).not.toBeInTheDocument();
-  expect(invoke).not.toHaveBeenCalled();
+  if (available) {
+    expect(await screen.findByText("remote.title")).toBeInTheDocument();
+    expect(await screen.findByText("remote.settingsUnavailable")).toBeVisible();
+    expect(screen.getByRole("checkbox", { name: "remote.toggle" })).toBeDisabled();
+    expect(screen.getByText("Previously paired phone")).toBeVisible();
+    expect(screen.getByRole("list", { name: "remote.revokedDevices" })).toHaveTextContent("revoked-device");
+  } else {
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("remote_access_available", undefined));
+    expect(screen.queryByText("remote.title")).not.toBeInTheDocument();
+    expect(invoke).not.toHaveBeenCalledWith("remote_status");
+  }
+});
+
+it.each([false, true])("confirms recovery without enabling access (damaged registry: %s)", async devicesUnavailable => {
+  let damaged = true;
+  vi.mocked(invoke).mockImplementation(async cmd => {
+    if (cmd === "reset_remote_access") { damaged = false; return; }
+    if (cmd === "remote_status") return {
+      enabled: false, unlocked: true, invite: null, pending: null,
+      settingsUnavailable: damaged && !devicesUnavailable,
+      devicesUnavailable: damaged && devicesUnavailable,
+      devices: devicesUnavailable ? [] : [{ id: "d1", name: "Preserved phone", connected: false }],
+    };
+  });
+  render(<RemoteSettings />);
+  fireEvent.click(await screen.findByRole("button", { name: "remote.resetAccess" }));
+  expect(screen.getByText(devicesUnavailable ? "remote.resetDevicesConfirm" : "remote.resetSettingsConfirm")).toBeVisible();
+  expect(invoke).not.toHaveBeenCalledWith("reset_remote_access");
+  fireEvent.click(screen.getByRole("button", { name: "general.cancel" }));
+  expect(invoke).not.toHaveBeenCalledWith("reset_remote_access");
+  fireEvent.click(screen.getByRole("button", { name: "remote.resetAccess" }));
+  fireEvent.click(screen.getByRole("button", { name: "remote.resetConfirm" }));
+  await waitFor(() => expect(screen.queryByRole("button", { name: "remote.resetAccess" })).not.toBeInTheDocument());
+  expect(invoke).toHaveBeenCalledWith("reset_remote_access");
+  expect(invoke).not.toHaveBeenCalledWith("enable_remote_access");
+  expect(screen.getByRole("checkbox", { name: "remote.toggle" })).not.toBeChecked();
+  if (!devicesUnavailable) expect(screen.getByText("Preserved phone")).toBeVisible();
+});
+
+it("offers a retry for a failed disable even when no listener is running", async () => {
+  let disablePending = true;
+  vi.mocked(invoke).mockImplementation(async cmd => {
+    if (cmd === "disable_remote_access") disablePending = false;
+    if (cmd === "remote_status") return {
+      enabled: false, unlocked: true, disablePending, invite: null, pending: null, devices: [],
+    };
+  });
+  render(<RemoteSettings />);
+  fireEvent.click(await screen.findByRole("button", { name: "remote.retryDisable" }));
+  expect(invoke).toHaveBeenCalledWith("disable_remote_access");
+  expect(invoke).not.toHaveBeenCalledWith("enable_remote_access");
+  await waitFor(() => expect(screen.queryByText("remote.disableError")).not.toBeInTheDocument());
 });
 
 it("can disable remote access while the vault is locked without permitting enrollment", async () => {
@@ -161,4 +218,17 @@ it("lists active phone terminals and closes exactly the selected one", async () 
   await waitFor(() => expect(invoke).toHaveBeenCalledWith("remote_terminal_close", { id: "one" }));
   await waitFor(() => expect(screen.queryByText("One")).not.toBeInTheDocument());
   expect(screen.getByText("Two")).toBeInTheDocument();
+});
+
+it("never offers to reset damaged phone access while the vault is locked", async () => {
+  vi.mocked(invoke).mockImplementation(async cmd => {
+    if (cmd === "remote_status") return {
+      enabled: false, unlocked: false, invite: null, pending: null, devices: [],
+      settingsUnavailable: true, devicesUnavailable: true,
+    };
+  });
+  render(<RemoteSettings />);
+  expect(await screen.findByText("remote.settingsUnavailable")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "remote.resetAccess" })).not.toBeInTheDocument();
+  expect(invoke).not.toHaveBeenCalledWith("reset_remote_access");
 });

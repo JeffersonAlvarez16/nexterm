@@ -16,6 +16,7 @@ use crate::{
 };
 
 use super::{
+    audit::{Activity, Event},
     desktop::{ActiveRegistration, Desktop, Fence},
     pairing::{Gate, Link},
     policy::Share,
@@ -38,12 +39,12 @@ impl Target {
             #[cfg(test)]
             Self::Fixture(ssh) => ssh.open(stop).await,
         }
-        .map_err(|error| terminal_failed("channel_open", error))
+        .map_err(|_| terminal_failed("channel_open"))
     }
 }
 
-fn terminal_failed(stage: &'static str, error: impl std::fmt::Display) -> Code {
-    tracing::warn!(stage, error = %error, "Remote terminal SSH operation failed");
+fn terminal_failed(stage: &'static str) -> Code {
+    tracing::warn!(stage, "Remote terminal SSH operation failed");
     Code::TerminalFailed
 }
 
@@ -90,6 +91,7 @@ pub(super) struct Pty {
     pub(super) share: Share,
     pub(super) input: mpsc::Sender<Input>,
     stop: CancellationToken,
+    pub(super) audit: Activity,
     device: Uuid,
     session_label: String,
     registration: Option<ActiveRegistration>,
@@ -98,6 +100,7 @@ pub(super) struct Pty {
 impl Pty {
     pub(super) fn announce(&mut self, desktop: &Arc<Desktop>, id: u32) {
         self.announced = true;
+        self.audit.opened_terminal();
         if !self.ended {
             self.registration = Some(desktop.track(
                 self.device,
@@ -156,6 +159,12 @@ pub(super) async fn start(
         ended: false,
         announced: false,
         share: share.clone(),
+        audit: Activity::new(
+            gate.audit.clone(),
+            Event::TerminalOpen,
+            device,
+            params.session,
+        ),
         device,
         session_label,
         registration: None,
@@ -182,7 +191,7 @@ pub(super) async fn start(
                         request_phone_shell(&mut channel).await
                     })
                     .await
-                    .map_err(|error| terminal_failed(stage, error))?;
+                    .map_err(|_| terminal_failed(stage))?;
                     emit(&output, id, Output::Opened).await?;
                     loop {
                         if !gate.live() || !fence.live() { return Err(Code::SessionGone); }
@@ -190,11 +199,11 @@ pub(super) async fn start(
                             command = commands.recv() => match command {
                                 Some(Input::Data(data)) => {
                                     channel.data(data.as_slice()).await
-                                        .map_err(|error| terminal_failed("data", error))?;
+                                        .map_err(|_| terminal_failed("data"))?;
                                     emit(&output, id, Output::Consumed(data.len() as u32)).await?;
                                 }
                                 Some(Input::Resize(cols, rows)) => channel.window_change(cols, rows, 0, 0).await
-                                    .map_err(|error| terminal_failed("window_change", error))?,
+                                    .map_err(|_| terminal_failed("window_change"))?,
                                 None => return Ok(()),
                             },
                             msg = channel.wait() => match msg {

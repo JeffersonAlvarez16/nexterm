@@ -199,28 +199,37 @@ pub async fn vault_reset(
 
 pub(crate) async fn reset_vault_at(state: &AppState, data_dir: &Path) -> Result<(), AppError> {
     let mut vault_guard = state.vault.lock().await;
-    #[cfg(all(desktop, unix))]
-    state.remote.reset(data_dir).await?;
-
-    // 1. Delete the vault file from disk (if it exists)
     let vault_path = data_dir.join("vault.json");
-    if vault_path.exists() {
-        std::fs::remove_file(&vault_path)
-            .map_err(|e| AppError::VaultError(format!("Failed to delete vault file: {e}")))?;
+    let vault_exists = match std::fs::symlink_metadata(&vault_path) {
+        Ok(meta) if !meta.is_dir() => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        _ => {
+            return Err(AppError::VaultError(
+                "Cannot reset an inaccessible or unsafe vault file".into(),
+            ))
+        }
+    };
+    let commit = || {
+        if vault_exists {
+            std::fs::remove_file(&vault_path)
+                .map_err(|e| AppError::VaultError(format!("Failed to delete vault file: {e}")))?;
+        }
+        let _ = std::fs::remove_file(vault_path.with_extension("json.tmp"));
+        // The remote registry was already invalidated. From this point
+        // onward only best-effort scratch cleanup and in-memory clearing remain.
+        if let Some(ref mut vault) = *vault_guard {
+            vault.lock();
+        }
+        *vault_guard = None;
+        Ok(())
+    };
+    #[cfg(all(desktop, unix))]
+    return state.remote.reset_for_vault(data_dir, commit).await;
+    #[cfg(not(all(desktop, unix)))]
+    {
+        let mut commit = commit;
+        commit()
     }
-    // Also remove any lingering temp file from atomic writes
-    let tmp_path = vault_path.with_extension("json.tmp");
-    if tmp_path.exists() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-
-    // 2. Clear the vault from AppState (lock + drop)
-    if let Some(ref mut vault) = *vault_guard {
-        vault.lock(); // zeroize derived key from memory
-    }
-    *vault_guard = None;
-
-    Ok(())
 }
 
 // ─── Credential Commands ────────────────────────────────
@@ -650,6 +659,67 @@ mod tests {
             matches!(unlock.await, Err(AppError::VaultError(ref msg)) if msg.starts_with("Failed to read vault file: "))
         );
         assert!(state.vault.lock().await.is_none());
+    }
+
+    #[cfg(unix)]
+    async fn compare_vault_entry_reset(kind: &str, removes_entry: bool) {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().canonicalize().unwrap();
+        let vault = path.join("vault.json");
+        let target = path.join("untouched");
+        std::fs::write(&target, b"untouched").unwrap();
+        let _socket = match kind {
+            "symlink" => {
+                symlink(&target, &vault).unwrap();
+                None
+            }
+            "dangling symlink" => {
+                symlink(path.join("missing"), &vault).unwrap();
+                None
+            }
+            "socket" => Some(UnixListener::bind(&vault).unwrap()),
+            "directory" => {
+                std::fs::create_dir(&vault).unwrap();
+                None
+            }
+            _ => unreachable!(),
+        };
+        let result = reset_vault_at(&AppState::default(), &path).await;
+        assert_eq!(result.is_ok(), removes_entry, "{kind}: {result:?}");
+        assert_eq!(
+            std::fs::symlink_metadata(&vault).is_ok(),
+            !removes_entry,
+            "{kind}"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+    }
+
+    // Main (f176252) used remove_file: unlink live symlinks and special files,
+    // reject directories. The explicit no-follow rule also unlinks dangling links.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vault_reset_unlinks_a_live_symlink_as_on_main() {
+        compare_vault_entry_reset("symlink", true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vault_reset_unlinks_a_special_file_as_on_main() {
+        compare_vault_entry_reset("socket", true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vault_reset_rejects_a_directory_as_on_main() {
+        compare_vault_entry_reset("directory", false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vault_reset_unlinks_a_dangling_symlink() {
+        compare_vault_entry_reset("dangling symlink", true).await;
     }
 
     #[tokio::test]

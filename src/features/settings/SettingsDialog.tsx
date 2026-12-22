@@ -11,6 +11,7 @@ import { useEffect, useState } from "react";
 import { Dialog } from "../../components/ui/Dialog";
 import { Button } from "../../components/ui/Button";
 import { RemoteSettings } from "../remote/RemoteSettings";
+import { useRemoteAvailability } from "../remote/useRemoteAvailability";
 import { AgentsSettings } from "../agents/AgentsSettings";
 import { useI18n, type Locale } from "../../lib/i18n";
 import { useThemeStore } from "../../stores/themeStore";
@@ -35,6 +36,7 @@ export function SettingsDialog({ open, onClose, startInAgents = false, onAgentAc
   const { t, locale, setLocale } = useI18n();
   const [sectionOverride, setSectionOverride] = useState<boolean>();
   const showAgents = open && (sectionOverride ?? startInAgents);
+  const remoteAvailable = useRemoteAvailability(open && !showAgents);
 
   useEffect(() => {
     if (!open) setSectionOverride(undefined);
@@ -197,7 +199,7 @@ export function SettingsDialog({ open, onClose, startInAgents = false, onAgentAc
           </p>
         </section>
 
-        {open && import.meta.env.DEV && import.meta.env.VITE_EXPERIMENTAL_REMOTE === "1" && <RemoteSettings />}
+        {open && remoteAvailable && <RemoteSettings />}
 
         <div className="dialog-actions">
           <Button type="button" variant="secondary" onClick={onClose}>

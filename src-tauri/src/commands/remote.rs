@@ -1,4 +1,4 @@
-//! Local experimental settings commands; none are dispatched from the socket.
+//! Local phone access commands; none are dispatched from the socket.
 
 use serde_json::Value;
 use tauri::{AppHandle, State, Window};
@@ -8,7 +8,7 @@ use crate::{error::AppError, state::AppState};
 
 #[cfg(all(desktop, unix))]
 fn local_window(window: &Window) -> Result<(), AppError> {
-    if !crate::remote::EXPERIMENTAL_AVAILABLE {
+    if !crate::remote::AVAILABLE {
         return Err(unsupported());
     }
     if window.label() != "main" {
@@ -29,7 +29,19 @@ fn local_data_dir(app: &AppHandle, window: &Window) -> Result<std::path::PathBuf
 }
 
 fn unsupported() -> AppError {
-    AppError::Other("Experimental remote access is unavailable in this build".into())
+    AppError::Other("Phone access is only available on macOS".into())
+}
+
+#[tauri::command]
+pub fn remote_access_available() -> bool {
+    #[cfg(all(desktop, unix))]
+    {
+        crate::remote::AVAILABLE
+    }
+    #[cfg(not(all(desktop, unix)))]
+    {
+        false
+    }
 }
 
 #[cfg(all(desktop, unix))]
@@ -47,7 +59,7 @@ fn pairing_notifier(app: AppHandle) -> impl Fn() + Send + Sync + 'static {
 #[cfg(all(desktop, unix))]
 pub(crate) fn restore_at_startup(app: AppHandle) {
     use tauri::Manager;
-    if !cfg!(target_os = "macos") {
+    if !crate::remote::AVAILABLE {
         return;
     }
     let Ok(data) = app.path().app_data_dir() else {
@@ -56,19 +68,15 @@ pub(crate) fn restore_at_startup(app: AppHandle) {
     };
     let state = app.state::<AppState>();
     let remote = state.remote.clone();
-    // Bind the registry path before IPC can unlock or reset the vault. A release
-    // build must still be able to migrate or clear devices without serving peers.
+    // Set up the registry before IPC can unlock or reset the vault.
     #[cfg(all(target_os = "macos", not(test)))]
     remote.configure_store(&data);
-    if !crate::remote::EXPERIMENTAL_AVAILABLE {
-        return;
-    }
     let vault = state.vault.clone();
     let sessions = state.sessions.clone();
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
         let profiles = state.profiles.lock().await;
-        if let Err(error) = remote
+        if remote
             .restore_with_notifications(
                 &data,
                 vault,
@@ -77,8 +85,9 @@ pub(crate) fn restore_at_startup(app: AppHandle) {
                 pairing_notifier(app.clone()),
             )
             .await
+            .is_err()
         {
-            tracing::warn!(%error, "Could not restore remote access");
+            tracing::warn!("Could not restore remote access");
         }
     });
 }
@@ -91,6 +100,10 @@ pub async fn enable_remote_access(
 ) -> Result<(), AppError> {
     #[cfg(all(desktop, unix))]
     {
+        local_window(&window)?;
+        // Reject before consulting profiles. The backend checks again while
+        // holding the vault for the full enable transaction (profiles -> vault).
+        crate::remote::require_unlocked(&state.vault).await?;
         let data = local_data_dir(&app, &window)?;
         let profiles = state.profiles.lock().await;
         state
@@ -124,6 +137,26 @@ pub async fn disable_remote_access(
             .disable(&local_data_dir(&app, &window)?)
             .await?;
         Ok(())
+    }
+    #[cfg(not(all(desktop, unix)))]
+    {
+        let _ = (app, window, state);
+        Err(unsupported())
+    }
+}
+
+#[tauri::command]
+pub async fn reset_remote_access(
+    app: AppHandle,
+    window: Window,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    #[cfg(all(desktop, unix))]
+    {
+        state
+            .remote
+            .repair(&local_data_dir(&app, &window)?, &state.vault)
+            .await
     }
     #[cfg(not(all(desktop, unix)))]
     {

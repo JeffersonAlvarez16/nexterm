@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::commands::sftp::session_sftp;
 
 use super::{
+    audit::{Activity, Event as AuditEvent, Outcome},
     auth_peer::Peer,
     desktop::Fence,
     policy::Share,
@@ -103,6 +104,7 @@ pub(super) enum Event {
 
 pub(super) struct Download {
     pub(super) fence: Fence,
+    pub(super) audit: Activity,
     pub(super) pending: Option<String>,
     pub(super) bytes: u64,
     pub(super) sequence: u64,
@@ -158,11 +160,18 @@ pub(super) async fn start(
     };
     let download = channel.map(|_| Download {
         fence: fence.clone(),
+        audit: Activity::new(
+            gate.audit.clone(),
+            AuditEvent::Download,
+            device,
+            params.session,
+        ),
         pending: Some(rid.clone()),
         bytes: 0,
         sequence: 0,
         written: None,
     });
+    let session = params.session;
     tokio::spawn(async move {
         let (_link, _permit) = (link, permit);
         let result = async {
@@ -191,6 +200,17 @@ pub(super) async fn start(
         let event = if channel.is_some() {
             Event::End(result.map(drop))
         } else {
+            let event = match kind {
+                Kind::List => AuditEvent::List,
+                Kind::Stat => AuditEvent::Stat,
+                Kind::Download => AuditEvent::Download,
+            };
+            gate.audit.record(
+                event,
+                Some(device),
+                Some(session),
+                Outcome::from_error(result.as_ref().err().copied()),
+            );
             Event::Metadata(rid, fence.share, result)
         };
         let _ = events.send((channel.unwrap_or(0), event)).await;
