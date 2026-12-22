@@ -1246,3 +1246,101 @@ it("a late Save & Connect cannot replace a password saved meanwhile for the same
 	await act(async () => pending.resolve("s"));
 	expect(stored).toEqual(["new"]);
 });
+
+describe("secrets saved while another connection is pending", () => {
+	const calls = (name: string) =>
+		vi.mocked(tauriInvoke).mock.calls.filter(([cmd]) => cmd === name).map(([, args]) => args!);
+	const userId = makeProfile("p").users[0]!.id;
+
+	beforeEach(() => {
+		resetStore();
+		useProfileStore.setState({ profiles: [makeProfile("p"), makeProfile("q")] });
+		vi.mocked(tauriInvoke).mockReset();
+	});
+
+	it.each(["pending", "failed"])("does not remember a secret for a changed server while its reload is %s", async (mode) => {
+		const auth = deferConnect();
+		const load = deferConnect();
+		vi.mocked(tauriInvoke).mockImplementation(async (cmd) => {
+			if (cmd === "connect") return auth.promise;
+			if (cmd === "save_profile") return "p";
+			if (cmd === "load_profiles") return load.promise;
+			return [];
+		});
+		const { result } = renderConnection();
+		act(() => void result.current.connect("p", "old", userId, true));
+		await act(async () => {
+			useProfileStore.getState().saveProfile({ ...makeProfile("p"), host: "other.example" }).catch(() => {});
+		});
+		if (mode === "failed") await act(async () => load.reject(new Error("disk")));
+		await act(async () => auth.resolve("s"));
+		expect(calls("connect")).toHaveLength(1);
+		expect(calls("store_credential")).toEqual([]);
+	});
+
+	it("a queued connect drops its secret when the profile was saved again meanwhile", async () => {
+		const first = deferConnect();
+		const edited = { ...makeProfile("p"), host: "other.example" };
+		vi.mocked(tauriInvoke).mockImplementation(async (cmd, args) => {
+			if (cmd === "connect") return args!.profileId === "q" ? first.promise : "s";
+			if (cmd === "save_profile") return "p";
+			if (cmd === "load_profiles") return [edited, makeProfile("q")];
+			return [];
+		});
+		const { result } = renderConnection();
+		act(() => void result.current.connect("q"));
+		act(() => void result.current.connect("p", "old", userId, true));
+		await act(async () => {
+			await useProfileStore.getState().saveProfile(edited);
+			await useProfileStore.getState().storeCredential("p", userId, "new");
+		});
+		await act(async () => first.resolve("q-session"));
+		expect(calls("connect").map(({ profileId, password }) => [profileId, password])).toEqual([["q", null], ["p", null]]);
+		expect(calls("store_credential").map(({ value }) => value)).toEqual(["new"]);
+	});
+
+	it("a queued connect keeps its secret when nothing changed", async () => {
+		const first = deferConnect();
+		vi.mocked(tauriInvoke).mockImplementation(async (cmd, args) =>
+			cmd === "connect" && args!.profileId === "q" ? first.promise : "s");
+		const { result } = renderConnection();
+		act(() => void result.current.connect("q"));
+		act(() => void result.current.connect("p", "pw", userId, true));
+		await act(async () => first.resolve("q-session"));
+		expect(calls("connect")[1]).toMatchObject({ profileId: "p", password: "pw" });
+		expect(calls("store_credential").map(({ value }) => value)).toEqual(["pw"]);
+	});
+
+	it("remembers the secret when a reload only reorders the bastion fields", async () => {
+		const auth = deferConnect();
+		const jump = { id: "j", host: "jump.example", port: 22, user: "ops", authMethod: { type: "password" as const } };
+		useProfileStore.setState({ profiles: [{ ...makeProfile("p"), jumpHost: jump }] });
+		vi.mocked(tauriInvoke).mockImplementation(async (cmd) => (cmd === "connect" ? auth.promise : []));
+		const { result } = renderConnection();
+		act(() => void result.current.connect("p", "pw", userId, true));
+		const { authMethod, ...rest } = jump;
+		act(() => useProfileStore.setState({ profiles: [{ ...makeProfile("p"), jumpHost: { authMethod, ...rest } }] }));
+		await act(async () => auth.resolve("s"));
+		expect(calls("store_credential")).toHaveLength(1);
+	});
+
+	it("a connection test cancelled while saving stores no secret", async () => {
+		installNativeDialog();
+		const save = deferConnect();
+		vi.mocked(tauriInvoke).mockImplementation(async (cmd) => {
+			if (cmd === "test_connection") return { authenticated: true, message: "ok", hostKey: "trusted" };
+			if (cmd === "save_profile") return save.promise;
+			if (cmd === "load_profiles") return [makeProfile("p")];
+			return [];
+		});
+		const view = render(createElement(I18nProvider, null, createElement(ConnectionDialog, {
+			open: true, editProfileId: "p", onClose: vi.fn(),
+		})));
+		fireEvent.change(view.container.querySelector(".cd-user-row input[type=password]")!, { target: { value: "pw" } });
+		await act(async () => { fireEvent.click(view.container.querySelector(".cd-user-row-connect")!); });
+		expect(calls("save_profile")).toHaveLength(1);
+		fireEvent.click(screen.getByText(en["connection.cancel"]));
+		await act(async () => save.resolve("p"));
+		expect(calls("store_credential")).toEqual([]);
+	});
+});

@@ -583,7 +583,7 @@ export function ConnectionDialog({
           // Keep the saved ID even if the following credential write fails.
           if (isCurrent()) setProfile((p) => ({ ...p, id }));
           errorKind = "vault.storeCredentialFailed";
-          if (pw) await storeCredential(id, user.id, pw, secretType(user));
+          if (pw && isCurrent()) await storeCredential(id, user.id, pw, secretType(user));
         } catch (error) {
           reportSaveError(formSession, error, errorKind);
         }

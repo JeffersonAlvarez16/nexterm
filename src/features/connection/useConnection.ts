@@ -36,7 +36,7 @@ type AuthRequest = Exclude<SessionStateEvent, { event: "stateChanged" }>;
 const QUEUED_CONNECT_TIMEOUT_MS = 180_000;
 
 interface ConnectionAttempt {
-	/** Credential writes seen for this user when the attempt started. */
+	/** Profile and credential saves seen when this connection was requested. */
 	credentialRevision: number;
 	profile: ConnectionProfile;
 	user: UserCredential;
@@ -113,8 +113,13 @@ function isSecretStillCurrent({ profile, user, credentialRevision: started }: Co
 	const current = useProfileStore.getState().profiles.find((p) => p.id === profile.id);
 	const currentUser = current?.users.find((u) => u.id === user.id);
 	if (!current || !currentUser) return false;
-	const target = (p: typeof profile, u: typeof user) =>
-		JSON.stringify([p.host, p.port, p.jumpHost ?? null, u.username, u.authMethod]);
+	const auth = (method: UserCredential["authMethod"] | NonNullable<ConnectionProfile["jumpHost"]>["authMethod"]) =>
+		[method.type, "privateKeyPath" in method ? method.privateKeyPath : null];
+	const target = ({ host, port, jumpHost: jump }: ConnectionProfile, u: UserCredential) =>
+		JSON.stringify([
+			host, port, u.username, auth(u.authMethod),
+			jump ? [jump.id, jump.host, jump.port, jump.user, auth(jump.authMethod)] : null,
+		]);
 	return target(current, currentUser) === target(profile, user)
 		&& credentialRevision(profile.id, user.id) === started;
 }
@@ -289,6 +294,7 @@ export function useConnection(
 
 	const connect = useCallback(
 		async (profileId: string, password?: string, userId?: string, remember = false) => {
+			let requestedRevision: number | undefined;
 			for (;;) {
 				const active = activeAttemptRef.current;
 				if (active?.profile.id === profileId) return;
@@ -308,6 +314,15 @@ export function useConnection(
 					return;
 				}
 
+				const revision = credentialRevision(profile.id, user.id);
+				requestedRevision ??= revision;
+				if (revision !== requestedRevision) {
+					// The profile or its secret was saved while this connect was queued:
+					// the typed secret may belong to another server. Use the saved one.
+					password = undefined;
+					remember = false;
+				}
+
 				if (active) {
 					// Keep one auth flow at a time, but don't let it hold the queue indefinitely.
 					active.queueTimeout ??= setTimeout(() => {
@@ -324,7 +339,7 @@ export function useConnection(
 				const attempt: ConnectionAttempt = {
 					profile,
 					user,
-					credentialRevision: credentialRevision(profile.id, user.id),
+					credentialRevision: revision,
 					phase: "connecting",
 					finished,
 					release,

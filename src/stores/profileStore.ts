@@ -6,13 +6,15 @@ import { create } from "zustand";
 import type { ConnectionProfile } from "../lib/types";
 import { tauriInvoke } from "../lib/tauri";
 
-// Counts credential writes per user, so a slow connection can tell whether a
-// newer secret was saved after it started.
-const credentialRevisions = new Map<string, number>();
-const revisionKey = (profileId: string, userId: string | null) => `${profileId}:${userId ?? ""}`;
+// Counts profile saves and credential writes, so a slow or queued connection can
+// tell whether its server or secret was replaced after it started. Bumped before
+// the backend call: the backend changes before the reloaded profiles arrive.
+const revisions = new Map<string, number>();
+const userKey = (profileId: string, userId: string | null) => `${profileId}:${userId ?? ""}`;
+const bump = (key: string) => revisions.set(key, (revisions.get(key) ?? 0) + 1);
 
 export function credentialRevision(profileId: string, userId: string | null): number {
-  return credentialRevisions.get(revisionKey(profileId, userId)) ?? 0;
+  return (revisions.get(profileId) ?? 0) + (revisions.get(userKey(profileId, userId)) ?? 0);
 }
 
 export interface ExportResult {
@@ -71,9 +73,12 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
   saveProfile: async (profile: ConnectionProfile) => {
     set({ error: null });
     try {
+      bump(profile.id);
       const id = await tauriInvoke<string>("save_profile", {
         profileData: profile,
       });
+      // Also covers a connection started while the save was in flight.
+      bump(id);
       // Reload profiles to sync state
       const profiles = await tauriInvoke<ConnectionProfile[]>("load_profiles");
       set({ profiles });
@@ -103,10 +108,7 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
     value: string,
     type: "password" | "passphrase" = "password",
   ) => {
-    credentialRevisions.set(
-      revisionKey(profileId, userId),
-      credentialRevision(profileId, userId) + 1,
-    );
+    bump(userKey(profileId, userId));
     await tauriInvoke<void>("store_credential", {
       profileId,
       userId,

@@ -44,7 +44,7 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - T6 — S6-S13 — worker: fix the credential review findings — 38ea6b8; second review pending
 - T7 — S14 — parent: visible connect button, double click, Save & Connect
 - T8 — S15-S22 — worker: fix the second review findings — f4727df; third review rejected it (B1, B2)
-- T9 — S14, S23, S24 — parent: third review fixes and the connect button — fourth review pending
+- T9 — S14, S23, S24 — parent: third and fourth review fixes and the connect button — fifth review pending
 
 ## Log
 
@@ -57,3 +57,4 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - L7 (verifier, d000bc7): not approved. Root cause of the silent failure found: Dialog.tsx calls onClose on the native close event after a programmatic close, so submitting AuthPrompt ran cancelConnect and the session was dropped without a message (pre-existing, also in 0.5.0). This corrects L6: the hidden connect button was a separate usability problem. Specs S15-S22.
 - L8 (decision, parent): S16 covers the target user only. The bastion secret is still stored on save, as before, because connect resolves it from the vault only; deferring it is a follow-up (commands/connection.rs, ssh/session.rs).
 - L9 (verifier, f4727df): S15 confirmed, but two credential races (S23, S24) and shell.css still hid the connect button. The real app (isolated copy, local sshd, encrypted RSA key) opened the session after typing the passphrase. Accepted follow-up: a dialog reopened and dismissed with Escape before the previous native close event may notify twice; no current consumer is affected.
+- L10 (verifier, 7fabcab): S24 form retarget fixed; S23 still had two gaps (a queued connect kept an old secret; the reload after a save arrives later than the backend change). Fixed by counting profile and credential saves before the backend call and dropping a queued secret when they changed. Accepted follow-up: Escape pressed in the instant between the native cancel and close events does not yet mark the form as closed.
