@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::str::Lines;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use russh::keys::ssh_key::sec1::pkcs8::{pkcs5::pbes2, EncryptedPrivateKeyInfo};
+use pkcs8::{pkcs5::pbes2, EncryptedPrivateKeyInfoRef};
 use russh::keys::{PrivateKey, PublicKey};
 use zeroize::Zeroizing;
 
@@ -102,7 +102,7 @@ fn is_encrypted_pkcs8(lines: Lines<'_>) -> bool {
     let Some(der) = decode_pem_body(lines, "-----END ENCRYPTED PRIVATE KEY-----") else {
         return false;
     };
-    let Ok(key) = EncryptedPrivateKeyInfo::try_from(der.as_slice()) else {
+    let Ok(key) = EncryptedPrivateKeyInfoRef::try_from(der.as_slice()) else {
         return false;
     };
     let Some(parameters) = key.encryption_algorithm.pbes2() else {
@@ -113,7 +113,7 @@ fn is_encrypted_pkcs8(lines: Lines<'_>) -> bool {
         pbes2::EncryptionScheme::Aes128Cbc { .. }
             | pbes2::EncryptionScheme::Aes192Cbc { .. }
             | pbes2::EncryptionScheme::Aes256Cbc { .. }
-    ) && is_aes_ciphertext(key.encrypted_data)
+    ) && is_aes_ciphertext(key.encrypted_data.as_bytes())
 }
 
 fn is_aes_ciphertext(bytes: &[u8]) -> bool {
@@ -648,12 +648,12 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66
     #[test]
     fn encrypted_keys_still_ask_for_a_passphrase() {
         let key = PrivateKey::random(
-            &mut russh::keys::ssh_key::rand_core::OsRng,
+            &mut ssh_rand::rng(),
             russh::keys::ssh_key::Algorithm::Ed25519,
         )
         .unwrap();
         let openssh = key
-            .encrypt(&mut russh::keys::ssh_key::rand_core::OsRng, "secret")
+            .encrypt(&mut ssh_rand::rng(), "secret")
             .unwrap()
             .to_openssh(russh::keys::ssh_key::LineEnding::LF)
             .unwrap();
@@ -669,7 +669,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66
     #[test]
     fn encrypted_pem_and_pkcs8_with_preambles_still_prompt() {
         let key = PrivateKey::random(
-            &mut russh::keys::ssh_key::rand_core::OsRng,
+            &mut ssh_rand::rng(),
             russh::keys::ssh_key::Algorithm::Ed25519,
         )
         .unwrap();

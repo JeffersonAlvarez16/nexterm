@@ -866,8 +866,7 @@ fn may_authenticate(status: &HostKeyStatus) -> bool {
 /// the server's key against known_hosts and captures the result so the command
 /// can refuse to authenticate against any host that is not already `Trusted`.
 struct TestConnectionHandler {
-    host: String,
-    port: u16,
+    verifier: crate::ssh::known_hosts::HostVerifier,
     /// Captured verification result (shared so `test_connection` can read it
     /// after the handshake completes). `None` means verification could not run
     /// (e.g. the handshake failed before/at key check).
@@ -879,22 +878,22 @@ impl russh::client::Handler for TestConnectionHandler {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &russh::keys::ssh_key::PublicKey,
+        presented: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        // Verify against known_hosts. We do NOT prompt and we do NOT save keys
-        // here — test_connection must never authenticate to an unverified host.
-        match crate::ssh::known_hosts::verify_host_key(&self.host, self.port, server_public_key) {
-            Ok(status) => {
-                let allow = may_authenticate(&status);
-                *self.status.lock().unwrap() = Some(status);
-                // Returning false aborts the handshake → no auth is ever attempted.
-                Ok(allow)
-            }
-            Err(_) => {
-                *self.status.lock().unwrap() = None;
-                Ok(false)
-            }
-        }
+        // Do not prompt, save keys, or authenticate against an unverified host.
+        let status = self.verifier.verify(presented)?;
+        let allow = may_authenticate(&status);
+        *self.status.lock().unwrap() = Some(status);
+        Ok(allow)
+    }
+
+    async fn kex_done(
+        &mut self,
+        _: Option<&[u8]>,
+        _: &russh::Names,
+        _: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        self.verifier.kex_done()
     }
 }
 
@@ -936,14 +935,14 @@ pub async fn test_connection(
     // handshake to decide whether sending credentials is safe.
     // Share the exact same client config (incl. keepalive) as the interactive
     // path — see `session::build_client_config` for why keepalive matters.
-    let config = session::build_client_config();
+    let (config, verifier) = session::configure_host_verification(&host, port)?;
+    let host_check = verifier.initial_check();
     let addr = (host.as_str(), port);
 
     let hk_status: Arc<std::sync::Mutex<Option<HostKeyStatus>>> =
         Arc::new(std::sync::Mutex::new(None));
     let handler = TestConnectionHandler {
-        host: host.clone(),
-        port,
+        verifier,
         status: Arc::clone(&hk_status),
     };
 
@@ -957,7 +956,7 @@ pub async fn test_connection(
     // Take the captured verification status BEFORE interpreting connect_result.
     // When check_server_key returns Ok(false) (Unknown/Changed), `connect`
     // returns Err — so we must branch on the captured status first; only a
-    // `None` status means the failure was a genuine network/protocol error.
+    // `None` status means verification did not return a classification.
     let captured_status = hk_status.lock().unwrap().take();
 
     let mut ssh_handle = match captured_status {
@@ -991,9 +990,8 @@ pub async fn test_connection(
                 message: "Host key is REVOKED.".to_string(),
             });
         }
-        // No status captured → check_server_key never produced a result, so the
-        // failure is a genuine network/protocol error. Preserve existing handling.
-        None => connect_result.map_err(AppError::Ssh)?,
+        // The certificate may have been refused before check_server_key ran.
+        None => connect_result.map_err(|error| host_check.connection_error(error))?,
     };
 
     // ── Resolve auth method and authenticate ──
@@ -1194,9 +1192,7 @@ mod tests {
                 Ok(if matched {
                     russh::server::Auth::Accept
                 } else {
-                    russh::server::Auth::Reject {
-                        proceed_with_methods: None,
-                    }
+                    russh::server::Auth::reject()
                 })
             }
         }
@@ -1222,7 +1218,7 @@ mod tests {
             let address = listener.local_addr().unwrap();
             let host = address.ip().to_string();
             let key = russh::keys::PrivateKey::random(
-                &mut rand::rngs::OsRng,
+                &mut ssh_rand::rng(),
                 russh::keys::Algorithm::Ed25519,
             )
             .unwrap();
@@ -1355,22 +1351,20 @@ mod tests {
                 Ok(if matched && !self.reject {
                     russh::server::Auth::Accept
                 } else {
-                    russh::server::Auth::Reject {
-                        proceed_with_methods: None,
-                    }
+                    russh::server::Auth::reject()
                 })
             }
 
             async fn auth_publickey(
                 &mut self,
                 user: &str,
-                key: &russh::keys::PublicKey,
+                key: russh::server::VerifiedPublicKey<'_>,
             ) -> Result<russh::server::Auth, Self::Error> {
                 let matched = user == "relay"
                     && self
                         .client_key
                         .as_ref()
-                        .is_some_and(|expected| expected.key_data() == key.key_data());
+                        .is_some_and(|expected| expected.key_data() == key.public_key.key_data());
                 let untouched = has_bastion_secret(&self.state, self.id, self.kind, ORIGINAL).await;
                 self.received
                     .take()
@@ -1380,9 +1374,7 @@ mod tests {
                 Ok(if matched {
                     russh::server::Auth::Accept
                 } else {
-                    russh::server::Auth::Reject {
-                        proceed_with_methods: None,
-                    }
+                    russh::server::Auth::reject()
                 })
             }
 
@@ -1393,13 +1385,15 @@ mod tests {
                 _port_to_connect: u32,
                 _originator_address: &str,
                 _originator_port: u32,
+                reply: russh::server::ChannelOpenHandle,
                 _session: &mut russh::server::Session,
-            ) -> Result<bool, Self::Error> {
+            ) -> Result<(), Self::Error> {
                 let expected = if self.accepted_now { TYPED } else { ORIGINAL };
                 let stored = has_bastion_secret(&self.state, self.id, self.kind, expected).await;
                 self.tunnel.take().unwrap().send(stored).unwrap();
                 // Simulate an unreachable target without contacting any target server.
-                Ok(false)
+                reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+                Ok(())
             }
         }
 
@@ -1422,11 +1416,9 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let host = address.ip().to_string();
-        let key = russh::keys::PrivateKey::random(
-            &mut rand::rngs::OsRng,
-            russh::keys::Algorithm::Ed25519,
-        )
-        .unwrap();
+        let key =
+            russh::keys::PrivateKey::random(&mut ssh_rand::rng(), russh::keys::Algorithm::Ed25519)
+                .unwrap();
         crate::ssh::known_hosts::add_host_key(&host, address.port(), key.public_key()).unwrap();
         let profile_id = Uuid::new_v4();
         let user_id = Uuid::new_v4();
@@ -1435,12 +1427,12 @@ mod tests {
         let (auth_method, client_key, kind) = if case == "accepted-passphrase" {
             let path = vault_dir.path().join("fixture-key");
             let key = russh::keys::PrivateKey::random(
-                &mut rand::rngs::OsRng,
+                &mut ssh_rand::rng(),
                 russh::keys::Algorithm::Ed25519,
             )
             .unwrap();
             let pem = key
-                .encrypt(&mut rand::rngs::OsRng, TYPED)
+                .encrypt(&mut ssh_rand::rng(), TYPED)
                 .unwrap()
                 .to_openssh(russh::keys::ssh_key::LineEnding::LF)
                 .unwrap();
@@ -1524,7 +1516,9 @@ mod tests {
             .await
             .unwrap();
         };
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        // Only a guard against a hang: the vault key derivation is slow in debug
+        // builds when the whole suite runs in parallel.
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(60), async {
             tokio::join!(connect, server)
         })
         .await

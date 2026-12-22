@@ -66,12 +66,12 @@ pub(super) fn read_private_file(
     limit: usize,
     bytes: &mut Vec<u8>,
 ) -> io::Result<bool> {
-    // Each retry only loses to a replacement that lands inside this short window.
-    // Eight immediate tries could all lose on a busy machine; stay bounded, but
-    // let the writer finish between tries.
-    for attempt in 0..64 {
-        if attempt > 0 {
-            std::thread::yield_now();
+    // While a rename replaces the file, the path can still resolve to the old,
+    // already unlinked inode until the writer runs again. Immediate retries can
+    // all land in that window, so after a few of them wait for real time to pass.
+    for attempt in 0..250 {
+        if attempt >= 8 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         let named = match fs::symlink_metadata(path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),

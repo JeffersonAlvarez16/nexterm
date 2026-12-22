@@ -96,8 +96,12 @@ impl Handler for Server {
         Err(StatusCode::NoSuchFile)
     }
 
-    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, StatusCode> {
-        assert_eq!(handle, "file");
+    async fn fstat(
+        &mut self,
+        id: u32,
+        handle: russh_sftp::protocol::SftpHandle,
+    ) -> Result<Attrs, StatusCode> {
+        assert_eq!(handle.as_bytes(), b"file");
         let disk = self.disk.lock().unwrap();
         let (_, data) = disk.staged.as_ref().unwrap();
         Ok(attrs(id, data.len(), 1, 0o100600))
@@ -128,11 +132,11 @@ impl Handler for Server {
     async fn write(
         &mut self,
         _: u32,
-        handle: String,
+        handle: russh_sftp::protocol::SftpHandle,
         offset: u64,
         bytes: Vec<u8>,
     ) -> Result<Status, StatusCode> {
-        assert_eq!(handle, "file");
+        assert_eq!(handle.as_bytes(), b"file");
         let mut disk = self.disk.lock().unwrap();
         let staged = &mut disk.staged.as_mut().unwrap().1;
         assert_eq!(offset, staged.len() as u64);
@@ -141,8 +145,12 @@ impl Handler for Server {
         Err(StatusCode::Ok)
     }
 
-    async fn close(&mut self, _: u32, handle: String) -> Result<Status, StatusCode> {
-        assert_eq!(handle, "file");
+    async fn close(
+        &mut self,
+        _: u32,
+        handle: russh_sftp::protocol::SftpHandle,
+    ) -> Result<Status, StatusCode> {
+        assert_eq!(handle.as_bytes(), b"file");
         let mut disk = self.disk.lock().unwrap();
         disk.actions.push("close");
         if disk.fail_at.contains(&"close") {

@@ -1,14 +1,19 @@
 // ssh/known_hosts.rs — Host key verification and known_hosts management
 //
 // Reads/writes OpenSSH-compatible known_hosts file.
-// Supports plain hostnames and [host]:port format for non-standard ports.
+// Supports OpenSSH host pattern lists, CA trust anchors and revocations.
 // Hashed hostnames are recognized but not generated (we add plain entries).
 
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use russh::keys::ssh_key::public::KeyData;
-use russh::keys::ssh_key::PublicKey;
+use russh::keys::ssh_key::{certificate::CertType, Certificate, HashAlg, PublicKey};
+use russh::keys::PublicKeyOrCertificate;
 
 use crate::error::AppError;
 use crate::state::HostKeyStatus;
@@ -94,12 +99,7 @@ fn fingerprint_from_base64(key_b64: &str) -> String {
 
 /// Get the key type string from a public key
 pub fn key_type_str(key: &PublicKey) -> String {
-    match key.key_data() {
-        KeyData::Rsa(_) => "ssh-rsa".to_string(),
-        KeyData::Ed25519(_) => "ssh-ed25519".to_string(),
-        KeyData::Ecdsa(ec) => format!("ecdsa-sha2-{}", ec.curve()),
-        _ => "unknown".to_string(),
-    }
+    key.algorithm().to_string()
 }
 
 // ─── Host Pattern Matching ──────────────────────────────
@@ -108,6 +108,10 @@ pub fn key_type_str(key: &PublicKey) -> String {
 /// Standard port 22 → plain hostname
 /// Non-standard port → [hostname]:port
 fn format_host_pattern(host: &str, port: u16) -> String {
+    literal_host_pattern(host, port).to_ascii_lowercase()
+}
+
+fn literal_host_pattern(host: &str, port: u16) -> String {
     if port == 22 {
         host.to_string()
     } else {
@@ -141,19 +145,64 @@ fn hashed_pattern_matches(pattern: &str, host_pattern: &str) -> bool {
     mac.verify_slice(&expected).is_ok() // constant-time compare
 }
 
+fn hashed_host_matches(pattern: &str, host: &str, port: u16) -> bool {
+    let canonical = format_host_pattern(host, port);
+    let literal = literal_host_pattern(host, port);
+    // OpenSSH normalizes host names. Older entries may have been hashed with
+    // the literal spelling, so keep that lookup as a compatibility fallback.
+    hashed_pattern_matches(pattern, &canonical)
+        || (canonical != literal && hashed_pattern_matches(pattern, &literal))
+}
+
 /// Check if a known_hosts entry matches a given host:port
 fn entry_matches_host(entry: &KnownHostEntry, host: &str, port: u16) -> bool {
-    let pattern = format_host_pattern(host, port);
-
     if entry.is_hashed {
-        // OpenSSH hashes hostnames with HMAC-SHA1 and a per-entry salt
-        // (HashKnownHosts yes — the default on Debian/Ubuntu). Recompute the
-        // HMAC over the canonical host string and compare against the stored hash.
-        return hashed_pattern_matches(&entry.host_pattern, &pattern);
+        hashed_host_matches(&entry.host_pattern, host, port)
+    } else {
+        host_list_matches(&entry.host_pattern, &format_host_pattern(host, port))
     }
+}
 
-    // The host_pattern field may contain comma-separated hostnames
-    entry.host_pattern.split(',').any(|h| h.trim() == pattern)
+fn host_list_matches(patterns: &str, host: &str) -> bool {
+    let mut positive = false;
+    for pattern in patterns.split(',').filter(|part| !part.is_empty()) {
+        if let Some(negated) = pattern.strip_prefix('!') {
+            if wildcard_matches(negated, host) {
+                return false;
+            }
+        } else if wildcard_matches(pattern, host) {
+            positive = true;
+        }
+    }
+    positive
+}
+
+/// SSH host patterns support `*` and `?`; brackets in `[host]:port` are literal.
+fn wildcard_matches(pattern: &str, host: &str) -> bool {
+    let (pattern, host) = (pattern.as_bytes(), host.as_bytes());
+    let (mut p, mut h) = (0, 0);
+    let mut star = None;
+    while h < host.len() {
+        match pattern.get(p) {
+            Some(b'*') => {
+                star = Some((p, h));
+                p += 1;
+            }
+            Some(byte) if *byte == b'?' || byte.eq_ignore_ascii_case(&host[h]) => {
+                p += 1;
+                h += 1;
+            }
+            _ => match star {
+                Some((start, last)) => {
+                    h = last + 1;
+                    p = start + 1;
+                    star = Some((start, h));
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern[p..].iter().all(|byte| *byte == b'*')
 }
 
 // ─── Load Known Hosts ───────────────────────────────────
@@ -180,15 +229,20 @@ pub fn parse_known_hosts_str(contents: &str) -> KnownHostsDb {
         let (marker, host_pattern) = match fields.next() {
             Some("@revoked") => (Marker::Revoked, fields.next()),
             Some("@cert-authority") => (Marker::CertAuthority, fields.next()),
+            Some(marker) if marker.starts_with('@') => continue,
             host_pattern => (Marker::None, host_pattern),
         };
 
-        // Ignore anything after the key, including trailing comments.
-        let (Some(host_pattern), Some(key_type), Some(key_data)) =
-            (host_pattern, fields.next(), fields.next())
-        else {
-            continue; // malformed line
+        let Some(host_pattern) = host_pattern else {
+            continue;
         };
+        // Keep malformed marked entries with a host pattern so verification of
+        // that host fails closed. Incomplete plain entries are ignored as before.
+        let (key_type, key_data) = (fields.next(), fields.next());
+        if marker == Marker::None && key_data.is_none() {
+            continue;
+        }
+        let (key_type, key_data) = (key_type.unwrap_or_default(), key_data.unwrap_or_default());
 
         entries.push(KnownHostEntry {
             marker,
@@ -203,15 +257,11 @@ pub fn parse_known_hosts_str(contents: &str) -> KnownHostsDb {
 }
 
 /// Load and parse the known_hosts file
-pub fn load_known_hosts() -> Result<KnownHostsDb, AppError> {
-    let path = known_hosts_path();
-
-    if !path.exists() {
-        return Ok(KnownHostsDb::default());
+fn read_known_hosts(path: &Path) -> Result<String, std::io::Error> {
+    match std::fs::read_to_string(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        result => result,
     }
-
-    let contents = std::fs::read_to_string(&path)?;
-    Ok(parse_known_hosts_str(&contents))
 }
 
 // ─── Verify Host Key ────────────────────────────────────
@@ -252,14 +302,7 @@ pub fn classify_host_key(
     let mut different_type_entry = None;
 
     for entry in &db.entries {
-        // Marked entries are NOT literal host keys for normal matching:
-        //  - `@revoked` keys were already handled above (and must never count
-        //    as Trusted/Changed/found here).
-        //  - `@cert-authority` keys are CA signing keys, not host keys.
-        // TODO(security): full @cert-authority host-certificate validation
-        // (verifying a server-presented certificate against the CA key) is out
-        // of scope; we only ensure a CA entry can't be mistaken for a regular
-        // host-key match here.
+        // Marked entries are not literal keys for normal pin matching.
         if entry.marker != Marker::None {
             continue;
         }
@@ -296,11 +339,271 @@ pub fn classify_host_key(
     }
 }
 
-/// Verify a server's host key against the known_hosts database
-pub fn verify_host_key(host: &str, port: u16, key: &PublicKey) -> Result<HostKeyStatus, AppError> {
-    let db = load_known_hosts()?;
-    Ok(classify_host_key(&db, host, port, key))
+/// Hold one snapshot across algorithm negotiation and host verification.
+#[derive(Debug)]
+pub(crate) struct HostVerifier {
+    path: PathBuf,
+    db: KnownHostsDb,
+    host: String,
+    port: u16,
+    verifier_called: Arc<AtomicBool>,
+    initial_identity: Option<Box<PublicKeyOrCertificate>>,
+    kex_complete: bool,
 }
+
+pub(crate) struct InitialHostCheck {
+    certificates_offered: bool,
+    verifier_called: Arc<AtomicBool>,
+}
+
+impl InitialHostCheck {
+    pub(crate) fn connection_error(&self, error: russh::Error) -> AppError {
+        // In russh 0.66, the client emits UnknownKey before the callback if a
+        // negotiated host certificate is actually a user certificate. After
+        // the callback, UnknownKey can instead mean the user refused a pin.
+        if matches!(error, russh::Error::UnknownKey)
+            && self.certificates_offered
+            && !self.verifier_called.load(Ordering::Acquire)
+        {
+            AppError::Other("Host certificate rejected: expected a host certificate".into())
+        } else {
+            AppError::Ssh(error)
+        }
+    }
+}
+
+impl HostVerifier {
+    pub(crate) fn load(host: &str, port: u16) -> Result<Self, AppError> {
+        Self::load_at(&known_hosts_path(), host, port)
+    }
+
+    fn load_at(path: &Path, host: &str, port: u16) -> Result<Self, AppError> {
+        let contents = read_known_hosts(path)
+            .map_err(|error| AppError::Other(format!("Could not read known_hosts: {error}")))?;
+        let db = parse_known_hosts_str(&contents);
+        Ok(Self {
+            path: path.to_owned(),
+            db,
+            host: host.to_owned(),
+            port,
+            verifier_called: Arc::default(),
+            initial_identity: None,
+            kex_complete: false,
+        })
+    }
+
+    fn has_authority(&self) -> bool {
+        self.db.entries.iter().any(|entry| {
+            entry.marker == Marker::CertAuthority
+                && entry_matches_host(entry, &self.host, self.port)
+        })
+    }
+
+    /// Revocation never changes which algorithms we send in KEXINIT.
+    pub(crate) fn enable_certificates(&self, preferred: &mut russh::Preferred) {
+        if self.has_authority() {
+            preferred.host_key_certificates = preferred.key.clone();
+        }
+    }
+
+    pub(crate) fn initial_check(&self) -> InitialHostCheck {
+        InitialHostCheck {
+            certificates_offered: self.has_authority(),
+            verifier_called: Arc::clone(&self.verifier_called),
+        }
+    }
+
+    pub(crate) fn verify(
+        &mut self,
+        presented: &PublicKeyOrCertificate,
+    ) -> Result<HostKeyStatus, russh::Error> {
+        self.verifier_called.store(true, Ordering::Release);
+        let status = self.verify_with(&self.db, presented)?;
+        if !matches!(status, HostKeyStatus::Revoked) {
+            self.initial_identity = Some(Box::new(match presented {
+                PublicKeyOrCertificate::PublicKey { key, hash_alg } => {
+                    PublicKeyOrCertificate::PublicKey {
+                        key: key.clone(),
+                        hash_alg: *hash_alg,
+                    }
+                }
+                PublicKeyOrCertificate::Certificate(cert) => {
+                    PublicKeyOrCertificate::Certificate(cert.clone())
+                }
+            }));
+        }
+        Ok(status)
+    }
+
+    pub(crate) fn kex_done(&mut self) -> Result<(), russh::Error> {
+        let identity = self
+            .initial_identity
+            .as_deref()
+            .ok_or_else(|| refusal_error("SSH key exchange did not verify a host identity"))?;
+        if !std::mem::replace(&mut self.kex_complete, true) {
+            return Ok(());
+        }
+        // russh 0.66 calls check_server_key only during the first exchange.
+        // On rekey, check only whether the identity that was authenticated then
+        // has been revoked since. Its certificate may have expired or its CA may
+        // have been replaced meanwhile; neither ends an authenticated session.
+        let contents = read_known_hosts(&self.path).map_err(refusal_error)?;
+        let db = parse_known_hosts_str(&contents);
+        if is_revoked(&db, &self.host, self.port, identity).map_err(refusal_error)? {
+            return Err(refusal_error("Host key or its signing CA is revoked"));
+        }
+        Ok(())
+    }
+
+    fn verify_with(
+        &self,
+        db: &KnownHostsDb,
+        presented: &PublicKeyOrCertificate,
+    ) -> Result<HostKeyStatus, russh::Error> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(refusal_error)?;
+        classify_presented_key(db, &self.host, self.port, presented, now.as_secs())
+            .map_err(refusal_error)
+    }
+}
+
+pub(super) fn refusal_error(reason: impl ToString) -> russh::Error {
+    russh::Error::Keys(russh::keys::Error::from(std::io::Error::other(
+        reason.to_string(),
+    )))
+}
+
+fn invalid_marked_key(marker: &str, host: &str, port: u16) -> AppError {
+    AppError::Other(format!(
+        "Invalid {marker} key in known_hosts for {}",
+        format_host_pattern(host, port)
+    ))
+}
+
+/// Whether the key, its certificate or the signing CA is revoked for the host.
+fn is_revoked(
+    db: &KnownHostsDb,
+    host: &str,
+    port: u16,
+    presented: &PublicKeyOrCertificate,
+) -> Result<bool, AppError> {
+    let invalid = || invalid_marked_key("@revoked", host, port);
+    let public_key = presented.public_key();
+    let certificate = presented.certificate();
+    for entry in db
+        .entries
+        .iter()
+        .filter(|entry| entry.marker == Marker::Revoked && entry_matches_host(entry, host, port))
+    {
+        let openssh = format!("{} {}", entry.key_type, entry.key_data);
+        if entry.key_type.ends_with("-cert-v01@openssh.com") {
+            let revoked = Certificate::from_openssh(&openssh).map_err(|_| invalid())?;
+            if let Some(cert) = certificate {
+                if revoked.to_bytes().map_err(|_| invalid())?
+                    == cert.to_bytes().map_err(|_| invalid())?
+                {
+                    return Ok(true);
+                }
+            }
+            continue;
+        }
+        let key = PublicKey::from_openssh(&openssh).map_err(|_| invalid())?;
+        if key.key_data() == public_key.key_data()
+            || certificate.is_some_and(|cert| key.key_data() == cert.signature_key())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn classify_presented_key(
+    db: &KnownHostsDb,
+    host: &str,
+    port: u16,
+    presented: &PublicKeyOrCertificate,
+    now: u64,
+) -> Result<HostKeyStatus, AppError> {
+    if is_revoked(db, host, port, presented)? {
+        return Ok(HostKeyStatus::Revoked);
+    }
+    let certificate = presented.certificate();
+    let mut authorities = Vec::new();
+    for entry in db.entries.iter().filter(|entry| {
+        entry.marker == Marker::CertAuthority && entry_matches_host(entry, host, port)
+    }) {
+        let key = PublicKey::from_openssh(&format!("{} {}", entry.key_type, entry.key_data))
+            .map_err(|_| invalid_marked_key("@cert-authority", host, port))?;
+        authorities.push(key);
+    }
+
+    if let Some(cert) = certificate.filter(|_| !authorities.is_empty()) {
+        verify_certificate(cert, host, &authorities, now)?;
+        Ok(HostKeyStatus::Trusted)
+    } else {
+        Ok(classify_host_key(db, host, port, &presented.public_key()))
+    }
+}
+
+fn verify_certificate(
+    cert: &Certificate,
+    host: &str,
+    authorities: &[PublicKey],
+    now: u64,
+) -> Result<(), AppError> {
+    let reject = |reason: &str| AppError::Other(format!("Host certificate rejected: {reason}"));
+    if cert.cert_type() != CertType::Host {
+        return Err(reject("expected a host certificate"));
+    }
+    if !authorities
+        .iter()
+        .any(|key| key.key_data() == cert.signature_key())
+    {
+        return Err(reject("signing CA is not trusted for this host"));
+    }
+    if !cert
+        .valid_principals()
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(host))
+    {
+        return Err(reject("host is not listed as a principal"));
+    }
+    if now < cert.valid_after() {
+        return Err(reject("certificate is not yet valid"));
+    }
+    if now >= cert.valid_before() {
+        return Err(reject("certificate has expired"));
+    }
+    if !cert.critical_options().is_empty() {
+        return Err(reject("unsupported critical options"));
+    }
+    let fingerprints: Vec<_> = authorities
+        .iter()
+        .map(|key| key.fingerprint(HashAlg::Sha256))
+        .collect();
+    cert.validate_at(now, &fingerprints)
+        .map_err(|_| reject("certificate signature could not be verified"))
+}
+
+#[cfg(test)]
+pub(crate) fn verify_fixture_key(
+    presented: &PublicKeyOrCertificate,
+    pinned: &PublicKey,
+) -> Result<bool, russh::Error> {
+    let db = parse_known_hosts_str(&format!(
+        "fixture {}",
+        pinned.to_openssh().map_err(refusal_error)?
+    ));
+    Ok(matches!(
+        classify_presented_key(&db, "fixture", 22, presented, 0).map_err(refusal_error)?,
+        HostKeyStatus::Trusted
+    ))
+}
+
+#[cfg(test)]
+#[path = "known_hosts_cert_tests.rs"]
+mod cert_tests;
 
 // ─── Add Host Key ───────────────────────────────────────
 
@@ -324,19 +627,35 @@ pub fn add_host_key(host: &str, port: u16, key: &PublicKey) -> Result<(), AppErr
 
     let entry_line = format!("{host_pattern} {key_type} {key_b64}\n");
 
+    append_known_host(&path, &entry_line)?;
+    Ok(())
+}
+
+fn append_known_host(path: &Path, entry_line: &str) -> std::io::Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
-        .open(&path)?;
+        .open(path)?;
 
+    // An administrator may have left the last line without a newline. Append
+    // a separator without rewriting that line or fusing the new key onto it.
+    if file.metadata()?.len() > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut final_byte = [0];
+        file.read_exact(&mut final_byte)?;
+        if final_byte[0] != b'\n' {
+            file.write_all(format!("\n{entry_line}").as_bytes())?;
+            return Ok(());
+        }
+    }
     file.write_all(entry_line.as_bytes())?;
 
     Ok(())
 }
 
-/// Pure core of `update_host_key`: take the existing known_hosts contents,
-/// drop every PLAIN host-key line whose host matches `host:port`, preserve
-/// everything else (comments, blank lines, marker lines, other hosts), then
+/// Pure core of `update_host_key`: remove the matching plain pin (or narrow a
+/// shared pattern to exclude just this host), preserve all other text, then
 /// append `new_entry_line`. No I/O — directly unit-testable.
 ///
 /// Matching is hash-aware (Fix A): on systems with `HashKnownHosts yes`
@@ -361,43 +680,31 @@ pub fn rewrite_known_hosts_contents(
     let pattern = format_host_pattern(host, port);
     let mut out = String::new();
 
-    for line in contents.lines() {
-        let trimmed = line.trim();
-
-        // Preserve blank lines and comments verbatim.
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+    for line in contents.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let host_part = trimmed.split_whitespace().next().unwrap_or_default();
+        if host_part.starts_with(['#', '@']) || host_part.is_empty() {
             out.push_str(line);
-            out.push('\n');
-            continue;
-        }
-
-        // Preserve marker lines (@revoked / @cert-authority) regardless of host:
-        // revocations and CA anchors must outlive a key-accept.
-        if trimmed.starts_with('@') {
-            out.push_str(line);
-            out.push('\n');
-            continue;
-        }
-
-        // Drop plain host-key lines whose host_part matches the target host.
-        if let Some(host_part) = trimmed.split_whitespace().next() {
-            let matches = if host_part.starts_with("|1|") {
-                // Hashed host_part — recompute HMAC against the canonical pattern.
-                hashed_pattern_matches(host_part, &pattern)
-            } else {
-                // Plaintext host_part — keep the existing comma-split compare.
-                host_part.split(',').any(|h| h.trim() == pattern)
-            };
-            if matches {
-                continue; // Remove old entry for this host
+        } else if host_part.starts_with("|1|") {
+            if !hashed_host_matches(host_part, host, port) {
+                out.push_str(line);
             }
+        } else if !host_list_matches(host_part, &pattern) {
+            out.push_str(line);
+        } else if host_part
+            .split(',')
+            .any(|item| !item.starts_with('!') && !item.eq_ignore_ascii_case(&pattern))
+        {
+            // Narrow a wildcard or multi-host pin to leave the other hosts intact.
+            out.push_str(&line[..line.len() - trimmed.len()]);
+            out.push_str(&format!("!{pattern},{trimmed}"));
         }
-
-        out.push_str(line);
-        out.push('\n');
     }
 
-    // Append the new key entry.
+    // Append the new key entry, preserving all existing line content and endings.
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
     out.push_str(new_entry_line);
     out.push('\n');
 
@@ -432,11 +739,7 @@ pub fn update_host_key(host: &str, port: u16, key: &PublicKey) -> Result<(), App
 
     // Read existing content (if any), filter out old entries for this host,
     // then append the new key.
-    let existing = if path.exists() {
-        std::fs::read_to_string(&path)?
-    } else {
-        String::new()
-    };
+    let existing = read_known_hosts(&path)?;
     let new_contents = rewrite_known_hosts_contents(&existing, host, port, &new_entry_line);
 
     // Atomic write: unique temp file in the same directory, then rename.

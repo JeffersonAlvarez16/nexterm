@@ -51,14 +51,25 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - S38: with the vault locked, the lock screen shows that phone access is on and lets the user turn it off. It never lets them turn it on or pair there.
 - S39: the sidebar footer shows a labelled "Ajustes" button with Agentes and Contraseñas, and the collapsed rail shows its icon. "Nuevo perfil" gets its own row so no label is cut at the default width. The status bar gear stays.
 - S40: the sidebar footer actions look like buttons: visible fill and border, a hover state, and "Nuevo perfil" first with the accent color. The active one stays distinct.
+- S41: a profile can be marked as favorite from its row and its menu. Favorites show first in their own sidebar group, which disappears when empty, and the profile also stays in its folder. The mark survives restarts and is removed with the profile. It is a preference of this device and does not change the profile or export format.
+- S42: an open session can be renamed from its tab and from the sidebar (double click or menu). Enter saves, Escape cancels, an empty name restores the default. The name is used wherever the session is listed, lasts while the session is open (reconnects included) and never changes the profile.
+- S43: Cmd+K (Ctrl+K outside macOS) opens a quick switcher with the open sessions first and then the profiles; typing filters by name, host or folder; arrows and Enter choose. An open session is focused, a profile is connected. Escape closes it and focus returns to where it was. It works with a terminal focused and never opens over a dialog or an approval. If a command palette exists, extend it instead of adding another.
+- S44: Agents opens in the main area as its own screen, not inside Settings. All its current functions, the kill switch and the approval dialogs keep working. Settings keeps one link to it.
+- S45: startup shows the saved theme and a stable background from the first frame: no white flash, no vault or empty screen shown before the real state is known, no layout jump.
+- S46: a failed delete or reorder shows a visible error in the sidebar and the list shows what is really stored.
+- S47: a wrong passphrase, a rejected login and an unreadable key show a short message in the interface language saying what happened and what to do. The technical text stays available as detail. No secret appears in either.
+- S48: russh is upgraded to the latest 0.66 release with every current behavior kept: password, key, agent and keyboard-interactive logins, bastion, host key prompts, tunnels, SFTP, legacy algorithms offered today, keepalive and cancellation.
+- S49: `@cert-authority` lines of known_hosts are honored for targets and bastions. A host certificate is accepted only if a CA for that host pattern signed it, it is a host certificate, the host is among its principals, the current time is inside its validity and it has no unknown critical options. If a CA for the host exists and the certificate is not valid, the connection is refused with a clear reason. Without a CA for the host, the plain key rules apply as today. `@revoked` keys and CAs are always refused.
+- S50: the interactive terminal reports the shell exit code when the server sends it after the end of the output.
 
 ## Tasks
 
 - T1 — S1, S5 — worker: release.yml builds universal extra binaries (lipo) before bundling, signs them, keeps the verify step — pending
 - T2 — S1 — parent+user: agent E2E on certificacion as Staging (df -h direct, uptime approval, "df -h; id" not direct, Esc, audit), push feat/header-ux, merge PR #4 — done (000e284), see L18 and L20
 - T3 — S2 — user+parent: updater keypair + notarization credentials as GitHub secrets (user creates them; never in agent context), tag v0.6.0 release — pending
-- T4 — S3 — design decisions then workers — pending
-- T5 — S4 — explorer: russh/russh-sftp upgrade feasibility, then workers — pending
+- T4 — S3, S41-S47 — worker, branch feat/ux-polish, then independent review of S42-S44 focus and approval behavior — in progress
+- T5a — S4 — protected Keychain — blocked: needs a provisioning profile from the Apple Developer portal (L36)
+- T5b — S4, S48-S50 — worker, branch feat/russh-cert-authority, then independent review — in progress
 
 - T6 — S6-S13 — worker: fix the credential review findings — 38ea6b8; second review pending
 - T7 — S14 — parent: visible connect button, double click, Save & Connect
@@ -107,3 +118,4 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - L32 (T13 review 2 of 2628cf4: S36, S38 approved; S34, S37 NOT APPROVED): an immutable device registry left the vault deleted and old pairings valid; enable skipped the unlock check while a listener was active; vault reset refused symlinks that main accepted; recovery ran while locked or without damage. Fixed with failing tests first: reset invalidates pairings durably before deleting the vault and restores them if that fails; enable and recovery require an unlocked vault. 785 Rust and 1592 frontend tests passed.
 - L33 (T13/T14): review 3 approved cdd5e8a, CI green, PR #6 merged as 275a6cc. Signed build of the same tree installed on the user's Mac with permission; the December settings file opened no control.sock. Real phone check pending. Low-severity follow-ups: offer the disable retry when the remote folder is read-only; document manual recovery after a double failure in vault reset.
 - L34 (user, verbatim, about the footer actions): "no parecen botones".
+- L35 (user, verbatim): "termina todo y validamos". Decision (parent): design choices for S41-S47 are made here; one install at the end, then the user validates everything, the phone included.
