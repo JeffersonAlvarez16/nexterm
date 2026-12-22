@@ -41,6 +41,13 @@ pub(crate) mod overwrite;
 #[path = "sftp_overwrite_tests.rs"]
 mod overwrite_tests;
 
+#[path = "sftp_safe_replace.rs"]
+pub mod safe_replace;
+
+#[cfg(test)]
+#[path = "sftp_safe_replace_tests.rs"]
+mod safe_replace_tests;
+
 use bulk::BulkSession;
 use overwrite::Files;
 use russh_sftp::client::{
@@ -686,6 +693,10 @@ pub async fn search_files(
 
 // ─── File Transfers ────────────────────────────────────
 
+const EXCLUSIVE_WRITE: OpenFlags = OpenFlags::CREATE
+    .union(OpenFlags::EXCLUDE)
+    .union(OpenFlags::WRITE);
+
 const UPLOAD_FLAGS: OpenFlags = OpenFlags::CREATE
     .union(OpenFlags::TRUNCATE)
     .union(OpenFlags::WRITE);
@@ -1034,7 +1045,7 @@ async fn upload_to_destination(
         None => None,
     };
     let stage = overwrite::sibling(remote_path, "upload");
-    let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+    let flags = EXCLUSIVE_WRITE;
     let attrs = FileAttributes {
         // Do not give a replacement wider access than the old inode.
         permissions: existed.then_some(0o600),

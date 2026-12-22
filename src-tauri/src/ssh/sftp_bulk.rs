@@ -278,12 +278,36 @@ impl BulkSession {
         if stop.is_cancelled() {
             return Ok(0);
         }
-        let n = data.len() as u64;
-        self.session
-            .write(handle, offset, data)
+        self.write_confirmed(handle, offset, data)
             .await
-            .map_err(sftp_error("Failed to write to remote file"))?;
+            .map_err(sftp_error("Failed to write to remote file"))
+    }
+
+    // Unlike AsyncWrite::write on a high-level SFTP file, this awaits the
+    // WRITE status, not just enqueueing the request. Callers can count the
+    // bytes (or check the file's contents) only after this succeeds.
+    pub(super) async fn write_confirmed(
+        &self,
+        handle: &SftpHandle,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<u64, Error> {
+        let n = data.len() as u64;
+        self.session.write(handle, offset, data).await?;
         Ok(n)
+    }
+
+    pub(super) fn read_len(&self) -> u32 {
+        self.read_len
+    }
+
+    pub(super) fn write_len(&self, handle: &SftpHandle) -> usize {
+        (self.write_len as u64)
+            .min(
+                self.write_packet_budget
+                    .saturating_sub(handle.as_bytes().len() as u64),
+            )
+            .max(1) as usize
     }
 
     pub(super) async fn upload(
@@ -293,12 +317,7 @@ impl BulkSession {
         cancel: &CancellationToken,
         progress: impl Fn(u64),
     ) -> Result<u64, AppError> {
-        let len = (self.write_len as u64)
-            .min(
-                self.write_packet_budget
-                    .saturating_sub(handle.as_bytes().len() as u64),
-            )
-            .max(1) as usize;
+        let len = self.write_len(handle);
         let stop = cancel.child_token();
         let mut pending = FuturesUnordered::new();
         let result = async {

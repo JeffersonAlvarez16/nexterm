@@ -10,8 +10,9 @@ struct Disk {
     actions: Vec<&'static str>,
 }
 
-struct Server {
+pub(super) struct Server {
     disk: Arc<Mutex<Disk>>,
+    save: Option<super::safe_replace_tests::Fixture>,
     fail_publish: bool,
     fail_restore: bool,
     occupy_on_rejected_publish: bool,
@@ -31,6 +32,7 @@ impl Server {
     fn new(disk: Arc<Mutex<Disk>>) -> Self {
         Self {
             disk,
+            save: None,
             fail_publish: false,
             fail_restore: false,
             occupy_on_rejected_publish: false,
@@ -42,6 +44,13 @@ impl Server {
             cancel_after_backup: None,
             reject_write: None,
         }
+    }
+
+    pub(super) fn for_save(save: super::safe_replace_tests::Fixture) -> Self {
+        let mut server = Self::new(Arc::new(Mutex::new(Disk::default())));
+        (server.posix, server.no_replace) = save.capabilities();
+        server.save = Some(save);
+        server
     }
 }
 
@@ -85,8 +94,11 @@ impl Handler for Server {
         id: u32,
         path: String,
         flags: OpenFlags,
-        _: FileAttributes,
+        attrs: FileAttributes,
     ) -> Result<Handle, StatusCode> {
+        if let Some(save) = &self.save {
+            return save.open(id, path, flags, attrs);
+        }
         let mut disk = self.disk.lock().unwrap();
         if flags.contains(OpenFlags::EXCLUDE) && disk.files.contains_key(&path) {
             return Err(StatusCode::Failure);
@@ -106,6 +118,9 @@ impl Handler for Server {
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, StatusCode> {
+        if let Some(save) = &self.save {
+            return save.write(std::str::from_utf8(path.as_bytes()).unwrap(), offset, data);
+        }
         if let Some((waiting, release)) = self.reject_write.take() {
             waiting.send(()).unwrap();
             release.await.unwrap();
@@ -128,6 +143,9 @@ impl Handler for Server {
         _: u32,
         path: russh_sftp::protocol::SftpHandle,
     ) -> Result<Status, StatusCode> {
+        if let Some(save) = &self.save {
+            return save.close(std::str::from_utf8(path.as_bytes()).unwrap());
+        }
         let mut disk = self.disk.lock().unwrap();
         disk.actions.push("close");
         if self.replace_stage {
@@ -144,6 +162,9 @@ impl Handler for Server {
         id: u32,
         path: russh_sftp::protocol::SftpHandle,
     ) -> Result<Attrs, StatusCode> {
+        if let Some(save) = &self.save {
+            return save.attrs(id, std::str::from_utf8(path.as_bytes()).unwrap(), false);
+        }
         let disk = self.disk.lock().unwrap();
         let file = disk
             .files
@@ -169,7 +190,44 @@ impl Handler for Server {
         self.lstat(id, path).await
     }
 
+    async fn realpath(&mut self, id: u32, path: String) -> Result<Name, StatusCode> {
+        self.save
+            .as_ref()
+            .ok_or(StatusCode::OpUnsupported)?
+            .realpath(id, path)
+    }
+
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        offset: u64,
+        len: u32,
+    ) -> Result<Data, StatusCode> {
+        self.save.as_ref().ok_or(StatusCode::OpUnsupported)?.read(
+            id,
+            std::str::from_utf8(handle.as_bytes()).unwrap(),
+            offset,
+            len,
+        )
+    }
+
+    async fn fsetstat(
+        &mut self,
+        _: u32,
+        handle: SftpHandle,
+        attrs: FileAttributes,
+    ) -> Result<Status, StatusCode> {
+        self.save
+            .as_ref()
+            .ok_or(StatusCode::OpUnsupported)?
+            .set_attrs(std::str::from_utf8(handle.as_bytes()).unwrap(), attrs)
+    }
+
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+        if let Some(save) = &self.save {
+            return save.attrs(id, &path, true);
+        }
         let disk = self.disk.lock().unwrap();
         let file = disk.files.get(&path).ok_or(StatusCode::NoSuchFile)?;
         let (modified, permissions) = match file.as_slice() {
@@ -182,6 +240,9 @@ impl Handler for Server {
     }
 
     async fn rename(&mut self, _: u32, from: String, to: String) -> Result<Status, StatusCode> {
+        if let Some(save) = &self.save {
+            return Err(save.rename(&from, &to, false));
+        }
         let mut disk = self.disk.lock().unwrap();
         let (action, reject) = if from == DESTINATION {
             ("backup", false)
@@ -233,8 +294,11 @@ impl Handler for Server {
             value
         };
         let (from, to) = (string(), string());
-        assert_eq!(to, DESTINATION);
         assert!(data.is_empty());
+        if let Some(save) = &self.save {
+            return Err(save.rename(from, to, true));
+        }
+        assert_eq!(to, DESTINATION);
         let mut disk = self.disk.lock().unwrap();
         disk.actions.push("posix-rename");
         if self.fail_publish {
@@ -246,6 +310,9 @@ impl Handler for Server {
     }
 
     async fn remove(&mut self, _: u32, path: String) -> Result<Status, StatusCode> {
+        if let Some(save) = &self.save {
+            return save.remove(&path);
+        }
         let mut disk = self.disk.lock().unwrap();
         disk.files.remove(&path).ok_or(StatusCode::NoSuchFile)?;
         disk.actions.push(if path.contains(".nexterm-backup-") {
