@@ -588,3 +588,29 @@ fn rotating_a_wildcard_pin_keeps_the_other_hosts() {
         HostKeyStatus::Trusted
     ));
 }
+
+#[test]
+fn rekey_checks_revocation_without_expiring_the_original_certificate() {
+    let f = Fixture::new();
+    let path = f.dir.path().join("hosts");
+    std::fs::write(&path, f.anchor(HOST)).unwrap();
+    // The first exchange happened at time 2, inside the validity period.
+    let cert = f.certificate(&f.ca, CertType::Host, Some(HOST), (1, 3), false);
+    let mut verifier = HostVerifier::load_at(&path, HOST, PORT).unwrap();
+    assert!(matches!(
+        classify_presented_key(&verifier.db, HOST, PORT, &cert, 2),
+        Ok(HostKeyStatus::Trusted)
+    ));
+    verifier.initial_identity = Some(Box::new(cert));
+    verifier.kex_done().unwrap();
+    verifier.kex_done().unwrap();
+
+    // Replacing the CA without revoking the old one is not a revocation.
+    let other = f.other_ca.public_key().to_openssh().unwrap();
+    std::fs::write(&path, format!("@cert-authority {HOST} {other}\n")).unwrap();
+    verifier.kex_done().unwrap();
+
+    let revoked = f.ca.public_key().to_openssh().unwrap();
+    std::fs::write(&path, format!("@revoked {HOST} {revoked}\n")).unwrap();
+    assert!(verifier.kex_done().is_err());
+}

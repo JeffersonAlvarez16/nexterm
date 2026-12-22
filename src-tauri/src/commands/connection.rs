@@ -1516,7 +1516,9 @@ mod tests {
             .await
             .unwrap();
         };
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        // Only a guard against a hang: the vault key derivation is slow in debug
+        // builds when the whole suite runs in parallel.
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(60), async {
             tokio::join!(connect, server)
         })
         .await

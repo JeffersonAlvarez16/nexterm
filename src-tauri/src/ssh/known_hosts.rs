@@ -444,11 +444,12 @@ impl HostVerifier {
             return Ok(());
         }
         // russh 0.66 calls check_server_key only during the first exchange.
-        // On rekey, revalidate the authenticated identity against current policy
-        // without prompting again or invalidating a trust-once decision.
+        // On rekey, check only whether the identity that was authenticated then
+        // has been revoked since. Its certificate may have expired or its CA may
+        // have been replaced meanwhile; neither ends an authenticated session.
         let contents = read_known_hosts(&self.path).map_err(refusal_error)?;
         let db = parse_known_hosts_str(&contents);
-        if matches!(self.verify_with(&db, identity)?, HostKeyStatus::Revoked) {
+        if is_revoked(&db, &self.host, self.port, identity).map_err(refusal_error)? {
             return Err(refusal_error("Host key or its signing CA is revoked"));
         }
         Ok(())
@@ -473,6 +474,50 @@ pub(super) fn refusal_error(reason: impl ToString) -> russh::Error {
     )))
 }
 
+fn invalid_marked_key(marker: &str, host: &str, port: u16) -> AppError {
+    AppError::Other(format!(
+        "Invalid {marker} key in known_hosts for {}",
+        format_host_pattern(host, port)
+    ))
+}
+
+/// Whether the key, its certificate or the signing CA is revoked for the host.
+fn is_revoked(
+    db: &KnownHostsDb,
+    host: &str,
+    port: u16,
+    presented: &PublicKeyOrCertificate,
+) -> Result<bool, AppError> {
+    let invalid = || invalid_marked_key("@revoked", host, port);
+    let public_key = presented.public_key();
+    let certificate = presented.certificate();
+    for entry in db
+        .entries
+        .iter()
+        .filter(|entry| entry.marker == Marker::Revoked && entry_matches_host(entry, host, port))
+    {
+        let openssh = format!("{} {}", entry.key_type, entry.key_data);
+        if entry.key_type.ends_with("-cert-v01@openssh.com") {
+            let revoked = Certificate::from_openssh(&openssh).map_err(|_| invalid())?;
+            if let Some(cert) = certificate {
+                if revoked.to_bytes().map_err(|_| invalid())?
+                    == cert.to_bytes().map_err(|_| invalid())?
+                {
+                    return Ok(true);
+                }
+            }
+            continue;
+        }
+        let key = PublicKey::from_openssh(&openssh).map_err(|_| invalid())?;
+        if key.key_data() == public_key.key_data()
+            || certificate.is_some_and(|cert| key.key_data() == cert.signature_key())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn classify_presented_key(
     db: &KnownHostsDb,
     host: &str,
@@ -480,54 +525,24 @@ fn classify_presented_key(
     presented: &PublicKeyOrCertificate,
     now: u64,
 ) -> Result<HostKeyStatus, AppError> {
-    let public_key = presented.public_key();
+    if is_revoked(db, host, port, presented)? {
+        return Ok(HostKeyStatus::Revoked);
+    }
     let certificate = presented.certificate();
     let mut authorities = Vec::new();
-    for entry in db
-        .entries
-        .iter()
-        .filter(|entry| entry.marker != Marker::None && entry_matches_host(entry, host, port))
-    {
-        let marker = if entry.marker == Marker::Revoked {
-            "@revoked"
-        } else {
-            "@cert-authority"
-        };
-        let invalid = || {
-            AppError::Other(format!(
-                "Invalid {marker} key in known_hosts for {}",
-                format_host_pattern(host, port)
-            ))
-        };
-        let openssh = format!("{} {}", entry.key_type, entry.key_data);
-        if entry.marker == Marker::Revoked && entry.key_type.ends_with("-cert-v01@openssh.com") {
-            let revoked = Certificate::from_openssh(&openssh).map_err(|_| invalid())?;
-            if let Some(cert) = certificate {
-                if revoked.to_bytes().map_err(|_| invalid())?
-                    == cert.to_bytes().map_err(|_| invalid())?
-                {
-                    return Ok(HostKeyStatus::Revoked);
-                }
-            }
-            continue;
-        }
-        let key = PublicKey::from_openssh(&openssh).map_err(|_| invalid())?;
-        if entry.marker == Marker::Revoked {
-            if key.key_data() == public_key.key_data()
-                || certificate.is_some_and(|cert| key.key_data() == cert.signature_key())
-            {
-                return Ok(HostKeyStatus::Revoked);
-            }
-        } else {
-            authorities.push(key);
-        }
+    for entry in db.entries.iter().filter(|entry| {
+        entry.marker == Marker::CertAuthority && entry_matches_host(entry, host, port)
+    }) {
+        let key = PublicKey::from_openssh(&format!("{} {}", entry.key_type, entry.key_data))
+            .map_err(|_| invalid_marked_key("@cert-authority", host, port))?;
+        authorities.push(key);
     }
 
     if let Some(cert) = certificate.filter(|_| !authorities.is_empty()) {
         verify_certificate(cert, host, &authorities, now)?;
         Ok(HostKeyStatus::Trusted)
     } else {
-        Ok(classify_host_key(db, host, port, &public_key))
+        Ok(classify_host_key(db, host, port, &presented.public_key()))
     }
 }
 

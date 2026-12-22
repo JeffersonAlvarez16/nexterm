@@ -13,7 +13,7 @@ Host patterns support comma-separated entries, `*`, `?`, `!` exclusions, `[host]
 
 Only a matching `@cert-authority` entry makes NexTerm prefer certificate algorithms. A presented certificate is rejected if no matching CA signed it, if it is not a host certificate, if the host is not among its principals, if the current time is outside its validity period, or if it contains unsupported critical options. A matching plain pin cannot override a rejected certificate. Without a matching CA, the plain public-key rules apply.
 
-A matching `@revoked` entry takes precedence over both a plain pin and an authority, including when it revokes the certificate's signing key. At rekey, NexTerm reads the current policy again and refuses a revoked identity or CA from the initial exchange. Russh 0.66.2 exposes the peer identity only during that initial exchange, not any different key or certificate sent during rekey. Verification errors are not trust prompts. Saving or replacing a plain key does not edit CA or revocation lines.
+A matching `@revoked` entry takes precedence over both a plain pin and an authority, including when it revokes the certificate's signing key. At rekey, NexTerm reads the current policy again and refuses a revoked identity or CA from the initial exchange. An expired certificate or a replaced CA does not end an open session; a revocation, an invalid matching `@revoked` line or an unreadable file does. Russh 0.66.2 exposes the peer identity only during that initial exchange, not any different key or certificate sent during rekey. Verification errors are not trust prompts. Saving or replacing a plain key does not edit CA or revocation lines.
 
 ## Local regression check
 
