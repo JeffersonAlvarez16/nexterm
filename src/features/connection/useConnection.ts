@@ -6,7 +6,7 @@ import { useCallback, useRef, useState } from "react";
 import { Channel } from "@tauri-apps/api/core";
 import { tauriInvoke } from "../../lib/tauri";
 import { useSessionStore } from "../../stores/sessionStore";
-import { credentialRevision, isProfileTargetUnconfirmed, useProfileStore } from "../../stores/profileStore";
+import { credentialRevision, useProfileStore, waitForProfileSaves } from "../../stores/profileStore";
 import { isVaultLockedError } from "../../stores/profileErrors";
 import { useToastStore } from "../../stores/toastStore";
 import { useTerminal } from "../terminal/useTerminal";
@@ -37,13 +37,17 @@ type AuthRequest = Exclude<SessionStateEvent, { event: "stateChanged" }>;
 const QUEUED_CONNECT_TIMEOUT_MS = 180_000;
 const TARGET_CHANGED = "Connection target changed or could not be confirmed. Start the connection again.";
 
-interface ConnectRequest {
-	userId?: string;
-	resolvedUserId: string;
+interface SecretBinding {
+	userId: string;
 	target: ExpectedConnectionTarget;
 	revision: number;
+}
+
+interface ConnectRequest {
+	userId?: string;
 	password?: string;
 	remember: boolean;
+	secret?: SecretBinding | Promise<SecretBinding | undefined>;
 }
 
 interface QueuedConnect {
@@ -124,18 +128,16 @@ interface UseConnectionReturn {
 	runStartupCommands: (sessionId: string, commands: string[]) => Promise<void>;
 }
 
-function isAttemptTargetCurrent({ profile, user }: ConnectionAttempt): boolean {
-	if (isProfileTargetUnconfirmed(profile.id)) return false;
-	const current = useProfileStore.getState().profiles.find((p) => p.id === profile.id);
-	const currentUser = current?.users.find((u) => u.id === user.id);
-	return !!(current && currentUser && sameConnectionTarget(targetFromProfile(current, currentUser), targetFromProfile(profile, user)));
+function resolveTarget(profileId: string, userId?: string) {
+	const profile = useProfileStore.getState().profiles.find((p) => p.id === profileId);
+	const user = userId ? profile?.users.find((u) => u.id === userId)
+		: profile?.users.find((u) => u.isDefault) ?? profile?.users[0];
+	return { profile, user };
 }
 
-/** Only remember a successful secret for the same target and login, and never
- *  replace a newer saved secret. */
-function isSecretStillCurrent(attempt: ConnectionAttempt): boolean {
-	return isAttemptTargetCurrent(attempt)
-		&& credentialRevision(attempt.profile.id, attempt.user.id) === attempt.credentialRevision;
+function isAttemptTargetCurrent({ profile, user }: ConnectionAttempt, target = targetFromProfile(profile, user)): boolean {
+	const current = resolveTarget(profile.id, user.id);
+	return !!(current.profile && current.user && sameConnectionTarget(targetFromProfile(current.profile, current.user), target));
 }
 
 export function useConnection(
@@ -184,8 +186,9 @@ export function useConnection(
 	}, []);
 
 	const runAttempt = useCallback(
-		async (attempt: ConnectionAttempt, password?: string, remember = false) => {
+		async (attempt: ConnectionAttempt, password?: string, remember = false, target?: ExpectedConnectionTarget) => {
 			const { profile, user } = attempt;
+			const expectedTarget = target ?? targetFromProfile(profile, user);
 			let running = true;
 			let connected = false;
 			try {
@@ -225,7 +228,7 @@ export function useConnection(
 					profileId: profile.id,
 					userId: user.id,
 					password: password || null,
-					...(password ? { expectedTarget: targetFromProfile(profile, user) } : {}),
+					...(password ? { expectedTarget } : {}),
 					onEvent,
 				});
 
@@ -238,7 +241,9 @@ export function useConnection(
 				}
 
 				connected = true;
-				if (remember && password && isSecretStillCurrent(attempt)) {
+				if (remember && password && !waitForProfileSaves(profile.id)
+					&& credentialRevision(profile.id, user.id) === attempt.credentialRevision
+					&& isAttemptTargetCurrent(attempt, expectedTarget)) {
 					void storeCredential(
 						profile.id,
 						user.id,
@@ -316,41 +321,25 @@ export function useConnection(
 
 	const connect = useCallback(
 		async (profileId: string, password?: string, userId?: string, remember = false, expectedTarget?: ExpectedConnectionTarget) => {
-			if (activeAttemptRef.current?.profile.id === profileId) return;
-
-			function resolveTarget(requestedUserId?: string) {
-				const profile = useProfileStore.getState().profiles.find((p) => p.id === profileId);
-				if (!profile) {
-					setConnectError(t("connection.errorProfileNotFound"));
-					return;
-				}
-				const user = requestedUserId
-					? profile.users.find((u) => u.id === requestedUserId)
-					: profile.users.find((u) => u.isDefault) ?? profile.users[0];
-				if (!user) {
-					setConnectError(t("connection.errorUserNotFound"));
-					return;
-				}
-				return { profile, user, revision: credentialRevision(profileId, user.id) };
+			const active = activeAttemptRef.current;
+			if (active?.profile.id === profileId) {
+				if (!password) return;
+				cancelAttempt(active);
 			}
 
-			const target = resolveTarget(userId);
-			if (!target) return;
-			const requestedTarget = targetFromProfile(target.profile, target.user);
-			// Save & Connect binds the secret to the form that collected it, even
-			// if the store was refreshed while saving other users' credentials.
-			if (password && expectedTarget && !sameConnectionTarget(expectedTarget, requestedTarget)) {
-				notifyConnectFailure(target.profile, t("connection.errorTargetChanged"));
-				return;
+			function bindSecret() {
+				const { profile, user } = resolveTarget(profileId, userId);
+				if (profile && user) return {
+					userId: user.id,
+					target: expectedTarget ?? targetFromProfile(profile, user),
+					revision: credentialRevision(profileId, user.id),
+				};
 			}
-			const request = {
-				userId, resolvedUserId: target.user.id, target: requestedTarget, revision: target.revision, password, remember,
-			};
+			const saves = waitForProfileSaves(profileId);
+			const request = { userId, password, remember, secret: password ? (saves ? saves.then(bindSecret) : bindSecret()) : undefined };
 			const queued = queuedConnects.current.get(profileId);
 			if (queued) {
-				// Replace the request in place: keep its position and let all callers
-				// wait for the winning attempt (including the session restore loop).
-				queued.request = request;
+				if (password || !queued.request.password) queued.request = request;
 				return queued.result;
 			}
 
@@ -361,7 +350,14 @@ export function useConnection(
 			};
 			queuedConnects.current.set(profileId, entry);
 			try {
+				let winner: ConnectRequest;
+				let secret: SecretBinding | undefined;
 				for (;;) {
+					winner = entry.request;
+					secret = winner.secret instanceof Promise ? await winner.secret : winner.secret;
+					if (winner !== entry.request) continue;
+					const saves = waitForProfileSaves(profileId);
+					if (saves) { await saves; continue; }
 					const active = activeAttemptRef.current;
 					if (!active) break;
 					// Keep one auth flow at a time, but don't let it hold the queue indefinitely.
@@ -374,17 +370,14 @@ export function useConnection(
 				}
 				queuedConnects.current.delete(profileId);
 
-				const winner = entry.request;
-				const latest = resolveTarget(winner.userId);
-				if (!latest) return;
-				const { profile, user, revision } = latest;
-				if (isProfileTargetUnconfirmed(profileId)) {
-					notifyConnectFailure(profile, t("connection.errorTargetChanged"));
+				const { profile, user } = resolveTarget(profileId, winner.userId);
+				if (!profile || !user) {
+					setConnectError(t(profile ? "connection.errorUserNotFound" : "connection.errorProfileNotFound"));
 					return;
 				}
-				// Discard an override if a newer save superseded it while queued.
-				const unchanged = revision === winner.revision && user.id === winner.resolvedUserId
-					&& sameConnectionTarget(targetFromProfile(profile, user), winner.target);
+				const revision = credentialRevision(profileId, user.id);
+				// Drop an override superseded while queued; the backend checks its target.
+				const override = secret?.userId === user.id && secret.revision === revision ? winner.password : undefined;
 				let release!: () => void;
 				const finished = new Promise<void>((resolve) => { release = resolve; });
 				const attempt: ConnectionAttempt = {
@@ -401,7 +394,7 @@ export function useConnection(
 				// Cancellation releases callers immediately; runAttempt still drains
 				// the native result and closes any session that arrives afterwards.
 				await Promise.race([
-					runAttempt(attempt, unchanged ? winner.password : undefined, unchanged && winner.remember),
+					runAttempt(attempt, override, winner.remember, secret?.target),
 					finished,
 				]);
 			} finally {

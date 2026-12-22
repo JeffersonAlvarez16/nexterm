@@ -549,7 +549,7 @@ describe("useConnection — waitForPendingPassword gates sequential restores", (
 		expect(useSessionStore.getState().sessions.size).toBe(0);
 	});
 
-	it("releases the next connect when the prompt is cancelled", async () => {
+	it.each(["cancelled", "replaced"])("releases the next restore when the prompt is %s", async (action) => {
 		const calls = mockPasswordRequiredFor("profile-a");
 		const { result } = renderConnection();
 
@@ -560,12 +560,14 @@ describe("useConnection — waitForPendingPassword gates sequential restores", (
 		expect(state.done).toBe(false);
 
 		await act(async () => {
-			result.current.cancelConnect();
-			await promise;
+			if (action === "replaced") await result.current.connect("profile-a", "replacement");
+			else result.current.cancelConnect();
 		});
 
-		expect(calls).toEqual(["profile-a", "profile-b"]);
+		expect(result.current.needsPassword).toBe(false);
 		expect(state.done).toBe(true);
+		await promise;
+		expect(calls).toEqual(action === "replaced" ? ["profile-a", "profile-a", "profile-b"] : ["profile-a", "profile-b"]);
 	});
 
 	it("does not block when no prompt is pending", async () => {
@@ -584,10 +586,10 @@ describe("useConnection — waitForPendingPassword gates sequential restores", (
 
 // ─── Cancellation and concurrent connects ────────────────────────────────────
 
-function deferConnect() {
-	let resolve!: (sessionId: string) => void;
+function deferConnect<T = string>() {
+	let resolve!: (value: T) => void;
 	let reject!: (error: Error) => void;
-	const promise = new Promise<string>((res, rej) => {
+	const promise = new Promise<T>((res, rej) => {
 		resolve = res;
 		reject = rej;
 	});
@@ -1280,6 +1282,37 @@ describe("secrets saved while another connection is pending", () => {
 		expect(calls("store_credential")).toEqual([]);
 	});
 
+	it.each([true, false])("waits for a profile save even when it fails (success=%s)", async (succeeds) => {
+		const original = makeProfile("p");
+		const edited = { ...original, host: "saved.example", port: 2200 };
+		const pending = deferConnect();
+		vi.mocked(tauriInvoke).mockImplementation(async (cmd, args) => {
+			if (cmd === "save_profile") return pending.promise;
+			if (cmd === "load_profiles") throw new Error("Reload unavailable");
+			if (cmd === "connect" && args?.profileId === "q") return "other-session";
+			if (cmd === "connect") throw new Error("Password or passphrase required");
+		});
+		const { result } = renderConnection();
+		let save!: Promise<unknown>;
+		let connect!: Promise<void>;
+		await act(async () => {
+			save = useProfileStore.getState().saveProfile(edited).catch((err) => err);
+			connect = result.current.connect("p");
+			await result.current.connect("q");
+		});
+		expect(calls("connect").map(({ profileId }) => profileId)).toEqual(["q"]);
+		const failure = new Error("Save rejected");
+		await act(async () => {
+			if (succeeds) pending.resolve("p");
+			else pending.reject(failure);
+			expect(await save).toBe(succeeds ? "p" : failure);
+			await connect;
+		});
+		expect(calls("connect").map(({ profileId }) => profileId)).toEqual(["q", "p"]);
+		expect(result.current.needsPassword).toBe(true);
+		expect(result.current.pendingHost).toBe(succeeds ? "saved.example:2200" : `${original.host}:22`);
+	});
+
 	it("a queued connect drops its secret when the profile was saved again meanwhile", async () => {
 		const first = deferConnect();
 		const edited = { ...makeProfile("p"), host: "other.example" };
@@ -1431,6 +1464,127 @@ describe("secrets saved while another connection is pending", () => {
 		second.unmount();
 	});
 
+	it("connects after two identical saves even while their reloads are pending", async () => {
+		installNativeDialog();
+		const profile = makeProfile("p");
+		const first = deferConnect();
+		const second = deferConnect();
+		const reload = deferConnect<ConnectionProfile[]>();
+		const saves = [first.promise, second.promise];
+		vi.mocked(tauriInvoke).mockImplementation(async (cmd) => {
+			if (cmd === "save_profile") return saves.shift();
+			if (cmd === "load_profiles") return reload.promise;
+			if (cmd === "connect") return "saved-session";
+			return [];
+		});
+		const { result } = renderConnection();
+		const editor = (open: boolean) => createElement(I18nProvider, null, createElement(ConnectionDialog, {
+			open, editProfileId: profile.id, onClose: vi.fn(),
+			onConnectAfterSave: (id, password, uid, target) => void result.current.connect(id, password, uid, true, target),
+		}));
+		const view = render(editor(true));
+		fireEvent.click(view.getByText(en["connection.save"]));
+		fireEvent.click(view.getByText(en["connection.cancel"]));
+		view.rerender(editor(false));
+		await act(flushNativeDialogEvents);
+		view.rerender(editor(true));
+		fireEvent.change(view.container.querySelector('.cd-user-row input[type="password"]')!, { target: { value: " " } });
+		fireEvent.click(view.getByText(en["connection.saveConnect"]));
+
+		await act(async () => first.resolve(profile.id));
+		await act(async () => second.resolve(profile.id));
+		expect(calls("save_profile")).toHaveLength(2);
+		expect(calls("connect")).toEqual([expect.objectContaining({ profileId: profile.id, password: " " })]);
+		expect(calls("store_credential")).toEqual([{ profileId: profile.id, userId, credentialType: "password", value: " " }]);
+		expect([...useSessionStore.getState().sessions.keys()]).toEqual(["saved-session"]);
+		await act(async () => reload.resolve([profile]));
+	});
+
+	it("replaces a running Save & Connect after the second form finishes storing its bastion credential", async () => {
+		installNativeDialog();
+		let profile = makeProfile("p");
+		profile.jumpHost = { id: "bastion", host: "relay.example", port: 22, user: "ops", authMethod: { type: "password" } };
+		const other = makeProfile("q");
+		useProfileStore.setState({ profiles: [profile, other] });
+		const busy = deferConnect();
+		const storing = deferConnect<void>();
+		const earlier = deferConnect();
+		const latest = deferConnect();
+		vi.mocked(tauriInvoke).mockImplementation(async (cmd, args) => {
+			if (cmd === "save_profile") { profile = args!.profileData as ConnectionProfile; return profile.id; }
+			if (cmd === "load_profiles") return [profile, other];
+			if (cmd === "store_credential" && args?.profileId === "bastion") return storing.promise;
+			if (cmd !== "connect") return [];
+			if (args?.profileId === other.id) return busy.promise;
+			return args?.password === "  " ? latest.promise : earlier.promise;
+		});
+		const { result } = renderConnection();
+		const oldCallerReleased = vi.fn();
+		const saveAndConnect = vi.fn((id: string, password?: string, uid?: string, target?: ExpectedConnectionTarget) => {
+			const connect = result.current.connect(id, password, uid, true, target);
+			if (password === " ") void connect.then(oldCallerReleased);
+		});
+		async function editAndConnect(password: string, bastionPassword?: string) {
+			const view = render(createElement(I18nProvider, null, createElement(ConnectionDialog, {
+				open: true, editProfileId: profile.id, onClose: vi.fn(), onConnectAfterSave: saveAndConnect,
+			})));
+			fireEvent.change(view.container.querySelector('.cd-user-row input[type="password"]')!, { target: { value: password } });
+			if (bastionPassword) fireEvent.change(view.container.querySelector("#jump-password")!, { target: { value: bastionPassword } });
+			await act(async () => { fireEvent.click(view.getByText(en["connection.saveConnect"])); });
+			return view;
+		}
+		act(() => void result.current.connect(other.id));
+		(await editAndConnect(" ")).unmount();
+		await editAndConnect("  ", "bastion fixture");
+		expect(saveAndConnect).toHaveBeenCalledTimes(1);
+		await act(async () => busy.resolve("other-session"));
+		act(() => fireChannelEvent(mfaEvent("earlier")));
+		expect(result.current.mfaChallenge?.sessionId).toBe("earlier");
+
+		await act(async () => storing.resolve());
+		expect(saveAndConnect).toHaveBeenCalledTimes(2);
+		expect(calls("connect").map(({ profileId, password }) => [profileId, password])).toEqual([
+			[other.id, null], [profile.id, null], [profile.id, "  "],
+		]);
+		expect(oldCallerReleased).toHaveBeenCalledTimes(1);
+		expect(result.current.mfaChallenge).toBeNull();
+		expect(calls("respond_keyboard_interactive_challenge")).toEqual([{ sessionId: "earlier", responses: { responses: [] } }]);
+		await act(async () => earlier.resolve("late-session"));
+		expect(calls("disconnect")).toEqual([{ sessionId: "late-session" }]);
+		expect(calls("store_credential")).toEqual([{ profileId: "bastion", userId: null, credentialType: "password", value: "bastion fixture" }]);
+		await act(async () => latest.resolve("latest-session"));
+		expect(calls("store_credential")[1]).toEqual({ profileId: profile.id, userId, credentialType: "password", value: "  " });
+		expect([...useSessionStore.getState().sessions.keys()]).toEqual(["other-session", "latest-session"]);
+	});
+
+	it("can retry a rejected bastion-backed key login and remember only the accepted passphrase", async () => {
+		const profile = makeProfile("p");
+		const authMethod = { type: "publicKey", privateKeyPath: "/fixture-key", passphraseInKeychain: false } as const;
+		profile.users[0]!.authMethod = authMethod;
+		profile.jumpHost = { id: "bastion", host: "relay.example", port: 22, user: "ops", authMethod };
+		useProfileStore.setState({ profiles: [profile] });
+		vi.mocked(tauriInvoke).mockImplementation(async (cmd, args) => {
+			if (cmd !== "connect") return;
+			if (!args?.password) throw new Error("Password or passphrase required");
+			if (args.password === " ") throw new Error("Key error");
+			return "authenticated";
+		});
+		const { result } = renderConnection();
+		await startConnect(result, profile.id);
+		expect(result.current.needsPassword).toBe(true);
+		await act(async () => result.current.submitPassword(" ", true));
+		expect(calls("store_credential")).toEqual([]);
+		expect(useSessionStore.getState().sessions.size).toBe(0);
+
+		await startConnect(result, profile.id);
+		expect(result.current.needsPassword).toBe(true);
+		await act(async () => result.current.submitPassword("  ", true));
+		expect(calls("connect").map(({ password }) => password)).toEqual([null, " ", null, "  "]);
+		expect(calls("connect")[3]).toMatchObject({ expectedTarget: { authMethod, jumpHost: profile.jumpHost } });
+		expect(calls("store_credential")).toEqual([{ profileId: profile.id, userId, credentialType: "passphrase", value: "  " }]);
+		expect([...useSessionStore.getState().sessions.keys()]).toEqual(["authenticated"]);
+	});
+
 	it.each(["in flight", "acknowledged"] as const)("binds an open prompt to its original server when a server change is %s", async (saveState) => {
 		const save = deferConnect();
 		const original = makeProfile("p");
@@ -1467,7 +1621,7 @@ describe("secrets saved while another connection is pending", () => {
 		if (saveState === "in flight") await act(async () => save.resolve("p"));
 	});
 
-	it("sends the prompt's passphrase target and reports a native mismatch in Spanish without remembering it", async () => {
+	it.each(["prompt", "form"] as const)("sends the %s passphrase target and reports a native mismatch in Spanish without remembering it", async (source) => {
 		const profile = makeProfile("p");
 		profile.users[0]!.authMethod = { type: "publicKey", privateKeyPath: "/fixture-key", passphraseInKeychain: false };
 		profile.jumpHost = { id: "jump-fixture", host: "jump.example", port: 2222, user: "relay", authMethod: { type: "password" } };
@@ -1484,19 +1638,21 @@ describe("secrets saved while another connection is pending", () => {
 		try {
 			const { result } = renderConnection();
 			const toaster = render(createElement(I18nProvider, null, createElement(Toaster)));
-			await startConnect(result, "p");
-			expect(result.current.needsPassword).toBe(true);
-			await act(async () => result.current.submitPassword("  fixture  ", true));
-
-			const [probe, retry] = calls("connect");
-			expect(probe).not.toHaveProperty("expectedTarget");
-			expect(retry).toMatchObject({
-				profileId: "p", userId, password: "  fixture  ", expectedTarget: {
-					host: profile.host, port: profile.port, username: "admin",
-					authMethod: profile.users[0]!.authMethod, jumpHost: profile.jumpHost,
-				},
-			});
-			expect(calls("connect")).toHaveLength(2);
+			const expectedTarget = {
+				host: source === "form" ? "previous.example" : profile.host,
+				port: profile.port, username: "admin", authMethod: profile.users[0]!.authMethod, jumpHost: profile.jumpHost,
+			};
+			if (source === "form") {
+				await act(async () => result.current.connect("p", "  fixture  ", userId, true, expectedTarget));
+			} else {
+				await startConnect(result, "p");
+				expect(result.current.needsPassword).toBe(true);
+				await act(async () => result.current.submitPassword("  fixture  ", true));
+				expect(calls("connect")[0]).not.toHaveProperty("expectedTarget");
+			}
+			expect(calls("connect").slice(source === "form" ? 0 : 1)).toEqual([
+				expect.objectContaining({ profileId: "p", userId, password: "  fixture  ", expectedTarget }),
+			]);
 			expect(calls("store_credential")).toEqual([]);
 			expect(useSessionStore.getState().sessions.size).toBe(0);
 			expect(result.current.needsPassword).toBe(false);

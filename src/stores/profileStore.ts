@@ -6,26 +6,20 @@ import { create } from "zustand";
 import type { ConnectionProfile } from "../lib/types";
 import { tauriInvoke } from "../lib/tauri";
 
-// In-flight saves are unsafe even before their IPC result arrives. Revisions
-// track acknowledged profile changes and credential writes that may have started.
-const pendingSaves = new Map<string, { count: number; overlapped: boolean }>();
-const unconfirmedTargets = new Set<string>();
+let saveQueue = Promise.resolve();
+const profileSaves = new Map<string, Promise<void>>();
 const revisions = new Map<string, number>();
 let profilesVersion = 0;
 
-export function isProfileTargetUnconfirmed(id: string): boolean {
-  return pendingSaves.has(id) || unconfirmedTargets.has(id);
+export function waitForProfileSaves(id: string) {
+  return profileSaves.get(id);
 }
 
 async function refreshProfiles() {
   const version = profilesVersion;
   const profiles = await tauriInvoke<ConnectionProfile[]>("load_profiles");
   // An older IPC response must not overwrite a newer acknowledged write.
-  if (version !== profilesVersion) return;
-  for (const id of unconfirmedTargets) {
-    if (!pendingSaves.has(id)) unconfirmedTargets.delete(id);
-  }
-  useProfileStore.setState({ profiles });
+  if (version === profilesVersion) useProfileStore.setState({ profiles });
 }
 const userKey = (profileId: string, userId: string | null) => `${profileId}:${userId ?? ""}`;
 const bump = (key: string) => revisions.set(key, (revisions.get(key) ?? 0) + 1);
@@ -87,42 +81,40 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
     }
   },
 
-  saveProfile: async (profile: ConnectionProfile) => {
-    set({ error: null });
-    const pending = pendingSaves.get(profile.id) ?? { count: 0, overlapped: false };
-    if (pending.count++) pending.overlapped = true;
-    pendingSaves.set(profile.id, pending);
+  saveProfile: (profile) => {
     profilesVersion++;
-    try {
-      const id = await tauriInvoke<string>("save_profile", { profileData: profile });
-      bump(id);
-      // Overlapping writes need readback to distinguish commit order from reply order.
-      if (pending.overlapped) unconfirmedTargets.add(id);
-      else unconfirmedTargets.delete(id);
-      // Publish the acknowledged target immediately, without waiting for the
-      // backend's full refresh (which fills in canonical metadata and ordering).
-      const saved = { ...profile, id };
-      set(({ profiles }) => {
-        const index = profiles.findIndex((item) => item.id === id);
-        return {
-          profiles: index < 0 ? [...profiles, saved] : profiles.map((item, i) => i === index ? saved : item),
-        };
-      });
-      return id;
-    } catch (err) {
-      // A native failure can be a partial save (e.g. after a vault cleanup error).
-      // Don't use the old target until a read confirms what was actually saved.
-      unconfirmedTargets.add(profile.id);
-      bump(profile.id);
-      set({ error: String(err) });
-      throw err;
-    } finally {
-      if (--pending.count === 0) pendingSaves.delete(profile.id);
-      const version = ++profilesVersion;
-      void refreshProfiles().catch((err) => {
-        if (version === profilesVersion && !useProfileStore.getState().error) set({ error: String(err) });
-      });
-    }
+    const save = saveQueue.then(async () => {
+      set({ error: null });
+      try {
+        const id = await tauriInvoke<string>("save_profile", { profileData: profile });
+        const saved = { ...profile, id };
+        set(({ profiles }) => {
+          const index = profiles.findIndex((item) => item.id === id);
+          return {
+            profiles: index < 0 ? [...profiles, saved] : profiles.map((item, i) => i === index ? saved : item),
+          };
+        });
+        return id;
+      } catch (err) {
+        set({ error: String(err) });
+        throw err;
+      } finally {
+        // Even a failed save may have changed the profile before vault cleanup failed.
+        bump(profile.id);
+        const version = ++profilesVersion;
+        void refreshProfiles().catch((err) => {
+          if (version === profilesVersion && !useProfileStore.getState().error) set({ error: String(err) });
+        });
+      }
+    });
+    // Only the caller observes rejection; later saves and connects can continue.
+    const done = save.then(() => {}, () => {});
+    saveQueue = done;
+    profileSaves.set(profile.id, done);
+    void done.then(() => {
+      if (profileSaves.get(profile.id) === done) profileSaves.delete(profile.id);
+    });
+    return save;
   },
 
   deleteProfile: async (id: string) => {
