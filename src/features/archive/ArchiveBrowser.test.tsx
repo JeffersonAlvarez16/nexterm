@@ -108,6 +108,25 @@ describe("archive browser against mocked IPC", () => {
     expect(row(/dep.jar/)).toHaveAttribute("id", grid.getAttribute("aria-activedescendant"));
   });
 
+  it("keeps the focused archive entry when its position changes and does not target a different row when filtered out", async () => {
+    await ready({ entries: [entry("app", "app.jar", { archive: true }), entry("notes", "notes.txt"), entry("tail", "tail.txt")] });
+    const grid = screen.getByRole("grid");
+    const filter = screen.getByRole("searchbox");
+    fireEvent.click(row(/notes.txt/));
+    fireEvent.change(filter, { target: { value: ".txt" } });
+    fireEvent.keyDown(grid, { key: "ArrowDown" });
+    expect.soft(row(/tail.txt/)).toHaveAttribute("id", grid.getAttribute("aria-activedescendant"));
+
+    fireEvent.change(filter, { target: { value: "app.jar" } });
+    expect.soft(grid).not.toHaveAttribute("aria-activedescendant");
+    for (const key of ["Enter", "ArrowRight", "ContextMenu", " ", "Delete"]) fireEvent.keyDown(grid, { key });
+    expect.soft(calls("archive_level")).toEqual([]);
+    expect.soft(calls("archive_read_text")).toEqual([]);
+    expect.soft(calls("archive_delete")).toEqual([]);
+    expect.soft(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect.soft(row(/app.jar/)).toHaveAttribute("aria-selected", "false");
+  });
+
   it("shows all folders that contain an inner library and each breadcrumb returns to its folder", async () => {
     const boot = level({ entries: [
       entry("nested", "BOOT-INF/lib/orders-core.jar", { archive: true }),

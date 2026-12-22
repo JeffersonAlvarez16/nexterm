@@ -25,7 +25,9 @@ export function ArchiveEntryGrid({ rows, activeKey, selected, grid, filtered, bu
   const gridId = useId();
   const scroll = useRef<HTMLDivElement>(null);
   const index = rows.findIndex(row => row.key === activeKey);
-  const activeIndex = index < 0 && rows.length ? 0 : index;
+  // The initial view may highlight the first entry, but never substitute it
+  // for a focused entry that disappeared from this listing.
+  const activeIndex = activeKey === undefined && !filtered && rows.length ? 0 : index;
   const virtual = useVirtualizer({
     count: rows.length, getScrollElement: () => scroll.current, estimateSize: () => HEIGHT, overscan: 6,
     initialRect: { width: 0, height: 384 },

@@ -103,6 +103,60 @@ describe("FilePane", () => {
         expect(screen.getByText("notes.txt").closest(".sftp-row")).toHaveClass("sftp-row-focused");
     });
 
+    it.each(["local", "remote"] as const)("keeps %s keyboard focus on the same path through refresh and sorting", (source) => {
+        const directory = `/${source}`;
+        const file = (name: string, size: number) => ({ ...entry(name), path: `${directory}/${name}`, size });
+        const notes = file("notes.txt", 1);
+        const refreshedNotes = { ...notes, size: 2 };
+        const archive = file("app.jar", 10);
+        const last = file("tail.txt", 20);
+        const onFileAction = vi.fn();
+        const onNavigate = vi.fn();
+        const onSelectionChange = vi.fn();
+        const onRefresh = vi.fn();
+        const view = (files: FileEntry[], loading = false) => <I18nProvider>
+            <FilePane source={source} path={directory}
+                entries={source === "remote" ? files.map(file => [file.name, file.size, 0, 0] as const) : files}
+                loading={loading} error={null} onNavigate={onNavigate} onNavigateUp={vi.fn()} onRefresh={onRefresh}
+                onSelectionChange={onSelectionChange} onFileAction={onFileAction} />
+        </I18nProvider>;
+        const { container, rerender } = render(view([notes, last]));
+        const scroller = container.querySelector(".sftp-table-body")!;
+        const key = (key: string) => fireEvent.keyDown(scroller, { key });
+        const focused = () => container.querySelector(".sftp-row-focused .sftp-file-name")?.textContent;
+        const expectOpen = (file: FileEntry) => {
+            expect.soft(onFileAction).toHaveBeenCalledExactlyOnceWith({ type: "open", entry: expect.objectContaining({ path: file.path, size: file.size }) });
+            onFileAction.mockClear();
+        };
+        fireEvent.click(screen.getByText(notes.name));
+        fireEvent.click(screen.getByTitle("Refresh"));
+        expect(onRefresh).toHaveBeenCalledOnce();
+        rerender(view([notes, last], true));
+        key("Enter");
+        expect(onFileAction).not.toHaveBeenCalled();
+        rerender(view([archive, refreshedNotes, last]));
+        expect.soft(focused()).toBe(notes.name);
+        key("Enter");
+        expectOpen(refreshedNotes);
+        key("ArrowDown");
+        expect.soft(onSelectionChange).toHaveBeenLastCalledWith(new Set([last.path]));
+        key("ArrowUp");
+        expect.soft(focused()).toBe(notes.name);
+
+        fireEvent.click(screen.getByText(notes.name));
+        fireEvent.click(container.querySelector(".sftp-col-header.sftp-col-size")!);
+        expect([...container.querySelectorAll(".sftp-file-name")].map(node => node.textContent)).toEqual([notes.name, archive.name, last.name]);
+        expect.soft(focused()).toBe(notes.name);
+        key("Enter");
+        expectOpen(refreshedNotes);
+
+        rerender(view([archive, last]));
+        expect.soft(focused()).toBeUndefined();
+        key("Enter");
+        expect.soft(onFileAction).not.toHaveBeenCalled();
+        expect(onNavigate).not.toHaveBeenCalled();
+    });
+
     it("sorts and filters compact rows, preserving link navigation and file metadata", () => {
         const rows: CompactRemoteEntry[] = [
             ["a-file", 42, 1_700_000_000, 0o104755],

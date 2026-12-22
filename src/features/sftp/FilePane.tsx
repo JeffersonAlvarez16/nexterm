@@ -13,7 +13,7 @@ import { REMOTE_LISTING_PREVIEW_LIMIT } from "./remoteListing";
 import { useI18n, type TranslationKey } from "../../lib/i18n";
 import { hasOpenDialog } from "../../lib/useGlobalShortcuts";
 import type { FileEntry, SearchResult } from "../../lib/types";
-import { isCompact, listingPath, materializeEntry, type ListingEntry } from "./listingEntries";
+import { isCompact, listingPath, materializeEntry, remoteEntryName, type ListingEntry } from "./listingEntries";
 import type { SortConfig, SortField } from "./sftp.types";
 import type { FilePaneProps, SearchMode } from "./filePaneTypes";
 import {
@@ -139,7 +139,7 @@ export function FilePane({
     });
     const searchInputRef = useRef<HTMLInputElement>(null);
     const tableBodyRef = useRef<HTMLDivElement>(null);
-    const [focusedIndex, setFocusedIndex] = useState(-1);
+    const [focus, setFocus] = useState<{ path: string; indexHint?: number }>();
     const [segmentStart, setSegmentStart] = useState(0);
     const [measuredHeight, setMeasuredHeight] = useState(INITIAL_RECT.height);
     const [sortedLarge, setSortedLarge] = useState<{ input: ListingEntry[]; order: SortConfig; rows: ListingEntry[] }>();
@@ -193,6 +193,19 @@ export function FilePane({
     const visibleSearchResults = searchMode === "search" && searchResults?.length && !searchLoading && !loading
         ? searchResults : undefined;
     const items = visibleSearchResults ?? (searchLoading || error ? EMPTY_ROWS : sortedEntries);
+    const rowActionsAvailable = !readOnly && !visibleSearchResults && !searchLoading && !error;
+    const focusedIndex = useMemo(() => {
+        if (!rowActionsAvailable || !focus) return -1;
+        const name = remoteEntryName(shownPath, focus.path);
+        const matches = (row: ListingEntry) => isCompact(row) ? row[0] === name : row.path === focus.path;
+        // Keyboard movement already knows an index. Validate it by path to
+        // keep large-directory navigation cheap without trusting stale positions.
+        if (focus.indexHint !== undefined) {
+            const hint = sortedEntries[focus.indexHint];
+            if (hint && matches(hint)) return focus.indexHint;
+        }
+        return sortedEntries.findIndex(matches);
+    }, [focus, rowActionsAvailable, shownPath, sortedEntries]);
     const rowHeight = visibleSearchResults ? SEARCH_ROW_HEIGHT : ROW_HEIGHT;
     // TanStack caches a measurement object for each index. Our rows are fixed
     // height, so only measure the segment around the viewport, with arithmetic
@@ -250,9 +263,9 @@ export function FilePane({
         return () => window.removeEventListener("keydown", handler);
     }, [onSearchQueryChange]);
 
-    // Reset focusedIndex and type-search when navigating to a new directory
+    // Reset focus and type-search when navigating to a new directory.
     useEffect(() => {
-        setFocusedIndex(-1);
+        setFocus(undefined);
         setTypeSearchQuery("");
         virtualizer.scrollToOffset(0);
         setSegmentStart(0);
@@ -269,11 +282,11 @@ export function FilePane({
     /** Move the keyboard cursor to an index: select the entry and scroll it into view. */
     const focusEntryAt = useCallback(
         (index: number, items: ListingEntry[]) => {
-            setFocusedIndex(index);
             const entry = items[index];
-            if (entry && onSelectionChange) {
-                onSelectionChange(new Set([listingPath(entry, shownPath)]));
-            }
+            if (!entry) return;
+            const path = listingPath(entry, shownPath);
+            setFocus({ path, indexHint: index });
+            onSelectionChange?.(new Set([path]));
             const el = tableBodyRef.current;
             if (!visibleSearchResults && el) {
                 const top = index * rowHeight;
@@ -336,29 +349,20 @@ export function FilePane({
 
             switch (e.key) {
                 case "Home":
-                case "End": {
-                    if (visibleSearchResults || searchLoading || error) return;
-                    e.preventDefault();
-                    setTypeSearchQuery("");
-                    focusEntryAt(e.key === "Home" ? 0 : items.length - 1, items);
-                    break;
-                }
-                case "ArrowDown": {
-                    e.preventDefault();
-                    setTypeSearchQuery("");
-                    focusEntryAt(
-                        Math.min(focusedIndex + 1, items.length - 1),
-                        items,
-                    );
-                    break;
-                }
+                case "End":
+                case "ArrowDown":
                 case "ArrowUp": {
+                    if (!rowActionsAvailable) return;
                     e.preventDefault();
                     setTypeSearchQuery("");
-                    focusEntryAt(Math.max(focusedIndex - 1, 0), items);
+                    const next = e.key === "Home" ? 0 : e.key === "End" ? items.length - 1
+                        : e.key === "ArrowDown" ? Math.min(focusedIndex + 1, items.length - 1)
+                        : Math.max(focusedIndex - 1, 0);
+                    focusEntryAt(next, items);
                     break;
                 }
                 case "Enter": {
+                    if (!rowActionsAvailable) return;
                     e.preventDefault();
                     setTypeSearchQuery("");
                     const entry = items[focusedIndex];
@@ -384,7 +388,7 @@ export function FilePane({
                 }
                 default: {
                     // Type-to-search: single printable characters (not modifier combos)
-                    if (isTypeSearchKey(e.key, e)) {
+                    if (rowActionsAvailable && isTypeSearchKey(e.key, e)) {
                         e.preventDefault();
                         runTypeSearch(e.key, items);
                     }
@@ -395,9 +399,7 @@ export function FilePane({
         [
             sortedEntries,
             readOnly,
-            visibleSearchResults,
-            searchLoading,
-            error,
+            rowActionsAvailable,
             shownPath,
             focusedIndex,
             typeSearchQuery,
@@ -408,35 +410,31 @@ export function FilePane({
         ],
     );
 
-    const focusClickedRow = useCallback((entry: FileEntry) => {
-        setFocusedIndex(sortedEntries.findIndex(row => listingPath(row, shownPath) === entry.path));
-    }, [sortedEntries, shownPath]);
-
     const handleRowClick = useCallback(
         (entry: FileEntry, e: React.MouseEvent) => {
             tableBodyRef.current?.focus({ preventScroll: true });
             if (readOnly) return;
-            focusClickedRow(entry);
+            setFocus({ path: entry.path });
             if (!onSelectionChange) return;
             onSelectionChange(
                 nextRowClickSelection(entry, e, selectedEntries, sortedEntries, shownPath),
             );
         },
-        [readOnly, focusClickedRow, selectedEntries, onSelectionChange, sortedEntries, shownPath],
+        [readOnly, selectedEntries, onSelectionChange, sortedEntries, shownPath],
     );
 
     const handleRowContextMenu = useCallback(
         (entry: FileEntry, isSelected: boolean, e: React.MouseEvent) => {
             e.preventDefault();
             e.stopPropagation();
-            focusClickedRow(entry);
+            setFocus({ path: entry.path });
             // Select the entry if not already selected
             if (!isSelected && onSelectionChange) {
                 onSelectionChange(new Set([entry.path]));
             }
             onContextMenu?.(e, entry);
         },
-        [focusClickedRow, onSelectionChange, onContextMenu],
+        [onSelectionChange, onContextMenu],
     );
 
     const handleDragStart = useCallback(

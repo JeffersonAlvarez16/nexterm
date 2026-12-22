@@ -683,7 +683,7 @@ fn decoded_duplicate_names_are_ambiguous_across_zip_encodings() {
 fn mixed_line_endings_preserve_the_edited_text_including_empty_lines() {
     use super::editor::{Document, Encoding};
 
-    fn check(original: &str, edited: &str) {
+    fn check(original: &str, edited: &str) -> String {
         let original_bytes = fixture(
             &[file(b"config.txt", original.as_bytes())],
             &[],
@@ -712,9 +712,19 @@ fn mixed_line_endings_preserve_the_edited_text_including_empty_lines() {
             normalized, edited,
             "original {original:?}, rebuilt {result:?}"
         );
+        result
     }
 
-    check("a\rb\nc\nd", "a\n\nC\nd");
+    assert_eq!(
+        check("a\rb\nc\nd\n", "a\n\nc\nd\n").as_bytes(),
+        b"a\r\r\nc\nd\n"
+    );
+    assert_eq!(check("a\rb\nc\nd", "a\n\nC\nd").as_bytes(), b"a\r\r\nC\nd");
+    // Preserve the untouched empty line's LF over the edited line's bare CR.
+    assert_eq!(
+        check("lead\rold\nremoved\n\nend\n", "lead\nchanged\n\nend\n").as_bytes(),
+        b"lead\rchanged\r\n\nend\n"
+    );
     let mut seed = 0x5eed_1293_u32;
     let mut pick = |n| {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -748,7 +758,29 @@ fn mixed_line_endings_preserve_the_edited_text_including_empty_lines() {
                 _ => {}
             }
         }
-        check(&original, &edited.join("\n"));
+        let edited = edited.join("\n");
+        let prefix = format!(
+            "prefix-a{}prefix-b{}prefix-c\n",
+            endings[pick(endings.len())],
+            endings[pick(endings.len())]
+        );
+        let suffix = format!(
+            "suffix-a{}suffix-b{}",
+            endings[pick(endings.len())],
+            endings[pick(endings.len())]
+        );
+        let source = format!("{prefix}{original}\r\n{suffix}");
+        let normalize = |text: &str| text.replace("\r\n", "\n").replace('\r', "\n");
+        let target = format!("{}{edited}\n{}", normalize(&prefix), normalize(&suffix));
+        let result = check(&source, &target);
+        assert!(
+            result.as_bytes().starts_with(prefix.as_bytes()),
+            "untouched prefix in {source:?} became {result:?}"
+        );
+        assert!(
+            result.as_bytes().ends_with(suffix.as_bytes()),
+            "untouched suffix in {source:?} became {result:?}"
+        );
     }
 }
 

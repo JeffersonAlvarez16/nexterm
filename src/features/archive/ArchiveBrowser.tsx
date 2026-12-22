@@ -94,10 +94,10 @@ function ArchiveWorkspace({ sessionId, record }: { sessionId: SessionId; record:
 
   function select(row: ArchiveRow, modifiers?: SelectModifiers) {
     grid.current?.focus({ preventScroll: true });
-    if (modifiers?.shiftKey && active) {
-      const start = rows.findIndex(item => item.key === active);
+    const start = modifiers?.shiftKey && active ? rows.findIndex(item => item.key === active) : -1;
+    if (start >= 0) {
       const end = rows.indexOf(row);
-      setSelected(new Set(rows.slice(Math.max(0, Math.min(start, end)), Math.max(start, end) + 1).map(item => item.key)));
+      setSelected(new Set(rows.slice(Math.min(start, end), Math.max(start, end) + 1).map(item => item.key)));
     } else if (modifiers?.ctrlKey || modifiers?.metaKey) {
       const next = new Set(selected);
       if (next.has(row.key)) next.delete(row.key); else next.add(row.key);
@@ -111,7 +111,7 @@ function ArchiveWorkspace({ sessionId, record }: { sessionId: SessionId; record:
     ops.openRow(row);
   }
 
-  function changeFilter(value: string) { setFilter(value); setActive(undefined); setSelected(new Set()); }
+  function changeFilter(value: string) { setFilter(value); setSelected(new Set()); }
   function requestSave() { if (canSave) setSummary(level); }
   function onKeyDown(event: KeyboardEvent<HTMLElement>) {
     if (hasOpenDialog(true)) return;
