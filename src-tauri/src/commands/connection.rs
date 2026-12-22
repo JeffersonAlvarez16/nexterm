@@ -3,12 +3,14 @@
 // Handles: connect, disconnect, list_sessions, get_session_state,
 // respond_host_key_verification, test_connection
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use tauri::ipc::Channel;
 use tauri::State;
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -103,13 +105,167 @@ impl ExpectedConnectionTarget {
     }
 }
 
+/// Connect-only input. The credential command takes the destination without any override.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectDestination {
+    #[serde(flatten)]
+    target: ExpectedConnectionTarget,
+    bastion_override: Option<BastionOverride>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BastionOverride {
+    #[serde(deserialize_with = "deserialize_secret")]
+    value: Zeroizing<String>,
+    attempt_id: Uuid,
+    remember: Option<bool>,
+}
+
+fn deserialize_secret<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Zeroizing<String>, D::Error> {
+    serde::Deserialize::deserialize(input).map(Zeroizing::new)
+}
+
+struct PendingBastion {
+    cancel: CancellationToken,
+    credential: Option<(Uuid, &'static str)>,
+    newer_credential: bool,
+}
+
+enum BastionEntry {
+    Pending(PendingBastion),
+    Cancelled(Instant),
+}
+
+fn pending_bastions() -> &'static Mutex<HashMap<Uuid, BastionEntry>> {
+    static ATTEMPTS: OnceLock<Mutex<HashMap<Uuid, BastionEntry>>> = OnceLock::new();
+    ATTEMPTS.get_or_init(Mutex::default)
+}
+
+fn prune_cancelled_attempts(entries: &mut HashMap<Uuid, BastionEntry>) {
+    // A cancel IPC can arrive before its connect IPC begins. Retain that cancel
+    // for the lifetime of a queued attempt, not indefinitely.
+    entries.retain(|_, entry| {
+        !matches!(entry, BastionEntry::Cancelled(at) if at.elapsed() >= Duration::from_secs(180))
+    });
+}
+
+fn bastion_cancelled() -> AppError {
+    AppError::AuthFailed("Connection attempt cancelled".into())
+}
+
+struct BastionAttempt {
+    id: Uuid,
+    cancel: CancellationToken,
+}
+
+impl BastionAttempt {
+    fn begin(id: Uuid) -> Result<Self, AppError> {
+        let mut entries = pending_bastions().lock().unwrap();
+        prune_cancelled_attempts(&mut entries);
+        let std::collections::hash_map::Entry::Vacant(slot) = entries.entry(id) else {
+            return Err(bastion_cancelled());
+        };
+        let cancel = CancellationToken::new();
+        slot.insert(BastionEntry::Pending(PendingBastion {
+            cancel: cancel.clone(),
+            credential: None,
+            newer_credential: false,
+        }));
+        Ok(Self { id, cancel })
+    }
+
+    fn watch_credential(&self, id: Uuid, kind: &'static str) {
+        if let Some(BastionEntry::Pending(entry)) =
+            pending_bastions().lock().unwrap().get_mut(&self.id)
+        {
+            entry.credential = Some((id, kind));
+        }
+    }
+}
+
+impl Drop for BastionAttempt {
+    fn drop(&mut self) {
+        pending_bastions().lock().unwrap().remove(&self.id);
+    }
+}
+
+fn cancel_bastion_attempt(id: Uuid) {
+    let mut entries = pending_bastions().lock().unwrap();
+    prune_cancelled_attempts(&mut entries);
+    match entries
+        .entry(id)
+        .or_insert_with(|| BastionEntry::Cancelled(Instant::now()))
+    {
+        BastionEntry::Pending(entry) => entry.cancel.cancel(),
+        BastionEntry::Cancelled(_) => {}
+    }
+}
+
+/// Called while holding the vault mutex, after an explicit bastion credential write.
+pub(super) fn bastion_credential_changed(id: Uuid, kind: &str) {
+    for entry in pending_bastions().lock().unwrap().values_mut() {
+        if let BastionEntry::Pending(entry) = entry {
+            entry.newer_credential |= entry.credential == Some((id, kind));
+        }
+    }
+}
+
+fn bastion_secret_kind(jump: &ProxyJumpConfig) -> &'static str {
+    match jump.auth_method {
+        JumpAuthConfig::Password => "password",
+        JumpAuthConfig::PublicKey { .. } => "passphrase",
+    }
+}
+
+async fn remember_bastion(
+    state: &AppState,
+    profile_id: Uuid,
+    user_id: Uuid,
+    expected: &ExpectedConnectionTarget,
+    attempt: &BastionAttempt,
+    secret: &Zeroizing<String>,
+) -> Result<(), AppError> {
+    // The same target check as connect and target-user remember, performed again
+    // while holding profiles through the write. Never resolve SSH auth here.
+    let profiles = state.profiles.lock().await;
+    let current_matches = profiles
+        .iter()
+        .find(|p| p.id == profile_id)
+        .is_some_and(|p| {
+            p.users
+                .iter()
+                .find(|u| u.id == user_id)
+                .is_some_and(|u| expected.matches(p, u))
+        });
+    if !current_matches {
+        return Ok(());
+    }
+    let mut vault = state.vault.lock().await;
+    let pending = pending_bastions().lock().unwrap();
+    let Some(BastionEntry::Pending(entry)) = pending.get(&attempt.id) else {
+        return Err(bastion_cancelled());
+    };
+    if entry.cancel.is_cancelled() {
+        return Err(bastion_cancelled());
+    }
+    let Some((id, kind)) = entry.credential.filter(|_| !entry.newer_credential) else {
+        return Ok(());
+    };
+    let vault = vault.as_mut().ok_or(AppError::VaultLocked)?;
+    super::vault::write_credential(vault, &state.auto_lock, &id, None, kind, secret)
+}
+
 #[tauri::command]
 pub async fn connect(
     state: State<'_, AppState>,
     profile_id: Uuid,
     user_id: Option<Uuid>,
     password: Option<String>,
-    expected_target: Option<ExpectedConnectionTarget>,
+    expected_target: Option<ConnectDestination>,
     on_event: Channel<SessionStateEvent>,
 ) -> Result<SessionId, AppError> {
     connect_profile(
@@ -128,18 +284,30 @@ async fn connect_profile(
     profile_id: Uuid,
     user_id: Option<Uuid>,
     password: Option<String>,
-    expected_target: Option<ExpectedConnectionTarget>,
+    destination: Option<ConnectDestination>,
     on_event: Channel<SessionStateEvent>,
 ) -> Result<SessionId, AppError> {
     // Zeroize even rejected overrides. Empty means no override; whitespace is a value.
     let password = password
         .map(Zeroizing::new)
         .filter(|secret| !secret.is_empty());
-    let expected_target = if password.is_some() {
+    let (expected_target, bastion_override) = destination.map_or((None, None), |input| {
+        (
+            Some(input.target),
+            input
+                .bastion_override
+                .filter(|secret| !secret.value.is_empty()),
+        )
+    });
+    let expected_target = if password.is_some() || bastion_override.is_some() {
         Some(expected_target.ok_or(AppError::ConnectionTargetChanged)?)
     } else {
         None
     };
+    let bastion_attempt = bastion_override
+        .as_ref()
+        .map(|secret| BastionAttempt::begin(secret.attempt_id))
+        .transpose()?;
     let target_error = |err| {
         if expected_target.is_some() {
             AppError::ConnectionTargetChanged
@@ -179,8 +347,21 @@ async fn connect_profile(
 
     // Check the owned snapshot this entire attempt will use, before opening
     // either SSH connection. A later profile save cannot retarget this attempt.
-    if expected_target.is_some_and(|expected| !expected.matches(&profile, &resolved_user)) {
+    if expected_target
+        .as_ref()
+        .is_some_and(|expected| !expected.matches(&profile, &resolved_user))
+    {
         return Err(AppError::ConnectionTargetChanged);
+    }
+    if let (Some(attempt), Some(secret)) = (&bastion_attempt, &bastion_override) {
+        let jump = profile
+            .jump_host
+            .as_ref()
+            .ok_or(AppError::ConnectionTargetChanged)?;
+        if secret.remember.unwrap_or(true) {
+            // Explicit writers also hold profiles until their vault write completes.
+            attempt.watch_credential(jump.id, bastion_secret_kind(jump));
+        }
     }
 
     let user_credential_type = match (&resolved_user.auth_method, &password) {
@@ -188,17 +369,21 @@ async fn connect_profile(
         (AuthMethodConfig::PublicKey { .. }, None) => Some("passphrase"),
         _ => None,
     };
-    let jump_credential = profile.jump_host.as_ref().and_then(|jump| {
-        let credential_type = match jump.auth_method {
-            JumpAuthConfig::Password => "password",
-            JumpAuthConfig::PublicKey {
-                passphrase_in_keychain: true,
-                ..
-            } => "passphrase",
-            JumpAuthConfig::PublicKey { .. } => return None,
-        };
-        Some((&jump.id, credential_type))
-    });
+    let jump_credential = profile
+        .jump_host
+        .as_ref()
+        .filter(|_| bastion_override.is_none())
+        .and_then(|jump| {
+            let credential_type = match jump.auth_method {
+                JumpAuthConfig::Password => "password",
+                JumpAuthConfig::PublicKey {
+                    passphrase_in_keychain: true,
+                    ..
+                } => "passphrase",
+                JumpAuthConfig::PublicKey { .. } => return None,
+            };
+            Some((&jump.id, credential_type))
+        });
     let (user_secret, jump_secret) = if user_credential_type.is_some() || jump_credential.is_some()
     {
         let vault = state.vault.lock().await;
@@ -218,44 +403,62 @@ async fn connect_profile(
     };
     drop(profiles);
 
-    // ── Phase 0: Bastion / jump host (ssh -J equivalent, SINGLE hop) ──
-    // When the profile carries a jump_host, reach the target THROUGH the
-    // bastion: connect to the bastion, verify ITS host key against known_hosts
-    // (MITM-critical — never blind-accept), authenticate (credentials zeroized),
-    // and open a direct-tcpip channel to the target. The resulting stream is
-    // handed to `do_handshake`, which then runs the TARGET SSH handshake over it
-    // (target host-key verification still applies). On any bastion-phase failure
-    // we surface a message that is clearly distinct from target-phase errors and
-    // the bastion handle is dropped inside `prepare_bastion_channel`, so nothing
-    // leaks. SCOPE: a single hop only — a bastion does not carry its own jump.
-    let bastion: Option<session::BastionConnection> = match profile.jump_host.as_ref() {
-        Some(jump) => {
-            let result =
-                session::prepare_bastion_channel(jump, &profile.host, profile.port, jump_secret)
-                    .await;
-
-            match result {
-                Ok(conn) => Some(conn),
-                Err(err) => {
-                    // Phase 0 fails BEFORE a session id exists, so there is no
-                    // StateChanged event to emit (the frontend has no session to
-                    // key it to). Return a bastion-tagged error that is clearly
-                    // distinct from a target-phase failure.
-                    tracing::warn!(
-                        "Bastion phase failed for {}:{} (target {}:{}) — {err}",
-                        jump.host,
-                        jump.port,
-                        profile.host,
-                        profile.port
-                    );
-                    return Err(AppError::AuthFailed(format!(
-                        "Bastion connection failed: {err}"
-                    )));
+    // ── Phase 0: verify and authenticate the bastion, then open the target tunnel ──
+    let bastion = if let Some(jump) = profile.jump_host.as_ref() {
+        let phase_error = |err| {
+            tracing::warn!(
+                "Bastion phase failed for {}:{} (target {}:{}) — {err}",
+                jump.host,
+                jump.port,
+                profile.host,
+                profile.port
+            );
+            AppError::AuthFailed(format!("Bastion connection failed: {err}"))
+        };
+        let phase = async {
+            let (handle, used_typed) = session::authenticate_bastion(
+                jump,
+                bastion_override.as_ref().map(|secret| &secret.value),
+                jump_secret,
+            )
+            .await
+            .map_err(phase_error)?;
+            if let (true, Some(attempt), Some(secret), Some(expected)) = (
+                used_typed,
+                &bastion_attempt,
+                &bastion_override,
+                &expected_target,
+            ) {
+                if secret.remember.unwrap_or(true) {
+                    remember_bastion(
+                        state,
+                        profile.id,
+                        resolved_user.id,
+                        expected,
+                        attempt,
+                        &secret.value,
+                    )
+                    .await?;
                 }
             }
-        }
-        None => None,
+            session::prepare_bastion_channel(handle, jump, &profile.host, profile.port)
+                .await
+                .map_err(phase_error)
+        };
+        Some(if let Some(attempt) = &bastion_attempt {
+            tokio::select! {
+                biased;
+                _ = attempt.cancel.cancelled() => return Err(bastion_cancelled()),
+                result = phase => result?,
+            }
+        } else {
+            phase.await?
+        })
+    } else {
+        None
     };
+    drop(bastion_attempt);
+    drop(bastion_override);
 
     // ── Phase 1: Prepare connection — extract channels BEFORE handshake ──
     // This is critical: `check_server_key` runs inside `russh::client::connect`
@@ -494,7 +697,15 @@ async fn connect_profile(
 }
 
 #[tauri::command]
-pub async fn disconnect(state: State<'_, AppState>, session_id: SessionId) -> Result<(), AppError> {
+pub async fn disconnect(
+    state: State<'_, AppState>,
+    session_id: SessionId,
+    pending_bastion: Option<bool>,
+) -> Result<(), AppError> {
+    if pending_bastion == Some(true) {
+        cancel_bastion_attempt(session_id);
+        return Ok(());
+    }
     let mut handle = state
         .sessions
         .lock()
@@ -900,6 +1111,33 @@ mod tests {
 
     #[test]
     fn stored_auth_uses_the_vault_snapshot_taken_before_network_io() {
+        run_isolated_loopback("snapshot");
+    }
+
+    #[test]
+    fn typed_bastion_secret_is_stored_before_the_target_tunnel() {
+        run_isolated_loopback("accepted");
+        run_isolated_loopback("accepted-passphrase");
+    }
+
+    #[test]
+    fn rejected_or_unreachable_bastion_preserves_the_stored_secret() {
+        run_isolated_loopback("rejected");
+        run_isolated_loopback("unreachable");
+    }
+
+    #[test]
+    fn accepted_bastion_cannot_overwrite_a_newer_secret_or_changed_profile() {
+        run_isolated_loopback("newer");
+        run_isolated_loopback("changed");
+    }
+
+    #[test]
+    fn cancellation_during_bastion_auth_keeps_the_stored_secret() {
+        run_isolated_loopback("cancelled");
+    }
+
+    fn run_isolated_loopback(case: &str) {
         // Isolate known_hosts without modifying HOME in the parallel test process.
         let home = tempfile::tempdir().unwrap();
         let child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -911,6 +1149,7 @@ mod tests {
             ])
             .env("HOME", home.path())
             .env("NEXTERM_VAULT_SNAPSHOT_TEST_HOME", home.path())
+            .env("NEXTERM_VAULT_SNAPSHOT_TEST_CASE", case)
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&child.stdout);
@@ -955,6 +1194,11 @@ mod tests {
             crate::ssh::known_hosts::known_hosts_path(),
             home.join(".ssh/known_hosts")
         );
+        let case = std::env::var("NEXTERM_VAULT_SNAPSHOT_TEST_CASE").unwrap();
+        if case != "snapshot" {
+            bastion_remember_peer(&home, &case).await;
+            return;
+        }
         for bastion in [false, true] {
             let state = AppState::default();
             let vault_dir = tempfile::tempdir_in(&home).unwrap();
@@ -1058,6 +1302,269 @@ mod tests {
                 assert!(result.is_ok(), "{result:?}");
             }
         }
+    }
+
+    async fn bastion_remember_peer(home: &std::path::Path, case: &str) {
+        const ORIGINAL: &str = "previous fixture";
+        const TYPED: &str = "  new fixture  ";
+
+        struct Peer {
+            state: Arc<AppState>,
+            id: Uuid,
+            reject: bool,
+            accepted_now: bool,
+            cancel_id: Option<Uuid>,
+            client_key: Option<russh::keys::PublicKey>,
+            kind: &'static str,
+            received: Option<oneshot::Sender<(bool, bool)>>,
+            tunnel: Option<oneshot::Sender<bool>>,
+        }
+
+        impl russh::server::Handler for Peer {
+            type Error = russh::Error;
+
+            async fn auth_password(
+                &mut self,
+                user: &str,
+                password: &str,
+            ) -> Result<russh::server::Auth, Self::Error> {
+                let matched = user == "relay" && password == TYPED;
+                let untouched = has_bastion_secret(&self.state, self.id, self.kind, ORIGINAL).await;
+                self.received
+                    .take()
+                    .unwrap()
+                    .send((matched, untouched))
+                    .unwrap();
+                if let Some(id) = self.cancel_id {
+                    cancel_bastion_attempt(id);
+                }
+                Ok(if matched && !self.reject {
+                    russh::server::Auth::Accept
+                } else {
+                    russh::server::Auth::Reject {
+                        proceed_with_methods: None,
+                    }
+                })
+            }
+
+            async fn auth_publickey(
+                &mut self,
+                user: &str,
+                key: &russh::keys::PublicKey,
+            ) -> Result<russh::server::Auth, Self::Error> {
+                let matched = user == "relay"
+                    && self
+                        .client_key
+                        .as_ref()
+                        .is_some_and(|expected| expected.key_data() == key.key_data());
+                let untouched = has_bastion_secret(&self.state, self.id, self.kind, ORIGINAL).await;
+                self.received
+                    .take()
+                    .unwrap()
+                    .send((matched, untouched))
+                    .unwrap();
+                Ok(if matched {
+                    russh::server::Auth::Accept
+                } else {
+                    russh::server::Auth::Reject {
+                        proceed_with_methods: None,
+                    }
+                })
+            }
+
+            async fn channel_open_direct_tcpip(
+                &mut self,
+                _channel: russh::Channel<russh::server::Msg>,
+                _host_to_connect: &str,
+                _port_to_connect: u32,
+                _originator_address: &str,
+                _originator_port: u32,
+                _session: &mut russh::server::Session,
+            ) -> Result<bool, Self::Error> {
+                let expected = if self.accepted_now { TYPED } else { ORIGINAL };
+                let stored = has_bastion_secret(&self.state, self.id, self.kind, expected).await;
+                self.tunnel.take().unwrap().send(stored).unwrap();
+                // Simulate an unreachable target without contacting any target server.
+                Ok(false)
+            }
+        }
+
+        async fn has_bastion_secret(
+            state: &AppState,
+            id: Uuid,
+            kind: &str,
+            expected: &str,
+        ) -> bool {
+            let vault = state.vault.lock().await;
+            super::super::vault::get_credential_from_vault(vault.as_ref().unwrap(), &id, None, kind)
+                .unwrap()
+                .is_some_and(|value| value.as_str() == expected)
+        }
+
+        let state = Arc::new(AppState::default());
+        let vault_dir = tempfile::tempdir_in(home).unwrap();
+        let vault = crate::vault::Vault::create(vault_dir.path(), "synthetic vault key").unwrap();
+        *state.vault.lock().await = Some(vault);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let host = address.ip().to_string();
+        let key = russh::keys::PrivateKey::random(
+            &mut rand::rngs::OsRng,
+            russh::keys::Algorithm::Ed25519,
+        )
+        .unwrap();
+        crate::ssh::known_hosts::add_host_key(&host, address.port(), key.public_key()).unwrap();
+        let profile_id = Uuid::new_v4();
+        let user_id = Uuid::new_v4();
+        let jump_id = Uuid::new_v4();
+        let attempt_id = Uuid::new_v4();
+        let (auth_method, client_key, kind) = if case == "accepted-passphrase" {
+            let path = vault_dir.path().join("fixture-key");
+            let key = russh::keys::PrivateKey::random(
+                &mut rand::rngs::OsRng,
+                russh::keys::Algorithm::Ed25519,
+            )
+            .unwrap();
+            let pem = key
+                .encrypt(&mut rand::rngs::OsRng, TYPED)
+                .unwrap()
+                .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+                .unwrap();
+            std::fs::write(&path, pem.as_bytes()).unwrap();
+            (
+                json!({ "type": "publicKey", "privateKeyPath": path, "passphraseInKeychain": false }),
+                Some(key.public_key().clone()),
+                "passphrase",
+            )
+        } else {
+            (json!({ "type": "password" }), None, "password")
+        };
+        let mut target = matching_target();
+        let jump_json = json!({
+            "id": jump_id, "host": host, "port": address.port(), "user": "relay", "authMethod": auth_method
+        });
+        target["jumpHost"] = jump_json.clone();
+        target["bastionOverride"] = json!({ "value": TYPED, "attemptId": attempt_id });
+        state.profiles.lock().await.push(ConnectionProfile {
+            id: profile_id,
+            host: "saved.example".into(),
+            port: 2200,
+            users: vec![UserCredential {
+                id: user_id,
+                username: "admin".into(),
+                auth_method: serde_json::from_value(target["authMethod"].clone()).unwrap(),
+                is_default: true,
+            }],
+            jump_host: Some(serde_json::from_value(jump_json).unwrap()),
+            ..Default::default()
+        });
+        super::super::vault::store_credential_for(&state, jump_id, None, kind, ORIGINAL, None)
+            .await
+            .unwrap();
+        let (received_tx, received_rx) = oneshot::channel();
+        let (tunnel_tx, tunnel_rx) = oneshot::channel();
+        let connect = connect_profile(
+            &state,
+            profile_id,
+            Some(user_id),
+            None,
+            Some(serde_json::from_value(target).unwrap()),
+            Channel::new(|_| panic!("target phase must not emit events without a tunnel")),
+        );
+        let accepts_and_remembers = matches!(case, "accepted" | "accepted-passphrase");
+        let server = async {
+            if case == "unreachable" {
+                drop(listener);
+                return;
+            }
+            let (socket, _) = listener.accept().await.unwrap();
+            if case == "newer" {
+                // Even saving the same value again is a newer write.
+                super::super::vault::store_credential_for(
+                    &state, jump_id, None, "password", ORIGINAL, None,
+                )
+                .await
+                .unwrap();
+            } else if case == "changed" {
+                state.profiles.lock().await[0].users[0].username = "edited".into();
+            }
+            let config = russh::server::Config {
+                keys: vec![key],
+                ..Default::default()
+            };
+            let _peer = russh::server::run_stream(
+                Arc::new(config),
+                socket,
+                Peer {
+                    state: Arc::clone(&state),
+                    id: jump_id,
+                    reject: case == "rejected",
+                    accepted_now: accepts_and_remembers,
+                    cancel_id: (case == "cancelled").then_some(attempt_id),
+                    client_key,
+                    kind,
+                    received: Some(received_tx),
+                    tunnel: Some(tunnel_tx),
+                },
+            )
+            .await
+            .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(connect, server)
+        })
+        .await
+        .unwrap();
+        let message = result.unwrap_err().to_string();
+        if case != "unreachable" {
+            let (typed, untouched) = received_rx.await.unwrap();
+            assert!(
+                typed,
+                "peer must receive the typed override, not the stored credential"
+            );
+            assert!(
+                untouched,
+                "bastion vault entry changed before SSH authentication"
+            );
+        }
+        if accepts_and_remembers || matches!(case, "newer" | "changed") {
+            assert!(
+                tunnel_rx.await.unwrap(),
+                "unexpected vault entry when opening the target tunnel"
+            );
+            assert!(message.contains("could not open a tunnel"));
+        } else if case == "rejected" {
+            assert!(message.contains("rejected authentication"));
+        } else if case == "cancelled" {
+            assert!(message.contains("Connection attempt cancelled"));
+        } else {
+            assert!(message.contains("Bastion connection failed"));
+        }
+        assert!(
+            has_bastion_secret(
+                &state,
+                jump_id,
+                kind,
+                if accepts_and_remembers {
+                    TYPED
+                } else {
+                    ORIGINAL
+                }
+            )
+            .await
+        );
+        assert!(state.sessions.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn typed_bastion_secret_checks_the_destination_before_network_io() {
+        let mut target = matching_target();
+        target["jumpHost"]["host"] = json!("previous-relay.example");
+        target["bastionOverride"] = json!({"value": " ", "attemptId": Uuid::new_v4()});
+        assert!(matches!(
+            poll_connection_preflight(None, Some(target)).await,
+            Poll::Ready(Err(AppError::ConnectionTargetChanged)),
+        ));
     }
 
     fn matching_target() -> Value {

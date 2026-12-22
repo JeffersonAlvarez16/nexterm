@@ -12,7 +12,7 @@ import { useToastStore } from "../../stores/toastStore";
 import { useTerminal } from "../terminal/useTerminal";
 import { useI18n } from "../../lib/i18n";
 import { normalizeStartupCommands } from "./startupCommands";
-import { targetFromProfile, sameConnectionTarget, type ExpectedConnectionTarget } from "./connectionTarget";
+import { targetFromProfile, sameConnectionTarget, type ConnectDestination, type ExpectedConnectionTarget } from "./connectionTarget";
 import type {
 	ConnectionProfile,
 	SessionId,
@@ -41,13 +41,21 @@ interface SecretBinding {
 	userId: string;
 	target: ExpectedConnectionTarget;
 	revision: number;
+	bastionRevision?: number;
 }
 
 interface ConnectRequest {
 	userId?: string;
 	password?: string;
+	bastionSecret?: string;
 	remember: boolean;
 	secret?: SecretBinding;
+}
+
+interface BastionOverride {
+	value: string;
+	remember: boolean;
+	attemptId?: string;
 }
 
 interface QueuedConnect {
@@ -113,7 +121,7 @@ interface UseConnectionReturn {
 		password?: string,
 		userId?: string,
 		remember?: boolean,
-		expectedTarget?: ExpectedConnectionTarget,
+		expectedTarget?: ConnectDestination,
 	) => Promise<void>;
 	disconnect: (sessionId: string) => Promise<void>;
 	respondHostKey: (response: HostKeyVerificationResponse) => void;
@@ -156,6 +164,7 @@ export function useConnection(
 	const { t } = useI18n();
 
 	const activeAttemptRef = useRef<ConnectionAttempt | null>(null);
+	const bastionOverrides = useRef(new WeakMap<ConnectionAttempt, BastionOverride>());
 	const queuedConnects = useRef(new Map<string, QueuedConnect>());
 	const [connectionTarget, setConnectionTarget] = useState<ConnectionAttempt | null>(null);
 	const [connectError, setConnectError] = useState<string | null>(null);
@@ -165,6 +174,9 @@ export function useConnection(
 	const finishAttempt = useCallback((attempt: ConnectionAttempt) => {
 		if (activeAttemptRef.current !== attempt) return;
 		clearTimeout(attempt.queueTimeout);
+		const bastion = bastionOverrides.current.get(attempt);
+		if (bastion) bastion.value = "";
+		bastionOverrides.current.delete(attempt);
 		activeAttemptRef.current = null;
 		setConnectionTarget(null);
 		setAuthRequest(null);
@@ -174,6 +186,10 @@ export function useConnection(
 
 	const cancelAttempt = useCallback((attempt: ConnectionAttempt) => {
 		attempt.phase = "cancelled";
+		const bastionAttemptId = bastionOverrides.current.get(attempt)?.attemptId;
+		if (bastionAttemptId) {
+			void tauriInvoke<void>("disconnect", { sessionId: bastionAttemptId, pendingBastion: true }).catch(() => {});
+		}
 		if (attempt.authRequest) rejectAuthRequest(attempt.authRequest, attempt.sessionId);
 		finishAttempt(attempt);
 	}, [finishAttempt]);
@@ -189,6 +205,11 @@ export function useConnection(
 		async (attempt: ConnectionAttempt, password?: string, remember = false, target?: ExpectedConnectionTarget) => {
 			const { profile, user } = attempt;
 			const expectedTarget = target ?? targetFromProfile(profile, user);
+			const bastion = bastionOverrides.current.get(attempt);
+			const bastionOverride = bastion && {
+				value: bastion.value, remember: bastion.remember, attemptId: crypto.randomUUID(),
+			};
+			if (bastion && bastionOverride) bastion.attemptId = bastionOverride.attemptId;
 			let running = true;
 			let connected = false;
 			try {
@@ -205,7 +226,11 @@ export function useConnection(
 						// After connect resolves, keep handling state changes for live sessions.
 						if (!running && !connected) return;
 						const { sessionId, state } = message.data;
-						if (running) attempt.sessionId = sessionId;
+						if (running) {
+							attempt.sessionId = sessionId;
+							// Session events start only after the bastion phase is done.
+							if (bastion) bastion.attemptId = undefined;
+						}
 						updateSessionState(sessionId, state);
 						// Server-initiated disconnect: tear down the terminals but keep
 						// the session entry so its tab survives with a Reconnect CTA.
@@ -228,7 +253,8 @@ export function useConnection(
 					profileId: profile.id,
 					userId: user.id,
 					password: password || null,
-					...(password ? { expectedTarget } : {}),
+					...(bastionOverride ? { expectedTarget: { ...expectedTarget, bastionOverride } }
+						: password ? { expectedTarget } : {}),
 					onEvent,
 				});
 
@@ -296,6 +322,9 @@ export function useConnection(
 						notifyConnectFailure(profile, t("connection.errorTargetChanged"));
 						return;
 					}
+					// The bastion already authenticated. Reuse its typed secret on
+					// retry without a second write that could overwrite a later save.
+					if (bastion) bastion.remember = false;
 					attempt.phase = "password";
 					setNeedsPassword(true);
 				} else {
@@ -304,6 +333,7 @@ export function useConnection(
 				}
 			} finally {
 				running = false;
+				if (bastion) bastion.attemptId = undefined;
 				attempt.authRequest = undefined;
 				attempt.sessionId = undefined;
 				if (attempt.phase === "password") setAuthRequest(null);
@@ -324,23 +354,28 @@ export function useConnection(
 	);
 
 	const connect = useCallback(
-		async (profileId: string, password?: string, userId?: string, remember = false, expectedTarget?: ExpectedConnectionTarget) => {
+		async (profileId: string, password?: string, userId?: string, remember = false, destination?: ConnectDestination) => {
+			const bastionSecret = destination?.bastionSecret;
+			const hasOverride = !!(password || bastionSecret);
 			const active = activeAttemptRef.current;
 			if (active?.profile.id === profileId) {
-				if (!password) return;
+				if (!hasOverride) return;
 				cancelAttempt(active);
 			}
 
 			const initial = resolveTarget(profileId, userId);
-			const secret = password && initial.profile && initial.user ? {
+			const target = destination && targetFromProfile(destination, destination);
+			const jumpId = target?.jumpHost?.id;
+			const secret = hasOverride && initial.profile && initial.user ? {
 				userId: initial.user.id,
-				target: expectedTarget ?? targetFromProfile(initial.profile, initial.user),
+				target: target ?? targetFromProfile(initial.profile, initial.user),
 				revision: credentialRevision(profileId, initial.user.id),
+				bastionRevision: jumpId && bastionSecret ? credentialRevision(jumpId, null) : undefined,
 			} : undefined;
-			const request = { userId, password, remember, secret };
+			const request = { userId, password, bastionSecret, remember, secret };
 			const queued = queuedConnects.current.get(profileId);
 			if (queued) {
-				if (password || !queued.request.password) queued.request = request;
+				if (hasOverride || !(queued.request.password || queued.request.bastionSecret)) queued.request = request;
 				return queued.result;
 			}
 
@@ -376,9 +411,12 @@ export function useConnection(
 				const binding = winner.secret;
 				// Retain a typed secret only for the same login and credential revision.
 				// The backend also checks its target against the snapshot it will use.
-				const override = binding?.userId === user.id && binding.revision === revision
-					&& sameConnectionTarget(binding.target, targetFromProfile(profile, user))
-					? winner.password : undefined;
+				const sameTarget = binding?.userId === user.id
+					&& sameConnectionTarget(binding.target, targetFromProfile(profile, user));
+				const override = sameTarget && binding?.revision === revision ? winner.password : undefined;
+				const jump = profile.jumpHost;
+				const jumpOverride = sameTarget && jump && binding?.bastionRevision === credentialRevision(jump.id, null)
+					? winner.bastionSecret : undefined;
 				let release!: () => void;
 				const finished = new Promise<void>((resolve) => { release = resolve; });
 				const attempt: ConnectionAttempt = {
@@ -389,6 +427,7 @@ export function useConnection(
 					finished,
 					release,
 				};
+				if (jumpOverride) bastionOverrides.current.set(attempt, { value: jumpOverride, remember: winner.remember });
 				activeAttemptRef.current = attempt;
 				setConnectionTarget(attempt);
 				setConnectError(null);

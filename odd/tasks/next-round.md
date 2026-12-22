@@ -60,7 +60,7 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - T9 — S14, S23, S24 — parent: third and fourth review fixes and the connect button — b220912; two follow-ups open, see L11
 - T10 — S23, S25-S31 — done (9aff48a), reviewed (L14-L16) and checked in the real app (L17): a password prompt opened while the profile reload is pending or failed names the previous server; a second Save & Connect queued for the same profile is ignored and prompts again
 - T11 — S32 — done (f4f1dd2, 2235413), reviewed (L19, L21) and checked against OpenSSH (L20): `exitCode` was null for every agent command on `certificacion`; Docker and Proxmox actions that require exit 0 could report a failure after succeeding
-- T12 — S33 — worker, then independent review: bastion secret stored after the bastion authenticates (follow-up of L8) — in progress
+- T12 — S33 — implemented, independent review pending: bastion secret stored after the bastion authenticates (follow-up of L8)
 - T13 — S34 — security review first, then enable, then a real check with the user's phone; own branch and PR after T12 — pending
 
 ## Log

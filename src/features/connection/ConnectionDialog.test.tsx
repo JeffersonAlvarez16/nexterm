@@ -444,6 +444,45 @@ describe("ConnectionDialog — save and connect", () => {
     expect(queuedCredentials()).toEqual([[]]);
   });
 
+  it.each(["password", "publicKey"] as const)("defers the bastion %s on Save & Connect", async (method) => {
+    const onConnect = vi.fn();
+    await fillAndRender(onConnect);
+    fireEvent.change(screen.getByPlaceholderText("connection.passwordPlaceholder"), { target: { value: "" } });
+    fireEvent.click(screen.getByLabelText("connection.jumpHostEnable"));
+    fireEvent.change(document.querySelector("#jump-host")!, { target: { value: "relay.test" } });
+    fireEvent.change(document.querySelector("#jump-user")!, { target: { value: "relay" } });
+    if (method === "publicKey") {
+      fireEvent.change(document.querySelector("#jump-auth-type")!, { target: { value: method } });
+      fireEvent.change(document.querySelector("#jump-key-path")!, { target: { value: "/fixture-key" } });
+    }
+    const value = "  ";
+    fireEvent.change(document.querySelector(method === "password" ? "#jump-password" : "#jump-passphrase")!, {
+      target: { value },
+    });
+    await act(async () => fireEvent.click(screen.getByText("connection.saveConnect")));
+    expect(queuedCredentials().every((writes) => writes?.length === 0)).toBe(true);
+    expect(onConnect).toHaveBeenCalledOnce();
+    const [, password, , target] = onConnect.mock.calls[0]!;
+    expect(password).toBeUndefined();
+    expect(target?.bastionSecret === value).toBe(true);
+    expect(target?.jumpHost.host).toBe("relay.test");
+  });
+
+  it("does not send a secret typed before changing the bastion login", async () => {
+    const onConnect = vi.fn();
+    await fillAndRender(onConnect);
+    fireEvent.click(screen.getByLabelText("connection.jumpHostEnable"));
+    fireEvent.change(document.querySelector("#jump-host")!, { target: { value: "relay.test" } });
+    const user = document.querySelector("#jump-user")!;
+    fireEvent.change(user, { target: { value: "previous" } });
+    fireEvent.change(document.querySelector("#jump-password")!, { target: { value: "fixture" } });
+    fireEvent.change(user, { target: { value: "current" } });
+    await act(async () => fireEvent.click(screen.getByText("connection.saveConnect")));
+    expect(queuedCredentials().every((writes) => writes?.length === 0)).toBe(true);
+    expect(onConnect).toHaveBeenCalledOnce();
+    expect(onConnect.mock.calls[0]?.[3]).not.toHaveProperty("bastionSecret");
+  });
+
   it("stores other users' secrets on Save & Connect", async () => {
     const onConnect = vi.fn();
     await fillAndRender(onConnect);

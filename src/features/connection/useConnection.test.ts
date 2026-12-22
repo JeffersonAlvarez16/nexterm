@@ -8,7 +8,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, renderHook, act, fireEvent, screen } from "@testing-library/react";
 import { AuthPrompt } from "./AuthPrompt";
-import type { ExpectedConnectionTarget } from "./connectionTarget";
+import { targetFromProfile, type ExpectedConnectionTarget } from "./connectionTarget";
 import { ConnectionDialog } from "./ConnectionDialog";
 import { MfaChallengeDialog } from "./MfaChallengeDialog";
 import { en } from "../../lib/i18n/en";
@@ -1543,10 +1543,11 @@ describe("secrets saved while another connection is pending", () => {
 		await act(async () => reload.resolve([profile]));
 	});
 
-	it("uses only the latest Save & Connect after the second form finishes its bastion write", async () => {
+	it("uses only the latest Save & Connect after the second form saves another user's secret", async () => {
 		installNativeDialog();
 		let profile = makeProfile("p");
 		profile.jumpHost = { id: "bastion", host: "relay.example", port: 22, user: "ops", authMethod: { type: "password" } };
+		profile.users.push({ id: "other-user", username: "other", authMethod: { type: "password" }, isDefault: false });
 		const other = makeProfile("q");
 		useProfileStore.setState({ profiles: [profile, other] });
 		const busy = deferConnect();
@@ -1555,7 +1556,7 @@ describe("secrets saved while another connection is pending", () => {
 		vi.mocked(tauriInvoke).mockImplementation(async (cmd, args) => {
 			if (cmd === "save_profile") { profile = args!.profileData as ConnectionProfile; return profile.id; }
 			if (cmd === "load_profiles") return [profile, other];
-			if (cmd === "store_credential" && args?.profileId === "bastion") return storing.promise;
+			if (cmd === "store_credential" && args?.userId === "other-user") return storing.promise;
 			if (cmd !== "connect") return [];
 			if (args?.profileId === other.id) return busy.promise;
 			return latest.promise;
@@ -1571,7 +1572,10 @@ describe("secrets saved while another connection is pending", () => {
 				open: true, editProfileId: profile.id, onClose: vi.fn(), onConnectAfterSave: saveAndConnect,
 			})));
 			fireEvent.change(view.container.querySelector('.cd-user-row input[type="password"]')!, { target: { value: password } });
-			if (bastionPassword) fireEvent.change(view.container.querySelector("#jump-password")!, { target: { value: bastionPassword } });
+			if (bastionPassword) {
+				fireEvent.change(view.container.querySelector("#jump-password")!, { target: { value: bastionPassword } });
+				fireEvent.change(view.container.querySelectorAll('.cd-user-row input[type="password"]')[1]!, { target: { value: "another fixture" } });
+			}
 			await act(async () => { fireEvent.click(view.getByText(en["connection.saveConnect"])); });
 			return view;
 		}
@@ -1591,13 +1595,98 @@ describe("secrets saved while another connection is pending", () => {
 		expect(result.current.mfaChallenge).toBeNull();
 		expect(calls("respond_keyboard_interactive_challenge")).toEqual([]);
 		expect(calls("disconnect")).toEqual([]);
-		expect(calls("store_credential")).toEqual([{ profileId: "bastion", userId: null, credentialType: "password", value: "bastion fixture" }]);
+		expect(calls("store_credential")).toEqual([{ profileId: profile.id, userId: "other-user", credentialType: "password", value: "another fixture" }]);
+		const destination = calls("connect")[1]!.expectedTarget as { bastionOverride?: { value: string } };
+		expect(destination.bastionOverride?.value === "bastion fixture").toBe(true);
 		await act(async () => latest.resolve("latest-session"));
 		expect(settled).toHaveBeenCalledTimes(2);
 		expect(calls("store_credential")[1]).toEqual({
-			profileId: profile.id, userId, credentialType: "password", value: "  ", expectedTarget: calls("connect")[1]!.expectedTarget,
+			profileId: profile.id, userId, credentialType: "password", value: "  ",
+			expectedTarget: targetFromProfile(profile, profile.users[0]!),
 		});
 		expect([...useSessionStore.getState().sessions.keys()]).toEqual(["other-session", "latest-session"]);
+	});
+
+	it.each(["rename", "bastion change", "newer save"] as const)("handles a queued bastion override after a %s", async (change) => {
+		let profile = makeProfile("p");
+		const jumpHost = { id: "relay", host: "relay.example", port: 22, user: "ops", authMethod: { type: "password" } } as const;
+		profile.jumpHost = jumpHost;
+		const other = makeProfile("q");
+		useProfileStore.setState({ profiles: [profile, other] });
+		const busy = deferConnect();
+		vi.mocked(tauriInvoke).mockImplementation(async (cmd, args) => {
+			if (cmd === "save_profile") { profile = args!.profileData as ConnectionProfile; return profile.id; }
+			if (cmd === "load_profiles") return [profile, other];
+			if (cmd === "connect") return args?.profileId === other.id ? busy.promise : "session";
+		});
+		const { result } = renderConnection();
+		const boundTarget = { ...targetFromProfile(profile, profile.users[0]!), bastionSecret: " " };
+		act(() => {
+			void result.current.connect(other.id);
+			void result.current.connect(profile.id, undefined, userId, true, { ...boundTarget, bastionSecret: "  " });
+			void result.current.connect(profile.id, undefined, userId, true, boundTarget);
+			void result.current.connect(profile.id);
+		});
+		const edit = change === "bastion change" ? { ...profile, jumpHost: { ...jumpHost, port: 2222 } } : { ...profile, name: "Renamed" };
+		await act(async () => {
+			await useProfileStore.getState().saveProfile(edit, { credentials: change === "newer save"
+				? [{ userId: null, value: "newer fixture", type: "password" }] : [] });
+			busy.resolve("other-session");
+		});
+		const attempts = calls("connect");
+		expect(attempts).toHaveLength(2);
+		const destination = attempts[1]?.expectedTarget as { bastionOverride?: { value: string } } | undefined;
+		expect(destination?.bastionOverride?.value === " ").toBe(change === "rename");
+		expect(calls("store_credential")).toHaveLength(change === "newer save" ? 1 : 0);
+	});
+
+	it("keeps a typed bastion secret through host-key approval and a target password retry", async () => {
+		const profile = makeProfile("p");
+		profile.jumpHost = { id: "relay", host: "relay.example", port: 22, user: "ops", authMethod: { type: "password" } };
+		useProfileStore.setState({ profiles: [profile] });
+		const handshake = deferConnect();
+		const secret = "  ";
+		vi.mocked(tauriInvoke).mockImplementation(async (cmd, args) => {
+			if (cmd === "respond_host_key_verification") {
+				handshake.reject(new Error("Password or passphrase required"));
+			} else if (cmd === "connect") {
+				return args?.password ? "target-session" : handshake.promise;
+			}
+		});
+		const { result } = renderConnection();
+		act(() => void result.current.connect(profile.id, undefined, userId, true, {
+			...targetFromProfile(profile, profile.users[0]!), bastionSecret: secret,
+		}));
+		act(() => lastChannelInstance.onmessage?.({ event: "hostKeyVerification", data: { sessionId: "handshake" } }));
+		await act(async () => result.current.respondHostKey("accept"));
+		expect(result.current.needsPassword).toBe(true);
+		await act(async () => result.current.submitPassword("fixture", true));
+		const overrides = calls("connect").map(({ expectedTarget }) =>
+			(expectedTarget as { bastionOverride?: { value: string; remember?: boolean } } | undefined)?.bastionOverride);
+		expect(overrides.length).toBe(2);
+		expect(overrides.every((entry) => entry?.value === secret)).toBe(true);
+		expect(overrides[1]?.remember).toBe(false);
+		expect(calls("store_credential")).toHaveLength(1);
+		expect(calls("store_credential")[0]?.expectedTarget).not.toHaveProperty("bastionOverride");
+		expect([...useSessionStore.getState().sessions.keys()]).toEqual(["target-session"]);
+	});
+
+	it("cancels the bastion phase without a target session id", async () => {
+		const profile = makeProfile("p");
+		profile.jumpHost = { id: "relay", host: "relay.example", port: 22, user: "ops", authMethod: { type: "password" } };
+		useProfileStore.setState({ profiles: [profile] });
+		const connecting = deferConnect();
+		vi.mocked(tauriInvoke).mockImplementation(async (cmd) => cmd === "connect" ? connecting.promise : undefined);
+		const { result } = renderConnection();
+		act(() => void result.current.connect(profile.id, undefined, userId, true, {
+			...targetFromProfile(profile, profile.users[0]!), bastionSecret: " ",
+		}));
+		act(() => result.current.cancelConnect());
+		const target = calls("connect")[0]?.expectedTarget as { bastionOverride?: { attemptId: string } } | undefined;
+		expect(calls("disconnect")).toEqual([{ sessionId: target?.bastionOverride?.attemptId, pendingBastion: true }]);
+		await act(async () => connecting.reject(new Error("Connection cancelled")));
+		expect(calls("store_credential")).toEqual([]);
+		expect(useSessionStore.getState().sessions.size).toBe(0);
 	});
 
 	it("can retry a rejected bastion-backed key login and remember only the accepted passphrase", async () => {

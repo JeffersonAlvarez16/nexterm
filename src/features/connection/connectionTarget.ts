@@ -3,9 +3,12 @@ import type { AuthMethodConfig, ConnectionProfile, UserCredential } from "../../
 export type ExpectedConnectionTarget = Pick<ConnectionProfile, "host" | "port" | "jumpHost">
 	& Pick<UserCredential, "username" | "authMethod">;
 
+/** Form-to-connect input; the transient override is not part of the checked destination. */
+export type ConnectDestination = ExpectedConnectionTarget & { bastionSecret?: string };
+
 export function targetFromProfile(
-	{ host, port, jumpHost }: ConnectionProfile,
-	{ username, authMethod }: UserCredential,
+	{ host, port, jumpHost }: Pick<ConnectionProfile, "host" | "port" | "jumpHost">,
+	{ username, authMethod }: Pick<UserCredential, "username" | "authMethod">,
 ): ExpectedConnectionTarget {
 	return { host, port, username, authMethod, ...(jumpHost ? { jumpHost } : {}) };
 }
@@ -26,8 +29,10 @@ export function sameConnectionTarget(a: ExpectedConnectionTarget, b: ExpectedCon
 	if (a.host !== b.host || a.port !== b.port || a.username !== b.username || !sameAuth(a.authMethod, b.authMethod)) {
 		return false;
 	}
-	const { jumpHost: x } = a;
-	const { jumpHost: y } = b;
+	return sameBastion(a.jumpHost, b.jumpHost);
+}
+
+export function sameBastion(x: ConnectionProfile["jumpHost"], y: ConnectionProfile["jumpHost"]): boolean {
 	if (!x || !y) return !x && !y;
 	return x.id === y.id && x.host === y.host && x.port === y.port && x.user === y.user && sameAuth(x.authMethod, y.authMethod);
 }
