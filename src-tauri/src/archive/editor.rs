@@ -64,6 +64,9 @@ pub struct Level {
     pub signed: bool,
     pub entries: Vec<EntryView>,
     pub changes: Vec<PendingView>,
+    /// New revision's ID of the entry written by archive_write_text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edited_entry_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -170,17 +173,28 @@ pub(crate) struct Selected {
     data: Item,
 }
 
-pub(crate) struct Selection {
-    bytes: Arc<Vec<u8>>,
+pub(crate) struct Selection<'a> {
+    document: &'a Document,
+    location: Location,
     pub entries: Vec<Selected>,
 }
 
-impl Selection {
+impl Selection<'_> {
     pub(crate) fn reader(
         &self,
     ) -> Result<impl Fn(&Selected, &mut format::Budget) -> Result<Arc<Vec<u8>>> + '_> {
-        let archive = format::parse(&self.bytes, Limits::default())?;
-        Ok(move |entry: &Selected, budget: &mut format::Budget| entry.data.read(&archive, budget))
+        let archive = format::parse(&self.location.bytes, Limits::default())?;
+        let nested = self.document.child_names(&self.location.route);
+        Ok(move |entry: &Selected, budget: &mut format::Budget| {
+            let bytes = entry.data.read(&archive, budget)?;
+            if !nested.contains(entry.raw.as_slice()) {
+                return Ok(bytes);
+            }
+            let route = self.location.key(&entry.raw);
+            let projected = self.document.build_at(&bytes, &route, budget)?;
+            budget.charge(projected.len())?;
+            Ok(Arc::new(projected))
+        })
     }
 }
 
@@ -469,6 +483,7 @@ impl Document {
             signed,
             entries,
             changes,
+            edited_entry_id: None,
         })
     }
 
@@ -708,8 +723,8 @@ impl Document {
                 let flags = names::ambiguities(
                     existing
                         .values()
-                        .map(|e| e.raw.as_slice())
-                        .chain(std::iter::once(raw)),
+                        .map(|e| (e.raw.as_slice(), e.name.as_str()))
+                        .chain(std::iter::once((raw, name.as_str()))),
                 );
                 if let Some(error) = flags.last().copied().flatten() {
                     return Err(error.into());
@@ -800,7 +815,7 @@ impl Document {
         ids: &[String],
         folders: &[String],
         budget: &mut format::Budget,
-    ) -> Result<Selection> {
+    ) -> Result<Selection<'_>> {
         let location = self.resolve(chain, budget)?;
         let (items, _) = self.items(&location.bytes, &location.route)?;
         let entries = self
@@ -819,7 +834,8 @@ impl Document {
             })
             .collect();
         Ok(Selection {
-            bytes: location.bytes,
+            document: self,
+            location,
             entries,
         })
     }
@@ -834,6 +850,7 @@ impl Document {
         let location = self.resolve(chain, &mut budget)?;
         let (items, _) = self.items(&location.bytes, &location.route)?;
         let item = &items[self.index(&location.parents, entry_id, items.len())?];
+        item.editable()?;
         text(item, &location, encoding, &mut budget)
     }
 
@@ -844,8 +861,13 @@ impl Document {
         new: &str,
         encoding: Encoding,
     ) -> Result<Level> {
-        self.edit_at(chain, |doc, location, items, budget| {
-            let item = &items[doc.index(&location.parents, entry_id, items.len())?];
+        let mut written = None;
+        let mut level = self.edit_at(chain, |doc, location, items, budget| {
+            let index = doc.index(&location.parents, entry_id, items.len())?;
+            let item = &items[index];
+            // Writing bytes neither moves nor removes the entry, including
+            // when it restores the original. The same slot gets the new ID.
+            written = Some(index);
             item.editable()?;
             let original = text(item, location, encoding, budget)?;
             if let Some(index) = item.original.filter(|_| item.pending.is_some()) {
@@ -865,7 +887,11 @@ impl Document {
             }
             let data = encode_text(&original, new)?;
             doc.put(location, item, Arc::new(data), budget)
-        })
+        })?;
+        level.edited_entry_id = written
+            .and_then(|index| level.entries.get(index))
+            .map(|entry| entry.id.clone());
+        Ok(level)
     }
 
     pub(crate) fn revert(&mut self, id: Uuid) -> Result<Level> {
@@ -1124,11 +1150,28 @@ fn encode_text(original: &TextView, supplied: &str) -> Result<Vec<u8>> {
     {
         return Err(Rejection::new("binary"));
     }
+    let rebuilt = rebuild_endings(&original.text, supplied);
     let mut result = Vec::new();
     if original.bom {
         result.extend(b"\xef\xbb\xbf");
     }
-    let old: Vec<_> = lines(&original.text).collect();
+    match original.encoding {
+        Encoding::Utf8 => result.extend(rebuilt.as_bytes()),
+        Encoding::Latin1 => {
+            for c in rebuilt.chars() {
+                result
+                    .push(u8::try_from(u32::from(c)).map_err(|_| Rejection::new("not_encodable"))?);
+            }
+        }
+    }
+    if result.len() > limit {
+        return Err(Error::TextLimit.into());
+    }
+    Ok(result)
+}
+
+fn rebuild_endings(original: &str, supplied: &str) -> String {
+    let old: Vec<_> = lines(original).collect();
     let new: Vec<_> = lines(supplied).collect();
     // Keep matching prefix/suffix endings and preserve line positions for
     // same-length edits. Inserted or moved lines in an uneven middle use the
@@ -1144,6 +1187,7 @@ fn encode_text(original: &TextView, supplied: &str) -> Result<Vec<u8>> {
         .iter()
         .find(|(_, e)| !e.is_empty())
         .map_or("\n", |(_, e)| e);
+    let mut rebuilt = String::with_capacity(supplied.len());
     for (i, &(line, ending)) in new.iter().enumerate() {
         let keep = if i < prefix {
             old.get(i)
@@ -1161,20 +1205,19 @@ fn encode_text(original: &TextView, supplied: &str) -> Result<Vec<u8>> {
                 .filter(|e| !e.is_empty())
                 .unwrap_or(default)
         };
-        match original.encoding {
-            Encoding::Utf8 => result.extend(line.as_bytes()),
-            Encoding::Latin1 => {
-                for c in line.chars() {
-                    result.push(
-                        u8::try_from(u32::from(c)).map_err(|_| Rejection::new("not_encodable"))?,
-                    );
-                }
+        rebuilt.push_str(line);
+        rebuilt.push_str(ending);
+    }
+    // Across an empty line a bare CR followed by LF would parse as one
+    // separator. Preserve the edited lines over the original spelling.
+    if !same_lines(&rebuilt, supplied) {
+        rebuilt.clear();
+        for (line, ending) in new {
+            rebuilt.push_str(line);
+            if !ending.is_empty() {
+                rebuilt.push_str(default);
             }
         }
-        result.extend(ending.as_bytes());
-        if result.len() > limit {
-            return Err(Error::TextLimit.into());
-        }
     }
-    Ok(result)
+    rebuilt
 }

@@ -6,7 +6,7 @@ import { useI18n } from "../../lib/i18n";
 import { tauriInvoke } from "../../lib/tauri";
 import { useRemoteEditStore } from "../../stores/remoteEditStore";
 import { useUpdateStore } from "../../stores/updateStore";
-import { archiveCloseResult, CloseSaveResults } from "../archive/ArchiveCloseCoordinator";
+import { archiveCloseResults, CloseSaveResults } from "../archive/ArchiveCloseCoordinator";
 import { hasPendingArchiveWork, loseArchive, useArchiveState } from "../archive/archiveModel";
 import { useAppExit, type ExitSnapshot } from "./exitModel";
 
@@ -23,10 +23,7 @@ export function AppExitCoordinator() {
   const targets = Object.values(archives);
   const recovery = targets.flatMap(record => record.recoveryPaths);
   const archiveWork = targets.some(record => hasPendingArchiveWork(record) || record.activity);
-  const existingOutcomes = targets.flatMap(record => {
-    const result = archiveCloseResult(record);
-    return result?.outcome === "uncertain" ? [result] : [];
-  });
+  const existingOutcomes = targets.flatMap(archiveCloseResults).filter(result => result.outcome === "uncertain");
   const needsReview = externalPending || archiveWork || recovery.length > 0 || existingOutcomes.length > 0;
   const reviewId = useRef<string | undefined>(undefined);
   const sent = useRef<string | undefined>(undefined);

@@ -121,6 +121,15 @@ pub(super) fn extract(
     if directory {
         return walk(root.try_clone()?, relative, true).map(|_| ());
     }
+    extract_file(root, relative, overwrite, |file| file.write_all(data))
+}
+
+fn extract_file(
+    root: &Dir,
+    relative: &Path,
+    overwrite: bool,
+    write: impl FnOnce(&mut cap_std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     let dir = walk(
         root.try_clone()?,
         relative.parent().ok_or_else(unsafe_path)?,
@@ -129,18 +138,25 @@ pub(super) fn extract(
     let name = relative.file_name().ok_or_else(unsafe_path)?;
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true).follow(FollowSymlinks::No);
-    if !checked_target(&dir, name)? || !overwrite {
-        return dir.open_with(name, &opts)?.write_all(data);
+    let exists = checked_target(&dir, name)?;
+    if exists && !overwrite {
+        return Err(io::ErrorKind::AlreadyExists.into());
     }
     let temp = OsString::from(format!(".nexterm-archive-{}.tmp", Uuid::new_v4()));
     let mut staged = dir.open_with(&temp, &opts)?;
-    let written = staged.write_all(data).and_then(|_| staged.flush());
+    let written = write(&mut staged).and_then(|_| staged.sync_all());
     drop(staged);
     let published = written.and_then(|_| {
-        checked_target(&dir, name)?;
-        dir.rename(&temp, &dir, name)
+        if exists {
+            checked_target(&dir, name)?;
+            dir.rename(&temp, &dir, name)
+        } else {
+            // A capability-relative hard link publishes complete bytes only
+            // if the destination is still absent, without a check/rename race.
+            dir.hard_link(&temp, &dir, name)
+        }
     });
-    if published.is_err() {
+    if !exists || published.is_err() {
         let _ = dir.remove_file(&temp);
     }
     published
@@ -155,6 +171,50 @@ pub(super) fn skip_code(err: &io::Error) -> &'static str {
         io::ErrorKind::InvalidInput => "unsafe_name",
         io::ErrorKind::NotADirectory | io::ErrorKind::IsADirectory => "name_collision",
         io::ErrorKind::AlreadyExists => "duplicate_name",
+        io::ErrorKind::StorageFull => "space",
         _ => "io",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_disk_does_not_leave_a_partial_destination_and_retry_can_publish() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap();
+        let root = root(&path).unwrap();
+        let output = Path::new("new.txt");
+        let error = extract_file(&root, output, false, |file| {
+            file.write_all(b"part")?;
+            Err(io::ErrorKind::StorageFull.into())
+        })
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(skip_code(&error), "space");
+        assert!(std::fs::read_dir(&path).unwrap().next().is_none());
+        extract(&root, output, false, b"complete", false).unwrap();
+        assert_eq!(std::fs::read(path.join(output)).unwrap(), b"complete");
+    }
+
+    #[test]
+    fn publishing_a_new_file_never_replaces_a_destination_created_during_staging() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap();
+        let root = root(&path).unwrap();
+        for overwrite in [false, true] {
+            let name = format!("new-{overwrite}.txt");
+            let output = Path::new(&name);
+            let error = extract_file(&root, output, overwrite, |file| {
+                file.write_all(b"archive bytes")?;
+                root.write(output, b"other writer")
+            })
+            .unwrap_err();
+            assert_eq!(skip_code(&error), "duplicate_name");
+            assert_eq!(std::fs::read(path.join(output)).unwrap(), b"other writer");
+        }
+        assert_eq!(std::fs::read_dir(path).unwrap().count(), 2);
     }
 }

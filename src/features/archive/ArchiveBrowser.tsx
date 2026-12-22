@@ -145,7 +145,7 @@ function ArchiveWorkspace({ sessionId, record }: { sessionId: SessionId; record:
       <button type="button" ref={initial} className="btn btn-ghost btn-sm archive-close" onClick={ops.close} aria-label={t("archive.close")} title={t("archive.close")}><span aria-hidden="true">×</span></button>
     </header>
     {level && !lost && <ArchiveBreadcrumbs name={name} trail={trail} folder={folder} disabled={!usable} navigate={ops.navigateLevel} />}
-    <ArchiveFeedback record={record} ambiguous={ambiguous && !draft} onCancel={() => requestArchiveCancel(sessionId)} />
+    <ArchiveFeedback record={record} ambiguous={ambiguous && !draft} onCancel={() => requestArchiveCancel(sessionId)} onDismissUncertain={() => ops.patch({ uncertainSave: undefined })} />
     {level && !lost && <div className="archive-split">
       <div className="archive-main">
         {draft ? <div className="file-editor archive-editor" ref={editor}>

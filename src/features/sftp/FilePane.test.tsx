@@ -91,6 +91,18 @@ describe("FilePane", () => {
         expect(screen.queryByText("file-299")).toBeNull();
     });
 
+    it("opens the last clicked row on Enter after clicking an archive and a regular file", () => {
+        const archive = entry("app.jar");
+        const notes = entry("notes.txt");
+        const { scroller, onFileAction } = setup([archive, notes]);
+        fireEvent.click(screen.getByText("app.jar"));
+        fireEvent.click(screen.getByText("notes.txt"));
+        expect(scroller).toHaveFocus();
+        fireEvent.keyDown(scroller, { key: "Enter" });
+        expect(onFileAction).toHaveBeenCalledExactlyOnceWith({ type: "open", entry: notes });
+        expect(screen.getByText("notes.txt").closest(".sftp-row")).toHaveClass("sftp-row-focused");
+    });
+
     it("sorts and filters compact rows, preserving link navigation and file metadata", () => {
         const rows: CompactRemoteEntry[] = [
             ["a-file", 42, 1_700_000_000, 0o104755],

@@ -146,6 +146,8 @@ it.each(closeResults)("shows the $outcome result and every path when the save fi
     activity:undefined,
     level:result.outcome === "saved" ? result.view.level : record.level,
     save:{ attempt:"save", result, flags:{ allowMetadataChange:false, allowRemoteChange:false }, review:false },
+    // The model keeps an uncertain result apart until the user dismisses it.
+    ...(result.outcome === "uncertain" && { uncertainSave:{ detail:result.detail, paths:result.paths } }),
   }));
   const dialog = screen.getByRole("dialog");
   if (result.outcome === "saved") {
@@ -158,6 +160,23 @@ it.each(closeResults)("shows the $outcome result and every path when the save fi
     for (const p of result.paths) expect(within(dialog).getByText(p)).toBeVisible();
   }
   fireEvent.click(within(dialog).getByRole("button", { name:"Cancel" }));
+});
+
+it("still shows the paths of an earlier uncertain save after a later successful one", async () => {
+  await setup(true);
+  const record = currentArchive(sessionId)!;
+  act(() => {
+    updateArchive(sessionId, record.token, {
+      level:view(false).level,
+      uncertainSave:{ detail:"rename unknown", paths:["/srv/stage"] },
+      save:{ attempt:"later", result:{ outcome:"saved", path, backupPath:"/srv/later.bak", view:view(false) }, flags:{ allowMetadataChange:false, allowRemoteChange:false }, review:false },
+    });
+    protectArchiveClose("session", vi.fn(), sessionId);
+  });
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByText("rename unknown")).toBeVisible();
+  expect(dialog.getByText("/srv/stage")).toBeVisible();
+  fireEvent.click(dialog.getByRole("button", { name:"Cancel" }));
 });
 
 it("explains that session loss discards pending changes and ignores a late entry revision", async () => {

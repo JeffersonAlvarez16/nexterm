@@ -151,7 +151,7 @@ describe("archive browser against mocked IPC", () => {
     expect(screen.getByRole("button", { name:save })).toBeVisible();
   });
 
-  it("opens only backend-confirmed text, keeps CRLF and stages it with Ctrl+S without saving the remote archive", async () => {
+  it("opens only backend-confirmed text and sends normalized edits to Rust with Ctrl+S without saving the remote archive", async () => {
     await ready();
     double(/^config/);
     invoke.mockResolvedValueOnce({ text:"hello=world\r\nfoo=bar", encoding:"utf-8", bom:true, lineEnding:"crlf" });
@@ -162,14 +162,33 @@ describe("archive browser against mocked IPC", () => {
     expect(screen.getByRole("button", { name:"Apply change" })).toBeDisabled();
     expect(screen.getByRole("button", { name:"Save to server" })).toBeDisabled();
     fireEvent.change(editor, { target: { value: "hello=earth\nfoo=bar" } });
-    invoke.mockResolvedValueOnce(level({ revision: 2, changes: [change("c", ["config/app.properties"])], entries: [entry("cfg2", "config/app.properties", { state: "changed" })] }));
+    invoke.mockResolvedValueOnce(level({ revision: 2, editedEntryId: "cfg2", changes: [change("c", ["config/app.properties"])], entries: [entry("cfg2", "config/app.properties", { state: "changed" })] }));
     fireEvent.keyDown(editor, { key: "s", ctrlKey: true });
     expect(await screen.findByText("app.properties", { selector: ".archive-change-name" })).toBeVisible();
-    expect(calls("archive_write_text")).toEqual([{ archiveId: a, chain: [], entryId: "cfg", text: "hello=earth\r\nfoo=bar", encoding: "utf-8" }]);
+    expect(calls("archive_write_text")).toEqual([{ archiveId: a, chain: [], entryId: "cfg", text: "hello=earth\nfoo=bar", encoding: "utf-8" }]);
     expect(calls("archive_save")).toHaveLength(0);
     click("Close editor");
     expect(row(/app.properties/)).toHaveTextContent("Changed");
     expect(row(/app.properties/)).toHaveAttribute("id", screen.getByRole("grid").getAttribute("aria-activedescendant"));
+  });
+
+  it("applies text to the ID read and renews it from the response, never from an equal visible name", async () => {
+    await ready({ entries: [entry("first", "café.txt"), entry("second", "café.txt")] });
+    invoke.mockResolvedValueOnce({ text:"old", encoding:"utf-8", bom:false, lineEnding:"lf" });
+    fireEvent.doubleClick(screen.getAllByRole("row", { name:/café.txt/ })[1]!);
+    const editor = await screen.findByRole("textbox", { name:/café.txt/ });
+    expect(calls("archive_read_text")[0]).toMatchObject({ entryId:"second" });
+    fireEvent.change(editor, { target:{ value:"applied" } });
+    invoke.mockResolvedValueOnce(level({ revision:2, editedEntryId:"renewed", entries:[entry("different", "café.txt"), entry("renewed", "café.txt")] }));
+    click("Apply change");
+    await waitFor(() => expect(screen.getByRole("button", { name:"Apply change" })).toBeDisabled());
+    fireEvent.change(editor, { target:{ value:"keep this draft" } });
+    invoke.mockRejectedValueOnce({ code:"stale" });
+    click("Apply change");
+    expect(await screen.findByRole("alert")).toHaveTextContent(/changed.*text.*kept/i);
+    expect(editor).toHaveValue("keep this draft");
+    expect(calls("archive_write_text").map(args => args?.entryId)).toEqual(["second", "renewed"]);
+    expect(calls("archive_save")).toHaveLength(0);
   });
 
   it("offers explicit Latin-1 after not_utf8 for properties", async () => {
@@ -430,6 +449,25 @@ describe("archive browser against mocked IPC", () => {
     expect(screen.getByText(/could not verify/)).toBeVisible();
     for (const path of contract.uncertain.paths) expect(within(screen.getByRole("alert")).getByText(path)).toBeVisible();
     expect(screen.queryByText(/Restart the application/)).not.toBeInTheDocument();
+  });
+
+  it("keeps uncertain save paths across undo and a later save result until explicitly dismissed", async () => {
+    await ready({ changes:staged });
+    click("Save to server");
+    invoke.mockResolvedValueOnce(contract.uncertain);
+    confirm("Save to server");
+    await screen.findByText(/could not verify/);
+    invoke.mockResolvedValueOnce(level({ revision:2, changes:[staged[1]] }));
+    click("Undo lib/dep.jar › a.conf");
+    await waitFor(() => expect(screen.queryByText("a.conf", { selector:".archive-change-name" })).not.toBeInTheDocument());
+    for (const path of contract.uncertain.paths) expect(within(screen.getByRole("alert")).getByText(path)).toBeVisible();
+    click("Save to server");
+    invoke.mockResolvedValueOnce({ outcome:"cancelled" });
+    confirm("Save to server");
+    await screen.findByText("Save cancelled.");
+    for (const path of contract.uncertain.paths) expect(within(screen.getByRole("alert")).getByText(path)).toBeVisible();
+    click("Dismiss recovery paths");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("protects a dirty text tab and a pending archive view and Escape never discards", async () => {

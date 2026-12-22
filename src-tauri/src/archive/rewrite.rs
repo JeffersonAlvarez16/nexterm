@@ -108,8 +108,13 @@ impl<'a> Plan<'a> {
         let count = u16::try_from(count).map_err(|_| Error::CountLimit)?;
         if !additions.is_empty() {
             let flags = names::ambiguities(
-                kept.map(|(e, _)| e.id.raw_name)
-                    .chain(additions.iter().map(|put| put.name)),
+                kept.map(|(e, _)| (e.id.raw_name, e.display_name.as_ref()))
+                    .chain(additions.iter().map(|put| {
+                        (
+                            put.name,
+                            std::str::from_utf8(put.name).expect("new names are UTF-8"),
+                        )
+                    })),
             );
             if let Some(error) = flags[flags.len() - additions.len()..]
                 .iter()

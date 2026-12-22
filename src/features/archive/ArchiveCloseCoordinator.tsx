@@ -21,7 +21,7 @@ export function protectArchiveClose(kind: CloseRequest["kind"], onConfirm: () =>
   const { queue } = useCloseRequests.getState();
   if (queue.some(item => item.kind === kind && item.sessionId === sessionId)) return true;
   const targets = affected(useArchiveState.getState().archives, sessionId);
-  const confirm = targets.some(([, record]) => hasPendingArchiveWork(record) || record.activity?.kind === "save" || record.recoveryPaths.length || record.save?.result.outcome === "uncertain");
+  const confirm = targets.some(([, record]) => hasPendingArchiveWork(record) || record.activity?.kind === "save" || record.recoveryPaths.length || record.uncertainSave);
   if (!confirm) {
     if (kind === "session" && sessionId) closeArchive(sessionId);
     return false;
@@ -40,17 +40,22 @@ export interface CloseSaveResult {
   paths: string[];
 }
 
-export function archiveCloseResult(record: ArchiveRecord): CloseSaveResult | undefined {
-  const save = record.save;
-  if (!save) return;
-  const { result, attempt } = save;
-  return {
-    transferId: attempt,
-    outcome: result.outcome,
-    detail: "detail" in result ? result.detail : undefined,
-    backupPath: "backupPath" in result ? result.backupPath : undefined,
-    paths: "paths" in result ? result.paths : [],
-  };
+/** The last save, plus an uncertain one until the user dismisses it: a later undo or retry must not hide its paths. */
+export function archiveCloseResults(record: ArchiveRecord): CloseSaveResult[] {
+  const results: CloseSaveResult[] = [];
+  const { save, uncertainSave } = record;
+  if (save && save.result.outcome !== "uncertain") {
+    const { result, attempt } = save;
+    results.push({
+      transferId: attempt,
+      outcome: result.outcome,
+      detail: "detail" in result ? result.detail : undefined,
+      backupPath: "backupPath" in result ? result.backupPath : undefined,
+      paths: "paths" in result ? result.paths : [],
+    });
+  }
+  if (uncertainSave) results.push({ transferId: `uncertain:${record.token}`, outcome: "uncertain", ...uncertainSave });
+  return results;
 }
 
 export function CloseSaveResults({ results, recovery }: { results: CloseSaveResult[]; recovery: string[] }) {
@@ -88,11 +93,9 @@ export function ArchiveCloseCoordinator() {
     const targets = affected(archives, request.sessionId);
     const waiting = targets.some(([, record]) => record.activity?.kind === "save");
     const dirty = targets.some(([, record]) => hasPendingArchiveWork(record));
-    const results = targets.flatMap(([, record]) => {
-      const result = archiveCloseResult(record);
-      // An earlier success does not make new drafts safe to discard.
-      return result && (request.activeSaves.has(result.transferId) || result.outcome === "uncertain") ? [result] : [];
-    });
+    // An earlier success does not make new drafts safe to discard.
+    const results = targets.flatMap(([, record]) => archiveCloseResults(record))
+      .filter(result => request.activeSaves.has(result.transferId) || result.outcome === "uncertain");
     const recovery = targets.flatMap(([, record]) => record.recoveryPaths);
     const finish = (accepted: boolean) => {
       const { queue } = useCloseRequests.getState();
@@ -116,13 +119,12 @@ export function ArchiveCloseCoordinator() {
   const waiting = record.activity?.kind === "save";
   const dismiss = () => { if (!waiting) closeArchive(id); };
   const title = t("archive.lostTitle");
-  const result = archiveCloseResult(record);
   return <Dialog key={id} open aria-modal={true} aria-label={title} title={title} onClose={dismiss} dismissable={!waiting}>
     <div className="cd-stack archive-dialog">
       <code>{record.path}</code>
       <p>{t("archive.lost")}</p>
       {waiting && <p role="status">{t("archive.closeWaiting")}</p>}
-      <CloseSaveResults results={result ? [result] : []} recovery={record.recoveryPaths} />
+      <CloseSaveResults results={archiveCloseResults(record)} recovery={record.recoveryPaths} />
       <div className="cd-actions"><Button data-autofocus="true" onClick={dismiss} disabled={waiting}>{t("general.close")}</Button></div>
     </div>
   </Dialog>;
