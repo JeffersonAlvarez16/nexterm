@@ -50,6 +50,19 @@ pub fn build_kill_command(pid: u32, signal: &KillSignal) -> String {
     format!("kill -{} {}", signal.as_str(), pid)
 }
 
+/// True when the signal was delivered or the process no longer exists.
+fn process_signalled_or_gone(exit_code: Option<i32>, stderr: &str) -> bool {
+    match exit_code {
+        Some(0) => true,
+        // kill also exits 1 when it lacks permission, so only the message tells
+        // them apart. An unknown language reports an error, never a false success.
+        Some(1) => ["No such process", "No existe el proceso"]
+            .iter()
+            .any(|message| stderr.contains(message)),
+        _ => false,
+    }
+}
+
 // ─── Inner logic (extracted for testability) ─────────────────────────────────
 
 /// Core kill implementation. Accepts plain `&AppState` for unit testing.
@@ -79,9 +92,7 @@ pub(crate) async fn kill_remote_process_inner(
 
     let output = crate::ssh::exec::run_on_channel(channel, cmd, opts, Some(cancel_token)).await?;
 
-    // kill returns 0 on success, 1 if the process doesn't exist (already dead).
-    // Both are acceptable outcomes — the process is gone or was already gone.
-    if output.exit_code == Some(0) || output.exit_code == Some(1) {
+    if process_signalled_or_gone(output.exit_code, &output.stderr) {
         Ok(())
     } else {
         Err(AppError::Other(format!(
@@ -176,6 +187,30 @@ mod tests {
     fn kill_signal_as_str_matches_enum() {
         assert_eq!(KillSignal::Term.as_str(), "TERM");
         assert_eq!(KillSignal::Kill.as_str(), "KILL");
+    }
+
+    #[test]
+    fn kill_succeeds_only_when_signalled_or_already_gone() {
+        for (code, stderr, expected) in [
+            (Some(0), "", true),
+            (Some(1), "bash: kill: (42) - No such process\n", true),
+            (Some(1), "sh: 1: kill: No such process\n\n", true),
+            (Some(1), "-bash: kill: (42) - No existe el proceso\n", true),
+            (
+                Some(1),
+                "bash: kill: (42) - Operation not permitted\n",
+                false,
+            ),
+            (Some(1), "", false),
+            (Some(127), "kill: not found", false),
+            (None, "", false),
+        ] {
+            assert_eq!(
+                process_signalled_or_gone(code, stderr),
+                expected,
+                "{code:?} {stderr:?}"
+            );
+        }
     }
 
     // ── WU2: kill error paths ─────────────────────────────────────────────

@@ -23,7 +23,7 @@
 // 5. Output cap: 10 MB per stream. On overflow: set truncated=true, stop
 //    appending that stream, but keep draining until Eof/Close so the channel
 //    closes cleanly.
-// 6. On any error/timeout/cancel path: `let _ = channel.close().await;`.
+// 6. Close the channel on every path, success included.
 
 use std::time::Duration;
 
@@ -260,8 +260,8 @@ pub fn sig_name(sig: &russh::Sig) -> String {
 ///
 /// # Error paths
 ///
-/// On every error/timeout/cancel path, `channel.close().await` is called
-/// (best-effort, error ignored) to prevent channel leaks.
+/// Once the exec request was sent, the channel is closed on every path
+/// (best-effort, bounded, error ignored) to prevent channel leaks.
 pub async fn run_on_channel(
     mut channel: russh::Channel<russh::client::Msg>,
     command: impl Into<Vec<u8>>,
@@ -283,9 +283,8 @@ pub async fn run_on_channel(
         cancel_token,
     )
     .await;
-    if result.is_err() {
-        let _ = channel.close().await;
-    }
+    // Always close: a server that only sent Eof keeps its side open.
+    let _ = tokio::time::timeout(Duration::from_secs(1), channel.close()).await;
     result
 }
 
@@ -366,7 +365,8 @@ async fn collect_output(
                 Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
                     acc.process(AccumulatorEvent::ExitSignal(sig_name(&signal_name)));
                 }
-                Some(ChannelMsg::Eof) => {
+                // Only the first Eof starts the wait: repeating it must not extend it.
+                Some(ChannelMsg::Eof) if !eof => {
                     eof = true;
                     grace
                         .as_mut()
@@ -527,7 +527,10 @@ mod tests {
 
     use tokio::{sync::mpsc, time::Instant};
 
-    struct Peer(mpsc::Sender<russh::ChannelId>);
+    struct Peer {
+        opened: mpsc::Sender<russh::ChannelId>,
+        closed: mpsc::Sender<russh::ChannelId>,
+    }
 
     impl russh::server::Handler for Peer {
         type Error = russh::Error;
@@ -541,8 +544,17 @@ mod tests {
             channel: russh::Channel<russh::server::Msg>,
             _: &mut russh::server::Session,
         ) -> Result<bool, Self::Error> {
-            self.0.send(channel.id()).await.unwrap();
+            self.opened.send(channel.id()).await.unwrap();
             Ok(true)
+        }
+
+        async fn channel_close(
+            &mut self,
+            id: russh::ChannelId,
+            _: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            let _ = self.closed.send(id).await;
+            Ok(())
         }
     }
 
@@ -564,6 +576,7 @@ mod tests {
         _client: russh::client::Handle<TestClient>,
         channel: russh::Channel<russh::client::Msg>,
         id: russh::ChannelId,
+        closed: mpsc::Receiver<russh::ChannelId>,
     }
 
     impl Fixture {
@@ -577,9 +590,17 @@ mod tests {
                 ..Default::default()
             });
             let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-            let (ids_tx, mut ids) = mpsc::channel(1);
+            let (opened, mut ids) = mpsc::channel(1);
+            let (closed_tx, closed) = mpsc::channel(1);
             let (server, client) = tokio::join!(
-                server::run_stream(config, server_io, Peer(ids_tx)),
+                server::run_stream(
+                    config,
+                    server_io,
+                    Peer {
+                        opened,
+                        closed: closed_tx
+                    }
+                ),
                 client::connect_stream(Default::default(), client_io, handler),
             );
             let mut client = client.unwrap();
@@ -591,6 +612,7 @@ mod tests {
                 _client: client,
                 channel,
                 id,
+                closed,
             }
         }
 
@@ -635,6 +657,39 @@ mod tests {
             .unwrap();
         assert_eq!((out.stdout.as_str(), out.exit_code), ("done\n", None));
         assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn repeated_eof_does_not_extend_the_wait() {
+        let mut fixture = Fixture::open().await;
+        fixture.output_then_eof().await;
+        let (server, id) = (fixture.server.handle(), fixture.id);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            server.eof(id).await.unwrap();
+        });
+        let out = tokio::time::timeout(
+            EXIT_STATUS_GRACE + Duration::from_millis(700),
+            collect_output(&mut fixture.channel, 1024, Duration::from_secs(30), None),
+        )
+        .await
+        .expect("the second EOF extended the wait")
+        .unwrap();
+        assert_eq!((out.stdout.as_str(), out.exit_code), ("done\n", None));
+    }
+
+    #[tokio::test]
+    async fn successful_run_closes_the_channel() {
+        let mut fixture = Fixture::open().await;
+        let server = fixture.server.handle();
+        server.exit_status_request(fixture.id, 0).await.unwrap();
+        fixture.output_then_eof().await;
+        let out = run_on_channel(fixture.channel, "true", ExecOptions::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        let closed = tokio::time::timeout(Duration::from_secs(5), fixture.closed.recv()).await;
+        assert_eq!(closed.expect("channel left open"), Some(fixture.id));
     }
 
     #[tokio::test]
