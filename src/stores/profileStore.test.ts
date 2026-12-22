@@ -55,6 +55,19 @@ it("reports a rejected reorder while restoring the backend order", async () => {
   });
 });
 
+it("rolls back to the last acknowledged order when reorder and reload both fail", async () => {
+  const saved = [oldProfile, { ...oldProfile, id: "p2" }, { ...oldProfile, id: "p3" }];
+  mockTauriInvoke.mockReset().mockResolvedValueOnce(saved).mockResolvedValueOnce(undefined)
+    .mockRejectedValueOnce(new Error("reorder refused")).mockRejectedValueOnce(new Error("reload refused"));
+  const { loadProfiles, reorderProfiles } = useProfileStore.getState();
+  await loadProfiles();
+  const a = reorderProfiles(["p2", "p1", "p3"]);
+  const b = reorderProfiles(["p3", "p1", "p2"]);
+  await Promise.all([a, b]);
+  expect(useProfileStore.getState().profiles.map(({ id }) => id)).toEqual(["p2", "p1", "p3"]);
+  expect(useProfileStore.getState().reorderError).toBe("Error: reorder refused");
+});
+
 it.each(["p1", "p2"])("serializes saves to p1 and %s without swallowing failures", async (id) => {
   const first = { ...oldProfile, host: "first.example" };
   const second = { ...oldProfile, id, host: "second.example" };

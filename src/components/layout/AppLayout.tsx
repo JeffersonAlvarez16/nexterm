@@ -13,6 +13,7 @@ import {
 import { SettingsDialog } from "../../features/settings/SettingsDialog";
 import { AgentsSettings } from "../../features/agents/AgentsSettings";
 import { useI18n } from "../../lib/i18n";
+import { readPreference, writePreference } from "../../lib/preferenceStorage";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { tauriInvoke } from "../../lib/tauri";
 import type { AgentRegistry } from "../../lib/types";
@@ -47,7 +48,7 @@ const clampSidebarWidth = (px: number) =>
 
 function readStoredSidebarWidth(): number {
   if (typeof window === "undefined") return SIDEBAR_WIDTH_DEFAULT;
-  const raw = window.localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY);
+  const raw = readPreference(SIDEBAR_WIDTH_STORAGE_KEY);
   const n = raw ? Number(raw) : NaN;
   // Ignore missing, non-numeric, or out-of-range persisted values.
   if (!Number.isFinite(n) || n < SIDEBAR_WIDTH_MIN || n > SIDEBAR_WIDTH_MAX) {
@@ -83,7 +84,7 @@ export function AppLayout({
 }: AppLayoutProps) {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
     if (typeof window === "undefined") return false;
-    return window.localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === "true";
+    return readPreference(SIDEBAR_COLLAPSED_STORAGE_KEY) === "true";
   });
   const [sidebarWidth, setSidebarWidth] = useState(readStoredSidebarWidth);
   const [resizing, setResizing] = useState(false);
@@ -124,14 +125,11 @@ export function AppLayout({
   }, [refreshAgentAccess]);
 
   useEffect(() => {
-    window.localStorage.setItem(
-      SIDEBAR_COLLAPSED_STORAGE_KEY,
-      String(sidebarCollapsed),
-    );
+    writePreference(SIDEBAR_COLLAPSED_STORAGE_KEY, String(sidebarCollapsed));
   }, [sidebarCollapsed]);
 
   useEffect(() => {
-    window.localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(sidebarWidth));
+    writePreference(SIDEBAR_WIDTH_STORAGE_KEY, String(sidebarWidth));
   }, [sidebarWidth]);
 
   const handleResizePointerDown = useCallback(

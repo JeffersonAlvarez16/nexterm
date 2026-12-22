@@ -23,9 +23,21 @@ function isInsideTerminal(target: EventTarget | null): boolean {
   return target instanceof Element && target.closest(".xterm") !== null;
 }
 
-export function hasOpenDialog(): boolean {
+export function hasOpenDialog(modalOnly = false): boolean {
   return [...document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"]')]
-    .some((dialog) => !dialog.closest('[hidden], [aria-hidden="true"]'));
+    .some((dialog) => {
+      if (dialog instanceof HTMLDialogElement) {
+        if (!dialog.open) return false;
+      } else if (modalOnly && dialog.getAttribute("aria-modal") !== "true") {
+        return false;
+      }
+      if (dialog.closest('[hidden], [aria-hidden="true"], [inert]')) return false;
+      if (["hidden", "collapse"].includes(getComputedStyle(dialog).visibility)) return false;
+      for (let node: Element | null = dialog; node; node = node.parentElement) {
+        if (getComputedStyle(node).display === "none") return false;
+      }
+      return true;
+    });
 }
 
 function activateSessionAt(index: number): boolean {
@@ -58,7 +70,7 @@ export function useGlobalShortcuts(enabled = true): void {
 
     function handleKeyDown(event: KeyboardEvent) {
       const mod = isApplePlatform() ? event.metaKey : event.ctrlKey;
-      if (!mod || event.altKey) return;
+      if (!mod || event.altKey || hasOpenDialog(true)) return;
 
       let handled = false;
 

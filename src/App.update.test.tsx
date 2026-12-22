@@ -2,6 +2,8 @@ import { act, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import App from "./App";
 import { I18nProvider } from "./lib/i18n";
+import { useUpdateStore } from "./stores/updateStore";
+import { hasOpenDialog } from "./lib/useGlobalShortcuts";
 
 const updater = vi.hoisted(() => ({
   check: vi.fn(async () => {}),
@@ -17,7 +19,20 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
   tauriInvoke: vi.fn(async (command: string) => command === "vault_status" ? updater.vaultStatus() : null),
 }));
 
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  act(() => useUpdateStore.getState().reset());
+  vi.useRealTimers();
+});
+
+it("labels the critical update screen and blocks global navigation until it closes", async () => {
+  useUpdateStore.getState().setUpdateInfo({ version: "1.0.0", body: "", date: "" }, true);
+  await act(async () => { render(<App />, { wrapper: I18nProvider }); });
+  expect(screen.getByRole("alertdialog")).toHaveAttribute("aria-modal", "true");
+  expect(screen.getByRole("alertdialog")).toHaveAccessibleName();
+  expect(hasOpenDialog()).toBe(true);
+  act(() => useUpdateStore.getState().reset());
+  expect(hasOpenDialog()).toBe(false);
+});
 
 it("shows a stable startup surface instead of showing an unknown vault state", async () => {
   let resolve!: (value: unknown) => void;

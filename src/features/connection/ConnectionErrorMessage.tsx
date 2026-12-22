@@ -12,7 +12,11 @@ export function connectionErrorLabel(message: string) {
   if (/^Failed to decrypt key .+: cryptographic error$/i.test(detail)) {
     return "connection.errorPassphrase";
   }
-  if (/^Authentication failed: (Server|Bastion .+:\d+) rejected authentication for user '[^\r\n]*'$/.test(technical)) {
+  if (/^Failed to load key .+: Invalid PuTTY key or passphrase$/.test(detail)) {
+    return "connection.errorPuttyKey";
+  }
+  if (/^(?:Authentication failed: )?Server rejected (?:authentication|public key) for user '[^\r\n]*'$/.test(technical) ||
+      /^Authentication failed: Bastion .+:\d+ rejected authentication for user '[^\r\n]*'$/.test(technical)) {
     return "connection.errorLoginRejected";
   }
   return null;

@@ -9,11 +9,16 @@ export interface Toast {
   kind: ToastKind;
   message: string;
   createdAt: number;
+  persistent?: boolean;
+  diagnostic?: string;
 }
 
 export interface ToastOptions {
   /** Overrides the kind-based auto-dismiss delay. */
   durationMs?: number;
+  /** Keep the notification reachable until explicitly dismissed. */
+  persistent?: boolean;
+  diagnostic?: string;
 }
 
 export const MAX_TOASTS = 5;
@@ -45,16 +50,23 @@ export const useToastStore = create<ToastStoreState>()((set, get) => ({
 
   showToast: (kind, message, opts) => {
     const id = `toast-${++nextToastId}`;
-    const toast: Toast = { id, kind, message, createdAt: Date.now() };
+    const toast: Toast = {
+      id, kind, message, createdAt: Date.now(),
+      ...(opts?.persistent ? { persistent: true } : {}),
+      ...(opts?.diagnostic ? { diagnostic: opts.diagnostic } : {}),
+    };
 
     set((state) => {
       const next = [...state.toasts, toast];
-      while (next.length > MAX_TOASTS) {
-        const dropped = next.shift();
-        if (dropped) cancelTimer(dropped.id);
+      const transient = next.filter((entry) => !entry.persistent);
+      for (const dropped of transient.slice(0, Math.max(0, transient.length - MAX_TOASTS))) {
+        next.splice(next.indexOf(dropped), 1);
+        cancelTimer(dropped.id);
       }
       return { toasts: next };
     });
+
+    if (toast.persistent) return id;
 
     const duration =
       opts?.durationMs ??

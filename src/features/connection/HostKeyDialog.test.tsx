@@ -56,6 +56,15 @@ const unknownRequest: HostKeyVerificationRequest = {
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
+it.each([
+  [unknownRequest, "dialog", "hostKey.unknownTitle"],
+  [changedSameKeyType, "alertdialog", "hostKey.changedTitle"],
+  [changedWithOldKeyType, "alertdialog", "hostKey.keyTypeChangedTitle"],
+] as const)("labels every host key verification as modal (%s)", (request, role, name) => {
+  render(<HostKeyDialog open request={request} onRespond={vi.fn()} />);
+  expect(screen.getByRole(role, { name })).toHaveAttribute("aria-modal", "true");
+});
+
 describe("HostKeyDialog — security button hierarchy", () => {
   it(
     "Test A (THE HOLE — must be RED before fix): " +

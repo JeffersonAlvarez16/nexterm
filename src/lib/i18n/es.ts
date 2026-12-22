@@ -80,6 +80,7 @@ export const es: Record<TranslationKey, string> = {
   "connection.errorLoginRejected": "El servidor rechazó el acceso. Revisá el usuario y las credenciales.",
   "connection.errorUnreadableKey": "No se pudo leer el archivo de clave. Revisá la ruta y los permisos.",
   "connection.errorDetails": "Detalles técnicos",
+  "connection.errorPuttyKey": "No se pudo abrir la clave PuTTY. Revisá el archivo de clave y su frase de paso.",
   "startup.checking": "Comprobando la bóveda…",
   "startup.checkFailed": "No se pudo comprobar la bóveda. Volvé a intentarlo.",
   "startup.retry": "Volver a intentar",

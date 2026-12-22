@@ -140,6 +140,9 @@ export function PasswordUnlock() {
       {showReset && (
         <div
           className="pw-reset-backdrop"
+          role="alertdialog"
+          aria-modal="true"
+          aria-label={t("passwords.reset.title")}
           onClick={() => !resetting && closeReset()}
         >
           <div className="pw-reset-dialog" onClick={(e) => e.stopPropagation()}>

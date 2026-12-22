@@ -5,6 +5,7 @@
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useI18n, type TranslationKey } from "../../lib/i18n";
+import { readPreference, writePreference } from "../../lib/preferenceStorage";
 
 // ─── Types ────────────────────────────────────────────────
 
@@ -67,6 +68,10 @@ const TOUR_STEPS: TourStep[] = [
 ];
 
 const STORAGE_KEY = "nexterm-onboarding-completed";
+
+export function hasCompletedOnboarding(): boolean {
+  return Boolean(readPreference(STORAGE_KEY));
+}
 const SPOTLIGHT_PADDING = 8;
 const TOOLTIP_GAP = 12;
 
@@ -140,7 +145,7 @@ export function OnboardingTour({ onClose }: OnboardingTourProps) {
   }
 
   function handleClose() {
-    localStorage.setItem(STORAGE_KEY, "true");
+    writePreference(STORAGE_KEY, "true");
     onClose();
   }
 
@@ -186,7 +191,7 @@ export function OnboardingTour({ onClose }: OnboardingTourProps) {
   if (isWelcome) {
     return (
       <div className="tour-welcome">
-        <div className="tour-welcome-card">
+        <div className="tour-welcome-card" role="dialog" aria-modal="true" aria-label={t(step.title)}>
           <div className="tour-welcome-title">{t(step.title)}</div>
           <div className="tour-welcome-description">{t(step.description)}</div>
           <div className="tour-welcome-actions">
@@ -229,6 +234,9 @@ export function OnboardingTour({ onClose }: OnboardingTourProps) {
       <div
         ref={tooltipRef}
         className="tour-tooltip"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t(step.title)}
         style={getTooltipStyle()}
       >
         {/* Arrow */}

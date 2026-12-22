@@ -767,6 +767,56 @@ describe("useConnection — attempt lifecycle", () => {
 		vi.useRealTimers();
 	});
 
+	it("retains every original failure diagnostic until individually dismissed despite queued connects", async () => {
+		vi.useFakeTimers();
+		const first = deferConnect();
+		const error = new AppError("connect", "Key error: Key file not found: /fixture");
+		const detail = String(error);
+		vi.mocked(tauriInvoke).mockReturnValueOnce(first.promise)
+			.mockRejectedValueOnce(new Error("Unknown fixture failure"));
+		const { result } = renderConnection();
+		const toaster = render(createElement(I18nProvider, null, createElement(Toaster)));
+		let second!: Promise<void>;
+		act(() => {
+			void result.current.connect("profile-a");
+			second = result.current.connect("profile-b");
+		});
+		await act(async () => { first.reject(error); await second; });
+		await act(async () => { await vi.advanceTimersByTimeAsync(9000); });
+		const original = toaster.getByText(detail);
+		expect(original.closest("details")).toBeInTheDocument();
+		expect(toaster.getByText(/Unknown fixture failure/)).toBeVisible();
+		fireEvent.click(original.closest('[role="status"]')!.querySelector("button")!);
+		expect(toaster.queryByText(detail)).not.toBeInTheDocument();
+		expect(toaster.getByText(/Unknown fixture failure/)).toBeVisible();
+	});
+
+	it("reconnects distinct dead entries independently and removes only the accepted original", async () => {
+		const first = deferConnect();
+		const next = deferConnect();
+		vi.mocked(tauriInvoke).mockReturnValueOnce(first.promise).mockReturnValueOnce(next.promise);
+		const dead = (id: string) => ({
+			...makeSession(id), profileId: "profile-b", state: "disconnected" as const, displayName: id,
+		});
+		useSessionStore.getState().addSession(dead("dead-one"));
+		useSessionStore.getState().addSession(dead("dead-two"));
+		const { result } = renderConnection();
+		let a!: Promise<void>, b!: Promise<void>;
+		act(() => {
+			a = result.current.connect("profile-b", undefined, "user-1", false, undefined, "dead-one", "dead-one");
+			void result.current.connect("profile-b", undefined, "user-1", false, undefined, "dead-one", "dead-one");
+			b = result.current.connect("profile-b", undefined, "user-1", false, undefined, "dead-two", "dead-two");
+		});
+		expect(tauriInvoke).toHaveBeenCalledTimes(1);
+		expect([...useSessionStore.getState().sessions.keys()]).toEqual(["dead-one", "dead-two"]);
+		await act(async () => { first.resolve("reborn"); await a; });
+		expect(tauriInvoke).toHaveBeenCalledTimes(2);
+		expect([...useSessionStore.getState().sessions.keys()]).toEqual(["dead-two", "reborn"]);
+		expect(useSessionStore.getState().sessions.get("reborn")?.displayName).toBe("dead-one");
+		await act(async () => { next.reject(new Error("fixture failure")); await b; });
+		expect([...useSessionStore.getState().sessions.keys()]).toEqual(["dead-two", "reborn"]);
+	});
+
 	it("times out a hung connect when another profile is queued and discards the late session", async () => {
 		vi.useFakeTimers();
 		const hung = deferConnect();

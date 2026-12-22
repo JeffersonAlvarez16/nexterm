@@ -121,6 +121,22 @@ describe("QuickSwitcher", () => {
 		expect(origin).toHaveFocus();
 	});
 
+	it("does not restore the search origin when selecting the already active session", () => {
+		const props = {
+			sessions: [SESSION], profiles: [], activeSessionId: SESSION.id,
+			onSelectSession: vi.fn(), onConnect: vi.fn(), onClose: vi.fn(),
+		};
+		const view = (open: boolean) => <><button>Sidebar search</button><QuickSwitcher {...props} open={open} /></>;
+		const { rerender } = render(view(false));
+		const origin = screen.getByRole("button", { name: "Sidebar search" });
+		origin.focus();
+		rerender(view(true));
+		fireEvent.keyDown(searchbox(), { key: "Enter" });
+		rerender(view(false));
+		expect(props.onSelectSession).toHaveBeenCalledExactlyOnceWith(SESSION.id);
+		expect(origin).not.toHaveFocus();
+	});
+
 	it("shows an empty message when nothing matches", () => {
 		renderPalette();
 		fireEvent.change(searchbox(), { target: { value: "zzzz" } });

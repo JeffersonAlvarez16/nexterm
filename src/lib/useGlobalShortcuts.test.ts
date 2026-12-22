@@ -135,6 +135,36 @@ describe("useGlobalShortcuts — sidebar search focus", () => {
   });
 });
 
+it("blocks all app navigation shortcuts under an ARIA modal, but not a hidden overlay", () => {
+  const focus = vi.fn();
+  const switcher = vi.fn();
+  window.addEventListener(FOCUS_SEARCH_EVENT, focus);
+  window.addEventListener(QUICK_SWITCHER_EVENT, switcher);
+  try {
+    renderHook(() => useGlobalShortcuts());
+    const overlay = document.createElement("div");
+    overlay.setAttribute("role", "alertdialog");
+    overlay.setAttribute("aria-modal", "true");
+    overlay.setAttribute("aria-label", "Critical update");
+    document.body.append(overlay);
+    for (const code of ["KeyK", "KeyP", "Digit2"]) press(code);
+    press("KeyK", { shiftKey: true });
+    press("BracketRight", { shiftKey: true });
+    expect(switcher).not.toHaveBeenCalled();
+    expect(focus).not.toHaveBeenCalled();
+    expect(mockSetActiveSession).not.toHaveBeenCalled();
+    overlay.style.display = "none";
+    for (const code of ["KeyK", "KeyP", "Digit2"]) press(code);
+    press("KeyK", { shiftKey: true });
+    expect(switcher).toHaveBeenCalledTimes(2);
+    expect(focus).toHaveBeenCalledOnce();
+    expect(mockSetActiveSession).toHaveBeenCalledWith("s2");
+  } finally {
+    window.removeEventListener(FOCUS_SEARCH_EVENT, focus);
+    window.removeEventListener(QUICK_SWITCHER_EVENT, switcher);
+  }
+});
+
 describe("useGlobalShortcuts — quick switcher", () => {
   it("mod+k opens from a terminal but both switcher shortcuts are inert under a modal", () => {
     const terminal = document.createElement("textarea");

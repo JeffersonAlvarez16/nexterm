@@ -8,6 +8,8 @@ import { useToastStore } from "../../stores/toastStore";
 import { operationLabel, visibleText } from "./agentDisplay";
 
 type Pending = AgentApprovalRequest & { deadline: number };
+// Native double-click counting may reset when React replaces the button.
+const REPLACEMENT_CLICK_GUARD_MS = 500;
 
 export function AgentApprovalDialog({ onPendingChange }: { onPendingChange?: (pending: boolean) => void } = {}) {
   const [queue, setQueue] = useState<Pending[]>([]);
@@ -54,29 +56,36 @@ export function AgentApprovalDialog({ onPendingChange }: { onPendingChange?: (pe
 
   const request = queue[0];
   const requestId = request?.request_id;
+  const previousRequestId = useRef<string | undefined>(undefined);
+  const replacing = previousRequestId.current !== undefined && previousRequestId.current !== requestId;
+  useLayoutEffect(() => { previousRequestId.current = requestId; }, [requestId]);
   const consume = useCallback(() => setQueue((previous) => {
     const time = Date.now();
     return previous.filter((item) => item.request_id !== requestId && item.deadline > time);
   }), [requestId]);
   return request ? (
-    <ApprovalPrompt key={request.request_id} request={request} now={now} count={queue.length} consume={consume} />
+    <ApprovalPrompt key={request.request_id} request={request} now={now} count={queue.length} consume={consume} replacing={replacing} />
   ) : null;
 }
 
-function ApprovalPrompt({ request, now, count, consume }: {
-  request: Pending; now: number; count: number; consume: () => void;
+function ApprovalPrompt({ request, now, count, consume, replacing }: {
+  request: Pending; now: number; count: number; consume: () => void; replacing: boolean;
 }) {
   const { t } = useI18n();
   const title = useId();
   const hint = useId();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const responding = useRef(false);
+  const approvePointer = useRef(false);
+  const [guardReplacement] = useState(replacing);
+  const acceptClicksAfter = useRef(guardReplacement ? Number.POSITIVE_INFINITY : 0);
   const [busy, setBusy] = useState(false);
   const operation = operationLabel(request.operation);
 
   useLayoutEffect(() => {
     const dialog = dialogRef.current!;
     dialog.showModal();
+    if (guardReplacement) acceptClicksAfter.current = Date.now() + REPLACEMENT_CLICK_GUARD_MS;
     const deny = dialog.querySelector<HTMLButtonElement>("[data-agent-deny]");
     deny?.focus();
 
@@ -92,7 +101,7 @@ function ApprovalPrompt({ request, now, count, consume }: {
     });
     observer.observe(document.body, { subtree: true, attributes: true, attributeFilter: ["open"], attributeOldValue: true });
     return () => { observer.disconnect(); if (dialog.open) dialog.close(); };
-  }, []);
+  }, [guardReplacement]);
 
   const decide = useCallback(async (approve: boolean) => {
     if (responding.current) return;
@@ -130,6 +139,17 @@ function ApprovalPrompt({ request, now, count, consume }: {
   return (
     <dialog ref={dialogRef} className="dialog agent-approval" aria-labelledby={title} aria-describedby={hint}
       onCancel={(event) => { event.preventDefault(); void decide(false); }}
+      onKeyDownCapture={(event) => {
+        if (event.repeat && (event.key === "Enter" || event.key === " ")) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      }}
+      onKeyUpCapture={(event) => {
+        // Space normally activates on keyup; never let a release begun on an
+        // earlier request synthesize a click on the currently focused button.
+        if (event.key === " ") event.preventDefault();
+      }}
       onKeyDown={(event) => {
         if (event.key === "Tab") {
           const focusable = event.currentTarget.querySelectorAll<HTMLElement>("pre, button:not(:disabled)");
@@ -162,13 +182,29 @@ function ApprovalPrompt({ request, now, count, consume }: {
         <div className="dialog-actions">
           <Button data-agent-deny type="button" variant="secondary" disabled={busy}
             onKeyDown={(event) => {
-              if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+              if ((event.key !== "Enter" && event.key !== " ") || event.nativeEvent.isComposing) return;
               event.preventDefault();
               event.stopPropagation();
               if (!event.repeat) void decide(false);
             }}
             onClick={() => void decide(false)}>{t("agents.deny")}</Button>
-          <Button type="button" disabled={busy} onClick={() => void decide(true)}>{t("agents.approve")}</Button>
+          <Button type="button" disabled={busy}
+            onKeyDown={(event) => {
+              if ((event.key !== "Enter" && event.key !== " ") || event.nativeEvent.isComposing) return;
+              event.preventDefault();
+              event.stopPropagation();
+              if (!event.repeat) void decide(true);
+            }}
+            onPointerDown={(event) => { approvePointer.current = event.button === 0 && Date.now() >= acceptClicksAfter.current; }}
+            onPointerCancel={() => { approvePointer.current = false; }}
+            onClick={(event) => {
+              const startedHere = approvePointer.current;
+              approvePointer.current = false;
+              // A detail-zero accessibility activation has no pointerdown.
+              // Physical clicks require a fresh pointer press on this request.
+              if (Date.now() < acceptClicksAfter.current || event.detail > 1) return;
+              if (event.detail === 0 || startedHere) void decide(true);
+            }}>{t("agents.approve")}</Button>
         </div>
       </div>
     </dialog>

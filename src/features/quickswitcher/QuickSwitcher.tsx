@@ -98,6 +98,8 @@ export function QuickSwitcher({
 
 	const activate = useCallback(
 		(item: QuickSwitcherItem) => {
+			// Only cancellation restores the captured origin.
+			origin.current = null;
 			if (item.kind === "session") onSelectSession(item.sessionId);
 			else onConnect(item.profileId);
 			onClose();

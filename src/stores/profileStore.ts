@@ -13,6 +13,18 @@ const profileSaves = new Map<string, Promise<void>>();
 const revisions = new Map<string, number>();
 let profilesVersion = 0;
 let latestReorder: string[] = [];
+let pendingReorders = 0;
+let confirmedOrder: string[] = [];
+
+function orderByIds<T extends { id: string }>(rows: T[], ids: readonly string[]): T[] {
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const ordered = ids.flatMap((id) => {
+    const row = byId.get(id);
+    byId.delete(id);
+    return row ? [row] : [];
+  });
+  return [...ordered, ...byId.values()];
+}
 
 export function waitForProfileSaves(id: string) {
   return profileSaves.get(id);
@@ -23,6 +35,7 @@ async function refreshProfiles() {
   const profiles = await tauriInvoke<ConnectionProfile[]>("load_profiles");
   // An older IPC response must not overwrite a newer acknowledged write.
   if (version === profilesVersion) {
+    confirmedOrder = profiles.map(({ id }) => id);
     useProfileStore.setState({ profiles });
     useWorkspaceStore.getState().pruneFavoriteProfiles(new Set(profiles.map(({ id }) => id)));
   }
@@ -250,23 +263,23 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
     }),
 
   reorderProfiles: (ids: string[]) => {
-    const applyOrder = () => set((state) => {
-      const profileMap = new Map(state.profiles.map((p) => [p.id, p]));
-      const reordered = ids
-        .map((id) => profileMap.get(id))
-        .filter((p): p is ConnectionProfile => p !== undefined);
-      // Keep profiles added after the drag started; the backend has them too.
-      return { profiles: [...reordered, ...state.profiles.filter((p) => !ids.includes(p.id))] };
-    });
+    const applyOrder = (order: readonly string[]) => set(({ profiles }) => ({
+      profiles: orderByIds(profiles, order),
+    }));
+    if (pendingReorders++ === 0) {
+      confirmedOrder = useProfileStore.getState().profiles.map(({ id }) => id);
+    }
     set({ error: null, reorderError: null });
     latestReorder = ids;
-    applyOrder(); // Optimistic: the list moves before earlier saves finish.
+    applyOrder(ids); // Optimistic: the list moves before earlier saves finish.
     return enqueueWrite(async () => {
       profilesVersion++;
       try {
         // An earlier save may have reloaded the previous order.
-        if (latestReorder === ids) applyOrder();
+        if (latestReorder === ids) applyOrder(ids);
         await tauriInvoke<void>("reorder_profiles", { profileIds: ids });
+        const profiles = useProfileStore.getState().profiles;
+        confirmedOrder = orderByIds(orderByIds(profiles, confirmedOrder), ids).map(({ id }) => id);
         profilesVersion++;
       } catch (err) {
         set({ error: String(err), reorderError: String(err) });
@@ -274,8 +287,10 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
         try {
           await refreshProfiles();
         } catch {
-          /* ignore reload error */
+          if (latestReorder === ids) applyOrder(confirmedOrder);
         }
+      } finally {
+        pendingReorders--;
       }
     });
   },

@@ -74,6 +74,7 @@ export const en = {
   "connection.errorLoginRejected": "The server rejected the login. Check the username and credentials.",
   "connection.errorUnreadableKey": "Could not read the key file. Check the path and file permissions.",
   "connection.errorDetails": "Technical details",
+  "connection.errorPuttyKey": "Could not open the PuTTY key. Check the key file and its passphrase.",
   "startup.checking": "Checking the vault…",
   "startup.checkFailed": "Could not check the vault. Try again.",
   "startup.retry": "Try again",

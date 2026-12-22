@@ -114,6 +114,43 @@ it("denies on Enter at the initial focus without relying on the native activatio
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 });
 
+it("cancels held activation throughout the dialog and requires a fresh gesture for the next request", async () => {
+  render(<AgentApprovalDialog />, { wrapper: I18nProvider });
+  send("one");
+  send("two", { target: "/second" });
+  const approve = () => screen.getByRole("button", { name: "Approve" });
+  expect(fireEvent.keyDown(document.activeElement!, { key: "Enter", repeat: true })).toBe(false);
+  fireEvent.keyDown(document.activeElement!, { key: "Tab" });
+  expect(approve()).toHaveFocus();
+  expect(fireEvent.keyDown(approve(), { key: "Enter", repeat: true })).toBe(false);
+  expect(fireEvent.keyDown(approve(), { key: " ", repeat: true })).toBe(false);
+  expect(invoke).not.toHaveBeenCalled();
+
+  await act(async () => {
+    fireEvent.pointerDown(approve(), { button: 0 });
+    fireEvent.click(approve(), { detail: 1 });
+  });
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("agent_approval_respond", { requestId: "one", approve: true });
+  expect(screen.getByText("/second")).toBeVisible();
+  await act(async () => {
+    fireEvent.pointerDown(approve(), { button: 0 });
+    fireEvent.click(approve(), { detail: 2 });
+    fireEvent.pointerDown(approve(), { button: 0 });
+    fireEvent.click(approve(), { detail: 1 });
+  });
+  expect(invoke).toHaveBeenCalledOnce();
+  act(() => { vi.advanceTimersByTime(500); });
+  await act(async () => {
+    fireEvent.pointerDown(approve(), { button: 0 });
+    fireEvent.click(approve(), { detail: 2 });
+  });
+  expect(invoke).toHaveBeenCalledOnce();
+  approve().focus();
+  expect(fireEvent.keyUp(approve(), { key: " " })).toBe(false);
+  await act(async () => { fireEvent.keyDown(approve(), { key: " ", repeat: false }); });
+  expect(invoke).toHaveBeenLastCalledWith("agent_approval_respond", { requestId: "two", approve: true });
+});
+
 it("captures Escape dispatched on the body, denies only the current request, and focuses the next", async () => {
   render(<AgentApprovalDialog />, { wrapper: I18nProvider });
   send("one");
@@ -173,6 +210,9 @@ it("queues in order, drops expired entries, and never approves a stale request",
   expect(screen.getByText("/third")).toBeInTheDocument();
   expect(screen.queryByText("Protegido")).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Denegar" })).toHaveFocus();
+  // Accessibility activation has no pointerdown. After the rollover guard, a
+  // detail-zero click still approves the currently focused action.
+  act(() => { vi.advanceTimersByTime(500); });
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Aprobar" })); });
   expect(invoke).toHaveBeenCalledExactlyOnceWith("agent_approval_respond", { requestId: "three", approve: true });
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();

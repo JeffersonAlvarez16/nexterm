@@ -27,7 +27,7 @@ export function CriticalUpdateScreen() {
   if (status !== "available" && status !== "downloading" && status !== "installing" && status !== "error") return null;
 
   return (
-    <div className="critical-update-overlay">
+    <div className="critical-update-overlay" role="alertdialog" aria-modal="true" aria-label={t("update.critical")}>
       <div className="critical-update-card">
         {/* Warning icon */}
         <div className="critical-update-icon">

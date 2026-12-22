@@ -4,7 +4,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render } from "@testing-library/react";
 import indexHtml from "../../../index.html?raw";
 import { THEME_IDS } from "../themes";
-import { applyStartupTheme } from "./startupTheme";
+import { themeBootstrapSource } from "./startupTheme";
 
 // ── localStorage stub (same pattern as i18n/index.test.tsx) ──
 const { localStorageMap } = vi.hoisted(() => {
@@ -98,22 +98,27 @@ describe("ThemeProvider", () => {
 });
 
 describe("theme bootstrap before React", () => {
-  it("uses a same-origin module and does not rely on inline script permission", () => {
+  it("declares a parser-blocking same-origin theme script before the app entry", () => {
     const html = new DOMParser().parseFromString(indexHtml, "text/html");
-    const script = html.querySelector("head script[type='module']");
-    expect(script?.getAttribute("src")).toBe("/src/lib/theme/startup.ts");
+    const [bootstrap, app] = html.querySelectorAll("script[src]");
+    expect(bootstrap?.getAttribute("src")).toBe("/theme-bootstrap.js");
+    expect(bootstrap?.getAttribute("type")).not.toBe("module");
+    expect(bootstrap?.hasAttribute("async")).toBe(false);
+    expect(bootstrap?.hasAttribute("defer")).toBe(false);
+    expect(bootstrap?.getAttribute("blocking")).toBe("render");
+    expect(app?.getAttribute("type")).toBe("module");
     expect(html.querySelector("script:not([src])")).toBeNull();
   });
 
   it.each(THEME_IDS)("applies saved %s before mounting any components", (id) => {
     localStorage.setItem("nexterm-theme", JSON.stringify({ state: { themeId: id }, version: 0 }));
-    applyStartupTheme();
+    new Function(themeBootstrapSource())();
     expect(document.documentElement.dataset.theme).toBe(id);
   });
 
   it.each([null, "bad json", '{"state":{"themeId":"unknown"}}'])("falls back to Graphite Orange for %s", (value) => {
     if (value !== null) localStorage.setItem("nexterm-theme", value);
-    applyStartupTheme();
+    new Function(themeBootstrapSource())();
     expect(document.documentElement.dataset.theme).toBe("graphite-orange");
   });
 });

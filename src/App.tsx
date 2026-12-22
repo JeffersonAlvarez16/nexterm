@@ -2,7 +2,7 @@
 //
 // Orchestrates: vault unlock, layout, connection dialogs, terminal + SFTP view routing
 
-import { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from "react";
 import type { Token } from "./features/snippets/snippetParser";
 import { AppLayout } from "./components/layout/AppLayout";
 import { SidePanel } from "./components/panel/SidePanel";
@@ -28,6 +28,7 @@ import { PasswordsPanel } from "./features/passwords/PasswordsPanel";
 import { UpdateDialog } from "./features/updater/UpdateDialog";
 import { CriticalUpdateScreen } from "./features/updater/CriticalUpdateScreen";
 import { TerminalTabs } from "./features/terminal/TerminalTabs";
+import { useTerminal } from "./features/terminal/useTerminal";
 import { SessionViewToggle } from "./features/terminal/SessionViewToggle";
 import { PairingApprovalDialog } from "./features/remote/PairingApprovalDialog";
 import { useRemoteAvailability } from "./features/remote/useRemoteAvailability";
@@ -35,7 +36,7 @@ import { AgentApprovalDialog } from "./features/agents/AgentApprovalDialog";
 import "./styles/agents.css";
 import { RemoteEditCoordinator } from "./features/sftp/RemoteEditCoordinator";
 import { FileEditor } from "./features/editor/FileEditor";
-import { OnboardingTour } from "./components/ui/OnboardingTour";
+import { hasCompletedOnboarding, OnboardingTour } from "./components/ui/OnboardingTour";
 import { Button } from "./components/ui/Button";
 import { Toaster } from "./components/ui/Toaster";
 import { useSessionStore } from "./stores/sessionStore";
@@ -473,7 +474,7 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 	const [showTour, setShowTour] = useState(false);
 
 	useEffect(() => {
-		if (vaultReady && !localStorage.getItem("nexterm-onboarding-completed")) {
+		if (vaultReady && !hasCompletedOnboarding()) {
 			const timer = setTimeout(() => setShowTour(true), 500);
 			return () => clearTimeout(timer);
 		}
@@ -488,6 +489,8 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 
 	// ── Quick switcher (Cmd/Ctrl+K; P remains an alias) ──
 	const [quickSwitcherOpen, setQuickSwitcherOpen] = useState(false);
+	const switcherFocusSession = useRef<string | null>(null);
+	const { focusTerminal } = useTerminal();
 	const sessionList = useMemo(() => [...sessions.values()], [sessions]);
 
 	useEffect(() => {
@@ -598,11 +601,9 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 
 	const handleReconnectSession = useCallback(
 		(session: SessionEntry) => {
-			// Drop the dead entry first so the reconnect does not leave a duplicate tab.
-			removeSession(session.id);
-			void connect(session.profileId, undefined, session.userId, false, undefined, session.displayName);
+			void connect(session.profileId, undefined, session.userId, false, undefined, session.displayName, session.id);
 		},
-		[connect, removeSession],
+		[connect],
 	);
 
 	// Derive workspaceKey and read mainView for the active session
@@ -614,6 +615,14 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 			? (s.workspaces[activeWorkspaceKey]?.mainView ?? "terminal")
 			: "terminal",
 	);
+
+	useLayoutEffect(() => {
+		if (quickSwitcherOpen || !activeSession || switcherFocusSession.current !== activeSession.id) return;
+		switcherFocusSession.current = null;
+		if (mainView === "terminal" && activeSession.activeTerminalId && !hasOpenDialog()) {
+			focusTerminal(activeSession.activeTerminalId);
+		}
+	}, [activeSession, focusTerminal, mainView, quickSwitcherOpen]);
 
 	// ── Show vault screen if not ready ───────────────────
 	if (!vaultReady) {
@@ -833,8 +842,12 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 				profiles={profiles}
 				activeSessionId={activeSessionId}
 				onSelectSession={(id) => {
+					const session = sessions.get(id);
+					if (!session) return;
 					setPasswordsViewOpen(false);
 					setActiveSession(id);
+					useWorkspaceStore.getState().setMainView(buildWorkspaceKey(session.profileId, session.userId), "terminal");
+					switcherFocusSession.current = id;
 				}}
 				onConnect={handleConnect}
 				onClose={() => setQuickSwitcherOpen(false)}
