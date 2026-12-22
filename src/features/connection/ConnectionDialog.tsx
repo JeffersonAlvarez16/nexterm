@@ -604,7 +604,7 @@ export function ConnectionDialog({
       if (cls.shouldSave) {
         try {
           const credentials = pw ? [{ userId: user.id, value: pw, type: secretType(user) }] : [];
-          const id = await saveProfile(profileForSave(), { credentials, isCurrent });
+          const id = await saveProfile(profileForSave(), { credentials, isCurrent, keepBastion: true });
           if (isCurrent()) setProfile((p) => ({ ...p, id }));
         } catch (error) {
           reportSaveError(formSession, error);

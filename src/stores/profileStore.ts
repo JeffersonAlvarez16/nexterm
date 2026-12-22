@@ -64,6 +64,8 @@ interface SaveOptions {
   isCurrent?: () => boolean;
   // A bastion secret was typed but is stored only after the bastion accepts it.
   bastionTyped?: boolean;
+  // A connection test never edits the bastion: keep the one saved last.
+  keepBastion?: boolean;
   // Receives the persisted profile, with the bastion entry it really uses.
   onSaved?: (saved: ConnectionProfile) => void;
 }
@@ -74,10 +76,12 @@ interface SaveOptions {
  * the previous one's credential. Run it inside the save queue: the form's id may be
  * older than a save that was still pending.
  */
-function withBastionEntry(profile: ConnectionProfile, typed: boolean): ConnectionProfile {
+function withBastionEntry(profile: ConnectionProfile, typed: boolean, keep = false): ConnectionProfile {
+  const latest = useProfileStore.getState().profiles.find(({ id }) => id === profile.id);
+  if (keep) return latest ? { ...profile, jumpHost: latest.jumpHost } : profile;
   const { jumpHost } = profile;
   if (!jumpHost) return profile;
-  const stored = useProfileStore.getState().profiles.find(({ id }) => id === profile.id)?.jumpHost;
+  const stored = latest?.jumpHost;
   const same = stored && sameBastionLogin(stored, jumpHost);
   const id = same ? stored.id : typed ? crypto.randomUUID() : jumpHost.id;
   return id === jumpHost.id ? profile : { ...profile, jumpHost: { ...jumpHost, id } };
@@ -177,10 +181,10 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
     }
   },
 
-  saveProfile: (requested, { credentials = [], isCurrent, bastionTyped, onSaved } = {}) => enqueueProfileWrite(requested.id, async () => {
+  saveProfile: (requested, { credentials = [], isCurrent, bastionTyped, keepBastion, onSaved } = {}) => enqueueProfileWrite(requested.id, async () => {
     if (isCurrent && !isCurrent()) throw new ProfileSaveCancelled();
     const profile = withBastionEntry(
-      requested, bastionTyped || credentials.some(({ userId }) => userId === null),
+      requested, bastionTyped || credentials.some(({ userId }) => userId === null), keepBastion,
     );
     profilesVersion++;
     set({ error: null });

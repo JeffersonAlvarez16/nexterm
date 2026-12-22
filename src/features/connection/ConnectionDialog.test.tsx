@@ -308,6 +308,7 @@ describe("ConnectionDialog — key passphrase", () => {
     expect(mockTauriInvoke).toHaveBeenCalledWith("test_connection", expect.objectContaining({ password: value }));
     const expected = [{ userId: expect.any(String), value, type }];
     expect(queuedCredentials()).toEqual([expected]);
+    expect(STABLE_SAVE.mock.calls[0]![1].keepBastion).toBe(true);
 
     await act(async () => { fireEvent.click(screen.getByText("connection.save")); });
     expect(queuedCredentials()).toEqual([expected, expected]);

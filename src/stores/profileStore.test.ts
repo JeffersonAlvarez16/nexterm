@@ -231,6 +231,21 @@ describe("profileStore bastion vault entries", () => {
     expect(firstId === "" || firstId === secondId).toBe(true);
   });
 
+  it("keeps the saved bastion when a connection test saves a form opened before it", async () => {
+    const first = save(withB, { credentials: typedB });
+    const tested = save({ ...withA, host: "tested.example" }, { keepBastion: true });
+    const id = await tested;
+    await first.catch(() => {});
+    expect(disk).toMatchObject({ host: "tested.example", jumpHost: { host: "b.example", id } });
+    expect(writes).toEqual([id]);
+    expect(await save(withB, { bastionTyped: true })).toBe(id);
+  });
+
+  it("saves the form's bastion for a tested profile that is not stored yet", async () => {
+    useProfileStore.setState({ profiles: [] });
+    expect(await save(withA, { keepBastion: true })).toBe("entry-a");
+  });
+
   it("keeps the new entry when its credential write failed", async () => {
     failWrite = true;
     await expect(save(withB, { credentials: typedB })).rejects.toBeInstanceOf(ProfileCredentialWriteError);
