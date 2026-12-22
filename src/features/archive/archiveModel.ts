@@ -29,7 +29,7 @@ export interface Level {
 interface ArchiveView { archiveId: string; name: string; path: string; size: number; level: Level }
 export interface ReadText { text: string; encoding: Encoding; bom: boolean; lineEnding: "lf" | "crlf" | "mixed" }
 export interface Draft { name: string; source: ReadText; content: string; baseline: string }
-export interface ExtractResult { written: number | string[]; skipped: { name: string; code: string }[] }
+export interface ExtractResult { written: string[]; skipped: { name: string; code: string }[] }
 export interface SaveFlags { allowRemoteChange: boolean; allowMetadataChange: boolean }
 export const SAFE_FLAGS: SaveFlags = { allowRemoteChange: false, allowMetadataChange: false };
 export type SaveOutcome =
@@ -88,6 +88,7 @@ export function errorKey(code: string): TranslationKey {
 }
 
 export function archiveError(error: unknown): ArchiveError {
+  if (error instanceof Error && "cause" in error && error.cause !== undefined) return archiveError(error.cause);
   if (error && typeof error === "object" && "code" in error && typeof error.code === "string") {
     return { code: error.code, detail: "detail" in error && typeof error.detail === "string" ? error.detail : undefined };
   }

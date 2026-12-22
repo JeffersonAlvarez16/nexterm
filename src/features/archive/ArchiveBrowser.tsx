@@ -7,6 +7,7 @@ import { hasOpenDialog } from "../../lib/useGlobalShortcuts";
 import { TextEditorSurface } from "../editor/TextEditorSurface";
 import { formatSize } from "../sftp/filePaneLogic";
 import { ArchiveEntryGrid, ArchiveIcon, type SelectModifiers } from "./ArchiveEntryGrid";
+import { ArchiveBreadcrumbs } from "./ArchiveBreadcrumbs";
 import { archiveBaseName, archiveParent, archiveRows, type ArchiveRow } from "./archiveEntries";
 import { ArchiveConfirm, ArchiveFeedback, ArchiveRecovery } from "./ArchiveFeedback";
 import {
@@ -134,7 +135,6 @@ function ArchiveWorkspace({ sessionId, record }: { sessionId: SessionId; record:
     { name: "archive.edit", cmd: () => { if (targets[0]) ops.read(targets[0]); }, disabled: !usable || ambiguous || targets.length !== 1 || targets[0]?.directory || targets[0]?.entry?.archive },
   ];
   const name = view?.name ?? archiveBaseName(record.path);
-  const folders = folder ? folder.split("/") : [];
 
   return <section className="archive-browser" aria-labelledby={sectionTitle} onKeyDown={onKeyDown}>
     <header className="archive-titlebar">
@@ -144,11 +144,7 @@ function ArchiveWorkspace({ sessionId, record }: { sessionId: SessionId; record:
       <code title={record.path}>{record.path}</code>
       <button type="button" ref={initial} className="btn btn-ghost btn-sm archive-close" onClick={ops.close} aria-label={t("archive.close")} title={t("archive.close")}><span aria-hidden="true">×</span></button>
     </header>
-    {level && !lost && <nav className="archive-breadcrumbs" aria-label={t("archive.breadcrumbs")}>
-      <Button size="sm" variant="ghost" disabled={!usable} aria-current={!trail.length && !folder ? "location" : undefined} onClick={() => ops.navigateLevel(0)}>{name}</Button>
-      {trail.map((part, i) => <span key={i}><span aria-hidden="true">›</span><Button size="sm" variant="ghost" disabled={!usable} aria-current={i === trail.length - 1 && !folder ? "location" : undefined} onClick={() => ops.navigateLevel(i + 1)}>{archiveBaseName(part)}</Button></span>)}
-      {folders.map((part, i) => <span key={i}><span aria-hidden="true">›</span><Button size="sm" variant="ghost" disabled={!usable} aria-current={i === folders.length - 1 ? "location" : undefined} onClick={() => ops.navigateFolder(folders.slice(0, i + 1).join("/"), folders.slice(0, i + 2).join("/"))}>{part}</Button></span>)}
-    </nav>}
+    {level && !lost && <ArchiveBreadcrumbs name={name} trail={trail} folder={folder} disabled={!usable} navigate={ops.navigateLevel} />}
     <ArchiveFeedback record={record} ambiguous={ambiguous && !draft} onCancel={() => requestArchiveCancel(sessionId)} />
     {level && !lost && <div className="archive-split">
       <div className="archive-main">
@@ -181,8 +177,8 @@ function ArchiveWorkspace({ sessionId, record }: { sessionId: SessionId; record:
             onSelect={select} onOpen={openRow} onUp={ops.up} onDelete={() => ops.remove(targets)}
             onContext={(row, x, y) => { if (!selected.has(row.key)) select(row); else setActive(row.key); setMenu({ x, y }); }} />
           <div className="archive-list-footer">
-            <span>{t("archive.entries", { count: rows.length.toLocaleString(locale) })}</span>
-            {!!targets.length && <span>{t("archive.selection", { count: targets.length.toLocaleString(locale) })}</span>}
+            <span>{t(rows.length === 1 ? "archive.entries.one" : "archive.entries", { count: rows.length.toLocaleString(locale) })}</span>
+            {!!targets.length && <span>{t(targets.length === 1 ? "archive.selection.one" : "archive.selection", { count: targets.length.toLocaleString(locale) })}</span>}
           </div>
         </>}
       </div>
@@ -192,8 +188,16 @@ function ArchiveWorkspace({ sessionId, record }: { sessionId: SessionId; record:
         <div className="archive-changes">
           {changes.length ? <ul>{changes.map((change) => {
             const path = change.path.join(" › ");
+            const entryPath = (change.path[change.path.length - 1] ?? "").replace(/\/+$/, "");
+            const container = [...change.path.slice(0, -1), archiveParent(entryPath)].filter(Boolean).join(" ›\u00a0");
             return <li key={change.id}>
-              <div><span className={`archive-mark archive-mark-${change.kind}`}>{t(`archive.${change.kind}`)}</span><span className="archive-change-name" title={path}>{path}</span></div>
+              <div>
+                <div className="archive-change-heading">
+                  <span className="archive-change-name" title={path}>{archiveBaseName(entryPath)}</span>
+                  <span className={`archive-mark archive-mark-${change.kind}`}>{t(`archive.${change.kind}`)}</span>
+                </div>
+                {container && <span className="archive-change-container" title={container}>{container}</span>}
+              </div>
               <Button size="sm" variant="ghost" aria-label={t("archive.undoNamed", { name: path })} disabled={busy || dirty} onClick={() => ops.revert(change.id)}>{t("archive.undo")}</Button>
             </li>;
           })}</ul> : <p className="archive-no-changes">{t("archive.noPending")}</p>}
@@ -210,13 +214,13 @@ function ArchiveWorkspace({ sessionId, record }: { sessionId: SessionId; record:
       disabled={prompt.latin !== undefined && !latin}
       onCancel={() => { setPrompt(undefined); refocusAfterDialog(); }}
       onConfirm={() => { setPrompt(undefined); refocusAfterDialog(); prompt.confirm(); }}>
-      <p>{t(prompt.body, { count: (prompt.count ?? 0).toLocaleString(locale) })}</p>
+      <p>{t(prompt.body === "archive.deleteBody" && prompt.count === 1 ? "archive.deleteBody.one" : prompt.body, { count: (prompt.count ?? 0).toLocaleString(locale) })}</p>
       {prompt.latin !== undefined && <label className="archive-encoding-option"><input type="checkbox" checked={latin} onChange={event => setLatin(event.target.checked)} />{t("archive.latin1")}</label>}
     </ArchiveConfirm>}
     {summary && level === summary && !prompt && !saveConflict && <ArchiveConfirm title={t("archive.saveSummary")} confirmLabel={t("archive.save")}
       onCancel={() => { setSummary(undefined); refocusAfterDialog(); }}
       onConfirm={() => { setSummary(undefined); saveArchive(sessionId, summary, SAFE_FLAGS); }}>
-      <p>{t("archive.saveCount", { count: changes.length.toLocaleString(locale) })}</p>
+      <p>{t(changes.length === 1 ? "archive.saveCount.one" : "archive.saveCount", { count: changes.length.toLocaleString(locale) })}</p>
       <p>{t("archive.backupInfo")}</p>
       {affectsSignedArchive(record) && <p className="archive-signature-warning" role="note">{t("archive.signedWarning")}</p>}
     </ArchiveConfirm>}

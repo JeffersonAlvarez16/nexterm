@@ -64,6 +64,7 @@ export function ArchiveEntryGrid({ rows, activeKey, selected, grid, filtered, bu
   return (
     <div className="archive-grid" role="grid" aria-label={t("archive.contents")} aria-multiselectable="true"
       aria-rowcount={rows.length + 1} aria-colcount={3} aria-busy={busy} tabIndex={0} ref={grid}
+      data-empty={rows.length === 0 ? "true" : undefined}
       aria-activedescendant={activeIndex < 0 ? undefined : `${gridId}-${activeIndex}`} onKeyDown={onKeyDown}>
       <div className="archive-columns archive-column-head" role="row" aria-rowindex={1}>
         <span role="columnheader">{t("sftp.colName")}</span><span role="columnheader">{t("sftp.colSize")}</span><span role="columnheader">{t("sftp.colModified")}</span>

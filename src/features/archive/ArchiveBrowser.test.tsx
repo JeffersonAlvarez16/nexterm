@@ -1,19 +1,19 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../../lib/i18n";
-import { tauriInvoke } from "../../lib/tauri";
+import { invoke as nativeInvoke } from "@tauri-apps/api/core";
+import type { tauriInvoke } from "../../lib/tauri";
 import { open } from "@tauri-apps/plugin-dialog";
 import { copyText } from "../../lib/clipboard";
 import { useGlobalShortcuts, QUICK_SWITCHER_EVENT } from "../../lib/useGlobalShortcuts";
 import { escapeNativeDialog, installNativeDialog } from "../../test/nativeDialog";
 import { ArchiveBrowser, openRemoteArchive } from "./ArchiveBrowser";
 
-vi.mock("../../lib/tauri", () => ({ tauriInvoke: vi.fn() }));
-vi.mock("@tauri-apps/api/core", () => ({ Channel: class { onmessage = () => {}; } }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), Channel: class { onmessage = () => {}; } }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 vi.mock("../../lib/clipboard", () => ({ copyText: vi.fn() }));
 
-const invoke = vi.mocked(tauriInvoke);
+const invoke = vi.mocked(nativeInvoke as typeof tauriInvoke);
 const nativeOpen = vi.mocked(open);
 const path = "/srv/app.jar";
 const a = "archive-1";
@@ -55,6 +55,7 @@ beforeEach(() => {
   });
   nativeOpen.mockReset();
   vi.mocked(copyText).mockReset().mockResolvedValue(undefined);
+  localStorage.setItem("locale", "en");
   id = `s-${++serial}`;
 });
 afterEach(() => cleanup());
@@ -78,6 +79,10 @@ describe("archive browser against mocked IPC", () => {
     expect(screen.queryByRole("row", { name: /Main.class/ })).not.toBeInTheDocument();
     fireEvent.change(screen.getByRole("searchbox"), { target: { value: "does-not-exist" } });
     expect(screen.getByText("No entries match the filter.")).toBeVisible();
+    grid.focus();
+    expect(grid).toHaveFocus();
+    expect(grid).not.toHaveAttribute("aria-activedescendant");
+    expect(grid).toHaveAttribute("data-empty", "true");
   });
 
   it("navigates folders and a nested library by breadcrumb, arrows, Enter and Backspace and restores focus", async () => {
@@ -94,10 +99,55 @@ describe("archive browser against mocked IPC", () => {
     fireEvent.keyDown(grid, { key: "Backspace" });
     expect(row(/^conf/)).toHaveAttribute("id", grid.getAttribute("aria-activedescendant"));
     invoke.mockResolvedValueOnce(level());
-    click("app.jar");
+    const breadcrumb = screen.getByRole("navigation", { name:"Archive location" });
+    expect(within(breadcrumb).getAllByRole("button").map(button => button.textContent)).toEqual(["app.jar", "lib", "dep.jar"]);
+    click("lib");
     await screen.findByRole("row", { name: /dep.jar/ });
     expect(grid).toHaveFocus();
     expect(row(/dep.jar/)).toHaveAttribute("id", grid.getAttribute("aria-activedescendant"));
+  });
+
+  it("shows all folders that contain an inner library and each breadcrumb returns to its folder", async () => {
+    const boot = level({ entries: [
+      entry("nested", "BOOT-INF/lib/orders-core.jar", { archive: true }),
+      entry("manifest", "META-INF/MANIFEST.MF"),
+    ] });
+    await ready(boot);
+    double(/^BOOT-INF/);
+    double(/^lib/);
+    invoke.mockResolvedValueOnce(level({ chain: ["nested"], entries: [entry("inside", "inside.txt")] }));
+    double(/orders-core.jar/);
+    await screen.findByRole("row", { name:/inside.txt/ });
+    const breadcrumb = screen.getByRole("navigation", { name:"Archive location" });
+    expect(within(breadcrumb).getAllByRole("button").map(button => button.textContent)).toEqual(["app.jar", "BOOT-INF", "lib", "orders-core.jar"]);
+    invoke.mockResolvedValueOnce(boot);
+    click("BOOT-INF");
+    expect(await screen.findByRole("row", { name:/^lib/ })).toBeVisible();
+    expect(within(breadcrumb).getByRole("button", { name:"BOOT-INF" })).toHaveAttribute("aria-current", "location");
+    click("app.jar");
+    expect(row(/^META-INF/)).toBeVisible();
+    expect(calls("archive_level").slice(-1)[0]).toEqual({ archiveId:a, chain:[] });
+  });
+
+  it.each([
+    ["en", "1 entry", "2 entries", "1 selected", "2 selected", "Apply change", "Save to server"],
+    ["es", "1 elemento", "2 elementos", "1 seleccionado", "2 seleccionados", "Aplicar cambio", "Guardar en el servidor"],
+  ])("uses distinct labels and singular and plural counters in %s", async (locale, oneEntry, twoEntries, oneSelected, twoSelected, apply, save) => {
+    localStorage.setItem("locale", locale);
+    invoke.mockResolvedValueOnce(view({ entries:[entry("x", "one.txt"), entry("y", "two.txt")] }));
+    launch();
+    const one = await screen.findByRole("row", { name:/one.txt/ });
+    expect(screen.getByText(twoEntries)).toBeVisible();
+    fireEvent.click(one);
+    expect(screen.getByText(oneSelected)).toBeVisible();
+    fireEvent.click(row(/two.txt/), { ctrlKey:true });
+    expect(screen.getByText(twoSelected)).toBeVisible();
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value:"one" } });
+    expect(screen.getByText(oneEntry)).toBeVisible();
+    invoke.mockResolvedValueOnce({ text:"original", encoding:"utf-8", bom:false, lineEnding:"lf" });
+    double(/one.txt/);
+    expect(await screen.findByRole("button", { name:apply })).toBeVisible();
+    expect(screen.getByRole("button", { name:save })).toBeVisible();
   });
 
   it("opens only backend-confirmed text, keeps CRLF and stages it with Ctrl+S without saving the remote archive", async () => {
@@ -108,10 +158,12 @@ describe("archive browser against mocked IPC", () => {
     const editor = await screen.findByRole("textbox", { name: /app.properties/ });
     expect(calls("archive_read_text")).toEqual([{ archiveId: a, chain: [], entryId: "cfg", encoding: "utf-8" }]);
     expect(editor).toHaveValue("hello=world\nfoo=bar");
+    expect(screen.getByRole("button", { name:"Apply change" })).toBeDisabled();
+    expect(screen.getByRole("button", { name:"Save to server" })).toBeDisabled();
     fireEvent.change(editor, { target: { value: "hello=earth\nfoo=bar" } });
     invoke.mockResolvedValueOnce(level({ revision: 2, changes: [change("c", ["config/app.properties"])], entries: [entry("cfg2", "config/app.properties", { state: "changed" })] }));
     fireEvent.keyDown(editor, { key: "s", ctrlKey: true });
-    expect(await screen.findByText("config/app.properties", { selector: "li span" })).toBeVisible();
+    expect(await screen.findByText("app.properties", { selector: ".archive-change-name" })).toBeVisible();
     expect(calls("archive_write_text")).toEqual([{ archiveId: a, chain: [], entryId: "cfg", text: "hello=earth\r\nfoo=bar", encoding: "utf-8" }]);
     expect(calls("archive_save")).toHaveLength(0);
     click("Close editor");
@@ -190,9 +242,9 @@ describe("archive browser against mocked IPC", () => {
     fireEvent.click(row(/^config/));
     fireEvent.click(row(/Main.class/), { metaKey:true });
     nativeOpen.mockResolvedValueOnce("/tmp/out");
-    invoke.mockResolvedValueOnce({ written:1, skipped:[{ name:"Main.class", code:"duplicate_name" }] });
+    invoke.mockResolvedValueOnce({ written:["app.properties"], skipped:[{ name:"Main.class", code:"duplicate_name" }] });
     click("Extract");
-    expect(await screen.findByText("1 extracted.")).toBeVisible();
+    expect(await screen.findByText("1 entry extracted.")).toBeVisible();
     expect(screen.getByText(/Main.class.*already exists/)).toBeVisible();
     expect(nativeOpen).toHaveBeenCalledWith(expect.objectContaining({ directory:true, multiple:false }));
     expect(calls("archive_extract")).toEqual([{ archiveId:a, chain:[], entryIds:["class"], folders:["config"], destination:"/tmp/out", overwrite:false }]);
@@ -200,11 +252,15 @@ describe("archive browser against mocked IPC", () => {
 
   it("lists changes across levels, undoes individually and discards all without saving", async () => {
     await ready({ changes:staged });
-    expect(screen.getByText("lib/dep.jar › a.conf")).toBeVisible();
+    const filename = screen.getByText("a.conf", { selector: ".archive-change-name" });
+    const pending = filename.closest("li")!;
+    expect(within(pending).getByText("lib/dep.jar", { selector: ".archive-change-container" })).toBeVisible();
+    expect(pending).not.toHaveTextContent("›");
+    expect(within(pending).getByRole("button", { name:"Undo lib/dep.jar › a.conf" })).toBeVisible();
     expect(screen.getByText("Nothing is sent to the server until you save the archive.")).toBeVisible();
     invoke.mockResolvedValueOnce(level({ revision:2, changes:[staged[1]] }));
     click("Undo lib/dep.jar › a.conf");
-    await waitFor(() => expect(screen.queryByText("lib/dep.jar › a.conf")).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByText("a.conf", { selector: ".archive-change-name" })).not.toBeInTheDocument());
     expect(calls("archive_revert")).toEqual([{ archiveId:a, changeId:"c1" }]);
     click("Discard all");
     invoke.mockResolvedValueOnce(level({ revision:3 }));
@@ -219,7 +275,7 @@ describe("archive browser against mocked IPC", () => {
     const global = vi.fn();
     window.addEventListener(QUICK_SWITCHER_EVENT, global, { once:true });
     fireEvent.keyDown(screen.getByRole("grid"), { key:"s", metaKey:true });
-    expect(within(dialog()).getByText(/Changes to write to the server: 2\./)).toBeVisible();
+    expect(within(dialog()).getByText("2 changes will be saved to the server.")).toBeVisible();
     expect(within(dialog()).getByText(/backup copy.*next to the original/)).toBeVisible();
     expect(within(dialog()).getByText(/invalidates its signature/)).toBeVisible();
     fireEvent.keyDown(dialog(), { key:"k", code:"KeyK", ctrlKey:true, metaKey:true });
@@ -227,7 +283,7 @@ describe("archive browser against mocked IPC", () => {
     window.removeEventListener(QUICK_SWITCHER_EVENT, global);
     const save = deferred();
     invoke.mockReturnValueOnce(save.promise);
-    const saveButton = within(dialog()).getByRole("button", { name:"Save archive" });
+    const saveButton = within(dialog()).getByRole("button", { name:"Save to server" });
     act(() => { saveButton.click(); saveButton.click(); });
     expect(calls("archive_save")).toHaveLength(1);
     const args = calls("archive_save")[0]!;
@@ -250,8 +306,8 @@ describe("archive browser against mocked IPC", () => {
     click("Delete");
     invoke.mockResolvedValueOnce(level({ chain:["lib2"], revision:2, signed:false, entries:[], changes:[change("sig-delete", ["lib/dep.jar", "SIGNATURE.SF"], "deleted")] }));
     confirm("Delete selected");
-    await screen.findByText("lib/dep.jar › SIGNATURE.SF");
-    click("Save archive");
+    await screen.findByText("SIGNATURE.SF", { selector: ".archive-change-name" });
+    click("Save to server");
     expect(within(dialog()).getByText(/invalidates its signature/)).toBeVisible();
     expect(calls("archive_save")).toHaveLength(0);
   });
@@ -273,10 +329,12 @@ describe("archive browser against mocked IPC", () => {
 
   it("requires separate default-safe confirmations for remote and metadata changes and preserves flags on retry", async () => {
     await ready({ changes:staged });
-    click("Save archive");
+    click("Save to server");
     invoke.mockResolvedValueOnce({ outcome:"remoteChanged" });
-    confirm("Save archive");
+    confirm("Save to server");
     expect(await screen.findByRole("dialog", { name:"Server file changed" })).toBeVisible();
+    expect(within(dialog()).getByText(/replacing it removes the server version from the active file.*backup copy/i)).toBeVisible();
+    expect(within(dialog()).queryByText(/check the changes/i)).toBeNull();
     expect(within(dialog()).getByRole("button", { name:"Cancel" })).toHaveFocus();
     invoke.mockResolvedValueOnce({ outcome:"metadataChange", detail:"chown denied" });
     confirm("Replace server version");
@@ -288,25 +346,25 @@ describe("archive browser against mocked IPC", () => {
     expect(await screen.findByText("Save cancelled.")).toBeVisible();
     expect(calls("archive_save").map(args => [args?.allowRemoteChange, args?.allowMetadataChange])).toEqual([[false,false],[true,false],[true,true]]);
     expect(screen.queryByText(/Restart the application/)).not.toBeInTheDocument();
-    expect(screen.getByText("lib/dep.jar › a.conf")).toBeVisible();
+    expect(screen.getByText("a.conf", { selector: ".archive-change-name" })).toBeVisible();
   });
 
   it.each([["permission", /permission/], ["space", /space/], ["io", /I\/O/]])("keeps pending work when save fails for %s", async (reason, message) => {
     await ready({ changes:staged });
-    click("Save archive");
+    click("Save to server");
     invoke.mockResolvedValueOnce({ outcome:"failed", reason, detail:"server detail", paths:[path] });
-    confirm("Save archive");
+    confirm("Save to server");
     expect(await screen.findByText(message)).toBeVisible();
     expect(screen.getByText("server detail")).toBeVisible();
-    expect(screen.getByText("lib/dep.jar › a.conf")).toBeVisible();
+    expect(screen.getByText("a.conf", { selector: ".archive-change-name" })).toBeVisible();
     expect(screen.queryByText(/Restart the application/)).not.toBeInTheDocument();
   });
 
   it("reconfirms repeat conflicts, retains recovery backup paths, and waits on close during save", async () => {
     await ready({ changes:staged });
-    click("Save archive");
+    click("Save to server");
     invoke.mockResolvedValueOnce({ outcome:"remoteChanged", backupPath:"/srv/first.bak" });
-    confirm("Save archive");
+    confirm("Save to server");
     expect(await within(await screen.findByRole("dialog")).findByText("/srv/first.bak")).toBeVisible();
     invoke.mockResolvedValueOnce({ outcome:"remoteChanged", backupPath:"/srv/second.bak" });
     confirm("Replace server version");
@@ -335,10 +393,10 @@ describe("archive browser against mocked IPC", () => {
 
   it("cancels by the save transfer ID and reports uncertain with paths, never success", async () => {
     await ready({ changes:staged });
-    click("Save archive");
+    click("Save to server");
     const save = deferred();
     invoke.mockReturnValueOnce(save.promise).mockResolvedValueOnce(undefined);
-    confirm("Save archive");
+    confirm("Save to server");
     click("Cancel transfer");
     expect(calls("sftp_cancel_transfer")).toEqual([{ sessionId:id, transferId: calls("archive_save")[0]?.transferId }]);
     await act(async () => { save.resolve({ outcome:"uncertain", paths:["/srv/original", "/srv/backup"], detail:"connection dropped" }); });

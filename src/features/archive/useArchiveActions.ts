@@ -46,15 +46,21 @@ export function useArchiveActions({ sessionId, record, prompt, onLocation, focus
     onLocation(returnTo, directory);
   }
 
-  function navigateLevel(depth: number) {
+  function navigateLevel(depth: number, destination?: string) {
     if (!level || !canNavigate()) return;
-    if (depth === trail.length) { navigateFolder("", folder.split("/")[0]); return; }
-    const returning = trail[depth];
+    const child = trail[depth];
+    const target = destination ?? (child ? archiveParent(child) : "");
+    const origin = child ?? folder;
+    const prefix = target ? `${target}/` : "";
+    const first = origin.startsWith(prefix) ? origin.slice(prefix.length).split("/")[0] : undefined;
+    const returnTo = first ? prefix + first : undefined;
+    const isDirectory = !child || returnTo !== child;
+    if (depth === trail.length) { navigateFolder(target, returnTo, isDirectory); return; }
     run(async (current, alive) => {
       const result = await tauriInvoke<Level>("archive_level", { archiveId: current.view.archiveId, chain: current.level.chain.slice(0, depth) });
       if (!alive()) return;
-      onLocation(returning, false);
-      return levelPatch(current, result, trail.slice(0, depth), archiveParent(returning ?? ""));
+      onLocation(returnTo, isDirectory);
+      return levelPatch(current, result, trail.slice(0, depth), target);
     });
   }
 

@@ -73,7 +73,7 @@ export function ArchiveFeedback({ record, ambiguous, onCancel }: { record: Archi
       <p>{errorText}</p>{error?.detail && <p>{error.detail}</p>}
     </div>}
     {extract && <div role="status" className="archive-notice">
-      <p>{t("archive.extracted", { count: (Array.isArray(extract.written) ? extract.written.length : extract.written).toLocaleString(locale) })}</p>
+      <p>{t(extract.written.length === 1 ? "archive.extracted.one" : "archive.extracted", { count: extract.written.length.toLocaleString(locale) })}</p>
       {!!extract.skipped.length && <ul>{extract.skipped.map(({ name, code }, i) => <li key={`${i}-${name}`}>{t("archive.skipped", { name, reason: t(errorKey(code), { code }) })}</li>)}</ul>}
     </div>}
     {result?.outcome === "saved" && <div className="archive-notice archive-notice-saved">

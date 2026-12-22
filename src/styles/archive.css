@@ -28,10 +28,15 @@
 .archive-icon { flex: none; color: var(--text-secondary); }
 .archive-icon-folder,
 .archive-icon-archive { color: var(--accent); }
-.archive-breadcrumbs { flex-wrap: wrap; gap: 2px; color: var(--text-secondary); background: var(--bg-panel); }
-.archive-breadcrumbs > span { display: inline-flex; min-width: 0; align-items: center; gap: 2px; }
-.archive-breadcrumbs .btn { overflow-wrap: anywhere; white-space: normal; text-align: start; }
+.archive-breadcrumbs { display: block; position: relative; color: var(--text-secondary); background: var(--bg-panel); }
+.archive-crumb-track { display: flex; min-width: 0; align-items: center; gap: 2px; }
+.archive-crumb { display: flex; min-width: 0; align-items: center; gap: 2px; }
+.archive-crumb .btn { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: start; }
+.archive-crumb-more { flex: none; }
+.archive-crumb-measure { position: absolute; inset: 0 auto auto 0; inline-size: max-content; visibility: hidden; pointer-events: none; }
 .archive-breadcrumbs [aria-current] { color: var(--accent); }
+.archive-crumb-popover.sftp-context-menu { position: absolute; inset: 100% auto auto 12px; max-width: calc(100% - 24px); max-height: min(45vh, 360px); overflow: auto; }
+.archive-crumb-popover .sftp-context-item { white-space: normal; overflow-wrap: anywhere; }
 .archive-split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(240px, 29%); min-height: 0; flex: 1; }
 .archive-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .archive-toolbar { justify-content: space-between; flex-wrap: wrap; background: var(--bg-base); }
@@ -42,7 +47,8 @@
 .archive-filter .input-group { flex: 1; min-width: 0; margin: 0; }
 .archive-filter .input { min-height: 32px; }
 .archive-grid { display: flex; flex-direction: column; flex: 1; min-height: 0; outline-offset: -2px; }
-.archive-grid:focus-visible:not([aria-activedescendant]) { outline: 2px solid var(--focus-ring); }
+.archive-grid:focus { outline: none; }
+.archive-grid[data-empty="true"]:focus-visible .archive-empty { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
 .archive-grid-scroll { flex: 1; min-height: 0; overflow: auto; scrollbar-gutter: stable; }
 .archive-columns { display: grid; grid-template-columns: minmax(0, 1fr) 86px 112px; align-items: center; gap: 10px; padding: 0 12px; }
 .archive-column-head { min-height: 30px; overflow: hidden; scrollbar-gutter: stable; border-bottom: 1px solid var(--border-subtle); background: var(--bg-panel); color: var(--text-secondary); font-size: var(--fs-meta); }
@@ -68,9 +74,12 @@
 .archive-changes { flex: 1; min-height: 0; overflow: auto; }
 .archive-changes ul,
 .archive-paths ul { list-style: none; padding: 0; margin: 0; }
-.archive-changes li { display: flex; justify-content: space-between; align-items: center; gap: 4px; padding: 8px 0; border-block-end: 1px solid var(--border-subtle); }
-.archive-changes li > div { display: flex; flex-direction: column; min-width: 0; gap: 3px; }
-.archive-change-name { overflow-wrap: anywhere; font-family: var(--font-mono); font-size: var(--fs-meta); }
+.archive-changes li { display: flex; justify-content: space-between; align-items: flex-start; gap: 4px; padding: 8px 0; border-block-end: 1px solid var(--border-subtle); }
+.archive-changes li > div { display: flex; flex-direction: column; min-width: 0; gap: 2px; }
+.archive-change-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; min-height: 24px; }
+.archive-change-name,
+.archive-change-container { overflow-wrap: anywhere; font-family: var(--font-mono); font-size: var(--fs-meta); }
+.archive-change-container { color: var(--text-secondary); }
 .archive-no-changes { margin: 8px 0; font-size: var(--fs-meta); color: var(--text-secondary); }
 .archive-pending-actions { justify-content: flex-end; }
 .archive-editor { flex: 1; min-height: 0; }
@@ -94,7 +103,7 @@
 .archive-paths li { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
 .archive-paths code { overflow-wrap: anywhere; color: var(--text-primary); }
 .archive-dialog :is(p, code) { overflow-wrap: anywhere; }
-.archive-dialog .archive-recovery { padding-inline: 0; }
+.archive-dialog .archive-recovery { padding-inline: 0; border-bottom: 0; }
 .archive-signature-warning { border-inline-start: 3px solid var(--warning); padding: 8px 10px; background: color-mix(in srgb, var(--warning) 10%, transparent); color: var(--text-primary); }
 .archive-encoding-option { display: flex; align-items: center; gap: 8px; }
 

@@ -10,7 +10,7 @@ import { invoke } from "@tauri-apps/api/core";
 export class AppError extends Error {
   public readonly command: string;
 
-  constructor(command: string, message: string) {
+  constructor(command: string, message: string, public readonly cause?: unknown) {
     super(message);
     this.name = "AppError";
     this.command = command;
@@ -66,6 +66,7 @@ export async function tauriInvoke<T>(
   try {
     return await invoke<T>(cmd, args);
   } catch (error) {
-    throw new AppError(cmd, error as string);
+    // Preserve structured IPC errors for callers without changing the legacy message.
+    throw new AppError(cmd, error as string, error);
   }
 }
