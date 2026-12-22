@@ -57,7 +57,7 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - T8 — S15-S22 — worker: fix the second review findings — f4727df; third review rejected it (B1, B2)
 - T9 — S14, S23, S24 — parent: third and fourth review fixes and the connect button — b220912; two follow-ups open, see L11
 - T10 — S23, S25-S31 — done (9aff48a), reviewed (L14-L16) and checked in the real app (L17): a password prompt opened while the profile reload is pending or failed names the previous server; a second Save & Connect queued for the same profile is ignored and prompts again
-- T11 — S32 — implemented (f4f1dd2, 2235413), review findings fixed (L19), checked against OpenSSH (L20), second review pending: `exitCode` was null for every agent command on `certificacion`; Docker and Proxmox actions that require exit 0 could report a failure after succeeding
+- T11 — S32 — done (f4f1dd2, 2235413), reviewed (L19, L21) and checked against OpenSSH (L20): `exitCode` was null for every agent command on `certificacion`; Docker and Proxmox actions that require exit 0 could report a failure after succeeding
 
 ## Log
 
@@ -81,3 +81,4 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - L18 (user at the Mac, certificacion set to Staging, 9aff48a installed): `df -h` ran through the exact rule without asking; `uptime` and `df -h; id` asked for approval and ran after the user approved them; the audit log matches. Rejecting with Escape is still to be checked. The exit code was null in every run (T11).
 - L19 (verifier, f4f1dd2): not approved. Now that exit code 1 is seen, killing a process without permission was reported as success; repeated EOF extended the wait; successful runs never closed their channel (pre-existing). All three fixed with tests. Follow-up: the interactive terminal shows "Shell session ended" instead of the exit code for the same ordering reason.
 - L20 (no app windows, at the user's request): against a local OpenSSH server 30 of 30 commands returned their exit code (0, 1 and 7), and `kill` without permission is told apart from a missing process. The real approval dialog in headless WebKit denied with Escape for every focus position and with Enter on the initial focus; one Escape denies only the first queued request; only the Approve button approves.
+- L21 (verifier, 2235413): approved. Accepted low risk: a process still running after it closed its output, with no exit status within 2 s, may be affected when the channel closes; no current caller does this.
