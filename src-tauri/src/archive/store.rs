@@ -3,10 +3,14 @@
 //! command uses `try_lock` on its slot (`busy` instead of a queued edit).
 
 use super::editor::{Document, Rejection, Result};
-use crate::state::{SessionId, SharedSshHandle};
+use crate::{
+    lifecycle::SaveReport,
+    state::{SessionId, SharedSshHandle},
+};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex, Weak},
+    time::Instant,
 };
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -21,6 +25,7 @@ struct Inner {
     permits: Arc<Semaphore>,
     catalog: Mutex<Catalog>,
     saves: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    reports: Mutex<VecDeque<(Instant, SaveReport)>>,
 }
 
 #[derive(Default)]
@@ -56,6 +61,7 @@ impl Default for Store {
             permits: Arc::new(Semaphore::new(MAX_OPEN as usize)),
             catalog: Mutex::default(),
             saves: Mutex::default(),
+            reports: Mutex::default(),
         }))
     }
 }
@@ -167,16 +173,56 @@ impl Store {
         lock
     }
 
+    pub(crate) fn record_save(&self, report: SaveReport) {
+        let mut reports = self.0.reports.lock().unwrap();
+        if reports.len() == 16 {
+            reports.pop_front();
+        }
+        reports.push_back((Instant::now(), report));
+    }
+
+    pub(crate) fn save_reports_since(&self, start: Instant) -> Vec<SaveReport> {
+        self.0
+            .reports
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(when, _)| *when >= start)
+            .map(|(_, report)| report.clone())
+            .collect()
+    }
+
+    // A lease also covers open/save work whose slot has already been removed.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.0.permits.available_permits() == MAX_OPEN as usize
+    }
+
+    pub(crate) fn seal_if_idle(&self) -> bool {
+        let mut catalog = self.0.catalog.lock().unwrap();
+        if !self.is_idle() {
+            return false;
+        }
+        catalog.closing = true;
+        true
+    }
+
+    #[cfg(desktop)]
+    pub(crate) fn reopen_after_failed_update(&self) {
+        self.0.catalog.lock().unwrap().closing = false;
+    }
+
+    pub(crate) fn begin_shutdown(&self) {
+        let mut catalog = self.0.catalog.lock().unwrap();
+        catalog.closing = true;
+        for (_, slot) in catalog.slots.drain() {
+            slot.cancel.cancel();
+        }
+    }
+
     /// Cancel first, then await leases from all operations (also those whose
     /// archive was already closed). No IPC client needs to remain attached.
     pub(crate) async fn shutdown(&self) {
-        {
-            let mut catalog = self.0.catalog.lock().unwrap();
-            catalog.closing = true;
-            for (_, slot) in catalog.slots.drain() {
-                slot.cancel.cancel();
-            }
-        }
+        self.begin_shutdown();
         let _permits = self.0.permits.acquire_many(MAX_OPEN).await;
     }
 }

@@ -14,8 +14,7 @@
     "dialog:allow-ask",
     "fs:default",
     "fs:allow-temp-meta-recursive",
-    "updater:default",
-    "process:allow-restart",
+    "updater:allow-check",
     "opener:allow-open-url",
     "opener:allow-default-urls"
   ]

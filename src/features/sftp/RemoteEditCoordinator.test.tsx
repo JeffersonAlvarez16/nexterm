@@ -8,9 +8,6 @@ import { RemoteEditCoordinator } from "./RemoteEditCoordinator";
 
 vi.mock("../../lib/tauri", () => ({ tauriInvoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ Channel: class {} }));
-vi.mock("@tauri-apps/api/window", () => ({
-  getCurrentWindow: () => ({ onCloseRequested: async () => vi.fn() }),
-}));
 vi.mock("@tauri-apps/plugin-fs", () => ({ readTextFile: vi.fn(), stat: vi.fn() }));
 
 const invoke = vi.mocked(tauriInvoke);

@@ -97,6 +97,7 @@ pub struct AppState {
     /// session's SSH lock or awaiting I/O.
     pub sessions: SharedSessions,
     pub(crate) archives: crate::archive::store::Store,
+    pub(crate) exit: crate::lifecycle::Gate,
     pub profiles: Arc<Mutex<Vec<ConnectionProfile>>>,
     #[cfg(all(desktop, target_os = "macos"))]
     pub(crate) agents: tokio::sync::OnceCell<Arc<crate::remote::agent::Service>>,
@@ -150,6 +151,7 @@ impl Default for AppState {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             archives: Default::default(),
+            exit: Default::default(),
             profiles: Arc::default(),
             #[cfg(all(desktop, target_os = "macos"))]
             agents: Default::default(),

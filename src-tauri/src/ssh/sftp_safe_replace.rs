@@ -1328,29 +1328,21 @@ async fn publish(
             complete: true,
         });
         if let Err(error) = moved {
-            let destination = original.verify(bulk, path, &recovery).await;
-            let backed_up = original.verify(bulk, &backup, &recovery).await;
-            if matches!(destination, Ok(false)) && matches!(backed_up, Ok(true)) {
-                let fault = Fault::sftp("Lost reply moving original to backup", &backup, error);
-                return Err(restore(bulk, attempt, original, &recovery, fault).await);
-            }
-            return Err(Fault::Uncertain(format!(
-                "Lost reply moving '{path}' to its backup: {error}"
-            )));
+            let fault = Fault::sftp("Lost reply moving original to backup", &backup, error);
+            return Err(restore(bulk, attempt, original, fault).await);
         }
         if !matches!(original.verify(bulk, &backup, &recovery).await, Ok(true))
             || !overwrite::absent(raw, path).await
         {
-            return Err(Fault::Uncertain(
-                "Could not read back the original at the backup path".into(),
-            ));
+            let fault = Fault::other("Could not read back the original at the backup path");
+            return Err(restore(bulk, attempt, original, fault).await);
         }
         if !matches!(stage.verified(bulk, &recovery).await, Ok(true)) {
             let fault = Fault::other(format!(
                 "Temporary file '{}' changed before publishing",
                 stage.path
             ));
-            return Err(restore(bulk, attempt, original, &recovery, fault).await);
+            return Err(restore(bulk, attempt, original, fault).await);
         }
     }
 
@@ -1365,7 +1357,7 @@ async fn publish(
             return Err(if atomic {
                 fault
             } else {
-                restore(bulk, attempt, original, &recovery, fault).await
+                restore(bulk, attempt, original, fault).await
             });
         }
     }
@@ -1412,21 +1404,27 @@ async fn restore(
     bulk: &BulkSession,
     attempt: &mut Attempt,
     original: Evidence,
-    budget: &Budget<'_>,
     failure: Fault,
 ) -> Fault {
+    // A read failure or timeout in publication must not spend the restoration's
+    // independent budget for verifying the backup and restored destination.
+    let cancel = CancellationToken::new();
+    let budget = Budget::new(
+        &cancel,
+        recovery_read_time(bulk, original.content.size.saturating_mul(2)).min(PUBLISH_VERIFY_TIME),
+    );
     let raw = bulk.raw();
     let path = &attempt.destination;
     let backup = attempt
         .backup
         .as_ref()
         .expect("original moved before restoration");
-    if matches!(backup.verified(bulk, budget).await, Ok(true))
+    if matches!(backup.verified(bulk, &budget).await, Ok(true))
         && overwrite::can_restore(raw, path, bulk.rename_capabilities()).await
     {
         let reply = raw.rename(&backup.path, path).await;
         if (reply.is_ok() || matches!(&reply, Err(error) if overwrite::uncertain(error)))
-            && matches!(original.verify(bulk, path, budget).await, Ok(true))
+            && matches!(original.verify(bulk, path, &budget).await, Ok(true))
             && overwrite::absent(raw, &backup.path).await
         {
             attempt.backup = None;

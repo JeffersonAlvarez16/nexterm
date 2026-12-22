@@ -1,12 +1,15 @@
 // features/updater/useUpdater.ts — Auto-update lifecycle hook
 //
-// Wraps @tauri-apps/plugin-updater and @tauri-apps/plugin-process.
+// Uses the updater's check resource and the application exit coordinator.
 // Provides checkForUpdate, downloadAndInstall, and dismissUpdate actions.
 // Check errors are swallowed silently (REQ-1). Download errors go to store.
 
 import { useCallback } from "react";
 import { check } from "@tauri-apps/plugin-updater";
-import { relaunch } from "@tauri-apps/plugin-process";
+import { Channel } from "@tauri-apps/api/core";
+import type { DownloadEvent } from "@tauri-apps/plugin-updater";
+import { tauriInvoke } from "../../lib/tauri";
+import type { ExitRequest } from "../lifecycle/exitModel";
 import { useUpdateStore } from "../../stores/updateStore";
 import type { UpdateInfo } from "../../stores/updateStore";
 
@@ -69,7 +72,8 @@ export function useUpdater(): UseUpdater {
       let totalBytes = 0;
       let downloadedBytes = 0;
 
-      await update.downloadAndInstall((event) => {
+      const onProgress = new Channel<DownloadEvent>();
+      onProgress.onmessage = (event) => {
         switch (event.event) {
           case "Started":
             totalBytes = event.data.contentLength ?? 0;
@@ -81,13 +85,12 @@ export function useUpdater(): UseUpdater {
             setProgress(downloadedBytes, totalBytes || null);
             break;
           case "Finished":
-            // Installation complete — will relaunch shortly
+            // Download complete; installation waits for exit authorization.
             break;
         }
-      });
-
+      };
+      await tauriInvoke<ExitRequest>("app_prepare_update", { rid: update.rid, onProgress });
       setStatus("installing");
-      await relaunch();
     } catch (err) {
       // REQ-3: Download failure shows error with retry option
       setError(err instanceof Error ? err.message : String(err));

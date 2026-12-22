@@ -49,6 +49,7 @@ struct Options {
     posix: bool,
     no_replace: bool,
     fail: Vec<(&'static str, StatusCode)>,
+    fail_once: Option<(&'static str, StatusCode)>,
     cancel_at: Option<&'static str>,
     lose_reply: Option<&'static str>,
     disconnect_at: Option<&'static str>,
@@ -117,6 +118,9 @@ impl Disk {
         }
         if self.options.disconnect_at == Some(name) {
             self.disconnected.store(true, Ordering::Relaxed);
+        }
+        if self.options.fail_once.is_some_and(|(step, _)| step == name) {
+            return Err(self.options.fail_once.take().unwrap().1);
         }
         if let Some((_, code)) = self.options.fail.iter().find(|(step, _)| *step == name) {
             return Err(*code);
@@ -1409,6 +1413,29 @@ async fn cancellation_cleans_artifacts_until_publication_then_ignores_it() {
         assert_eq!(disk.files[TARGET].data, NEW);
         assert_eq!(disk.files[&backup].data, ORIGINAL);
     }
+}
+
+#[tokio::test]
+async fn a_single_read_failure_of_the_moved_backup_restores_the_original() {
+    let fixture = Fixture::new(
+        Node::new(ORIGINAL, 0o640, 11, 22),
+        Options {
+            no_replace: true,
+            fail_once: Some(("backup read", StatusCode::Failure)),
+            ..Options::default()
+        },
+    );
+    let result = fixture
+        .save(TARGET, ORIGINAL, NEW, Confirmations::default())
+        .await
+        .0;
+    assert!(matches!(result, Outcome::Failed { .. }), "{result:?}");
+    let disk = fixture.disk.lock().unwrap();
+    assert_eq!(disk.files.len(), 1);
+    assert_eq!(disk.files[TARGET].data, ORIGINAL);
+    assert!(disk.steps.contains(&"move to backup"));
+    assert!(disk.steps.contains(&"restore"));
+    assert!(!disk.steps.contains(&"publish"));
 }
 
 #[tokio::test]

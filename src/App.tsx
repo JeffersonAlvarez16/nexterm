@@ -36,6 +36,7 @@ import { AgentApprovalDialog } from "./features/agents/AgentApprovalDialog";
 import "./styles/agents.css";
 import { RemoteEditCoordinator } from "./features/sftp/RemoteEditCoordinator";
 import { ArchiveCloseCoordinator, protectArchiveClose } from "./features/archive/ArchiveCloseCoordinator";
+import { AppExitCoordinator } from "./features/lifecycle/AppExitCoordinator";
 import { FileEditor } from "./features/editor/FileEditor";
 import { hasCompletedOnboarding, OnboardingTour } from "./components/ui/OnboardingTour";
 import { Button } from "./components/ui/Button";
@@ -799,6 +800,7 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 			<CriticalUpdateScreen />
 			<RemoteEditCoordinator />
 			<ArchiveCloseCoordinator />
+			<AppExitCoordinator />
 
 			<StartupCommandsDialog
 				open={startupPreview !== null}

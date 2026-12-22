@@ -7,22 +7,26 @@ import { installNativeDialog } from "../../test/nativeDialog";
 import { ArchiveBrowser, openRemoteArchive } from "./ArchiveBrowser";
 import { ArchiveCloseCoordinator, protectArchiveClose } from "./ArchiveCloseCoordinator";
 import { RemoteEditCoordinator } from "../sftp/RemoteEditCoordinator";
+import { AppExitCoordinator } from "../lifecycle/AppExitCoordinator";
+import { useAppExit, type ExitSnapshot } from "../lifecycle/exitModel";
+import { useRemoteEditStore } from "../../stores/remoteEditStore";
+import { currentArchive, updateArchive, type ArchiveView, type Entry, type SaveOutcome } from "./archiveModel";
 
-const { closeRequested, closeWindow } = vi.hoisted(() => ({ closeRequested: vi.fn(), closeWindow: vi.fn() }));
-vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ onCloseRequested: closeRequested, close: closeWindow }) }));
+const { listenExit } = vi.hoisted(() => ({ listenExit: vi.fn() }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: listenExit }));
 vi.mock("../../lib/tauri", () => ({ tauriInvoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ Channel: class {} }));
 const invoke = vi.mocked(tauriInvoke);
 const sessionId = "live-session";
 const archiveId = "a1";
 const path = "/mock/app.jar";
-const entry = { id:"doc", name:"config", size:512, directory:false, archive:false, ambiguous:false, state:"same", modified:null };
-const view = (dirty: boolean) => ({ archiveId, path, name:"app.jar", size:1024, level:{ revision:1, chain:[], signed:false, entries:[entry], changes:dirty ? [{ id:"p", path:["Main.class"], kind:"deleted", size:null }] : [] } });
+const entry: Entry = { id:"doc", name:"config", size:512, compressedSize:512, stored:true, signature:false, directory:false, archive:false, ambiguous:false, state:"same", modified:null };
+const view = (dirty: boolean): ArchiveView => ({ archiveId, path, name:"app.jar", size:1024, level:{ revision:1, chain:[], signed:false, entries:[entry], changes:dirty ? [{ id:"p", path:["Main.class"], kind:"deleted", size:null }] : [] } });
 
 async function setup(pending: boolean) {
-  invoke.mockResolvedValueOnce(view(pending));
   useSessionStore.setState({ sessions: new Map([[sessionId, { id:sessionId, profileId:"p", profileName:"Mock", host:"mock.test", userId:"u", username:"mock", port:22, connectedAt:0, state:"connected", terminals:[], activeTerminalId:null } satisfies SessionEntry]]) });
-  render(<I18nProvider><ArchiveCloseCoordinator /><RemoteEditCoordinator /><ArchiveBrowser sessionId={sessionId} /></I18nProvider>);
+  render(<I18nProvider><ArchiveCloseCoordinator /><RemoteEditCoordinator /><ArchiveBrowser sessionId={sessionId} /><AppExitCoordinator /></I18nProvider>);
+  invoke.mockResolvedValueOnce(view(pending));
   await act(async () => openRemoteArchive(sessionId, path));
   expect(screen.getByRole("grid")).toBeVisible();
 }
@@ -32,11 +36,12 @@ beforeEach(() => {
   installNativeDialog();
   vi.resetAllMocks();
   invoke.mockImplementation(async command => {
-    if (command === "archive_close") return;
+    if (command === "archive_open") throw new Error("mock the archive view in setup");
+    if (command === "archive_close" || command === "app_external_editor" || command === "app_exit_seen") return;
+    if (command === "app_exit_state") return null;
     throw new Error(`Unexpected IPC command: ${command}`);
   });
-  closeRequested.mockResolvedValue(vi.fn());
-  closeWindow.mockResolvedValue(undefined);
+  listenExit.mockResolvedValue(vi.fn());
 });
 afterEach(() => {
   const button = screen.queryByRole("button", { name:"Close archive" });
@@ -45,6 +50,8 @@ afterEach(() => {
   const discard = discards[discards.length - 1];
   if (discard) fireEvent.click(discard);
   cleanup();
+  useAppExit.setState({ snapshot: null });
+  useRemoteEditStore.setState({ sessions: {}, promptSessionId: null });
   useSessionStore.setState({ sessions: new Map() });
 });
 
@@ -67,17 +74,90 @@ it("protects session closure even when only the inner text editor has unapplied 
   expect(invoke).toHaveBeenCalledWith("archive_close", { archiveId });
 });
 
-it("prevents native window closure while archive edits are pending and resumes only after confirmation", async () => {
+function exitEvent(snapshot: ExitSnapshot | null) {
+  act(() => listenExit.mock.calls[0]![1]({ payload: snapshot }));
+}
+
+it("reviews one exit ID and cancelling leaves archive drafts and IDs intact", async () => {
   await setup(true);
-  const preventDefault = vi.fn();
-  act(() => closeRequested.mock.calls[0]![0]({ preventDefault }));
-  expect(preventDefault).toHaveBeenCalledOnce();
-  expect(closeWindow).not.toHaveBeenCalled();
-  expect(screen.getByRole("dialog", { name:"Close NexTerm?" })).toBeVisible();
+  invoke.mockResolvedValueOnce({ text:"old", encoding:"utf-8", bom:false, lineEnding:"lf" });
+  fireEvent.doubleClick(screen.getByRole("row", { name:/config/ }));
+  const editor = await screen.findByRole("textbox", { name:/config/ });
+  fireEvent.change(editor, { target:{ value:"unsaved" } });
+  const old = currentArchive(sessionId);
+  const request = { id:"quit-1", kind:"quit" } as const;
+  exitEvent({ request, phase:"review", reports:[] });
+  exitEvent({ request, phase:"review", reports:[] });
+  expect(screen.getAllByRole("dialog")).toHaveLength(1);
+  expect(invoke).not.toHaveBeenCalledWith("archive_close", { archiveId });
+  expect(invoke).not.toHaveBeenCalledWith("app_answer_exit", expect.anything());
   invoke.mockResolvedValueOnce(undefined);
-  accept();
-  expect(closeWindow).toHaveBeenCalledOnce();
-  expect(invoke).toHaveBeenCalledWith("archive_close", { archiveId });
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name:"Cancel" }));
+  expect(invoke).toHaveBeenCalledWith("app_answer_exit", { requestId: "quit-1", allow:false });
+  exitEvent(null);
+  expect(currentArchive(sessionId)).toBe(old);
+  expect(screen.getByRole("textbox", { name:/config/ })).toHaveValue("unsaved");
+});
+
+it("waits for an external editor sync, then reviews the finished archive save before an update can install", async () => {
+  await setup(true);
+  act(() => useRemoteEditStore.setState({ sessions: { ext:{ id:"ext", sessionId, remotePath:"/other", localPath:"/tmp/editor-fixture", fileName:"editor-fixture", dirty:true, syncing:true, lastKnownMtime:null } } }));
+  const record = currentArchive(sessionId)!;
+  act(() => updateArchive(sessionId, record.token, { activity:{ id:"save", kind:"save" } }));
+  const request = { id:"update-1", kind:"restart" } as const;
+  exitEvent({ request, phase:"review", reports:[] });
+  const review = within(screen.getByRole("dialog"));
+  expect(review.getByRole("button", { name:"Continue to update and restart" })).toBeDisabled();
+  expect(invoke).not.toHaveBeenCalledWith("sftp_cancel_transfer", expect.anything());
+  act(() => useRemoteEditStore.getState().markSyncing("ext", false));
+  invoke.mockResolvedValueOnce(undefined);
+  fireEvent.click(review.getByRole("button", { name:"Continue to update and restart" }));
+  expect(invoke).toHaveBeenCalledWith("app_answer_exit", { requestId:"update-1", allow:true });
+  exitEvent({ request, phase:"draining", reports:[] });
+  expect(screen.getByRole("dialog")).toHaveTextContent(/waiting for archive saves/i);
+  expect(invoke).not.toHaveBeenCalledWith("app_finish_exit", expect.anything());
+  act(() => updateArchive(sessionId, record.token, { activity:undefined }));
+  exitEvent({ request, phase:"ready", reports:[{ transferId:"save", outcome:"uncertain", detail:"reply lost", paths:[path,"/srv/current.jar","/srv/stage","/srv/backup"] }] });
+  const ready = within(screen.getByRole("dialog"));
+  expect(ready.getByText("reply lost")).toBeVisible();
+  expect(ready.getByText("/srv/current.jar")).toBeVisible();
+  expect(invoke).not.toHaveBeenCalledWith("app_finish_exit", expect.anything());
+  invoke.mockResolvedValueOnce(undefined);
+  fireEvent.click(ready.getByRole("button", { name:"Continue to update and restart" }));
+  expect(invoke).toHaveBeenCalledWith("app_finish_exit", { requestId:"update-1" });
+  exitEvent(null);
+});
+
+const closeResults: SaveOutcome[] = [
+  { outcome:"saved", path, backupPath:"/srv/original.bak", view:view(false) },
+  { outcome:"uncertain", detail:"rename unknown", paths:["/srv/original.jar", "/srv/stage", "/srv/original.bak"] },
+  { outcome:"failed", reason:"io", detail:"write failed", paths:["/srv/original.jar", "/srv/stage"] },
+];
+it.each(closeResults)("shows the $outcome result and every path when the save finishes in the close dialog", async (result) => {
+  await setup(true);
+  const record = currentArchive(sessionId)!;
+  invoke.mockResolvedValueOnce(undefined);
+  act(() => {
+    updateArchive(sessionId, record.token, { activity:{ id:"save", kind:"save" } });
+    protectArchiveClose("session", vi.fn(), sessionId);
+  });
+  expect(screen.getByRole("dialog")).toHaveTextContent(/waiting/i);
+  act(() => updateArchive(sessionId, record.token, {
+    activity:undefined,
+    level:result.outcome === "saved" ? result.view.level : record.level,
+    save:{ attempt:"save", result, flags:{ allowMetadataChange:false, allowRemoteChange:false }, review:false },
+  }));
+  const dialog = screen.getByRole("dialog");
+  if (result.outcome === "saved") {
+    expect(dialog).toHaveTextContent(/archive saved/i);
+    expect(dialog).toHaveTextContent(/restart the application/i);
+    expect(dialog).not.toHaveTextContent(/will be lost/i);
+    expect(within(dialog).getByText(result.backupPath)).toBeVisible();
+  } else if (result.outcome === "uncertain" || result.outcome === "failed") {
+    expect(dialog).toHaveTextContent(result.detail);
+    for (const p of result.paths) expect(within(dialog).getByText(p)).toBeVisible();
+  }
+  fireEvent.click(within(dialog).getByRole("button", { name:"Cancel" }));
 });
 
 it("explains that session loss discards pending changes and ignores a late entry revision", async () => {

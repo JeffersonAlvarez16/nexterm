@@ -17,6 +17,7 @@ use crate::{
         Budget, Limits,
     },
     error::AppError,
+    lifecycle::SaveReport,
     ssh::sftp::{self, safe_replace},
     state::{
         AppState, SessionId, SessionState, SharedSessions, TransferDirection, TransferEvent,
@@ -799,8 +800,56 @@ async fn save_inner(
     };
     let failure = transfer.as_ref().err().map(ToString::to_string);
     registration.finish(transfer).await;
+    store.record_save(exit_report(transfer_id, &original.path, &result));
     progress.finish(failure);
     result
+}
+
+fn exit_report(id: TransferId, path: &str, result: &Result<SaveOutcome>) -> SaveReport {
+    let (outcome, detail, backup_path, paths) = match result {
+        Ok(SaveOutcome::Saved { backup_path, .. }) => {
+            ("saved", None, Some(backup_path.clone()), vec![])
+        }
+        Ok(SaveOutcome::Cancelled { backup_path }) => {
+            ("cancelled", None, backup_path.clone(), vec![])
+        }
+        Ok(SaveOutcome::RemoteChanged { backup_path, .. }) => (
+            "remoteChanged",
+            None,
+            backup_path.clone(),
+            vec![path.to_owned()],
+        ),
+        Ok(SaveOutcome::MetadataChange { detail, .. }) => (
+            "metadataChange",
+            Some(detail.clone()),
+            None,
+            vec![path.to_owned()],
+        ),
+        Ok(SaveOutcome::Failed { detail, paths, .. }) => {
+            ("failed", Some(detail.clone()), None, paths.clone())
+        }
+        Ok(SaveOutcome::Uncertain { detail, paths }) => {
+            ("uncertain", Some(detail.clone()), None, paths.clone())
+        }
+        Err(error) => (
+            "failed",
+            Some(
+                error
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| error.code.to_owned()),
+            ),
+            None,
+            vec![path.to_owned()],
+        ),
+    };
+    SaveReport {
+        transfer_id: id,
+        outcome,
+        detail,
+        backup_path,
+        paths,
+    }
 }
 
 #[tauri::command]

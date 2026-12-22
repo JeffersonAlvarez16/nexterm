@@ -14,6 +14,7 @@ pub mod commands;
 pub mod crypto;
 pub mod error;
 pub mod fs_secure;
+mod lifecycle;
 pub mod passwords;
 pub mod profile;
 #[cfg(all(desktop, unix))]
@@ -249,7 +250,6 @@ pub fn run() {
     init_tracing();
 
     let app_state = AppState::default();
-    let archives_on_close = app_state.archives.clone();
     // Clone the shared handles the background auto-lock task needs *before*
     // `manage` takes ownership of the state.
     let vault_handle = Arc::clone(&app_state.vault);
@@ -292,6 +292,36 @@ pub fn run() {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        // A predefined Quit item calls native terminate directly. Preserve the
+        // rest of the system menu but route its Quit action and Cmd-Q through
+        // the same protocol as the close button.
+        builder = builder
+            .menu(|app| {
+                use tauri::menu::{Menu, MenuItem, MenuItemKind};
+                let menu = Menu::default(app)?;
+                if let Some(MenuItemKind::Submenu(application)) = menu.items()?.first() {
+                    if let Some(last) = application.items()?.len().checked_sub(1) {
+                        application.remove_at(last)?;
+                    }
+                    application.append(&MenuItem::with_id(
+                        app,
+                        "nexterm-request-quit",
+                        "Quit NexTerm",
+                        true,
+                        Some("Cmd+Q"),
+                    )?)?;
+                }
+                Ok(menu)
+            })
+            .on_menu_event(|app, event| {
+                if event.id() == "nexterm-request-quit" {
+                    commands::app::request_quit(app);
+                }
+            });
+    }
+
     builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
@@ -300,8 +330,6 @@ pub fn run() {
             #[cfg(desktop)]
             app.handle()
                 .plugin(tauri_plugin_updater::Builder::new().build())?;
-            #[cfg(desktop)]
-            app.handle().plugin(tauri_plugin_process::init())?;
 
             // Start the idle/suspend auto-lock watchdog. It drives BOTH the SSH
             // vault and the independent password store, each on its own clock.
@@ -333,8 +361,6 @@ pub fn run() {
                 if let Some(window) = app.get_webview_window("main") {
                     let grant = Arc::clone(&pw_reveal_grant_blur);
                     let emit_window = window.clone();
-                    let closing = std::sync::atomic::AtomicBool::new(false);
-                    let archives_on_close = archives_on_close.clone();
                     window.on_window_event(move |event| match event {
                         tauri::WindowEvent::Focused(false) => {
                             *grant.lock().unwrap() = None;
@@ -351,15 +377,7 @@ pub fn run() {
                         // process holding the single-instance lock.
                         tauri::WindowEvent::CloseRequested { api, .. } => {
                             api.prevent_close();
-                            if !closing.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                                let archives = archives_on_close.clone();
-                                let app = app_handle.clone();
-                                tauri::async_runtime::spawn(async move {
-                                    archives.shutdown().await;
-                                    tracing::info!("Main window close requested — exiting app");
-                                    app.exit(0);
-                                });
-                            }
+                            commands::app::request_quit(&app_handle);
                         }
                         _ => {}
                     });
@@ -368,7 +386,14 @@ pub fn run() {
             Ok(())
         })
         .manage(app_state)
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(commands::app::guard_invokes(tauri::generate_handler![
+            commands::app::app_exit_state,
+            commands::app::app_exit_seen,
+            commands::app::app_external_editor,
+            commands::app::app_answer_exit,
+            commands::app::app_finish_exit,
+            #[cfg(desktop)]
+            commands::app::app_prepare_update,
             commands::remote::remote_access_available,
             commands::remote::enable_remote_access,
             commands::remote::disable_remote_access,
@@ -513,19 +538,35 @@ pub fn run() {
             commands::proxmox::proxmox_create_snapshot,
             commands::proxmox::proxmox_rollback_snapshot,
             commands::proxmox::proxmox_delete_snapshot,
-        ])
+        ]))
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|_app, _event| {
-            #[cfg(all(desktop, unix))]
-            if matches!(_event, tauri::RunEvent::Exit) {
-                use tauri::Manager;
-                let state = _app.state::<AppState>();
-                tauri::async_runtime::block_on(state.remote.shutdown());
-                #[cfg(target_os = "macos")]
-                if let Some(agents) = state.agents.get() {
-                    tauri::async_runtime::block_on(agents.shutdown());
+        .run(|app, event| {
+            use tauri::Manager;
+            match event {
+                tauri::RunEvent::ExitRequested { api, code, .. } => {
+                    use lifecycle::ExitKind;
+                    let kind = if code == Some(tauri::RESTART_EXIT_CODE) {
+                        ExitKind::Restart
+                    } else {
+                        ExitKind::Quit
+                    };
+                    if !app.state::<AppState>().exit.permits_exit_kind(kind) {
+                        api.prevent_exit();
+                        commands::app::request_quit(app);
+                    }
                 }
+                tauri::RunEvent::Exit => {
+                    let state = app.state::<AppState>();
+                    tauri::async_runtime::block_on(state.archives.shutdown());
+                    #[cfg(all(desktop, unix))]
+                    tauri::async_runtime::block_on(state.remote.shutdown());
+                    #[cfg(all(desktop, target_os = "macos"))]
+                    if let Some(agents) = state.agents.get() {
+                        tauri::async_runtime::block_on(agents.shutdown());
+                    }
+                }
+                _ => {}
             }
         });
 }

@@ -20,6 +20,7 @@ use super::{open_sftp_stream, overwrite};
 
 const WINDOW: usize = 16;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const PROTOCOL_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_REQUEST: u64 = 32 * 1024;
 const MAX_REQUEST: u64 = 64 * 1024;
 const FOLDER_FILES: u64 = 3;
@@ -63,12 +64,10 @@ fn sftp_error(operation: &str) -> impl FnOnce(Error) -> AppError + '_ {
 
 /// RawSftpSession writes to an independent queue before awaiting the response.
 /// Dropping its request futures does not stop those packets from being sent.
-async fn drain_requests(mut pending: impl Stream + Unpin) -> Result<(), AppError> {
-    tokio::time::timeout(DRAIN_TIMEOUT, async {
-        while pending.next().await.is_some() {}
-    })
-    .await
-    .map_err(|_| AppError::Sftp("Timed out draining in-flight SFTP requests".into()))
+async fn drain_requests(mut pending: impl Stream + Unpin, limit: Duration) -> Result<(), AppError> {
+    tokio::time::timeout(limit, async { while pending.next().await.is_some() {} })
+        .await
+        .map_err(|_| AppError::Sftp("Timed out draining in-flight SFTP requests".into()))
 }
 
 impl BulkSession {
@@ -101,7 +100,7 @@ impl BulkSession {
             .init()
             .await
             .map_err(sftp_error("Failed to initialize SFTP transfer channel"))?;
-        session.set_timeout(30);
+        session.set_timeout(PROTOCOL_TIMEOUT_SECS);
         let mut limits = Limits::default();
         let mut packet_len = None;
         if version
@@ -268,7 +267,9 @@ impl BulkSession {
         }
         .await;
         stop.cancel();
-        drain_requests(pending)
+        // A verifier may close the handle and inspect/restore the same path
+        // next. Wait for each issued READ's full protocol reply budget.
+        drain_requests(pending, Duration::from_secs(PROTOCOL_TIMEOUT_SECS))
             .await
             .map_err(|_| ReadError::Drain)?;
         if !result? {
@@ -342,7 +343,7 @@ impl BulkSession {
         // Even on EOF some speculative reads can be pending. Do not start
         // more requests (including short-read retries) during the drain.
         stop.cancel();
-        drain_requests(pending).await.and(result)
+        drain_requests(pending, DRAIN_TIMEOUT).await.and(result)
     }
 
     async fn write_chunk(
@@ -426,7 +427,7 @@ impl BulkSession {
         }
         .await;
         stop.cancel();
-        drain_requests(pending).await.and(result)
+        drain_requests(pending, DRAIN_TIMEOUT).await.and(result)
     }
 }
 
@@ -485,6 +486,60 @@ mod tests {
             },
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn verification_waits_for_a_late_read_reply_before_close() {
+        let (stream, mut peer) = tokio::io::duplex(128 * 1024);
+        let client = async {
+            let bulk = BulkSession::initialize(stream).await.unwrap();
+            let handle = bulk.open("file", OpenFlags::READ).await.unwrap();
+            let result = bulk
+                .verify_read(
+                    &handle,
+                    2 * DEFAULT_REQUEST as usize,
+                    tokio::time::Instant::now() + Duration::from_secs(10),
+                    &CancellationToken::new(),
+                    |_, _| false,
+                )
+                .await;
+            bulk.finish(handle, false).await.unwrap();
+            assert!(matches!(result, Ok(false)));
+        };
+        let server = async {
+            init_and_open(&mut peer, OpenFlags::READ).await;
+            let Packet::Read(first) = request(&mut peer).await else {
+                panic!("expected READ")
+            };
+            let Packet::Read(second) = request(&mut peer).await else {
+                panic!("expected READ")
+            };
+            reply(
+                &mut peer,
+                103,
+                Data {
+                    id: first.id,
+                    data: vec![0; first.len as usize],
+                },
+            )
+            .await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(2200), request(&mut peer))
+                    .await
+                    .is_err(),
+                "CLOSE was sent while a verification READ was pending"
+            );
+            status(&mut peer, second.id, StatusCode::Eof).await;
+            let Packet::Close(close) = request(&mut peer).await else {
+                panic!("expected CLOSE")
+            };
+            status(&mut peer, close.id, StatusCode::Ok).await;
+        };
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(client, server);
+        })
+        .await
+        .unwrap();
     }
 
     fn fixture() -> Vec<u8> {
