@@ -71,11 +71,16 @@ export class ProfileCredentialWriteError extends Error {
   }
 }
 
-function enqueueProfileWrite<T>(id: string, write: () => Promise<T>): Promise<T> {
+function enqueueWrite<T>(write: () => Promise<T>): Promise<T> {
   const operation = saveQueue.then(write);
   // Only the caller observes rejection; later saves and connects can continue.
-  const done = operation.then(() => {}, () => {});
-  saveQueue = done;
+  saveQueue = operation.then(() => {}, () => {});
+  return operation;
+}
+
+function enqueueProfileWrite<T>(id: string, write: () => Promise<T>): Promise<T> {
+  const operation = enqueueWrite(write);
+  const done = saveQueue;
   profileSaves.set(id, done);
   void done.then(() => {
     if (profileSaves.get(id) === done) profileSaves.delete(id);
@@ -91,7 +96,11 @@ async function writeCredential(
   await tauriInvoke<void>("store_credential", {
     profileId, userId, credentialType: type, value, ...(expectedTarget ? { expectedTarget } : {}),
   });
-  revisions.set(userKey(profileId, userId), credentialRevision(profileId, userId) + 1);
+  // Only secrets the user saved count as newer. Remembering the one an earlier
+  // connection used must not invalidate a secret typed after it.
+  if (!expectedTarget) {
+    revisions.set(userKey(profileId, userId), credentialRevision(profileId, userId) + 1);
+  }
 }
 
 export interface ExportResult {
@@ -184,7 +193,7 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
     }
   }),
 
-  deleteProfile: async (id: string) => {
+  deleteProfile: (id: string) => enqueueProfileWrite(id, async () => {
     set({ error: null });
     profilesVersion++;
     try {
@@ -195,7 +204,7 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
       set({ error: String(err) });
       throw err;
     }
-  },
+  }),
 
   storeCredential: (profileId, userId, value, type = "password", remember) =>
     enqueueProfileWrite(profileId, async () => {
@@ -204,29 +213,33 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
       }
     }),
 
-  reorderProfiles: async (ids: string[]) => {
+  reorderProfiles: (ids: string[]) => {
+    const applyOrder = () => set((state) => {
+      const profileMap = new Map(state.profiles.map((p) => [p.id, p]));
+      const reordered = ids
+        .map((id) => profileMap.get(id))
+        .filter((p): p is ConnectionProfile => p !== undefined);
+      // Keep profiles added after the drag started; the backend has them too.
+      return { profiles: [...reordered, ...state.profiles.filter((p) => !ids.includes(p.id))] };
+    });
     set({ error: null });
-    profilesVersion++;
-    try {
-      // Optimistic update — reorder locally first
-      set((state) => {
-        const profileMap = new Map(state.profiles.map((p) => [p.id, p]));
-        const reordered = ids
-          .map((id) => profileMap.get(id))
-          .filter((p): p is ConnectionProfile => p !== undefined);
-        return { profiles: reordered };
-      });
-      await tauriInvoke<void>("reorder_profiles", { profileIds: ids });
+    applyOrder(); // Optimistic: the list moves before earlier saves finish.
+    return enqueueWrite(async () => {
       profilesVersion++;
-    } catch (err) {
-      set({ error: String(err) });
-      // Reload from backend on error to restore correct order
       try {
-        await refreshProfiles();
-      } catch {
-        /* ignore reload error */
+        applyOrder(); // An earlier save may have reloaded the previous order.
+        await tauriInvoke<void>("reorder_profiles", { profileIds: ids });
+        profilesVersion++;
+      } catch (err) {
+        set({ error: String(err) });
+        // Reload from backend on error to restore correct order
+        try {
+          await refreshProfiles();
+        } catch {
+          /* ignore reload error */
+        }
       }
-    }
+    });
   },
 
   exportProfiles: async (
@@ -247,7 +260,7 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
     }
   },
 
-  importProfiles: async (importPath: string, importPassword?: string) => {
+  importProfiles: (importPath: string, importPassword?: string) => enqueueWrite(async () => {
     set({ error: null });
     profilesVersion++;
     try {
@@ -262,7 +275,7 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
       set({ error: String(err) });
       throw err;
     }
-  },
+  }),
 
   clearError: () => set({ error: null }),
 }));

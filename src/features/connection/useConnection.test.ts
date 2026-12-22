@@ -1931,3 +1931,62 @@ describe("secrets saved while another connection is pending", () => {
 		expect(calls("store_credential")).toEqual([]);
 	});
 });
+
+it("a late earlier remember cannot discard the next Save & Connect", async () => {
+  resetStore();
+  const p = makeProfile("p"), auth = deferConnect(), save = deferConnect();
+  useProfileStore.setState({ profiles: [p] });
+  const used: unknown[] = [], stored: unknown[] = [];
+  vi.mocked(tauriInvoke).mockReset().mockImplementation(async (cmd, a) => {
+    if (cmd === "save_profile") return save.promise;
+    if (cmd === "load_profiles") return [p];
+    if (cmd === "store_credential") stored.push(a!.value);
+    if (cmd === "connect") return used.push(a!.password) === 1 ? auth.promise : "second";
+  });
+  const { result } = renderConnection();
+  const go = (pw: string) => result.current.connect(p.id, pw, "user-1", true);
+  act(() => { void go("first"); });
+  const next = useProfileStore.getState().saveProfile(p).then(() => go("second"));
+  await act(async () => auth.resolve("first-session"));
+  await act(async () => { save.resolve(p.id); await next; });
+  expect(used).toEqual(["first", "second"]);
+  expect(stored.slice(-1)).toEqual(["second"]);
+});
+
+it("a reorder cannot discard a partial save's destination", async () => {
+  resetStore();
+  const p = makeProfile("p"), q = makeProfile("q"), reload = deferConnect<ConnectionProfile[]>();
+  const saved = { ...p, host: "new.example" };
+  useProfileStore.setState({ profiles: [p, q] });
+  vi.mocked(tauriInvoke).mockReset().mockImplementation(async cmd => {
+    if (cmd === "save_profile") throw Error("Profile saved, but failed to delete vault credentials: disk");
+    if (cmd === "load_profiles") return reload.promise;
+    if (cmd === "get_profile") return saved;
+    if (cmd === "connect") throw Error("Password or passphrase required");
+  });
+  const { result } = renderConnection();
+  const { saveProfile, reorderProfiles } = useProfileStore.getState();
+  const failed = saveProfile(saved).catch(() => {});
+  await act(async () => {});
+  const reordered = reorderProfiles(["q", "p"]);
+  expect(useProfileStore.getState().profiles.map(({ id }) => id)).toEqual(["q", "p"]);
+  await act(async () => { reload.resolve([saved, q]); await failed; await reordered; await result.current.connect("p"); });
+  const host = result.current.pendingHost;
+  act(() => result.current.cancelConnect());
+  expect(host).toBe("new.example:22");
+  expect(useProfileStore.getState().profiles.map(({ id }) => id)).toEqual(["q", "p"]);
+});
+
+it("a reorder keeps a profile whose save was still in progress", async () => {
+  resetStore();
+  const p = makeProfile("p"), q = makeProfile("q"), added = makeProfile("new"), save = deferConnect();
+  useProfileStore.setState({ profiles: [p, q] });
+  vi.mocked(tauriInvoke).mockReset().mockImplementation(async (cmd) => {
+    if (cmd === "save_profile") return save.promise;
+    if (cmd === "load_profiles") return new Promise(() => {});
+  });
+  const saving = useProfileStore.getState().saveProfile(added);
+  const reordered = useProfileStore.getState().reorderProfiles(["q", "p"]);
+  await act(async () => { save.resolve("new"); await saving; await reordered; });
+  expect(useProfileStore.getState().profiles.map(({ id }) => id)).toEqual(["q", "p", "new"]);
+});
