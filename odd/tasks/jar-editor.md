@@ -52,11 +52,11 @@ Fields are camelCase. `chain` is the list of entry ids from the outer archive to
 ## Tasks
 
 - T1 — S1-S13 — explorer and technical design D1-D7 — done
-- T2 — S6, S8, S11, D1-D3 — archive engine in Rust — c8c8406; tolerance for real jars (L5) in progress
-- T3 — S9, D4, D5 — safe replacement over SFTP — done, merged into feat/jar-editor; independent review in progress
-- T4 — S3-S7, S10, D6, D7, commands contract — worker, branch feat/jar-editor, together with L5 — in progress
-- T5 — S3-S7, S10, S12, S13, commands contract — worker, branch feat/jar-ui (worktree) — in progress
-- T6 — S8, S9, S11 — independent review of T2-T5 — pending
+- T2 — S6, S8, S11, D1-D3 — archive engine — done: c8c8406, 1eda4d0, 66742f4
+- T3 — S9, D4, D5 — safe replacement over SFTP — done: 8029dd4, 833ed3c, db12c14; two review rounds (L6, L7), last fixes checked again in T6
+- T4 — S3-S7, S10, D6, D7, commands contract — commands 1eda4d0; integration with T3 and T5, faster writes and end-to-end test in progress
+- T5 — S3-S7, S10, S12, S13 — interface — done: b8f37e0, a9dea03
+- T6 — S8, S9, S11 — independent review of the whole feature, PR and CI — pending
 
 ## Log
 
@@ -65,3 +65,7 @@ Fields are camelCase. `chain` is the list of entry ids from the outer archive to
 - L3 (parent): Risk: item 1 (replaces files on servers). Limits and safety rules S7-S11 are the parent's decisions.
 - L4 (T1): `sftp_overwrite.rs` deletes its fallback backup, creates none with POSIX rename, writes the new file as 0600 and compares metadata taken while saving, so it cannot meet S9. The current editor checks only the first 8 KiB and falls back to Latin-1, so it cannot be reused without D7. `flate2 1.1.9` and `zip 4.6.1` are already in Cargo.lock.
 - L5 (parent, checked): the engine opened 6527 real .jar files from this computer (read only). 6368 passed open, no-op and edit, and `unzip -t` accepted the 254 results sampled. 159 valid files were refused: 138 because "version needed" differs between the local and central headers, 19 because the local header carries a ZIP64 extra field although the sizes are classic (lombok, tomcat-embed-websocket), 1 duplicate name and 1 file/folder collision. S11 is read as: such names open and are marked ambiguous; they cannot be changed one by one.
+- L6 (review of 8029dd4, changes required): cleanup could delete the only copy, stage and backup were not compared again, a link could move during the save, and a confirmed metadata change could widen or seal access. Fixed in 833ed3c.
+- L7 (second review, changes required): the last comparison of the destination came before four long reads, the other bits could give access to an excluded group, an unknown identity could be confirmed, and the cleanup time was too short for large files. Fixed in db12c14.
+- L8 (parent, checked): after 66742f4 all 6527 real .jar files open; 6526 pass the edit check and the other one refuses only the entry with an ambiguous name. `unzip -t` accepted the 261 results sampled. A Spring Boot shaped archive with 40 stored libraries kept every untouched entry identical after changing one library.
+- L9 (measured by the worker): saving 48 MiB with 40 ms per request takes 185.65 s, mostly the two sequential writes.
