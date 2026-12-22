@@ -21,6 +21,15 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 
 - S14 (user confirmed connecting works once told where to click): the connect button is always visible, double click on a profile connects, and the profile form offers "Guardar y Conectar" next to "Guardar". Plain save never connects; a failed save never connects.
 
+- S15: a dialog closed by its parent (`open` becomes false) never calls `onClose`. Only user dismissal does (Escape, backdrop, close button), exactly once. Submitting AuthPrompt or the MFA dialog must not cancel the running attempt.
+- S16: "Guardar y Conectar" never stores the secret used to connect before authentication succeeds; it connects with "remember" semantics (S6). Secrets of other users are stored on save. A failed credential store is reported, keeps the form open and does not connect.
+- S17: a failed save (VaultLocked included) shows a visible role="alert" message in the form, which stays open with its values.
+- S18: the backend refuses to store a credential whose profile/user (or bastion id) no longer exists or whose type does not match the current auth method. Lock order: profiles, then vault.
+- S19: every profile save with an unlocked vault removes the entries of that profile that belong to users no longer in it, so a cleanup that failed before is completed by the next save. With duplicated profile ids, a user still referenced by any entry keeps its secrets. Legacy `{profile_id}:{type}` entries are untouched.
+- S20: valid encrypted PEM/PKCS#8 keys with leading blank lines or a preamble (`Bag Attributes`) still ask for the passphrase.
+- S21: encrypted PEM with an unsupported cipher returns a clear KeyError naming the cipher and suggesting conversion with `ssh-keygen -p`.
+- S22: exporting with credentials, or importing a file that contains them, with a locked vault returns VaultLocked and changes nothing. Partial import errors are shown to the user.
+
 ## Tasks
 
 - T1 — S1, S5 — worker: release.yml builds universal extra binaries (lipo) before bundling, signs them, keeps the verify step — pending
@@ -31,6 +40,7 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 
 - T6 — S6-S13 — worker: fix the credential review findings — 38ea6b8; second review pending
 - T7 — S14 — parent: visible connect button, double click, Save & Connect
+- T8 — S15-S22 — worker: fix the second review findings — pending
 
 ## Log
 
@@ -40,3 +50,4 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - L4 (user, verbatim): "Revisa sigue el error" (profile NodoRed, path now correct). Cause observed: the key is encrypted and the form had no passphrase field, so the test always failed; "remember" also stored the passphrase as a password, which was never read. Fixed: passphrase field, stored as `passphrase`, vault lookup no longer depends on passphraseInKeychain, stale stored passphrase prompts again. Server acceptance of the key not verified (needs the user passphrase).
 - L5 (verifier, cc17f59): not approved. High: remember stores before auth, test trims the passphrase, export/remove-user ignore passphrases (pre-existing). Medium: truncated headers prompt, permission error shown as not found, non-Zeroizing value. Low: re-pressing the active method clears the secret. Specs S6-S13.
 - L6 (user, verbatim): "No sale nada el error ni muestra nada o que debo hacer" / "No se conecta nada desde el programa desde la terminal ya se conectó" / "Ahora se conectó directo". Cause: clicking a profile only expands it and the connect button was hidden until hover (user drives the Mac from a phone). Engine verified against a local sshd with an encrypted RSA-4096 key.
+- L7 (verifier, d000bc7): not approved. Root cause of the silent failure found: Dialog.tsx calls onClose on the native close event after a programmatic close, so submitting AuthPrompt ran cancelConnect and the session was dropped without a message (pre-existing, also in 0.5.0). This corrects L6: the hidden connect button was a separate usability problem. Specs S15-S22.
