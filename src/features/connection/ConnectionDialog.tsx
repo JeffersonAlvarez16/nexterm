@@ -35,7 +35,7 @@ import {
   type TestTone,
 } from "./testResult";
 import { normalizeStartupCommands } from "./startupCommands";
-import { sameBastion, targetFromProfile, type ConnectDestination } from "./connectionTarget";
+import { sameBastionLogin, targetFromProfile, type ConnectDestination } from "./connectionTarget";
 import { KeygenDialog } from "./KeygenDialog";
 
 interface ConnectionDialogProps {
@@ -272,7 +272,6 @@ export function ConnectionDialog({
   const [jumpHost, setJumpHost] = useState<ProxyJumpConfig>(defaultJumpHost);
   const [jumpPassword, setJumpPassword] = useState("");
   const [jumpPassphrase, setJumpPassphrase] = useState("");
-  const typedBastionTarget = useRef<ProxyJumpConfig | undefined>(undefined);
 
   // Distinct folders already in use, for the folder combobox suggestions.
   const existingFolders = Array.from(
@@ -327,7 +326,6 @@ export function ConnectionDialog({
     setPasswords({});
     setJumpPassword("");
     setJumpPassphrase("");
-    typedBastionTarget.current = undefined;
     setTestingUser(null);
     setTestResults({});
     setManualKeyUserIds(new Set());
@@ -337,7 +335,6 @@ export function ConnectionDialog({
     setPasswords({});
     setJumpPassword("");
     setJumpPassphrase("");
-    typedBastionTarget.current = undefined;
     setEnableJumpHost(false);
     setJumpHost(defaultJumpHost());
     setTestingUser(null);
@@ -539,8 +536,15 @@ export function ConnectionDialog({
         const value = usesKey ? jumpPassphrase : jumpPassword;
         if (value && !connectAfter) {
           credentials.push({ userId: null, value, type: usesKey ? "passphrase" : "password" });
-        } else if (value && sameBastion(typedBastionTarget.current, profileToSave.jumpHost)) {
+        } else if (value) {
           bastionSecret = value;
+          // The stored credential belongs to the previous bastion. If the new one
+          // rejects the typed value, a retry must not send it the old credential.
+          const stored = profiles.find((p) => p.id === profile.id)?.jumpHost;
+          if (stored && !sameBastionLogin(stored, profileToSave.jumpHost)) {
+            profileToSave.jumpHost = { ...profileToSave.jumpHost, id: crypto.randomUUID() };
+            setJumpHost(profileToSave.jumpHost);
+          }
         }
       }
       const id = await saveProfile(profileToSave, { credentials });
@@ -816,7 +820,6 @@ export function ConnectionDialog({
                       if (type === jumpHost.authMethod.type) return;
                       setJumpPassword("");
                       setJumpPassphrase("");
-                      typedBastionTarget.current = undefined;
                       if (type === "publicKey") {
                         setJumpHost((j) => ({
                           ...j,
@@ -846,10 +849,7 @@ export function ConnectionDialog({
                   type="password"
                   label={t("connection.jumpHostPassword")}
                   value={jumpPassword}
-                  onChange={(e) => {
-                    typedBastionTarget.current = jumpHost;
-                    setJumpPassword(e.target.value);
-                  }}
+                  onChange={(e) => setJumpPassword(e.target.value)}
                   placeholder={t("connection.jumpHostPasswordPlaceholder")}
                   reveal
                   revealLabel={t("passwords.reveal")}
@@ -920,13 +920,11 @@ export function ConnectionDialog({
                     onChange={(e) => {
                       if (jumpHost.authMethod.type !== "publicKey") return;
                       const phrase = e.target.value;
-                      const next: ProxyJumpConfig = {
+                      setJumpPassphrase(phrase);
+                      setJumpHost({
                         ...jumpHost,
                         authMethod: { ...jumpHost.authMethod, passphraseInKeychain: phrase.length > 0 },
-                      };
-                      typedBastionTarget.current = next;
-                      setJumpPassphrase(phrase);
-                      setJumpHost(next);
+                      });
                     }}
                     placeholder={t("connection.jumpHostPassphrasePlaceholder")}
                     reveal

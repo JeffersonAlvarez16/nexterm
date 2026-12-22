@@ -4,6 +4,7 @@
 // respond_host_key_verification, test_connection
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -132,6 +133,8 @@ fn deserialize_secret<'de, D: serde::Deserializer<'de>>(
 struct PendingBastion {
     cancel: CancellationToken,
     credential: Option<(Uuid, &'static str)>,
+    /// Position among attempts; a later one wins the stored credential.
+    order: u64,
     newer_credential: bool,
 }
 
@@ -173,16 +176,19 @@ impl BastionAttempt {
         slot.insert(BastionEntry::Pending(PendingBastion {
             cancel: cancel.clone(),
             credential: None,
+            order: 0,
             newer_credential: false,
         }));
         Ok(Self { id, cancel })
     }
 
     fn watch_credential(&self, id: Uuid, kind: &'static str) {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         if let Some(BastionEntry::Pending(entry)) =
             pending_bastions().lock().unwrap().get_mut(&self.id)
         {
             entry.credential = Some((id, kind));
+            entry.order = NEXT.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -245,7 +251,7 @@ async fn remember_bastion(
         return Ok(());
     }
     let mut vault = state.vault.lock().await;
-    let pending = pending_bastions().lock().unwrap();
+    let mut pending = pending_bastions().lock().unwrap();
     let Some(BastionEntry::Pending(entry)) = pending.get(&attempt.id) else {
         return Err(bastion_cancelled());
     };
@@ -255,8 +261,16 @@ async fn remember_bastion(
     let Some((id, kind)) = entry.credential.filter(|_| !entry.newer_credential) else {
         return Ok(());
     };
+    let order = entry.order;
     let vault = vault.as_mut().ok_or(AppError::VaultLocked)?;
-    super::vault::write_credential(vault, &state.auto_lock, &id, None, kind, secret)
+    super::vault::write_credential(vault, &state.auto_lock, &id, None, kind, secret)?;
+    // Older attempts for the same credential must not replace this value later.
+    for other in pending.values_mut() {
+        if let BastionEntry::Pending(other) = other {
+            other.newer_credential |= other.credential == Some((id, kind)) && other.order < order;
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1554,6 +1568,54 @@ mod tests {
             .await
         );
         assert!(state.sessions.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_older_attempt_cannot_overwrite_a_newer_accepted_secret() {
+        for older_first in [false, true] {
+            let state = AppState::default();
+            let dir = tempfile::tempdir().unwrap();
+            *state.vault.lock().await =
+                Some(crate::vault::Vault::create(dir.path(), "synthetic vault key").unwrap());
+            let (profile_id, user_id, jump_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+            let mut target = matching_target();
+            target["jumpHost"]["id"] = json!(jump_id);
+            state.profiles.lock().await.push(ConnectionProfile {
+                id: profile_id,
+                host: "saved.example".into(),
+                port: 2200,
+                users: vec![UserCredential {
+                    id: user_id,
+                    username: "admin".into(),
+                    auth_method: serde_json::from_value(target["authMethod"].clone()).unwrap(),
+                    is_default: true,
+                }],
+                jump_host: Some(serde_json::from_value(target["jumpHost"].clone()).unwrap()),
+                ..Default::default()
+            });
+            let expected: ExpectedConnectionTarget = serde_json::from_value(target).unwrap();
+            let attempts = ["older", "newer"].map(|value| {
+                let attempt = BastionAttempt::begin(Uuid::new_v4()).unwrap();
+                attempt.watch_credential(jump_id, "password");
+                (attempt, Zeroizing::new(value.to_owned()))
+            });
+            for index in if older_first { [0, 1] } else { [1, 0] } {
+                let (attempt, value) = &attempts[index];
+                remember_bastion(&state, profile_id, user_id, &expected, attempt, value)
+                    .await
+                    .unwrap();
+            }
+            let vault = state.vault.lock().await;
+            let stored = super::super::vault::get_credential_from_vault(
+                vault.as_ref().unwrap(),
+                &jump_id,
+                None,
+                "password",
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(stored.as_str(), "newer", "older_first: {older_first}");
+        }
     }
 
     #[tokio::test]

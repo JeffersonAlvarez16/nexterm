@@ -1,4 +1,4 @@
-import type { AuthMethodConfig, ConnectionProfile, UserCredential } from "../../lib/types";
+import type { AuthMethodConfig, ConnectionProfile, ProxyJumpConfig, UserCredential } from "../../lib/types";
 
 export type ExpectedConnectionTarget = Pick<ConnectionProfile, "host" | "port" | "jumpHost">
 	& Pick<UserCredential, "username" | "authMethod">;
@@ -32,7 +32,14 @@ export function sameConnectionTarget(a: ExpectedConnectionTarget, b: ExpectedCon
 	return sameBastion(a.jumpHost, b.jumpHost);
 }
 
-export function sameBastion(x: ConnectionProfile["jumpHost"], y: ConnectionProfile["jumpHost"]): boolean {
+function sameBastion(x: ConnectionProfile["jumpHost"], y: ConnectionProfile["jumpHost"]): boolean {
 	if (!x || !y) return !x && !y;
 	return x.id === y.id && x.host === y.host && x.port === y.port && x.user === y.user && sameAuth(x.authMethod, y.authMethod);
+}
+
+/** Whether a credential stored for `x` still belongs to `y`: same server, login and key. */
+export function sameBastionLogin(x: ProxyJumpConfig, y: ProxyJumpConfig): boolean {
+	const key = ({ authMethod }: ProxyJumpConfig) =>
+		authMethod.type === "publicKey" ? authMethod.privateKeyPath : null;
+	return x.host === y.host && x.port === y.port && x.user === y.user && key(x) === key(y);
 }
