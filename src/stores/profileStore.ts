@@ -3,7 +3,7 @@
 // Actions call Tauri backend commands via tauriInvoke wrapper.
 
 import { create } from "zustand";
-import type { ExpectedConnectionTarget } from "../features/connection/connectionTarget";
+import { sameBastionLogin, type ExpectedConnectionTarget } from "../features/connection/connectionTarget";
 import type { ConnectionProfile } from "../lib/types";
 import { tauriInvoke } from "../lib/tauri";
 
@@ -62,6 +62,29 @@ interface SaveOptions {
   credentials?: readonly ProfileCredentialWrite[];
   // A connection test must not begin saving after its form is dismissed.
   isCurrent?: () => boolean;
+  // A bastion secret was typed but is stored only after the bastion accepts it.
+  bastionTyped?: boolean;
+  // A connection test never edits the bastion: keep the one saved last.
+  keepBastion?: boolean;
+  // Receives the persisted profile, with the bastion entry it really uses.
+  onSaved?: (saved: ConnectionProfile) => void;
+}
+
+/**
+ * The bastion id names its vault entry. A secret typed for another bastion gets its
+ * own entry: if it is rejected or not stored, a retry must not send the new bastion
+ * the previous one's credential. Run it inside the save queue: the form's id may be
+ * older than a save that was still pending.
+ */
+function withBastionEntry(profile: ConnectionProfile, typed: boolean, keep = false): ConnectionProfile {
+  const latest = useProfileStore.getState().profiles.find(({ id }) => id === profile.id);
+  if (keep) return latest ? { ...profile, jumpHost: latest.jumpHost } : profile;
+  const { jumpHost } = profile;
+  if (!jumpHost) return profile;
+  const stored = latest?.jumpHost;
+  const same = stored && sameBastionLogin(stored, jumpHost);
+  const id = same ? stored.id : typed ? crypto.randomUUID() : jumpHost.id;
+  return id === jumpHost.id ? profile : { ...profile, jumpHost: { ...jumpHost, id } };
 }
 
 export class ProfileSaveCancelled extends Error {}
@@ -158,8 +181,11 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
     }
   },
 
-  saveProfile: (profile, { credentials = [], isCurrent } = {}) => enqueueProfileWrite(profile.id, async () => {
+  saveProfile: (requested, { credentials = [], isCurrent, bastionTyped, keepBastion, onSaved } = {}) => enqueueProfileWrite(requested.id, async () => {
     if (isCurrent && !isCurrent()) throw new ProfileSaveCancelled();
+    const profile = withBastionEntry(
+      requested, bastionTyped || credentials.some(({ userId }) => userId === null), keepBastion,
+    );
     profilesVersion++;
     set({ error: null });
     try {
@@ -167,6 +193,7 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
       const saved = { ...profile, id };
       ++profilesVersion;
       publishProfile(saved);
+      onSaved?.(saved);
       try {
         for (const credential of credentials) {
           if (isCurrent && !isCurrent()) break;

@@ -35,7 +35,7 @@ import {
   type TestTone,
 } from "./testResult";
 import { normalizeStartupCommands } from "./startupCommands";
-import { targetFromProfile, type ExpectedConnectionTarget } from "./connectionTarget";
+import { targetFromProfile, type ConnectDestination } from "./connectionTarget";
 import { KeygenDialog } from "./KeygenDialog";
 
 interface ConnectionDialogProps {
@@ -46,7 +46,7 @@ interface ConnectionDialogProps {
     profileId: string,
     password?: string,
     userId?: string,
-    expectedTarget?: ExpectedConnectionTarget,
+    expectedTarget?: ConnectDestination,
   ) => void;
 }
 
@@ -530,17 +530,29 @@ export function ConnectionDialog({
         const value = passwords[user.id];
         if (value) credentials.push({ userId: user.id, value, type: secretType(user) });
       }
+      let bastionSecret: string | undefined;
       if (profileToSave.jumpHost) {
         const usesKey = profileToSave.jumpHost.authMethod.type === "publicKey";
         const value = usesKey ? jumpPassphrase : jumpPassword;
-        if (value) credentials.push({ userId: null, value, type: usesKey ? "passphrase" : "password" });
+        if (value && !connectAfter) {
+          credentials.push({ userId: null, value, type: usesKey ? "passphrase" : "password" });
+        } else if (value) {
+          bastionSecret = value;
+        }
       }
-      const id = await saveProfile(profileToSave, { credentials });
+      let saved: ConnectionProfile = profileToSave;
+      const id = await saveProfile(profileToSave, {
+        credentials, bastionTyped: !!bastionSecret, onSaved: (value) => { saved = value; },
+      });
       if (!isCurrent()) return; // Cancelled while saving: nothing to close or connect.
       handleClose();
       if (target) {
         const password = passwords[target.id] || undefined;
-        onConnectAfterSave?.(id, password, target.id, password ? targetFromProfile(profileToSave, target) : undefined);
+        const destination = password || bastionSecret ? {
+          ...targetFromProfile(saved, target),
+          ...(bastionSecret ? { bastionSecret } : {}),
+        } : undefined;
+        onConnectAfterSave?.(id, password, target.id, destination);
       }
     } catch (error) {
       reportSaveError(formSession, error);
@@ -592,7 +604,7 @@ export function ConnectionDialog({
       if (cls.shouldSave) {
         try {
           const credentials = pw ? [{ userId: user.id, value: pw, type: secretType(user) }] : [];
-          const id = await saveProfile(profileForSave(), { credentials, isCurrent });
+          const id = await saveProfile(profileForSave(), { credentials, isCurrent, keepBastion: true });
           if (isCurrent()) setProfile((p) => ({ ...p, id }));
         } catch (error) {
           reportSaveError(formSession, error);
@@ -902,19 +914,13 @@ export function ConnectionDialog({
                     label={t("connection.jumpHostPassphrase")}
                     value={jumpPassphrase}
                     onChange={(e) => {
+                      if (jumpHost.authMethod.type !== "publicKey") return;
                       const phrase = e.target.value;
                       setJumpPassphrase(phrase);
-                      setJumpHost((j) => ({
-                        ...j,
-                        authMethod: {
-                          type: "publicKey",
-                          privateKeyPath:
-                            j.authMethod.type === "publicKey"
-                              ? j.authMethod.privateKeyPath
-                              : "",
-                          passphraseInKeychain: phrase.length > 0,
-                        },
-                      }));
+                      setJumpHost({
+                        ...jumpHost,
+                        authMethod: { ...jumpHost.authMethod, passphraseInKeychain: phrase.length > 0 },
+                      });
                     }}
                     placeholder={t("connection.jumpHostPassphrasePlaceholder")}
                     reveal

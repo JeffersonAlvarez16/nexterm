@@ -254,7 +254,7 @@ pub async fn store_credential(
     .await
 }
 
-async fn store_credential_for(
+pub(super) async fn store_credential_for(
     state: &AppState,
     profile_id: Uuid,
     user_id: Option<Uuid>,
@@ -317,9 +317,32 @@ async fn store_credential_for(
     let mut vault_guard = state.vault.lock().await;
     let vault = vault_guard.as_mut().ok_or(AppError::VaultLocked)?;
 
-    let key = vault_key(&profile_id, user_id.as_ref(), credential_type);
+    write_credential(
+        vault,
+        &state.auto_lock,
+        &profile_id,
+        user_id.as_ref(),
+        credential_type,
+        value,
+    )?;
+    if user_id.is_none() {
+        super::connection::bastion_credential_changed(profile_id, credential_type);
+    }
+    Ok(())
+}
+
+/// Write a validated credential under the caller's profiles and vault locks.
+pub(super) fn write_credential(
+    vault: &mut Vault,
+    auto_lock: &AutoLockState,
+    profile_id: &Uuid,
+    user_id: Option<&Uuid>,
+    credential_type: &str,
+    value: &str,
+) -> Result<(), AppError> {
+    let key = vault_key(profile_id, user_id, credential_type);
     let result = vault.store(&key, value);
-    state.auto_lock.record_activity();
+    auto_lock.record_activity();
     result
 }
 
