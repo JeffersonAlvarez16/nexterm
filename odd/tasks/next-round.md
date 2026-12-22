@@ -55,7 +55,7 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - T7 — S14 — parent: visible connect button, double click, Save & Connect
 - T8 — S15-S22 — worker: fix the second review findings — f4727df; third review rejected it (B1, B2)
 - T9 — S14, S23, S24 — parent: third and fourth review fixes and the connect button — b220912; two follow-ups open, see L11
-- T10 — S23, S25-S31 — implemented and reviewed (L14-L16), real-app check pending: a password prompt opened while the profile reload is pending or failed names the previous server; a second Save & Connect queued for the same profile is ignored and prompts again
+- T10 — S23, S25-S31 — done (9aff48a), reviewed (L14-L16) and checked in the real app (L17): a password prompt opened while the profile reload is pending or failed names the previous server; a second Save & Connect queued for the same profile is ignored and prompts again
 
 ## Log
 
@@ -75,3 +75,4 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - L14 (verifier, d03eb1c): cannot be merged. A replaced attempt could read the newly stored password after its handshake with the previous server (regression of S27); form credential writes were outside the save queue; a rename dropped a queued secret; a partly failed save showed the previous server. Decision (parent): fix the two causes, late vault reads (S28) and split form saves (S29), plus S30 and S31.
 - L15 (verifier, 6525698): the backend part (S25, S28) is approved; two UI ordering defects left. Fixed by the parent: remembering the secret of an earlier connection no longer counts as a newer secret, and reorder, delete and import use the same queue as saves.
 - L16 (verifier, 8eb018a): B1 and B2 fixed; queuing the import let a slow file hold a reconnect (regression from L15). Parent: import left the queue again, and only the latest reorder is reapplied; checked with the reviewer probes. Follow-up for T4: delete and reorder failures are not shown in the sidebar (pre-existing).
+- L17 (real app, isolated copy of 9aff48a, local sshd, encrypted RSA-4096 key): connect button visible without hover; a wrong passphrase shows an error; the right one opens the session and is stored; double click connects once with the stored passphrase; Save & Connect with a wrong passphrase leaves the stored one intact; editing the server during a stalled connect opens exactly one session on the new server. Not covered here: password auth and bastion (automated tests only). The last import and reorder change had no independent review. For T4: the wrong-passphrase message is technical and in English.
