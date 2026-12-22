@@ -10,6 +10,7 @@ use tauri::{Manager, State};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use super::connection::ExpectedConnectionTarget;
 use crate::error::AppError;
 use crate::profile::{AuthMethodConfig, JumpAuthConfig};
 use crate::state::{AppState, AutoLockState};
@@ -231,9 +232,18 @@ pub async fn store_credential(
     user_id: Option<Uuid>,
     credential_type: String,
     value: String,
+    expected_target: Option<ExpectedConnectionTarget>,
 ) -> Result<(), AppError> {
     let value = Zeroizing::new(value);
-    store_credential_for(&state, profile_id, user_id, &credential_type, &value).await
+    store_credential_for(
+        &state,
+        profile_id,
+        user_id,
+        &credential_type,
+        &value,
+        expected_target.as_ref(),
+    )
+    .await
 }
 
 async fn store_credential_for(
@@ -242,10 +252,28 @@ async fn store_credential_for(
     user_id: Option<Uuid>,
     credential_type: &str,
     value: &str,
+    expected_target: Option<&ExpectedConnectionTarget>,
 ) -> Result<(), AppError> {
     // Hold profiles through the write so a save/delete cannot invalidate the
     // credential after validation. Match the profile commands' lock order.
     let profiles = state.profiles.lock().await;
+    if let Some(expected) = expected_target {
+        // Remember only for the same target that authenticated, even if the UI
+        // could not reload a partially saved profile. Match connect's lookup.
+        let current_matches = profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .is_some_and(|profile| {
+                profile
+                    .users
+                    .iter()
+                    .find(|user| Some(user.id) == user_id)
+                    .is_some_and(|user| expected.matches(profile, user))
+            });
+        if !current_matches {
+            return Err(AppError::ConnectionTargetChanged);
+        }
+    }
     let valid = match user_id {
         Some(user_id) => profiles
             .iter()
@@ -440,7 +468,7 @@ mod tests {
             (profile.id, Some(user.id), "password"),
             (jump.id, None, "passphrase"),
         ] {
-            store_credential_for(&state, id, user_id, kind, "fixture")
+            store_credential_for(&state, id, user_id, kind, "fixture", None)
                 .await
                 .unwrap();
             let vault = state.vault.lock().await;
@@ -465,7 +493,7 @@ mod tests {
             (Uuid::new_v4(), None, "passphrase"),
         ] {
             assert!(matches!(
-                store_credential_for(&state, id, user_id, kind, "fixture").await,
+                store_credential_for(&state, id, user_id, kind, "fixture", None).await,
                 Err(AppError::ProfileError(_))
             ));
             assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -476,6 +504,82 @@ mod tests {
                 .unwrap()
                 .has(&vault_key(&id, user_id.as_ref(), kind)));
         }
+    }
+
+    #[tokio::test]
+    async fn remember_validates_the_authenticated_target_before_writing_the_vault() {
+        use crate::profile::{ConnectionProfile, UserCredential};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::default();
+        let profile_id = Uuid::new_v4();
+        let user_id = Uuid::new_v4();
+        let user = UserCredential {
+            id: user_id,
+            username: "fixture".into(),
+            auth_method: AuthMethodConfig::Password,
+            is_default: true,
+        };
+        state.profiles.lock().await.push(ConnectionProfile {
+            id: profile_id,
+            name: "Renamed profile".into(),
+            host: "current.example".into(),
+            port: 22,
+            users: vec![user],
+            ..Default::default()
+        });
+        *state.vault.lock().await = Some(Vault::create(dir.path(), "fixture master").unwrap());
+        let target = |host| {
+            serde_json::from_value::<ExpectedConnectionTarget>(json!({
+                "host": host, "port": 22, "username": "fixture", "authMethod": {"type": "password"},
+            }))
+            .unwrap()
+        };
+        store_credential_for(
+            &state,
+            profile_id,
+            Some(user_id),
+            "password",
+            "current fixture",
+            Some(&target("current.example")),
+        )
+        .await
+        .unwrap();
+        state
+            .auto_lock
+            .record_activity_at(Instant::now() - Duration::from_secs(30));
+        let path = dir.path().join("vault.json");
+        let before = std::fs::read(&path).unwrap();
+        let error = store_credential_for(
+            &state,
+            profile_id,
+            Some(user_id),
+            "password",
+            "old fixture",
+            Some(&target("previous.example")),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Connection target changed or could not be confirmed. Start the connection again."
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(state.auto_lock.idle_seconds() >= 30);
+        let vault = state.vault.lock().await;
+        assert_eq!(
+            get_credential_from_vault(
+                vault.as_ref().unwrap(),
+                &profile_id,
+                Some(&user_id),
+                "password"
+            )
+            .unwrap()
+            .unwrap()
+            .as_str(),
+            "current fixture"
+        );
     }
 
     #[tokio::test]

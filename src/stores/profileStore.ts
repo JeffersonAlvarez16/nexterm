@@ -3,6 +3,7 @@
 // Actions call Tauri backend commands via tauriInvoke wrapper.
 
 import { create } from "zustand";
+import type { ExpectedConnectionTarget } from "../features/connection/connectionTarget";
 import type { ConnectionProfile } from "../lib/types";
 import { tauriInvoke } from "../lib/tauri";
 
@@ -21,11 +22,76 @@ async function refreshProfiles() {
   // An older IPC response must not overwrite a newer acknowledged write.
   if (version === profilesVersion) useProfileStore.setState({ profiles });
 }
+
+function publishProfile(saved: ConnectionProfile) {
+  useProfileStore.setState(({ profiles }) => {
+    const index = profiles.findIndex(({ id }) => id === saved.id);
+    return {
+      profiles: index < 0 ? [...profiles, saved] : profiles.map((item, i) => i === index ? saved : item),
+    };
+  });
+}
+
+async function reconcileFailedSave(id: string) {
+  const version = profilesVersion;
+  try {
+    await refreshProfiles();
+  } catch {
+    // A disk reload can fail. Read the same in-memory profile that connect uses.
+    const profile = await tauriInvoke<ConnectionProfile>("get_profile", { profileId: id });
+    if (version === profilesVersion) publishProfile(profile);
+  }
+}
+
 const userKey = (profileId: string, userId: string | null) => `${profileId}:${userId ?? ""}`;
-const bump = (key: string) => revisions.set(key, (revisions.get(key) ?? 0) + 1);
 
 export function credentialRevision(profileId: string, userId: string | null): number {
-  return (revisions.get(profileId) ?? 0) + (revisions.get(userKey(profileId, userId)) ?? 0);
+  return revisions.get(userKey(profileId, userId)) ?? 0;
+}
+
+type CredentialType = "password" | "passphrase";
+
+export interface ProfileCredentialWrite {
+  userId: string | null;
+  value: string;
+  type: CredentialType;
+}
+
+interface SaveOptions {
+  credentials?: readonly ProfileCredentialWrite[];
+  // A connection test must not begin saving after its form is dismissed.
+  isCurrent?: () => boolean;
+}
+
+export class ProfileSaveCancelled extends Error {}
+
+export class ProfileCredentialWriteError extends Error {
+  constructor(readonly profileId: string, readonly cause: unknown) {
+    super(String(cause));
+  }
+}
+
+function enqueueProfileWrite<T>(id: string, write: () => Promise<T>): Promise<T> {
+  const operation = saveQueue.then(write);
+  // Only the caller observes rejection; later saves and connects can continue.
+  const done = operation.then(() => {}, () => {});
+  saveQueue = done;
+  profileSaves.set(id, done);
+  void done.then(() => {
+    if (profileSaves.get(id) === done) profileSaves.delete(id);
+  });
+  return operation;
+}
+
+async function writeCredential(
+  profileId: string,
+  { userId, value, type }: ProfileCredentialWrite,
+  expectedTarget?: ExpectedConnectionTarget,
+) {
+  await tauriInvoke<void>("store_credential", {
+    profileId, userId, credentialType: type, value, ...(expectedTarget ? { expectedTarget } : {}),
+  });
+  revisions.set(userKey(profileId, userId), credentialRevision(profileId, userId) + 1);
 }
 
 export interface ExportResult {
@@ -45,13 +111,14 @@ interface ProfileStoreState {
   error: string | null;
 
   loadProfiles: () => Promise<void>;
-  saveProfile: (profile: ConnectionProfile) => Promise<string>;
+  saveProfile: (profile: ConnectionProfile, options?: SaveOptions) => Promise<string>;
   deleteProfile: (id: string) => Promise<void>;
   storeCredential: (
     profileId: string,
     userId: string | null,
     value: string,
-    type?: "password" | "passphrase",
+    type?: CredentialType,
+    remember?: { target: ExpectedConnectionTarget; shouldWrite: () => boolean },
   ) => Promise<void>;
   reorderProfiles: (ids: string[]) => Promise<void>;
   exportProfiles: (
@@ -81,41 +148,41 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
     }
   },
 
-  saveProfile: (profile) => {
+  saveProfile: (profile, { credentials = [], isCurrent } = {}) => enqueueProfileWrite(profile.id, async () => {
+    if (isCurrent && !isCurrent()) throw new ProfileSaveCancelled();
     profilesVersion++;
-    const save = saveQueue.then(async () => {
-      set({ error: null });
+    set({ error: null });
+    try {
+      const id = await tauriInvoke<string>("save_profile", { profileData: profile });
+      const saved = { ...profile, id };
+      ++profilesVersion;
+      publishProfile(saved);
       try {
-        const id = await tauriInvoke<string>("save_profile", { profileData: profile });
-        const saved = { ...profile, id };
-        set(({ profiles }) => {
-          const index = profiles.findIndex((item) => item.id === id);
-          return {
-            profiles: index < 0 ? [...profiles, saved] : profiles.map((item, i) => i === index ? saved : item),
-          };
-        });
-        return id;
-      } catch (err) {
-        set({ error: String(err) });
-        throw err;
-      } finally {
-        // Even a failed save may have changed the profile before vault cleanup failed.
-        bump(profile.id);
-        const version = ++profilesVersion;
-        void refreshProfiles().catch((err) => {
-          if (version === profilesVersion && !useProfileStore.getState().error) set({ error: String(err) });
-        });
+        for (const credential of credentials) {
+          if (isCurrent && !isCurrent()) break;
+          await writeCredential(credential.userId === null ? saved.jumpHost!.id : id, credential);
+        }
+      } catch (error) {
+        throw new ProfileCredentialWriteError(id, error);
       }
-    });
-    // Only the caller observes rejection; later saves and connects can continue.
-    const done = save.then(() => {}, () => {});
-    saveQueue = done;
-    profileSaves.set(profile.id, done);
-    void done.then(() => {
-      if (profileSaves.get(profile.id) === done) profileSaves.delete(profile.id);
-    });
-    return save;
-  },
+      const version = profilesVersion;
+      void refreshProfiles().catch((error) => {
+        if (version === profilesVersion && !useProfileStore.getState().error) set({ error: String(error) });
+      });
+      return id;
+    } catch (error) {
+      // Even a failed save can have persisted the profile before credential
+      // cleanup or writing failed. Do not unblock saves/connects before reload.
+      ++profilesVersion;
+      try {
+        await reconcileFailedSave(profile.id);
+      } catch {
+        // Preserve the original save error for the form and any late toast.
+      }
+      set({ error: String(error) });
+      throw error;
+    }
+  }),
 
   deleteProfile: async (id: string) => {
     set({ error: null });
@@ -130,20 +197,12 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
     }
   },
 
-  storeCredential: async (
-    profileId: string,
-    userId: string | null,
-    value: string,
-    type: "password" | "passphrase" = "password",
-  ) => {
-    bump(userKey(profileId, userId));
-    await tauriInvoke<void>("store_credential", {
-      profileId,
-      userId,
-      credentialType: type,
-      value,
-    });
-  },
+  storeCredential: (profileId, userId, value, type = "password", remember) =>
+    enqueueProfileWrite(profileId, async () => {
+      if (!remember || remember.shouldWrite()) {
+        await writeCredential(profileId, { userId, value, type }, remember?.target);
+      }
+    }),
 
   reorderProfiles: async (ids: string[]) => {
     set({ error: null });

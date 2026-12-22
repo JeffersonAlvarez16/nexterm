@@ -11,7 +11,7 @@ vi.mock("../lib/tauri", () => ({
 }));
 
 import type { ConnectionProfile } from "../lib/types";
-import { useProfileStore } from "./profileStore";
+import { ProfileCredentialWriteError, useProfileStore } from "./profileStore";
 
 const oldProfile: ConnectionProfile = {
   id: "p1", name: "Fixture", host: "old.example", port: 22,
@@ -44,6 +44,44 @@ it.each(["p1", "p2"])("serializes saves to p1 and %s without swallowing failures
   expect(beforeRejection).toEqual([first]);
   expect(attemptedSaves()).toEqual([first, second]);
   expect(useProfileStore.getState()).toMatchObject({ profiles: saved, error: null });
+});
+
+it("reconciles a credential write failure before the next form starts saving", async () => {
+  const edited = { ...oldProfile, host: "edited.example" };
+  const persisted = { ...edited, updatedAt: "2026-06-01" };
+  const next = { ...oldProfile, id: "p2" };
+  const failure = new Error("vault write rejected");
+  let finishReload!: (profiles: ConnectionProfile[]) => void;
+  let reloading!: () => void;
+  const reload = new Promise<ConnectionProfile[]>((resolve) => { finishReload = resolve; });
+  const started = new Promise<void>((resolve) => { reloading = resolve; });
+  let saves = 0;
+  mockTauriInvoke.mockReset().mockImplementation(async (cmd, args) => {
+    if (cmd === "save_profile") { saves++; return args.profileData.id; }
+    if (cmd === "store_credential") throw failure;
+    if (saves === 1) { reloading(); return reload; }
+    return [persisted, next];
+  });
+  useProfileStore.setState({ profiles: [oldProfile] });
+  const { saveProfile } = useProfileStore.getState();
+  const failed = saveProfile(edited, { credentials: [
+    { userId: "u1", value: "first fixture", type: "password" },
+    { userId: "u2", value: "not written", type: "password" },
+  ] }).catch((error) => error);
+  const otherSave = saveProfile(next);
+  await started;
+  expect(mockTauriInvoke.mock.calls).toEqual([
+    ["save_profile", { profileData: edited }],
+    ["store_credential", { profileId: edited.id, userId: "u1", value: "first fixture", credentialType: "password" }],
+    ["load_profiles"],
+  ]);
+  finishReload([persisted]);
+  const error = await failed;
+  expect(error).toBeInstanceOf(ProfileCredentialWriteError);
+  expect(error).toMatchObject({ profileId: edited.id, cause: failure });
+  await expect(otherSave).resolves.toBe(next.id);
+  expect(mockTauriInvoke.mock.calls.slice(3)).toEqual([["save_profile", { profileData: next }], ["load_profiles"]]);
+  expect(useProfileStore.getState()).toMatchObject({ profiles: [persisted, next], error: null });
 });
 
 it("publishes the saved profile before refresh and does not restore an older snapshot", async () => {

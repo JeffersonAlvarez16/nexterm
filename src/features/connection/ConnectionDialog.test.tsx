@@ -38,7 +38,6 @@ const MOCK_KEYS = [
 ];
 const STABLE_PROFILES: never[] = [];
 const STABLE_SAVE = vi.fn().mockResolvedValue("profile-id-1");
-const STABLE_STORE_CRED = vi.fn();
 
 // ─── Mutable store override for edit-mode tests ────────────────────────────
 // The store mock below closes over this variable. Tests can swap it to inject
@@ -73,11 +72,11 @@ vi.mock("../../lib/i18n", () => ({
   useI18n: () => ({ t: (k: string) => k }),
 }));
 
-vi.mock("../../stores/profileStore", () => ({
+vi.mock("../../stores/profileStore", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../stores/profileStore")>(),
   useProfileStore: () => ({
     profiles: currentMockProfiles,
     saveProfile: STABLE_SAVE,
-    storeCredential: STABLE_STORE_CRED,
   }),
 }));
 
@@ -97,6 +96,11 @@ vi.mock("../../components/ui/Dialog", () => ({
 
 // ─── Import after mocks ───────────────────────────────────────────────────────
 import { ConnectionDialog } from "./ConnectionDialog";
+import { ProfileCredentialWriteError } from "../../stores/profileStore";
+
+function queuedCredentials() {
+  return STABLE_SAVE.mock.calls.map(([, options]) => options.credentials);
+}
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -301,18 +305,18 @@ describe("ConnectionDialog — key passphrase", () => {
 
     await act(async () => { fireEvent.click(screen.getByTitle("connection.testUser")); });
     expect(mockTauriInvoke).toHaveBeenCalledWith("test_connection", expect.objectContaining({ password: value }));
-    expect(STABLE_STORE_CRED).toHaveBeenCalledExactlyOnceWith("new-id", expect.any(String), value, type);
+    const expected = [{ userId: expect.any(String), value, type }];
+    expect(queuedCredentials()).toEqual([expected]);
 
-    STABLE_STORE_CRED.mockClear();
     await act(async () => { fireEvent.click(screen.getByText("connection.save")); });
-    expect(STABLE_STORE_CRED).toHaveBeenCalledExactlyOnceWith("new-id", expect.any(String), value, type);
+    expect(queuedCredentials()).toEqual([expected, expected]);
   });
 
   it("sends null and does not store an empty user secret", async () => {
     await act(async () => { fireEvent.click(screen.getByTitle("connection.testUser")); });
     expect(mockTauriInvoke).toHaveBeenCalledWith("test_connection", expect.objectContaining({ password: null }));
     await act(async () => { fireEvent.click(screen.getByText("connection.save")); });
-    expect(STABLE_STORE_CRED).not.toHaveBeenCalled();
+    expect(queuedCredentials()).toEqual([[], []]);
   });
 
   it.each([
@@ -332,7 +336,7 @@ describe("ConnectionDialog — key passphrase", () => {
     await act(async () => { fireEvent.click(screen.getByText("connection.save")); });
     const { jumpHost } = STABLE_SAVE.mock.lastCall![0];
     if (type === "passphrase") expect(jumpHost.authMethod.passphraseInKeychain).toBe(true);
-    expect(STABLE_STORE_CRED).toHaveBeenCalledExactlyOnceWith(jumpHost.id, null, value, type);
+    expect(queuedCredentials()).toEqual([[{ userId: null, value, type }]]);
   });
 
   it("clears bastion secrets when switching auth methods in either direction", () => {
@@ -379,11 +383,7 @@ describe("ConnectionDialog — key passphrase", () => {
       "test_connection",
       expect.objectContaining({ authMethodType: "publicKey", password: "s3cret" }),
     );
-    await waitFor(() =>
-      expect(STABLE_STORE_CRED).toHaveBeenCalledWith(
-        "new-id", expect.any(String), "s3cret", "passphrase",
-      ),
-    );
+    expect(queuedCredentials()).toEqual([[{ userId: expect.any(String), value: "s3cret", type: "passphrase" }]]);
   });
 
   it("stores the passphrase on save", async () => {
@@ -391,11 +391,7 @@ describe("ConnectionDialog — key passphrase", () => {
     await act(async () => {
       fireEvent.click(screen.getByText("connection.save"));
     });
-    await waitFor(() =>
-      expect(STABLE_STORE_CRED).toHaveBeenCalledWith(
-        "new-id", expect.any(String), "s3cret", "passphrase",
-      ),
-    );
+    expect(queuedCredentials()).toEqual([[{ userId: expect.any(String), value: "s3cret", type: "passphrase" }]]);
   });
 
   it("does not reuse a typed password as the key passphrase", async () => {
@@ -445,7 +441,7 @@ describe("ConnectionDialog — save and connect", () => {
     expect(onConnect).toHaveBeenCalledExactlyOnceWith("new-id", "pw", expect.any(String), {
       host: "10.0.0.1", port: 22, username: "dev", authMethod: { type: "password" },
     });
-    expect(STABLE_STORE_CRED).not.toHaveBeenCalled();
+    expect(queuedCredentials()).toEqual([[]]);
   });
 
   it("stores other users' secrets on Save & Connect", async () => {
@@ -464,7 +460,7 @@ describe("ConnectionDialog — save and connect", () => {
     const savedUsers = STABLE_SAVE.mock.calls[0]?.[0]?.users;
     const otherId = savedUsers.find((user: { username: string }) => user.username === "other").id;
     expect(otherId).not.toBe(targetId);
-    expect(STABLE_STORE_CRED).toHaveBeenCalledExactlyOnceWith("new-id", otherId, "  ", "password");
+    expect(queuedCredentials()).toEqual([[{ userId: otherId, value: "  ", type: "password" }]]);
   });
 
   it("reports a failed store for another user, keeps values, and does not connect", async () => {
@@ -475,9 +471,9 @@ describe("ConnectionDialog — save and connect", () => {
     fireEvent.change(screen.getAllByPlaceholderText("connection.passwordPlaceholder")[1]!, {
       target: { value: "other-value" },
     });
-    STABLE_STORE_CRED.mockRejectedValueOnce(new Error("disk"));
+    STABLE_SAVE.mockRejectedValueOnce(new ProfileCredentialWriteError("new-id", new Error("disk")));
     await act(async () => fireEvent.click(screen.getByText("connection.saveConnect")));
-    expect(STABLE_STORE_CRED).toHaveBeenCalledTimes(1);
+    expect(queuedCredentials()).toEqual([[{ userId: expect.any(String), value: "other-value", type: "password" }]]);
     expect(onConnect).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
     expect(screen.getByRole("alert")).toHaveTextContent(/^vault\.storeCredentialFailed$/);
@@ -497,7 +493,7 @@ describe("ConnectionDialog — save and connect", () => {
     expect(screen.getByRole("alert")).toBeVisible();
     expect(screen.getByLabelText("connection.name")).toHaveValue("srv");
     expect(screen.getByPlaceholderText("connection.passwordPlaceholder")).toHaveValue("pw");
-    expect(STABLE_STORE_CRED).not.toHaveBeenCalled();
+    expect(queuedCredentials()).toEqual([[]]);
     expect(onClose).not.toHaveBeenCalled();
     expect(onConnect).not.toHaveBeenCalled();
   });
@@ -594,6 +590,7 @@ describe("ConnectionDialog — folder field", () => {
     await waitFor(() => {
       expect(STABLE_SAVE).toHaveBeenCalledWith(
         expect.objectContaining({ folder: "staging" }),
+        expect.objectContaining({ credentials: expect.any(Array) }),
       );
     });
 
@@ -912,7 +909,7 @@ describe("ConnectionDialog — user card state", () => {
     });
 
     await waitFor(() => expect(STABLE_SAVE).toHaveBeenCalled());
-    expect(STABLE_STORE_CRED).not.toHaveBeenCalled();
+    expect(queuedCredentials()).toEqual([[]]);
   });
 
   it("exposes the auth method buttons as a segmented control", async () => {
@@ -1022,6 +1019,7 @@ describe("ConnectionDialog — user card state", () => {
             port: 22,
           }),
         }),
+        expect.objectContaining({ credentials: expect.any(Array) }),
       );
     });
 
@@ -1147,6 +1145,7 @@ describe("ConnectionDialog — user card state", () => {
             name: "Staging Server",
             environment: "staging",
           }),
+          expect.objectContaining({ credentials: expect.any(Array) }),
         );
       });
     });
@@ -1191,6 +1190,7 @@ describe("ConnectionDialog — user card state", () => {
             name: "Prod Server",
             environment: "production",
           }),
+          expect.objectContaining({ credentials: expect.any(Array) }),
         );
       });
     });
