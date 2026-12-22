@@ -31,13 +31,31 @@ Out of scope: editing or decompiling .class as text, compiling Java, signing arc
 - D6 State: archives open in memory in the backend, tied to their SSH session; no temporary files. Closing the archive or the session drops them. The window asks before losing pending changes.
 - D7 Text: strict UTF-8 only, with its BOM and line endings kept; Latin-1 is offered explicitly for .properties. Anything else is binary and is replaced, not edited.
 
+### Commands (contract between backend and interface)
+
+Fields are camelCase. `chain` is the list of entry ids from the outer archive to the open level (empty = outer). Entry ids are opaque strings, valid for the revision that returned them. Rejections of these commands are `{ code, detail? }`: engine codes (D2) plus `not_found`, `session_closed`, `stale`, `binary`, `not_utf8`, `not_encodable`, `local_file`, `io`, `cancelled`, `busy`.
+
+- `archive_open(sessionId, path, transferId, onProgress: Channel<TransferEvent>)` → `ArchiveView { archiveId, name, path, size, level: Level }`
+- `archive_level(archiveId, chain)` → `Level { revision, chain, signed, entries: Entry[], changes: PendingChange[] }`
+- `Entry { id, name (full path inside), directory, size, compressedSize, stored, modified: string | null, signature, archive: boolean, ambiguous, state: "same" | "added" | "changed" }`
+- `PendingChange { id, path: string[] (names from the outer archive), kind: "added" | "changed" | "deleted", size: number | null }`: all pending changes, at every level
+- `archive_read_text(archiveId, chain, entryId, encoding: "utf-8" | "latin-1")` → `{ text, encoding, bom, lineEnding: "lf" | "crlf" | "mixed" }`
+- `archive_write_text(archiveId, chain, entryId, text, encoding)` → `Level`
+- `archive_replace(archiveId, chain, entryId, localPath)` → `Level`
+- `archive_add(archiveId, chain, folder, localPaths, replaceExisting)` → `Level`; `duplicate_name` when an entry exists and `replaceExisting` is false
+- `archive_delete(archiveId, chain, entryIds, folders)` → `Level`
+- `archive_extract(archiveId, chain, entryIds, folders, destination, overwrite)` → `{ written, skipped: { name, code }[] }`
+- `archive_revert(archiveId, changeId)` and `archive_discard(archiveId)` → `Level` of the outer archive
+- `archive_save(archiveId, allowRemoteChange, allowMetadataChange, transferId, onProgress)` → tagged by `outcome`: `saved { path, backupPath, view: ArchiveView, warning? }`, `remoteChanged {}`, `metadataChange { detail }`, `cancelled {}`, `failed { reason: "permission" | "space" | "io", detail, paths }`, `uncertain { paths, detail }`
+- `archive_close(archiveId)`. Cancel uses the existing `sftp_cancel_transfer`.
+
 ## Tasks
 
 - T1 — S1-S13 — explorer and technical design D1-D7 — done
-- T2 — S6, S8, S11, D1-D3 — worker, branch feat/jar-editor: archive engine in Rust — in progress
-- T3 — S9, D4, D5 — worker, branch feat/jar-safe-replace (worktree): safe replacement over SFTP — in progress
-- T4 — S3-S7, S10, D6, D7 — commands and open-archive state, after T2 and T3 — pending
-- T5 — S3-S7, S10, S12, S13 — interface, after T4 — pending
+- T2 — S6, S8, S11, D1-D3 — archive engine in Rust — c8c8406; tolerance for real jars (L5) in progress
+- T3 — S9, D4, D5 — safe replacement over SFTP — done, merged into feat/jar-editor; independent review in progress
+- T4 — S3-S7, S10, D6, D7, commands contract — worker, branch feat/jar-editor, together with L5 — in progress
+- T5 — S3-S7, S10, S12, S13, commands contract — worker, branch feat/jar-ui (worktree) — in progress
 - T6 — S8, S9, S11 — independent review of T2-T5 — pending
 
 ## Log
@@ -46,3 +64,4 @@ Out of scope: editing or decompiling .class as text, compiling Java, signing arc
 - L2 (user choices): the three kinds of content in S2, less than 50 MB, and "No, empezá con los .jar" (the list has nothing else for now).
 - L3 (parent): Risk: item 1 (replaces files on servers). Limits and safety rules S7-S11 are the parent's decisions.
 - L4 (T1): `sftp_overwrite.rs` deletes its fallback backup, creates none with POSIX rename, writes the new file as 0600 and compares metadata taken while saving, so it cannot meet S9. The current editor checks only the first 8 KiB and falls back to Latin-1, so it cannot be reused without D7. `flate2 1.1.9` and `zip 4.6.1` are already in Cargo.lock.
+- L5 (parent, checked): the engine opened 6527 real .jar files from this computer (read only). 6368 passed open, no-op and edit, and `unzip -t` accepted the 254 results sampled. 159 valid files were refused: 138 because "version needed" differs between the local and central headers, 19 because the local header carries a ZIP64 extra field although the sizes are classic (lombok, tomcat-embed-websocket), 1 duplicate name and 1 file/folder collision. S11 is read as: such names open and are marked ambiguous; they cannot be changed one by one.
