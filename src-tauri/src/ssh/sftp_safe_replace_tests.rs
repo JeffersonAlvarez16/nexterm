@@ -1,12 +1,16 @@
 use super::overwrite_tests::Server;
-use super::safe_replace::{replace, Confirmations, FailureKind, Outcome, Replacement, MAX_BYTES};
+use super::safe_replace::{
+    replace, Confirmations, ContentHash, FailureKind, MetadataChange, Outcome, Replacement,
+    SavedMetadata, MAX_BYTES, TEST_CLOCK,
+};
 use russh_sftp::protocol::*;
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     io,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     task::{Context, Poll},
@@ -16,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 const TARGET: &str = "/target/app.jar";
 const LINK: &str = "/target/link.jar";
+const NEXT_TARGET: &str = "/target/next/app.jar";
 const ORIGINAL: &[u8] = b"old";
 const NEW: &[u8] = b"new jar bytes";
 
@@ -47,9 +52,17 @@ struct Options {
     lose_reply: Option<&'static str>,
     disconnect_at: Option<&'static str>,
     change_at_second: bool,
+    tamper_at: Option<(&'static str, &'static str)>,
+    move_link_at: Option<&'static str>,
     short_write: bool,
     collide: bool,
     oversize: bool,
+    hide_identity: bool,
+    seconds_per_read: u64,
+    touch_dest_during_post_backup_read: bool,
+    short_read_limit: Option<usize>,
+    original_eof_after: Option<usize>,
+    reply_latency: Option<std::time::Duration>,
 }
 
 struct Disk {
@@ -59,11 +72,36 @@ struct Disk {
     collision: Option<String>,
     options: Options,
     disconnected: Arc<AtomicBool>,
+    link_moved: bool,
+    applied_modes: Vec<(bool, u32)>,
+    clock: Arc<AtomicU64>,
+    destination_mtime: u32,
+    published: bool,
+    read_bytes: usize,
+    written_bytes: usize,
 }
 
 impl Disk {
     fn step(&mut self, name: &'static str, cancel: &CancellationToken) -> Result<(), StatusCode> {
         self.steps.push(name);
+        if self.options.move_link_at == Some(name) {
+            self.link_moved = true;
+        }
+        if let Some((when, what)) = self.options.tamper_at {
+            if when == name {
+                self.options.tamper_at = None;
+                let (_, node) = self
+                    .files
+                    .iter_mut()
+                    .find(|(path, _)| match what {
+                        "backup" => backup(path),
+                        "stage" => path.contains(".nexterm-save-"),
+                        _ => path.as_str() == TARGET,
+                    })
+                    .unwrap();
+                node.data[0] ^= 1;
+            }
+        }
         if self.options.cancel_at == Some(name) {
             cancel.cancel();
         }
@@ -149,6 +187,13 @@ impl Fixture {
                 collision: None,
                 options,
                 disconnected: Arc::default(),
+                link_moved: false,
+                applied_modes: Vec::new(),
+                clock: Arc::default(),
+                destination_mtime: 1,
+                published: false,
+                read_bytes: 0,
+                written_bytes: 0,
             })),
         }
     }
@@ -160,29 +205,49 @@ impl Fixture {
         new: &[u8],
         confirmations: Confirmations,
     ) -> (Outcome, Vec<u64>) {
-        let (client, server) = tokio::io::duplex(64 * 1024);
+        self.save_opened_at(path, None, opened, new, confirmations)
+            .await
+    }
+
+    async fn save_opened_at(
+        &self,
+        path: &str,
+        opened_canonical_path: Option<&str>,
+        opened: &[u8],
+        new: &[u8],
+        confirmations: Confirmations,
+    ) -> (Outcome, Vec<u64>) {
+        let latency = self.disk.lock().unwrap().options.reply_latency;
+        let (client, server) =
+            latency.map_or_else(|| tokio::io::duplex(64 * 1024), delayed_responses);
         let handler = Server::for_save(self.clone());
         // Each save gets its own channel. Only the files persist between saves.
-        let disconnected = {
+        let (disconnected, clock) = {
             let mut disk = self.disk.lock().unwrap();
             disk.original_opens = 0;
             disk.disconnected = Arc::default();
-            disk.disconnected.clone()
+            disk.clock = Arc::default();
+            (disk.disconnected.clone(), disk.clock.clone())
         };
         russh_sftp::server::run(Disconnect(server, disconnected), handler).await;
         let mut confirmed = Vec::new();
-        let result = replace(
-            client,
-            Replacement {
-                path,
-                opened,
-                new,
-                confirmations,
-            },
-            |n| confirmed.push(n),
-            &self.cancel,
-        )
-        .await;
+        let result = TEST_CLOCK
+            .scope(
+                clock,
+                replace(
+                    client,
+                    Replacement {
+                        path,
+                        opened_canonical_path,
+                        opened,
+                        new,
+                        confirmations,
+                    },
+                    |n| confirmed.push(n),
+                    &self.cancel,
+                ),
+            )
+            .await;
         (result, confirmed)
     }
 
@@ -196,7 +261,15 @@ impl Fixture {
         disk.step("resolve", &self.cancel)?;
         Ok(Name {
             id,
-            files: vec![File::dummy(if path == LINK { TARGET.into() } else { path })],
+            files: vec![File::dummy(if path == LINK {
+                if disk.link_moved {
+                    NEXT_TARGET.into()
+                } else {
+                    TARGET.into()
+                }
+            } else {
+                path
+            })],
         })
     }
 
@@ -259,15 +332,19 @@ impl Fixture {
             id,
             attrs: FileAttributes {
                 permissions: Some(file.mode),
-                uid: Some(file.uid),
-                gid: Some(file.gid),
+                uid: (!disk.options.hide_identity).then_some(file.uid),
+                gid: (!disk.options.hide_identity).then_some(file.gid),
                 size: Some(if path == TARGET && disk.options.oversize {
                     MAX_BYTES as u64 + 1
                 } else {
                     file.data.len() as u64
                 }),
                 atime: Some(1),
-                mtime: Some(1),
+                mtime: Some(if path == TARGET {
+                    disk.destination_mtime
+                } else {
+                    1
+                }),
                 ..FileAttributes::empty()
             },
         })
@@ -293,15 +370,30 @@ impl Fixture {
             "stage read"
         };
         disk.step(step, &self.cancel)?;
+        if offset == 0 {
+            disk.clock
+                .fetch_add(disk.options.seconds_per_read, Ordering::Relaxed);
+            if disk.published && backup(path) && disk.options.touch_dest_during_post_backup_read {
+                disk.destination_mtime = 2;
+            }
+        }
         let data = &disk.files.get(path).ok_or(StatusCode::NoSuchFile)?.data;
+        let size = if path == TARGET {
+            disk.options
+                .original_eof_after
+                .unwrap_or(data.len())
+                .min(data.len())
+        } else {
+            data.len()
+        };
         let offset = offset as usize;
-        if offset >= data.len() {
+        if offset >= size {
             return Err(StatusCode::Eof);
         }
-        Ok(Data {
-            id,
-            data: data[offset..(offset + len as usize).min(data.len())].to_vec(),
-        })
+        let len = (len as usize).min(disk.options.short_read_limit.unwrap_or(usize::MAX));
+        let response = data[offset..(offset + len).min(size)].to_vec();
+        disk.read_bytes += response.len();
+        Ok(Data { id, data: response })
     }
 
     pub(super) fn write(
@@ -324,6 +416,7 @@ impl Fixture {
         assert_eq!(file.mode & 0o7777, 0o600);
         assert_eq!(offset as usize, file.data.len());
         file.data.extend_from_slice(&bytes);
+        disk.written_bytes += bytes.len();
         outcome?;
         Err(StatusCode::Ok)
     }
@@ -375,6 +468,7 @@ impl Fixture {
         }
         if let Some(mode) = attrs.permissions {
             file.mode = 0o100000 | mode;
+            disk.applied_modes.push((backup(path), mode));
         }
         Err(StatusCode::Ok)
     }
@@ -398,6 +492,10 @@ impl Fixture {
             return StatusCode::NoSuchFile;
         };
         disk.files.insert(to.into(), node);
+        if step == "publish" {
+            disk.published = true;
+            disk.step("after publish", &self.cancel).unwrap();
+        }
         disk.lose(step)
     }
 
@@ -443,6 +541,7 @@ async fn saves_with_either_rename_strategy_and_preserves_mode_and_owner() {
                 Node::new(ORIGINAL, mode, 44, 55),
                 Options {
                     posix,
+                    no_replace: true,
                     ..Options::default()
                 },
             );
@@ -506,40 +605,502 @@ async fn resolves_link_without_replacing_it_and_refuses_nonregular_or_oversize_b
     }
 }
 
+fn hash(bytes: &[u8]) -> ContentHash {
+    Sha256::digest(bytes).into()
+}
+
 #[tokio::test]
 async fn confirmations_never_authorize_a_second_change_and_backup_the_current_file() {
     for posix in [true, false] {
         let s = fixture(posix);
-        let changed = Outcome::RemoteChanged {
-            path: TARGET.into(),
-        };
         let (outcome, progress) = s
             .save(TARGET, b"stale", NEW, Confirmations::default())
             .await;
-        assert_eq!(outcome, changed);
+        let Outcome::RemoteChanged {
+            path,
+            sha256,
+            link_moved: false,
+            backup_path: None,
+        } = outcome
+        else {
+            panic!("{outcome:?}")
+        };
+        assert_eq!((path.as_str(), sha256), (TARGET, Some(hash(ORIGINAL))));
         assert!(progress.is_empty());
         assert_original_only(&s, ORIGINAL);
         let confirm = Confirmations {
-            allow_remote_change: true,
+            allow_remote_change: sha256,
             ..Confirmations::default()
         };
         let backup = saved(s.save(TARGET, b"stale", NEW, confirm).await.0);
         assert_eq!(s.disk.lock().unwrap().files[&backup].data, ORIGINAL);
         let s = fixture(posix);
+        // Even a reversion to the bytes from opening invalidates a different
+        // version's confirmation; it is not an unversioned permission.
+        let (outcome, progress) = s
+            .save(
+                TARGET,
+                ORIGINAL,
+                NEW,
+                Confirmations {
+                    allow_remote_change: Some(hash(b"stale")),
+                    ..Confirmations::default()
+                },
+            )
+            .await;
+        assert!(
+            matches!(outcome, Outcome::RemoteChanged { sha256: Some(digest), backup_path: None, .. } if digest == hash(ORIGINAL))
+        );
+        assert!(progress.is_empty());
+        assert_original_only(&s, ORIGINAL);
         s.disk.lock().unwrap().options.change_at_second = true;
-        assert_eq!(s.save(TARGET, ORIGINAL, NEW, confirm).await.0, changed);
-        assert_original_only(&s, b"NOW");
+        let (outcome, _) = s.save(TARGET, b"stale", NEW, confirm).await;
+        let Outcome::RemoteChanged {
+            path,
+            sha256,
+            link_moved: false,
+            backup_path,
+        } = outcome
+        else {
+            panic!("{outcome:?}")
+        };
+        assert_eq!((path.as_str(), sha256), (TARGET, Some(hash(b"NOW"))));
+        if posix {
+            let disk = s.disk.lock().unwrap();
+            assert_eq!(disk.files.len(), 2);
+            assert_eq!(disk.files[TARGET].data, b"NOW");
+            assert_eq!(disk.files[backup_path.as_ref().unwrap()].data, ORIGINAL);
+        } else {
+            assert!(backup_path.is_none());
+            assert_original_only(&s, b"NOW");
+        }
     }
+}
+
+#[tokio::test]
+async fn cancellation_keeps_the_only_copy_of_the_confirmed_remote_version() {
+    for unreadable in [false, true] {
+        let s = fixture(true);
+        {
+            let mut disk = s.disk.lock().unwrap();
+            disk.options.change_at_second = true;
+            disk.options.cancel_at = Some("second open");
+            if unreadable {
+                disk.options
+                    .fail
+                    .push(("destination read", StatusCode::PermissionDenied));
+            }
+        }
+        let confirmed = Confirmations {
+            allow_remote_change: Some(hash(ORIGINAL)),
+            ..Confirmations::default()
+        };
+        let (outcome, _) = s.save(TARGET, b"stale", NEW, confirmed).await;
+        let (path, backup_path) = match outcome {
+            Outcome::Cancelled {
+                path,
+                backup_path: Some(backup_path),
+            } if !unreadable => (path, backup_path),
+            Outcome::Uncertain { paths, .. } if unreadable => {
+                (paths.destination, paths.backup.unwrap())
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(path, TARGET);
+        assert!(backup(&backup_path));
+        let disk = s.disk.lock().unwrap();
+        assert_eq!(disk.files[TARGET].data, b"NOW");
+        assert_eq!(disk.files.len(), 2);
+        assert_eq!(disk.files[&backup_path].data, ORIGINAL);
+        assert!(!disk.steps.contains(&"publish"));
+    }
+}
+
+#[tokio::test]
+async fn unchanged_attributes_do_not_hide_tampering_before_or_after_publish() {
+    for (when, what) in [
+        ("stage close", "stage"),
+        ("backup close", "backup"),
+        ("stage mode", "stage"),
+        ("backup mode", "backup"),
+        ("after publish", "destination"),
+        ("after publish", "backup"),
+    ] {
+        let s = fixture(true);
+        s.disk.lock().unwrap().options.tamper_at = Some((when, what));
+        let (outcome, _) = s
+            .save(TARGET, ORIGINAL, NEW, Confirmations::default())
+            .await;
+        assert!(
+            matches!(outcome, Outcome::Uncertain { .. }),
+            "{when} {what}: {outcome:?}"
+        );
+        let disk = s.disk.lock().unwrap();
+        if when != "after publish" {
+            assert!(!disk.steps.contains(&"publish"));
+            assert_eq!(disk.files[TARGET].data, ORIGINAL);
+            assert!(disk.files.keys().any(|path| if what == "backup" {
+                backup(path)
+            } else {
+                path.contains(".nexterm-save-")
+            }));
+        }
+    }
+}
+
+// Queue each framed response independently. Sleeping in the test server's
+// serial handler would model service time instead of round-trip latency.
+fn delayed_responses(delay: std::time::Duration) -> (DuplexStream, DuplexStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (client, client_relay) = tokio::io::duplex(128 * 1024);
+    let (server_relay, server) = tokio::io::duplex(128 * 1024);
+    let (mut requests, mut client_out) = tokio::io::split(client_relay);
+    let (mut replies, mut server_in) = tokio::io::split(server_relay);
+    let (send, mut queue) = tokio::sync::mpsc::channel::<(tokio::time::Instant, Vec<u8>)>(32);
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut requests, &mut server_in).await;
+        let _ = server_in.shutdown().await;
+    });
+    tokio::spawn(async move {
+        while let Ok(len) = replies.read_u32().await {
+            let mut packet = vec![0; len as usize];
+            if replies.read_exact(&mut packet).await.is_err()
+                || send
+                    .send((tokio::time::Instant::now() + delay, packet))
+                    .await
+                    .is_err()
+            {
+                break;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Some((ready, packet)) = queue.recv().await {
+            tokio::time::sleep_until(ready).await;
+            if client_out.write_u32(packet.len() as u32).await.is_err()
+                || client_out.write_all(&packet).await.is_err()
+            {
+                break;
+            }
+        }
+        let _ = client_out.shutdown().await;
+    });
+    (client, server)
+}
+
+#[tokio::test]
+#[ignore = "opt-in 48 MiB latency benchmark; sequential writes take about two minutes"]
+async fn save_48_mib_with_40_ms_round_trip() {
+    let size = 48 * 1024 * 1024;
+    let old = vec![7; size];
+    let new = vec![9; size];
+    let s = Fixture::new(
+        Node::new(&old, 0o640, 11, 22),
+        Options {
+            posix: true,
+            reply_latency: Some(std::time::Duration::from_millis(40)),
+            ..Options::default()
+        },
+    );
+    let start = std::time::Instant::now();
+    let backup = saved(s.save(TARGET, &old, &new, Confirmations::default()).await.0);
+    let elapsed = start.elapsed();
+    let disk = s.disk.lock().unwrap();
+    assert_eq!(disk.files[TARGET].data, new);
+    assert_eq!(disk.files[&backup].data, old);
+    assert_eq!(disk.read_bytes, 8 * size);
+    assert_eq!(disk.written_bytes, 2 * size);
+    println!(
+        "48 MiB, 40 ms RTT, 32 KiB chunks: {:?}; {} full reads, {} full writes",
+        elapsed,
+        disk.read_bytes / size,
+        disk.written_bytes / size
+    );
+}
+
+#[tokio::test]
+async fn verification_reassembles_short_replies_and_refuses_early_eof() {
+    let old = vec![7; 3 * 32 * 1024 + 13];
+    let new = vec![9; old.len()];
+    for early in [false, true] {
+        let s = Fixture::new(
+            Node::new(&old, 0o640, 11, 22),
+            Options {
+                posix: true,
+                short_read_limit: Some(17 * 1024),
+                original_eof_after: early.then_some(24 * 1024),
+                ..Options::default()
+            },
+        );
+        let (outcome, _) = s.save(TARGET, &old, &new, Confirmations::default()).await;
+        if early {
+            assert!(matches!(outcome, Outcome::Uncertain { .. }), "{outcome:?}");
+            assert_original_only(&s, &old);
+            assert!(!s.disk.lock().unwrap().steps.contains(&"stage open"));
+        } else {
+            let backup = saved(outcome);
+            let disk = s.disk.lock().unwrap();
+            assert_eq!(disk.files[TARGET].data, new);
+            assert_eq!(disk.files[&backup].data, old);
+        }
+    }
+}
+
+#[tokio::test]
+async fn destination_changed_during_stage_mode_survives() {
+    let s = fixture(true);
+    s.disk.lock().unwrap().options.tamper_at = Some(("stage mode", "destination"));
+    let (outcome, _) = s
+        .save(TARGET, ORIGINAL, NEW, Confirmations::default())
+        .await;
+    assert!(
+        matches!(
+            outcome,
+            Outcome::RemoteChanged { .. } | Outcome::Uncertain { .. }
+        ),
+        "{outcome:?}"
+    );
+    let disk = s.disk.lock().unwrap();
+    assert!(!disk.steps.contains(&"publish"));
+    assert_eq!(
+        disk.files[TARGET].data,
+        [ORIGINAL[0] ^ 1, ORIGINAL[1], ORIGINAL[2]]
+    );
+    assert!(disk
+        .files
+        .iter()
+        .any(|(path, file)| backup(path) && file.data == ORIGINAL));
+}
+
+#[tokio::test]
+async fn permission_preview_never_grants_excluded_users_access() {
+    for (mode, uid, gid, forbidden) in [(0o604, 11, 44, 0o004), (0o044, 33, 22, 0o044)] {
+        let s = Fixture::new(
+            Node::new(ORIGINAL, mode, uid, gid),
+            Options {
+                posix: true,
+                fail: vec![("owner", StatusCode::PermissionDenied)],
+                ..Options::default()
+            },
+        );
+        let (outcome, _) = s
+            .save(TARGET, ORIGINAL, NEW, Confirmations::default())
+            .await;
+        let Outcome::MetadataNotPreserved { change, .. } = outcome else {
+            panic!("{outcome:?}")
+        };
+        let disk = s.disk.lock().unwrap();
+        assert!(
+            disk.applied_modes
+                .iter()
+                .all(|(_, applied)| applied & forbidden == 0),
+            "applied: {:?}",
+            disk.applied_modes
+        );
+        assert_eq!(
+            (change.file.mode & forbidden, change.backup.mode & forbidden),
+            (0, 0)
+        );
+        assert_eq!(
+            (disk.files.len(), disk.files[TARGET].data.as_slice()),
+            (1, ORIGINAL)
+        );
+    }
+}
+
+#[tokio::test]
+async fn missing_identity_cannot_be_confirmed() {
+    let s = fixture(true);
+    s.disk.lock().unwrap().options.hide_identity = true;
+    let (outcome, _) = s
+        .save(TARGET, ORIGINAL, NEW, Confirmations::default())
+        .await;
+    let Outcome::MetadataNotPreserved {
+        change,
+        can_confirm,
+        ..
+    } = outcome
+    else {
+        panic!("{outcome:?}")
+    };
+    let (retry, _) = s
+        .save(
+            TARGET,
+            ORIGINAL,
+            NEW,
+            Confirmations {
+                allow_metadata_change: Some(change),
+                ..Confirmations::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            retry,
+            Outcome::MetadataNotPreserved {
+                can_confirm: false,
+                ..
+            }
+        ),
+        "retry: {retry:?}"
+    );
+    assert!(!can_confirm);
+    assert_original_only(&s, ORIGINAL);
+    assert!(!s.disk.lock().unwrap().steps.contains(&"publish"));
+}
+
+#[tokio::test]
+async fn cleanup_budgets_three_slow_but_valid_reads_for_large_files() {
+    let bytes = vec![7; 48 * 1024 * 1024];
+    let s = Fixture::new(
+        Node::new(&bytes, 0o640, 11, 44),
+        Options {
+            posix: true,
+            seconds_per_read: 50,
+            fail: vec![("owner", StatusCode::PermissionDenied)],
+            ..Options::default()
+        },
+    );
+    let (outcome, _) = s
+        .save(TARGET, &bytes, &bytes, Confirmations::default())
+        .await;
+    assert!(
+        matches!(
+            outcome,
+            Outcome::MetadataNotPreserved {
+                can_confirm: true,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_original_only(&s, &bytes);
+    let disk = s.disk.lock().unwrap();
+    // Metadata refusal occurs before the final prepare read. Cleanup's
+    // destination read is therefore the second open of the destination.
+    assert_eq!(
+        &disk.steps[disk.steps.len() - 2..],
+        ["second read", "remove backup"]
+    );
+    assert_eq!(disk.read_bytes, 7 * bytes.len());
+    assert_eq!(disk.clock.load(Ordering::Relaxed), 7 * 50);
+    assert!(disk.steps.contains(&"remove stage"));
+}
+
+#[tokio::test]
+async fn destination_stamp_is_rechecked_after_reading_published_backup() {
+    let s = fixture(true);
+    s.disk
+        .lock()
+        .unwrap()
+        .options
+        .touch_dest_during_post_backup_read = true;
+    let (outcome, _) = s
+        .save(TARGET, ORIGINAL, NEW, Confirmations::default())
+        .await;
+    let Outcome::Uncertain { paths, .. } = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(paths.destination, TARGET);
+    let disk = s.disk.lock().unwrap();
+    assert_eq!(disk.files[TARGET].data, NEW);
+    assert_eq!(disk.files[paths.backup.as_ref().unwrap()].data, ORIGINAL);
+}
+
+#[tokio::test]
+async fn link_moving_during_second_read_or_after_rename_is_not_a_save() {
+    for when in ["resolve", "second read", "after publish"] {
+        let s = fixture(true);
+        {
+            let mut disk = s.disk.lock().unwrap();
+            disk.options.move_link_at = Some(when);
+            disk.files
+                .insert(NEXT_TARGET.into(), Node::new(b"alt", 0o640, 11, 22));
+        }
+        let confirmed = Confirmations {
+            allow_remote_change: Some(hash(if when == "resolve" { b"alt" } else { ORIGINAL })),
+            ..Confirmations::default()
+        };
+        let (outcome, _) = s
+            .save_opened_at(LINK, Some(TARGET), ORIGINAL, NEW, confirmed)
+            .await;
+        if when != "after publish" {
+            let Outcome::RemoteChanged {
+                sha256,
+                link_moved: true,
+                backup_path: None,
+                ..
+            } = outcome
+            else {
+                panic!("{outcome:?}")
+            };
+            assert_eq!(sha256, Some(hash(b"alt")));
+            assert_eq!(s.disk.lock().unwrap().files[TARGET].data, ORIGINAL);
+        } else {
+            let Outcome::Uncertain { paths, .. } = outcome else {
+                panic!("{outcome:?}")
+            };
+            assert_eq!(paths.destination, TARGET);
+            assert_eq!(paths.current_link_target.as_deref(), Some(NEXT_TARGET));
+            let disk = s.disk.lock().unwrap();
+            assert_eq!(disk.files[TARGET].data, NEW);
+            assert_eq!(disk.files[paths.backup.as_ref().unwrap()].data, ORIGINAL);
+        }
+        assert_eq!(s.disk.lock().unwrap().files[NEXT_TARGET].data, b"alt");
+    }
+}
+
+#[tokio::test]
+async fn confirmed_owner_failure_must_not_publish_two_sealed_files() {
+    let s = Fixture::new(
+        Node::new(ORIGINAL, 0o640, 33, 44),
+        Options {
+            posix: true,
+            fail: ["owner", "stage mode", "backup mode"]
+                .into_iter()
+                .map(|step| (step, StatusCode::PermissionDenied))
+                .collect(),
+            ..Options::default()
+        },
+    );
+    let sealed = SavedMetadata {
+        uid: Some(11),
+        gid: Some(22),
+        mode: 0,
+    };
+    let change = MetadataChange {
+        file: sealed,
+        backup: sealed,
+    };
+    let confirmed = Confirmations {
+        allow_metadata_change: Some(change),
+        ..Confirmations::default()
+    };
+    let (outcome, _) = s.save(TARGET, ORIGINAL, NEW, confirmed).await;
+    assert!(
+        matches!(outcome, Outcome::MetadataNotPreserved { change: observed, can_confirm: false, .. } if observed == change),
+        "{outcome:?}"
+    );
+    assert_original_only(&s, ORIGINAL);
 }
 
 #[tokio::test]
 async fn owner_and_mode_rejections_require_explicit_confirmation() {
     for posix in [true, false] {
         for denied in ["seal", "owner", "stage mode"] {
+            let same_user = denied == "stage mode";
+            let (uid, gid) = if same_user { (11, 22) } else { (33, 44) };
+            let mode = if same_user { 0o755 } else { 0o6755 };
+            let original = SavedMetadata {
+                uid: Some(uid),
+                gid: Some(gid),
+                mode,
+            };
             let s = Fixture::new(
-                Node::new(ORIGINAL, 0o755, 33, 44),
+                Node::new(ORIGINAL, mode, uid, gid),
                 Options {
                     posix,
+                    no_replace: true,
                     fail: vec![(denied, StatusCode::PermissionDenied)],
                     ..Options::default()
                 },
@@ -547,27 +1108,68 @@ async fn owner_and_mode_rejections_require_explicit_confirmation() {
             let (outcome, _) = s
                 .save(TARGET, ORIGINAL, NEW, Confirmations::default())
                 .await;
-            assert!(
-                matches!(outcome, Outcome::MetadataNotPreserved { ref path, .. } if path == TARGET),
-                "{outcome:?}"
+            let Outcome::MetadataNotPreserved {
+                path,
+                detail,
+                change,
+                can_confirm: true,
+            } = outcome
+            else {
+                panic!("{outcome:?}")
+            };
+            assert_eq!(path, TARGET);
+            assert_eq!(
+                change.file,
+                SavedMetadata {
+                    uid: Some(11),
+                    gid: Some(22),
+                    mode: if same_user { 0o600 } else { 0o705 }
+                }
             );
+            assert_eq!(
+                change.backup,
+                if posix && !same_user {
+                    change.file
+                } else {
+                    original
+                }
+            );
+            if same_user {
+                assert!(detail.contains("owner less access"));
+            }
             assert_original_only(&s, ORIGINAL);
             let confirmation = Confirmations {
-                allow_metadata_change: true,
+                allow_metadata_change: Some(change),
                 ..Confirmations::default()
             };
+            {
+                let mut disk = s.disk.lock().unwrap();
+                disk.options.fail.clear();
+            }
+            let (retry, _) = s.save(TARGET, ORIGINAL, NEW, confirmation).await;
+            assert!(
+                matches!(retry, Outcome::MetadataNotPreserved { change: observed, can_confirm: true, .. } if observed.file == original && observed.backup == original),
+                "{retry:?}"
+            );
+            assert_original_only(&s, ORIGINAL);
+            s.disk
+                .lock()
+                .unwrap()
+                .options
+                .fail
+                .push((denied, StatusCode::PermissionDenied));
             let backup = saved(s.save(TARGET, ORIGINAL, NEW, confirmation).await.0);
             let disk = s.disk.lock().unwrap();
-            assert_eq!(
-                disk.files[TARGET].mode & 0o7777,
-                if denied == "stage mode" { 0 } else { 0o755 }
-            );
-            assert_eq!(
-                disk.files[TARGET].uid,
-                if denied == "stage mode" { 33 } else { 11 }
-            );
             assert_eq!(disk.files[&backup].data, ORIGINAL);
-            assert_eq!(disk.files[&backup].mode & 0o7777, 0o755);
+            for (node, accepted) in [
+                (&disk.files[TARGET], change.file),
+                (&disk.files[&backup], change.backup),
+            ] {
+                assert_eq!(
+                    (Some(node.uid), Some(node.gid), node.mode & 0o7777),
+                    (accepted.uid, accepted.gid, accepted.mode)
+                );
+            }
         }
     }
 }
@@ -602,6 +1204,21 @@ async fn rejected_steps_never_publish_or_leave_incomplete_files() {
         let (outcome, progress) = s
             .save(TARGET, ORIGINAL, NEW, Confirmations::default())
             .await;
+        if ["stage read", "backup read"].contains(&step) {
+            let Outcome::Uncertain { paths, .. } = outcome else {
+                panic!("{step}: {outcome:?}")
+            };
+            let disk = s.disk.lock().unwrap();
+            assert_eq!(disk.files[TARGET].data, ORIGINAL);
+            assert!(!disk.steps.contains(&"publish"));
+            let unreadable = if step == "stage read" {
+                paths.temporary
+            } else {
+                paths.backup
+            };
+            assert!(disk.files.contains_key(unreadable.as_ref().unwrap()));
+            continue;
+        }
         assert!(
             matches!(outcome, Outcome::Failed { ref path, .. } | Outcome::MetadataNotPreserved { ref path, .. } if path == TARGET),
             "{step}: {outcome:?}"
@@ -611,7 +1228,7 @@ async fn rejected_steps_never_publish_or_leave_incomplete_files() {
             assert!(matches!(
                 outcome,
                 Outcome::Failed {
-                    kind: FailureKind::PermissionOrSpace,
+                    kind: FailureKind::Other,
                     ..
                 }
             ));
@@ -662,7 +1279,8 @@ async fn cancellation_cleans_artifacts_until_publication_then_ignores_it() {
                 .await
                 .0,
             Outcome::Cancelled {
-                path: TARGET.into()
+                path: TARGET.into(),
+                backup_path: None,
             },
             "{step}"
         );
@@ -712,7 +1330,7 @@ async fn fallback_restores_original_or_reports_its_exact_recovery_path() {
         let (outcome, _) = s
             .save(TARGET, ORIGINAL, NEW, Confirmations::default())
             .await;
-        if ["restore fails", "unknown server"].contains(&scenario) {
+        if scenario == "restore fails" {
             let Outcome::Uncertain { paths, .. } = outcome else {
                 panic!("{outcome:?}")
             };
@@ -726,36 +1344,23 @@ async fn fallback_restores_original_or_reports_its_exact_recovery_path() {
                 "{scenario}: {outcome:?}"
             );
             assert_original_only(&s, ORIGINAL);
+            if scenario == "unknown server" {
+                assert_eq!(s.disk.lock().unwrap().steps, ["resolve"]);
+            }
         }
     }
 }
 
 #[tokio::test]
 async fn lost_first_rename_checks_both_names_before_restoring_or_reporting_backup() {
-    for can_restore in [true, false] {
-        let s = fixture(false);
-        {
-            let mut disk = s.disk.lock().unwrap();
-            disk.options.no_replace = can_restore;
-            disk.options.lose_reply = Some("move to backup");
-        }
-        let (outcome, _) = s
-            .save(TARGET, ORIGINAL, NEW, Confirmations::default())
-            .await;
-        assert!(s.disk.lock().unwrap().steps.contains(&"backup read"));
-        if can_restore {
-            assert!(matches!(outcome, Outcome::Failed { .. }), "{outcome:?}");
-            assert_original_only(&s, ORIGINAL);
-        } else {
-            let Outcome::Uncertain { paths, .. } = outcome else {
-                panic!("{outcome:?}")
-            };
-            assert_eq!(paths.destination, TARGET);
-            let disk = s.disk.lock().unwrap();
-            assert_eq!(disk.files.len(), 1);
-            assert_eq!(disk.files[paths.backup.as_ref().unwrap()].data, ORIGINAL);
-        }
-    }
+    let s = fixture(false);
+    s.disk.lock().unwrap().options.lose_reply = Some("move to backup");
+    let (outcome, _) = s
+        .save(TARGET, ORIGINAL, NEW, Confirmations::default())
+        .await;
+    assert!(s.disk.lock().unwrap().steps.contains(&"backup read"));
+    assert!(matches!(outcome, Outcome::Failed { .. }), "{outcome:?}");
+    assert_original_only(&s, ORIGINAL);
 }
 
 #[tokio::test]

@@ -24,6 +24,28 @@ const DEFAULT_REQUEST: u64 = 32 * 1024;
 const MAX_REQUEST: u64 = 64 * 1024;
 const FOLDER_FILES: u64 = 3;
 
+pub(super) enum ReadError {
+    OversizedReply,
+    Sftp(Error),
+    Cancelled,
+    Deadline,
+    Drain,
+}
+
+impl ReadError {
+    fn download_error(self) -> AppError {
+        match self {
+            Self::OversizedReply => {
+                AppError::Sftp("Server returned more SFTP data than requested".into())
+            }
+            Self::Sftp(error) => sftp_error("Failed to read from remote file")(error),
+            Self::Cancelled => AppError::TransferCancelled,
+            Self::Deadline => AppError::Sftp("Timed out reading remote file".into()),
+            Self::Drain => AppError::Sftp("Timed out draining in-flight SFTP requests".into()),
+        }
+    }
+}
+
 pub(super) struct BulkSession {
     session: RawSftpSession,
     read_len: u32,
@@ -182,20 +204,19 @@ impl BulkSession {
         &self,
         handle: &SftpHandle,
         start: u64,
+        len: u32,
         stop: &CancellationToken,
-    ) -> Result<Vec<u8>, AppError> {
+    ) -> Result<Vec<u8>, ReadError> {
         let mut data = Vec::new();
-        while data.len() < self.read_len as usize && !stop.is_cancelled() {
-            let remaining = self.read_len - data.len() as u32;
+        while data.len() < len as usize && !stop.is_cancelled() {
+            let remaining = len - data.len() as u32;
             match self
                 .session
                 .read(handle, start + data.len() as u64, remaining)
                 .await
             {
                 Ok(response) if response.data.len() > remaining as usize => {
-                    return Err(AppError::Sftp(
-                        "Server returned more SFTP data than requested".into(),
-                    ));
+                    return Err(ReadError::OversizedReply);
                 }
                 Ok(response) if response.data.is_empty() => break,
                 Ok(response) if data.is_empty() && response.data.len() == remaining as usize => {
@@ -203,10 +224,68 @@ impl BulkSession {
                 }
                 Ok(response) => data.extend_from_slice(&response.data),
                 Err(Error::Status(status)) if status.status_code == StatusCode::Eof => break,
-                Err(error) => return Err(sftp_error("Failed to read from remote file")(error)),
+                Err(error) => return Err(ReadError::Sftp(error)),
             }
         }
         Ok(data)
+    }
+
+    /// Read exactly the stamped size and probe EOF, without speculative reads
+    /// beyond that size. The ordered bounded window shares short-read handling
+    /// with downloads without changing their growth/EOF policy.
+    pub(super) async fn verify_read(
+        &self,
+        handle: &SftpHandle,
+        size: usize,
+        deadline: tokio::time::Instant,
+        cancel: &CancellationToken,
+        mut accept: impl FnMut(usize, &[u8]) -> bool,
+    ) -> Result<bool, ReadError> {
+        let stop = cancel.child_token();
+        let mut pending = FuturesOrdered::new();
+        let result = async {
+            let mut next = 0;
+            let mut consumed = 0;
+            while consumed < size {
+                while next < size && pending.len() < WINDOW && !stop.is_cancelled() {
+                    let len = (size - next).min(self.read_len as usize);
+                    pending.push_back(self.read_range(handle, next as u64, len as u32, &stop));
+                    next += len;
+                }
+                let data = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Err(ReadError::Cancelled),
+                    _ = tokio::time::sleep_until(deadline) => return Err(ReadError::Deadline),
+                    data = pending.next() => data.expect("bytes remaining in verification window")?,
+                };
+                let expected = (size - consumed).min(self.read_len as usize);
+                if data.len() != expected || !accept(consumed, &data) {
+                    return Ok(false);
+                }
+                consumed += expected;
+            }
+            Ok(true)
+        }
+        .await;
+        stop.cancel();
+        drain_requests(pending)
+            .await
+            .map_err(|_| ReadError::Drain)?;
+        if !result? {
+            return Ok(false);
+        }
+        if cancel.is_cancelled() {
+            return Err(ReadError::Cancelled);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ReadError::Deadline);
+        }
+        // Once sent, wait for this read's bounded protocol reply before CLOSE.
+        match self.session.read(handle, size as u64, 1).await {
+            Err(Error::Status(status)) if status.status_code == StatusCode::Eof => Ok(true),
+            Err(error) => Err(ReadError::Sftp(error)),
+            Ok(_) => Ok(false),
+        }
     }
 
     pub(super) async fn download(
@@ -231,13 +310,13 @@ impl BulkSession {
             let mut end = first_ranges * step;
             loop {
                 while !stop.is_cancelled() && next < end && pending.len() < WINDOW {
-                    pending.push_back(self.read_range(handle, next, &stop));
+                    pending.push_back(self.read_range(handle, next, self.read_len, &stop));
                     next += step;
                 }
                 let data = tokio::select! {
                     biased;
                     _ = stop.cancelled() => return Err(AppError::TransferCancelled),
-                    data = pending.next() => data.transpose()?,
+                    data = pending.next() => data.transpose().map_err(ReadError::download_error)?,
                 };
                 let Some(data) = data else {
                     // The file grew beyond the original estimate.

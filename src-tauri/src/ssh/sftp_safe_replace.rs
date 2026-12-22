@@ -6,6 +6,7 @@ use russh_sftp::{
     client::{error::Error, RawSftpSession},
     protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode},
 };
+use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     time::Instant,
@@ -13,21 +14,40 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    bulk::BulkSession,
+    bulk::{BulkSession, ReadError},
     is_no_such_file,
     overwrite::{self, FileStamp},
     EXCLUSIVE_WRITE,
 };
 
+pub type ContentHash = [u8; 32];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavedMetadata {
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    /// Unix permission and special bits, excluding the file type.
+    pub mode: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetadataChange {
+    pub file: SavedMetadata,
+    pub backup: SavedMetadata,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Confirmations {
-    /// Accept the server snapshot taken at the start of this attempt only.
-    pub allow_remote_change: bool,
-    pub allow_metadata_change: bool,
+    /// Authorize only this exact remote version at the start of an attempt.
+    pub allow_remote_change: Option<ContentHash>,
+    /// Authorize only the exact resulting metadata for both files.
+    pub allow_metadata_change: Option<MetadataChange>,
 }
 
 pub struct Replacement<'a> {
     pub path: &'a str,
+    /// Canonical target observed when opening, if the caller recorded it.
+    pub opened_canonical_path: Option<&'a str>,
     pub opened: &'a [u8],
     pub new: &'a [u8],
     pub confirmations: Confirmations,
@@ -36,13 +56,15 @@ pub struct Replacement<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryPaths {
     pub destination: String,
+    /// Where the requested path now resolves if it moved during publication.
+    pub current_link_target: Option<String>,
     pub temporary: Option<String>,
     pub backup: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureKind {
-    /// SFTP v3 has no specific disk-full status. Servers can use generic FAILURE.
+    /// Explicit permission denial. Generic SFTP v3 FAILURE is `Other`.
     PermissionOrSpace,
     TooLarge,
     NotRegularFile,
@@ -56,10 +78,17 @@ pub enum Outcome {
     },
     RemoteChanged {
         path: String,
+        /// Absent if a stable regular-file version could not be observed.
+        sha256: Option<ContentHash>,
+        link_moved: bool,
+        backup_path: Option<String>,
     },
     MetadataNotPreserved {
         path: String,
         detail: String,
+        change: MetadataChange,
+        /// False if the observed state must not be published even on confirmation.
+        can_confirm: bool,
     },
     Failed {
         path: String,
@@ -68,6 +97,7 @@ pub enum Outcome {
     },
     Cancelled {
         path: String,
+        backup_path: Option<String>,
     },
     /// Do not blindly retry. Check the destination and any reported artifacts.
     Uncertain {
@@ -79,10 +109,24 @@ pub enum Outcome {
 /// D3's archive limit. There is at most one additional full-file buffer.
 pub const MAX_BYTES: usize = 200 * 1024 * 1024;
 const PREPARE_TIME: Duration = Duration::from_secs(20 * 60);
-const RECOVERY_READ_TIME: Duration = Duration::from_secs(2 * 60);
+const RECOVERY_READ_BASE: Duration = Duration::from_secs(2 * 60);
+const RECOVERY_READ_MAX: Duration = Duration::from_secs(20 * 60);
+const RECOVERY_PER_BLOCK: Duration = Duration::from_millis(50);
+const PUBLISH_VERIFY_TIME: Duration = Duration::from_secs(10 * 60);
 const BACKUP_NAMES: u32 = 100;
 const MODE_BITS: u32 = 0o7777;
 const PRIVATE_MODE: u32 = 0o600;
+
+// Budget for a slow server even if it only processes one negotiated READ
+// block per round trip. The base covers metadata calls, EOF and short reads.
+fn recovery_read_time(bulk: &BulkSession, bytes: usize) -> Duration {
+    let blocks = bytes.div_ceil(bulk.read_len() as usize);
+    RECOVERY_READ_BASE
+        .saturating_add(
+            RECOVERY_PER_BLOCK.saturating_mul(u32::try_from(blocks).unwrap_or(u32::MAX)),
+        )
+        .min(RECOVERY_READ_MAX)
+}
 
 /// Save using a dedicated, open SSH SFTP subsystem stream (before SFTP INIT).
 /// The caller verifies the archive before calling; this function verifies the
@@ -114,7 +158,7 @@ pub async fn replace(
         })?;
         let result = save(&bulk, &input, &mut attempt, &budget, progress).await;
         if let Err(fault) = result {
-            return Err(attempt.clean_up(bulk.raw(), fault).await);
+            return Err(attempt.clean_up(&bulk, fault).await);
         }
         result
     }
@@ -123,6 +167,22 @@ pub async fn replace(
         Ok(backup_path) => Outcome::Saved { backup_path },
         Err(fault) => attempt.outcome(fault),
     }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static TEST_CLOCK: std::sync::Arc<std::sync::atomic::AtomicU64>;
+}
+
+fn budget_now() -> Instant {
+    let now = Instant::now();
+    #[cfg(test)]
+    if let Ok(seconds) =
+        TEST_CLOCK.try_with(|clock| clock.load(std::sync::atomic::Ordering::Relaxed))
+    {
+        return now + Duration::from_secs(seconds);
+    }
+    now
 }
 
 struct Budget<'a> {
@@ -134,13 +194,13 @@ impl<'a> Budget<'a> {
     fn new(cancel: &'a CancellationToken, time: Duration) -> Self {
         Self {
             cancel,
-            deadline: Instant::now() + time,
+            deadline: budget_now() + time,
         }
     }
 
     fn check(&self) -> Result<(), Fault> {
         super::check_transfer_cancelled(self.cancel).map_err(|_| Fault::Cancelled)?;
-        if Instant::now() >= self.deadline {
+        if budget_now() >= self.deadline {
             return Err(Fault::other(
                 "Timed out preparing or verifying the replacement",
             ));
@@ -151,8 +211,15 @@ impl<'a> Budget<'a> {
 
 #[derive(Debug)]
 enum Fault {
-    Changed,
-    Metadata(String),
+    Changed {
+        sha256: Option<ContentHash>,
+        link_moved: bool,
+    },
+    Metadata {
+        detail: String,
+        change: MetadataChange,
+        can_confirm: bool,
+    },
     NotRegular,
     TooLarge,
     Cancelled,
@@ -165,8 +232,12 @@ impl Fault {
         Self::Failed(FailureKind::Other, detail.into())
     }
 
+    fn changed(sha256: Option<ContentHash>, link_moved: bool) -> Self {
+        Self::Changed { sha256, link_moved }
+    }
+
     fn sftp(operation: &str, path: &str, error: Error) -> Self {
-        let kind = if matches!(&error, Error::Status(s) if matches!(s.status_code, StatusCode::PermissionDenied | StatusCode::Failure))
+        let kind = if matches!(&error, Error::Status(s) if s.status_code == StatusCode::PermissionDenied)
         {
             FailureKind::PermissionOrSpace
         } else {
@@ -177,8 +248,10 @@ impl Fault {
 
     fn detail(&self) -> &str {
         match self {
-            Self::Changed => "The remote file changed",
-            Self::Metadata(detail) | Self::Failed(_, detail) | Self::Uncertain(detail) => detail,
+            Self::Changed { .. } => "The remote file changed",
+            Self::Metadata { detail, .. } | Self::Failed(_, detail) | Self::Uncertain(detail) => {
+                detail
+            }
             Self::NotRegular => "Destination is not a regular file",
             Self::TooLarge => "File exceeds the 200 MiB save limit",
             Self::Cancelled => "Save cancelled",
@@ -186,26 +259,114 @@ impl Fault {
     }
 }
 
-struct Artifact {
-    path: String,
-    stamp: Option<FileStamp>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Content {
+    size: usize,
+    sha256: ContentHash,
 }
 
-impl Artifact {
-    fn new(path: String) -> Self {
-        Self { path, stamp: None }
-    }
-
-    async fn intact(&self, raw: &RawSftpSession) -> bool {
-        match self.stamp {
-            Some(stamp) => stamp.matches(raw, &self.path).await,
-            None => false,
+impl Content {
+    fn of(bytes: &[u8]) -> Self {
+        Self {
+            size: bytes.len(),
+            sha256: Sha256::digest(bytes).into(),
         }
     }
 }
 
+#[derive(Clone, Copy)]
+struct Evidence {
+    stamp: FileStamp,
+    content: Content,
+}
+
+impl Evidence {
+    async fn verify(
+        self,
+        bulk: &BulkSession,
+        path: &str,
+        budget: &Budget<'_>,
+    ) -> Result<bool, Fault> {
+        self.verify_with_close(bulk, path, budget, true).await
+    }
+
+    async fn verify_with_close(
+        self,
+        bulk: &BulkSession,
+        path: &str,
+        budget: &Budget<'_>,
+        require_close: bool,
+    ) -> Result<bool, Fault> {
+        let mut hash = Sha256::new();
+        let read = inspect(
+            bulk,
+            path,
+            self.stamp,
+            self.content.size,
+            budget,
+            require_close,
+            |_, data| {
+                hash.update(data);
+                true
+            },
+        )
+        .await?;
+        Ok(read && ContentHash::from(hash.finalize()) == self.content.sha256)
+    }
+}
+
+struct Artifact {
+    path: String,
+    evidence: Option<Evidence>,
+    complete: bool,
+}
+
+impl Artifact {
+    fn new(path: String) -> Self {
+        Self {
+            path,
+            evidence: None,
+            complete: false,
+        }
+    }
+
+    async fn verified(&self, bulk: &BulkSession, budget: &Budget<'_>) -> Result<bool, Fault> {
+        match self.evidence {
+            Some(proof) => proof.verify(bulk, &self.path, budget).await,
+            None => Ok(false),
+        }
+    }
+
+    async fn removal_check(&self, bulk: &BulkSession, budget: &Budget<'_>) -> RemovalCheck {
+        if let Some(proof) = self.evidence {
+            // This handle was opened only to read. An explicit rejection of
+            // CLOSE does not alter the bytes we read or authorize any write.
+            if matches!(
+                proof
+                    .verify_with_close(bulk, &self.path, budget, false)
+                    .await,
+                Ok(true)
+            ) {
+                return RemovalCheck::Matching(proof);
+            }
+        }
+        if overwrite::absent(bulk.raw(), &self.path).await {
+            RemovalCheck::Absent
+        } else {
+            RemovalCheck::Unknown
+        }
+    }
+}
+
+enum RemovalCheck {
+    Matching(Evidence),
+    Absent,
+    Unknown,
+}
+
 struct Attempt {
     destination: String,
+    current_link_target: Option<String>,
     stage: Option<Artifact>,
     backup: Option<Artifact>,
     keep_stage: bool,
@@ -216,6 +377,7 @@ impl Attempt {
     fn new(path: &str) -> Self {
         Self {
             destination: path.into(),
+            current_link_target: None,
             stage: None,
             backup: None,
             keep_stage: false,
@@ -223,36 +385,86 @@ impl Attempt {
         }
     }
 
-    async fn clean_up(&mut self, raw: &RawSftpSession, fault: Fault) -> Fault {
-        let mut left_files = false;
-        if let Some(stage) = &self.stage {
-            if !self.keep_stage {
-                if overwrite::cleanup_stage(raw, &stage.path, stage.stamp).await {
-                    left_files = true;
-                } else {
-                    self.stage = None;
+    async fn clean_up(&mut self, bulk: &BulkSession, fault: Fault) -> Fault {
+        let cancel = CancellationToken::new();
+        let stage_bytes = self
+            .stage
+            .as_ref()
+            .filter(|_| !self.keep_stage)
+            .and_then(|stage| stage.evidence)
+            .map_or(0, |proof| proof.content.size);
+        let backup_bytes = self
+            .backup
+            .as_ref()
+            .filter(|_| !self.keep_backup)
+            .map_or(0, |backup| {
+                backup.evidence.map_or(0, |proof| {
+                    proof.content.size * if backup.complete { 2 } else { 1 }
+                })
+            });
+        let budget = Budget::new(
+            &cancel,
+            recovery_read_time(bulk, stage_bytes + backup_bytes),
+        );
+        let mut uncertain = false;
+        let raw = bulk.raw();
+        if let Some(stage) = self.stage.as_ref().filter(|_| !self.keep_stage) {
+            let removed = match stage.removal_check(bulk, &budget).await {
+                RemovalCheck::Matching(proof) => {
+                    !overwrite::cleanup_stage(raw, &stage.path, Some(proof.stamp)).await
+                }
+                RemovalCheck::Absent => true,
+                RemovalCheck::Unknown => false,
+            };
+            if removed {
+                self.stage = None;
+            } else {
+                uncertain = true;
+            }
+        }
+        if let Some(backup) = self.backup.as_ref().filter(|_| !self.keep_backup) {
+            match backup.removal_check(bulk, &budget).await {
+                RemovalCheck::Absent => self.backup = None,
+                RemovalCheck::Unknown => uncertain = true,
+                RemovalCheck::Matching(proof) => {
+                    let removable = if backup.complete {
+                        // Read the destination immediately before cleanup; the
+                        // presence or stamp of a regular file is not evidence
+                        // that the backed-up version still exists there.
+                        match observe(bulk, &self.destination, &budget, |_, _| {}).await {
+                            Ok(observed) => {
+                                let original_exists = observed.is_some_and(|original| {
+                                    original.proof.content == proof.content
+                                });
+                                if !original_exists
+                                    && !matches!(fault, Fault::Changed { .. } | Fault::Cancelled)
+                                {
+                                    uncertain = true;
+                                }
+                                original_exists
+                            }
+                            Err(_) => {
+                                uncertain = true;
+                                false
+                            }
+                        }
+                    } else {
+                        // An incomplete copy is not our only complete recovery file.
+                        true
+                    };
+                    if removable {
+                        if overwrite::cleanup_stage(raw, &backup.path, Some(proof.stamp)).await {
+                            uncertain = true;
+                        } else {
+                            self.backup = None;
+                        }
+                    }
                 }
             }
         }
-        if let Some(backup) = &self.backup {
-            if !self.keep_backup {
-                // Do not remove a copy that might be the only remaining original.
-                let destination_exists = raw
-                    .lstat(&self.destination)
-                    .await
-                    .is_ok_and(|reply| FileStamp::from_attrs(&reply.attrs).is_some());
-                if destination_exists
-                    && !overwrite::cleanup_stage(raw, &backup.path, backup.stamp).await
-                {
-                    self.backup = None;
-                } else {
-                    left_files = true;
-                }
-            }
-        }
-        if left_files {
+        if uncertain {
             Fault::Uncertain(format!(
-                "{}; could not confirm cleanup of remote artifacts",
+                "{}; could not safely confirm cleanup of remote artifacts",
                 fault.detail()
             ))
         } else {
@@ -262,15 +474,31 @@ impl Attempt {
 
     fn outcome(self, fault: Fault) -> Outcome {
         let path = self.destination;
+        let backup_path = self.backup.map(|item| item.path);
         match fault {
-            Fault::Changed => Outcome::RemoteChanged { path },
-            Fault::Metadata(detail) => Outcome::MetadataNotPreserved { path, detail },
-            Fault::Cancelled => Outcome::Cancelled { path },
+            Fault::Changed { sha256, link_moved } => Outcome::RemoteChanged {
+                path,
+                sha256,
+                link_moved,
+                backup_path,
+            },
+            Fault::Metadata {
+                detail,
+                change,
+                can_confirm,
+            } => Outcome::MetadataNotPreserved {
+                path,
+                detail,
+                change,
+                can_confirm,
+            },
+            Fault::Cancelled => Outcome::Cancelled { path, backup_path },
             Fault::Uncertain(detail) => Outcome::Uncertain {
                 paths: RecoveryPaths {
                     destination: path,
+                    current_link_target: self.current_link_target,
                     temporary: self.stage.map(|item| item.path),
-                    backup: self.backup.map(|item| item.path),
+                    backup: backup_path,
                 },
                 detail,
             },
@@ -291,7 +519,7 @@ impl Attempt {
 async fn resolve(raw: &RawSftpSession, path: &str) -> Result<String, Fault> {
     let reply = raw.realpath(path).await.map_err(|error| {
         if is_no_such_file(&error) {
-            Fault::Changed
+            Fault::changed(None, false)
         } else {
             Fault::sftp("Resolve", path, error)
         }
@@ -336,31 +564,26 @@ async fn read_content(
     budget: &Budget<'_>,
     mut accept: impl FnMut(usize, &[u8]) -> bool,
 ) -> Result<bool, Fault> {
-    let mut offset = 0;
-    loop {
-        budget.check()?;
-        let remaining = size - offset;
-        let len = remaining.clamp(1, bulk.read_len() as usize) as u32;
-        let reply = bulk.raw().read(handle, offset as u64, len).await;
-        budget.check()?;
-        match reply {
-            Ok(reply)
-                if reply.data.len() <= remaining
-                    && !reply.data.is_empty()
-                    && reply.data.len() <= len as usize =>
-            {
-                if !accept(offset, &reply.data) {
-                    return Ok(false);
-                }
-                offset += reply.data.len();
+    budget.check()?;
+    let deadline = Instant::now() + budget.deadline.saturating_duration_since(budget_now());
+    let read = bulk
+        .verify_read(handle, size, deadline, budget.cancel, |offset, data| {
+            budget.check().is_ok() && accept(offset, data)
+        })
+        .await
+        .map_err(|error| match error {
+            ReadError::Cancelled => Fault::Cancelled,
+            ReadError::Deadline => Fault::other(format!("Timed out reading '{path}'")),
+            ReadError::Drain => {
+                Fault::other(format!("Could not drain verification reads for '{path}'"))
             }
-            Ok(_) => return Ok(false),
-            Err(Error::Status(status)) if status.status_code == StatusCode::Eof => {
-                return Ok(remaining == 0)
-            }
-            Err(error) => return Err(Fault::sftp("Read", path, error)),
-        }
-    }
+            ReadError::OversizedReply => Fault::other(format!(
+                "Server returned more data than requested for '{path}'"
+            )),
+            ReadError::Sftp(error) => Fault::sftp("Read", path, error),
+        })?;
+    budget.check()?;
+    Ok(read)
 }
 
 async fn inspect(
@@ -369,6 +592,7 @@ async fn inspect(
     stamp: FileStamp,
     size: usize,
     budget: &Budget<'_>,
+    require_close: bool,
     accept: impl FnMut(usize, &[u8]) -> bool,
 ) -> Result<bool, Fault> {
     budget.check()?;
@@ -399,12 +623,13 @@ async fn inspect(
         Ok(FileStamp::from_attrs(&attrs) == Some(stamp))
     }
     .await;
-    let close = bulk
-        .finish(handle, false)
-        .await
-        .map_err(|error| Fault::sftp("Close verified file", path, error));
+    let close = bulk.finish(handle, false).await;
     let matched = result?;
-    close?;
+    if let Err(error) = close {
+        if require_close || overwrite::uncertain(&error) {
+            return Err(Fault::sftp("Close verified file", path, error));
+        }
+    }
     budget.check()?;
     if !matched {
         return Ok(false);
@@ -420,17 +645,66 @@ async fn lstat_matches(raw: &RawSftpSession, path: &str, stamp: FileStamp) -> Re
     }
 }
 
-fn matches_bytes(expected: &[u8]) -> impl FnMut(usize, &[u8]) -> bool + '_ {
-    |offset, data| expected.get(offset..offset + data.len()) == Some(data)
+struct Observation {
+    attrs: FileAttributes,
+    proof: Evidence,
 }
 
-/// Form private, exclusive copies, keep the handle's last known stamp for
-/// cleanup, and never trust WRITE enqueueing, a size alone, or CLOSE alone.
+/// Observe the named file under a fresh stamp. Unlike validating a known
+/// artifact, this can identify a new version with different attributes.
+async fn observe(
+    bulk: &BulkSession,
+    path: &str,
+    budget: &Budget<'_>,
+    mut consume: impl FnMut(usize, &[u8]),
+) -> Result<Option<Observation>, Fault> {
+    budget.check()?;
+    let raw = bulk.raw();
+    let attrs = match raw.lstat(path).await {
+        Ok(reply) => reply.attrs,
+        Err(error) if is_no_such_file(&error) => return Ok(None),
+        Err(error) => return Err(Fault::sftp("Stat for observation", path, error)),
+    };
+    let (stamp, size) = snapshot(&attrs)?;
+    let mut hash = Sha256::new();
+    let stable = inspect(bulk, path, stamp, size, budget, true, |_, data| {
+        consume(size, data);
+        hash.update(data);
+        true
+    })
+    .await?;
+    if stable {
+        Ok(Some(Observation {
+            attrs,
+            proof: Evidence {
+                stamp,
+                content: Content {
+                    size,
+                    sha256: hash.finalize().into(),
+                },
+            },
+        }))
+    } else if overwrite::absent(raw, path).await {
+        Ok(None)
+    } else {
+        Err(Fault::Uncertain(format!(
+            "Could not read a stable version of '{path}'"
+        )))
+    }
+}
+
+async fn current_hash(bulk: &BulkSession, path: &str, budget: &Budget<'_>) -> Option<ContentHash> {
+    observe(bulk, path, budget, |_, _| {})
+        .await
+        .ok()
+        .flatten()
+        .map(|observed| observed.proof.content.sha256)
+}
+
 struct Copies<'a> {
     bulk: &'a BulkSession,
-    original: &'a FileAttributes,
+    original: SavedMetadata,
     budget: &'a Budget<'a>,
-    allow_metadata_change: bool,
 }
 
 impl Copies<'_> {
@@ -439,22 +713,22 @@ impl Copies<'_> {
         tracked: &mut Option<Artifact>,
         path: String,
         bytes: &[u8],
+        expected: Content,
         mut progress: impl FnMut(u64),
     ) -> Result<bool, Fault> {
         self.budget.check()?;
         let bulk = self.bulk;
         let raw = bulk.raw();
-        let attrs = FileAttributes {
-            permissions: Some(PRIVATE_MODE),
-            ..FileAttributes::empty()
-        };
         let handle = match bulk
-            .open_with_attrs(&path, EXCLUSIVE_WRITE | OpenFlags::READ, attrs)
+            .open_with_attrs(
+                &path,
+                EXCLUSIVE_WRITE | OpenFlags::READ,
+                permissions(PRIVATE_MODE),
+            )
             .await
         {
             Ok(handle) => handle,
             Err(error) if overwrite::uncertain(&error) => {
-                // OPEN may have created a file. Without its handle, don't unlink it.
                 *tracked = Some(Artifact::new(path.clone()));
                 return Err(Fault::sftp("Create exclusive private file", &path, error));
             }
@@ -468,9 +742,9 @@ impl Copies<'_> {
         let artifact = tracked.insert(Artifact::new(path.clone()));
         let mut write_unsettled = false;
         let result = async {
-            let attrs = self.fstat(artifact, &handle).await?;
-            if attrs.permissions.expect("file stamp includes mode") & MODE_BITS & !PRIVATE_MODE != 0
-            {
+            let attrs = self.attrs(&path, &handle).await?;
+            snapshot(&attrs)?;
+            if SavedMetadata::from(&attrs).mode & !PRIVATE_MODE != 0 {
                 return Err(Fault::other(format!(
                     "Exclusive file '{path}' was not created private"
                 )));
@@ -488,140 +762,145 @@ impl Copies<'_> {
                 offset += count;
                 progress(count);
             }
-            self.budget.check()?;
-            let attrs = self.fstat(artifact, &handle).await?;
-            if !artifact
-                .stamp
-                .is_some_and(|stamp| stamp.has_size(bytes.len() as u64))
-                || !read_content(
-                    bulk,
-                    &path,
-                    &handle,
-                    bytes.len(),
-                    self.budget,
-                    matches_bytes(bytes),
-                )
-                .await?
-            {
-                return Err(Fault::other(format!("Read-back did not match '{path}'")));
-            }
-            self.set_metadata(artifact, &handle, attrs).await?;
-            if !artifact
-                .stamp
-                .is_some_and(|stamp| stamp.has_size(bytes.len() as u64))
-            {
+            let (stamp, size) = snapshot(&self.attrs(&path, &handle).await?)?;
+            if size != expected.size {
                 return Err(Fault::other(format!(
-                    "Size changed while setting metadata of '{path}'"
+                    "Write did not produce the expected length for '{path}'"
                 )));
             }
-            Ok(())
+            // Record the expected version after all WRITE statuses, not an
+            // observed hash. Both finalization and cleanup read and compare
+            // it before trusting the copy. This avoids an immediate duplicate
+            // of the full private read just before changing its metadata.
+            artifact.evidence = Some(Evidence {
+                stamp,
+                content: expected,
+            });
+            artifact.complete = true;
+            self.budget.check()
         }
         .await;
-        if result.is_err() && !write_unsettled {
-            // A rejected WRITE may have written some bytes before failing.
-            // Snapshot the actual handle, not whatever is now at the pathname.
-            let _ = self.fstat(artifact, &handle).await;
+        if result.is_err() && !write_unsettled && artifact.evidence.is_none() {
+            // A failed write can leave a prefix behind. Fingerprint the known
+            // handle, without confusing the partial copy with a recovery copy.
+            let cancel = CancellationToken::new();
+            let recovery = Budget::new(&cancel, recovery_read_time(bulk, expected.size));
+            if let Ok(proof) = self.capture(&path, &handle, &recovery).await {
+                artifact.complete = proof.content == expected;
+                artifact.evidence = Some(proof);
+            }
         }
         let close = bulk
             .finish(handle, result.is_ok())
             .await
             .map_err(|error| Fault::sftp("Finish", &path, error));
-        if write_unsettled {
-            // No trustworthy snapshot after that WRITE, even if CLOSE replied.
-            artifact.stamp = None;
-        }
         result?;
         close?;
         self.budget.check()?;
         Ok(true)
     }
 
-    async fn fstat(
-        &self,
-        file: &mut Artifact,
-        handle: &SftpHandle,
-    ) -> Result<FileAttributes, Fault> {
-        let attrs = self
-            .bulk
+    async fn attrs(&self, path: &str, handle: &SftpHandle) -> Result<FileAttributes, Fault> {
+        self.bulk
             .fstat(handle)
             .await
-            .map_err(|error| Fault::sftp("Stat open file", &file.path, error))?;
-        file.stamp = FileStamp::from_attrs(&attrs);
-        if file.stamp.is_none() {
-            return Err(Fault::other(format!("No usable stamp for '{}'", file.path)));
+            .map_err(|error| Fault::sftp("Stat open file", path, error))
+    }
+
+    async fn capture(
+        &self,
+        path: &str,
+        handle: &SftpHandle,
+        budget: &Budget<'_>,
+    ) -> Result<Evidence, Fault> {
+        budget.check()?;
+        let (stamp, size) = snapshot(&self.attrs(path, handle).await?)?;
+        let mut hash = Sha256::new();
+        let read = read_content(self.bulk, path, handle, size, budget, |_, data| {
+            hash.update(data);
+            true
+        })
+        .await?;
+        if !read || FileStamp::from_attrs(&self.attrs(path, handle).await?) != Some(stamp) {
+            return Err(Fault::other(format!(
+                "Could not read consistent bytes from '{path}'"
+            )));
         }
-        Ok(attrs)
+        Ok(Evidence {
+            stamp,
+            content: Content {
+                size,
+                sha256: hash.finalize().into(),
+            },
+        })
+    }
+
+    async fn finalize(&self, file: &mut Artifact) -> Result<AppliedMetadata, Fault> {
+        let bulk = self.bulk;
+        self.budget.check()?;
+        let handle = bulk
+            .open_with_attrs(&file.path, OpenFlags::READ, FileAttributes::empty())
+            .await
+            .map_err(|error| Fault::sftp("Open for final metadata", &file.path, error))?;
+        let result = async {
+            let before = self.attrs(&file.path, &handle).await?;
+            let expected = file.evidence.expect("verified private copy");
+            let actual = self.capture(&file.path, &handle, self.budget).await?;
+            if FileStamp::from_attrs(&before) != Some(expected.stamp)
+                || actual.stamp != expected.stamp
+                || actual.content != expected.content
+            {
+                return Err(Fault::Uncertain(format!(
+                    "Private copy '{}' changed before setting its metadata",
+                    file.path
+                )));
+            }
+            self.set_metadata(file, &handle, SavedMetadata::from(&before))
+                .await
+        }
+        .await;
+        let close = bulk
+            .finish(handle, false)
+            .await
+            .map_err(|error| Fault::sftp("Close after setting metadata", &file.path, error));
+        let applied = result?;
+        close?;
+        Ok(applied)
     }
 
     async fn set_metadata(
         &self,
         file: &mut Artifact,
         handle: &SftpHandle,
-        mut attrs: FileAttributes,
-    ) -> Result<(), Fault> {
+        mut actual: SavedMetadata,
+    ) -> Result<AppliedMetadata, Fault> {
         let original = self.original;
-        let same_owner = |attrs: &FileAttributes| {
-            original.uid.is_some()
-                && original.gid.is_some()
-                && (attrs.uid, attrs.gid) == (original.uid, original.gid)
-        };
-        if !same_owner(&attrs) {
-            let mut reason = "Server did not report both owner and group".into();
+        let mut sealed = false;
+        if !actual.same_identity(original) {
             if let Some((uid, gid)) = original.uid.zip(original.gid) {
-                // 0600 is private while we own the copy. Revoke even owner access
-                // before transferring it to another user; set the final mode last.
-                let can_transfer = if attrs.uid != Some(uid) && mode_of(&attrs) != 0 {
-                    let result;
-                    (attrs, result) = self.set_attrs(file, handle, permissions(0)).await?;
-                    reason = format!(
-                        "cannot make the copy inaccessible before changing owner: {}",
-                        status_detail(&result)
-                    );
-                    mode_of(&attrs) == 0
-                } else {
-                    true
-                };
-                if can_transfer {
+                // Do not allow the eventual owner to read the stage before
+                // final permissions are applied, including during chown.
+                if actual.uid != Some(uid) && actual.mode != 0 {
+                    actual = self.set_attrs(file, handle, permissions(0)).await?;
+                    sealed = actual.mode == 0;
+                }
+                if actual.uid == Some(uid) || actual.mode == 0 {
                     let owner = FileAttributes {
                         uid: Some(uid),
                         gid: Some(gid),
                         ..FileAttributes::empty()
                     };
-                    let result;
-                    (attrs, result) = self.set_attrs(file, handle, owner).await?;
-                    reason = status_detail(&result);
+                    actual = self.set_attrs(file, handle, owner).await?;
                 }
             }
-            if !same_owner(&attrs) && !self.allow_metadata_change {
-                return Err(Fault::Metadata(format!(
-                    "Cannot keep owner and group of '{}': {reason}",
-                    file.path
-                )));
-            }
         }
-        let mode = mode_of(original);
-        if mode_of(&attrs) != mode {
-            let result;
-            (attrs, result) = self.set_attrs(file, handle, permissions(mode)).await?;
-            // Confirmation can accept a different mode, but not grant broader
-            // group/other access or special bits than on the original.
-            if mode_of(&attrs) != mode
-                && (!self.allow_metadata_change || mode_of(&attrs) & !mode & 0o7077 != 0)
-            {
-                return Err(Fault::Metadata(format!(
-                    "Cannot keep mode of '{}': {}",
-                    file.path,
-                    status_detail(&result)
-                )));
-            }
+        let intended = actual.safe_mode(original);
+        if actual.mode != intended {
+            actual = self.set_attrs(file, handle, permissions(intended)).await?;
         }
-        if !self.allow_metadata_change && !same_owner(&attrs) {
-            return Err(Fault::Metadata(format!(
-                "Owner or group changed when setting mode of '{}'",
-                file.path
-            )));
-        }
-        Ok(())
+        // Recompute from observed identity, not from assumed results of chown.
+        let safe = !(sealed && actual.mode == 0) && actual.mode & !actual.safe_mode(original) == 0;
+        Ok(AppliedMetadata { actual, safe })
     }
 
     async fn set_attrs(
@@ -629,23 +908,72 @@ impl Copies<'_> {
         file: &mut Artifact,
         handle: &SftpHandle,
         desired: FileAttributes,
-    ) -> Result<(FileAttributes, Result<(), Error>), Fault> {
+    ) -> Result<SavedMetadata, Fault> {
         self.budget.check()?;
-        let result = self.bulk.raw().fsetstat(handle, desired).await.map(drop);
-        // Confirmation can accept an explicit refusal, not an in-flight change.
-        if let Err(error) = &result {
-            if overwrite::uncertain(error) {
-                return Err(Fault::sftp("Set metadata", &file.path, error.clone()));
+        if let Err(error) = self.bulk.raw().fsetstat(handle, desired).await {
+            if overwrite::uncertain(&error) {
+                return Err(Fault::sftp("Set metadata", &file.path, error));
             }
+            // An explicit rejection can still have applied some attributes.
         }
-        let observed = self.fstat(file, handle).await?;
+        let observed = self.attrs(&file.path, handle).await?;
+        let (stamp, size) = snapshot(&observed)?;
+        let proof = file.evidence.as_mut().expect("verified private copy");
+        if size != proof.content.size {
+            return Err(Fault::Uncertain(format!(
+                "Size changed while setting metadata of '{}'",
+                file.path
+            )));
+        }
+        proof.stamp = stamp;
         self.budget.check()?;
-        Ok((observed, result))
+        Ok(SavedMetadata::from(&observed))
     }
 }
 
-fn mode_of(attrs: &FileAttributes) -> u32 {
-    attrs.permissions.expect("file stamp includes mode") & MODE_BITS
+impl From<&FileAttributes> for SavedMetadata {
+    fn from(attrs: &FileAttributes) -> Self {
+        Self {
+            uid: attrs.uid,
+            gid: attrs.gid,
+            mode: attrs.permissions.expect("regular-file stamp includes mode") & MODE_BITS,
+        }
+    }
+}
+
+impl SavedMetadata {
+    fn identity_known(self) -> bool {
+        self.uid.is_some() && self.gid.is_some()
+    }
+
+    fn same_identity(self, original: Self) -> bool {
+        self.identity_known() && (self.uid, self.gid) == (original.uid, original.gid)
+    }
+
+    fn safe_mode(self, original: Self) -> u32 {
+        let mut mode = original.mode;
+        if self.gid.is_none() || self.gid != original.gid {
+            // Members of the old group may now fall into 'other'. They
+            // must not inherit permissions previously denied to their class.
+            mode &= !0o070;
+            mode &= 0o7770 | ((original.mode >> 3) & 0o007);
+        }
+        if self.uid.is_none() || self.uid != original.uid {
+            // The old owner may fall into either lower class. POSIX selects
+            // a single class, so a lower class could originally allow more.
+            let owner_bits = (original.mode >> 6) & 0o007;
+            mode &= 0o7700 | (owner_bits << 3) | owner_bits;
+        }
+        if !self.same_identity(original) {
+            mode &= !0o6000;
+        }
+        mode
+    }
+}
+
+struct AppliedMetadata {
+    actual: SavedMetadata,
+    safe: bool,
 }
 
 fn permissions(mode: u32) -> FileAttributes {
@@ -655,11 +983,46 @@ fn permissions(mode: u32) -> FileAttributes {
     }
 }
 
-fn status_detail(result: &Result<(), Error>) -> String {
-    match result {
-        Ok(()) => "server did not apply the requested attributes".into(),
-        Err(error) => error.to_string(),
+fn check_metadata(
+    original: SavedMetadata,
+    stage: AppliedMetadata,
+    backup: AppliedMetadata,
+    confirmed: Option<MetadataChange>,
+) -> Result<(), Fault> {
+    let change = MetadataChange {
+        file: stage.actual,
+        backup: backup.actual,
+    };
+    let preserved = change
+        == (MetadataChange {
+            file: original,
+            backup: original,
+        })
+        && original.identity_known();
+    let identity_known = [original, change.file, change.backup]
+        .into_iter()
+        .all(SavedMetadata::identity_known);
+    let can_confirm = identity_known && stage.safe && backup.safe;
+    if can_confirm && confirmed.map_or(preserved, |approval| approval == change) {
+        return Ok(());
     }
+    let owner_access_reduced = [change.file, change.backup]
+        .iter()
+        .any(|attrs| original.mode & !attrs.mode & 0o700 != 0);
+    let detail = if !identity_known {
+        "The server did not report an owner or group needed to confirm these metadata changes"
+    } else if !can_confirm {
+        "The file or backup would keep the temporary seal or unsafe permissions; this cannot be confirmed"
+    } else if owner_access_reduced {
+        "The resulting permissions give the owner less access than the original"
+    } else {
+        "The resulting file or backup metadata differs from the original or the confirmed result"
+    };
+    Err(Fault::Metadata {
+        detail: detail.into(),
+        change,
+        can_confirm,
+    })
 }
 
 async fn save(
@@ -672,107 +1035,119 @@ async fn save(
     let raw = bulk.raw();
     let path = resolve(raw, input.path).await?;
     attempt.destination.clone_from(&path);
-    budget.check()?;
-    let attrs = raw
-        .lstat(&path)
-        .await
-        .map_err(|error| {
-            if is_no_such_file(&error) {
-                Fault::Changed
-            } else {
-                Fault::sftp("Stat destination", &path, error)
-            }
-        })?
-        .attrs;
-    let (original, size) = snapshot(&attrs)?;
-    let mut current = Vec::with_capacity(size);
-    if !inspect(bulk, &path, original, size, budget, |_, chunk| {
-        current.extend_from_slice(chunk);
-        true
+    if input
+        .opened_canonical_path
+        .is_some_and(|opened| opened != path)
+    {
+        let hash = current_hash(bulk, &path, budget).await;
+        budget.check()?;
+        return Err(Fault::changed(hash, true));
+    }
+    let caps = bulk.rename_capabilities();
+    if !caps.posix && !caps.plain_no_replace() {
+        return Err(Fault::other(
+            "Server does not advertise a known no-replace SFTP rename implementation",
+        ));
+    }
+    let mut current = Vec::new();
+    let observed = observe(bulk, &path, budget, |size, data| {
+        if current.capacity() == 0 {
+            current.reserve_exact(size);
+        }
+        current.extend_from_slice(data);
     })
     .await?
-        || (current != input.opened && !input.confirmations.allow_remote_change)
-    {
-        return Err(Fault::Changed);
+    .ok_or_else(|| Fault::changed(None, false))?;
+    let original = observed.proof;
+    let remote_accepted = input
+        .confirmations
+        .allow_remote_change
+        .map_or(current == input.opened, |sha| {
+            sha == original.content.sha256
+        });
+    if !remote_accepted {
+        return Err(Fault::changed(Some(original.content.sha256), false));
     }
+    let metadata = SavedMetadata::from(&observed.attrs);
     let copies = Copies {
         bulk,
-        original: &attrs,
+        original: metadata,
         budget,
-        allow_metadata_change: input.confirmations.allow_metadata_change,
     };
     let staged = overwrite::sibling(&path, "save");
     if !copies
-        .create(&mut attempt.stage, staged, input.new, progress)
+        .create(
+            &mut attempt.stage,
+            staged,
+            input.new,
+            Content::of(input.new),
+            progress,
+        )
         .await?
     {
         return Err(Fault::other(
             "Exclusive temporary filename is already in use",
         ));
     }
-    let atomic = bulk.rename_capabilities().posix;
-    let stem = format!("{path}.nexterm-{}", Utc::now().format("%Y%m%d-%H%M%S"));
-    let mut selected = None;
-    for sequence in 0..BACKUP_NAMES {
-        budget.check()?;
-        let candidate = if sequence == 0 {
-            format!("{stem}.bak")
-        } else {
-            format!("{stem}-{sequence}.bak")
-        };
-        if atomic {
-            if copies
-                .create(&mut attempt.backup, candidate.clone(), &current, |_| {})
-                .await?
-            {
-                selected = Some(candidate);
-                break;
+    let backup = prepare_backup(&copies, attempt, &path, &current, original.content).await?;
+    let backup_metadata = match attempt.backup.as_mut() {
+        Some(backup) => {
+            let result = copies.finalize(backup).await?;
+            // Read the finalized backup first; don't make the payload
+            // accessible while reading and checking the backup.
+            if result.safe {
+                verify_copy(backup, bulk, budget).await?;
             }
-        } else {
-            match raw.lstat(&candidate).await {
-                Err(error) if is_no_such_file(&error) => {
-                    selected = Some(candidate);
-                    break;
-                }
-                Err(error) => return Err(Fault::sftp("Check backup name", &candidate, error)),
-                Ok(_) => continue,
-            }
+            result
         }
+        None => AppliedMetadata {
+            actual: metadata,
+            safe: true,
+        },
+    };
+    // Keep the stage private through the original and backup checks, and
+    // change its permissions only in the final pre-publication phase.
+    let stage = attempt.stage.as_mut().expect("stage created");
+    let stage_metadata = copies.finalize(stage).await?;
+    check_metadata(
+        metadata,
+        stage_metadata,
+        backup_metadata,
+        input.confirmations.allow_metadata_change,
+    )?;
+
+    verify_copy(stage, bulk, budget).await?;
+
+    // This is the last full read before publication. A writer could have
+    // changed the destination without changing the stamp during either copy's
+    // metadata checks and read-back.
+    let second = observe(bulk, &path, budget, |_, _| {}).await?;
+    check_link(bulk, input.path, &path, budget).await?;
+    if !second.as_ref().is_some_and(|file| {
+        file.proof.stamp == original.stamp && file.proof.content == original.content
+    }) {
+        return Err(Fault::changed(
+            second.map(|file| file.proof.content.sha256),
+            false,
+        ));
     }
-    let backup = selected
-        .ok_or_else(|| Fault::other(format!("All backup names for '{stem}' are in use")))?;
-    budget.check()?;
-    if resolve(raw, input.path).await? != path
-        || !inspect(
-            bulk,
-            &path,
-            original,
-            current.len(),
-            budget,
-            matches_bytes(&current),
-        )
-        .await?
+    if !stage
+        .evidence
+        .expect("stage verified")
+        .stamp
+        .matches(raw, &stage.path)
+        .await
     {
-        return Err(Fault::Changed);
-    }
-    budget.check()?;
-    let stage = attempt.stage.as_ref().expect("stage created");
-    if !stage.intact(raw).await {
-        return Err(Fault::other(format!(
-            "Temporary file '{}' changed or could not be verified",
+        return Err(Fault::Uncertain(format!(
+            "Temporary file '{}' changed before publication",
             stage.path
         )));
     }
-    if atomic {
-        if !attempt
-            .backup
-            .as_ref()
-            .expect("backup created")
-            .intact(raw)
-            .await
-        {
-            return Err(Fault::other(format!(
-                "Backup '{backup}' changed or could not be verified"
+    if let Some(artifact) = &attempt.backup {
+        let proof = artifact.evidence.expect("backup verified");
+        if !lstat_matches(raw, &artifact.path, proof.stamp).await? {
+            return Err(Fault::Uncertain(format!(
+                "Backup '{backup}' changed before publication"
             )));
         }
     } else if !overwrite::absent(raw, &backup).await {
@@ -780,142 +1155,196 @@ async fn save(
             "Backup name '{backup}' is no longer free"
         )));
     }
-    if !lstat_matches(raw, &path, original).await? {
-        return Err(Fault::Changed);
+
+    let unchanged = lstat_matches(raw, &path, original.stamp).await?;
+    // Resolve again after the final artifact checks, before sending a rename.
+    check_link(bulk, input.path, &path, budget).await?;
+    if !unchanged {
+        return Err(Fault::changed(None, false));
     }
     budget.check()?;
-    publish(bulk, attempt, &current, original, backup, input.new).await
+    publish(bulk, input.path, attempt, original, backup).await
+}
+
+async fn check_link(
+    bulk: &BulkSession,
+    requested: &str,
+    expected: &str,
+    budget: &Budget<'_>,
+) -> Result<(), Fault> {
+    let resolved = resolve(bulk.raw(), requested).await?;
+    if resolved != expected {
+        let hash = current_hash(bulk, &resolved, budget).await;
+        budget.check()?;
+        return Err(Fault::changed(hash, true));
+    }
+    Ok(())
+}
+
+async fn verify_copy(
+    file: &Artifact,
+    bulk: &BulkSession,
+    budget: &Budget<'_>,
+) -> Result<(), Fault> {
+    if file.verified(bulk, budget).await? {
+        Ok(())
+    } else {
+        Err(Fault::Uncertain(format!(
+            "Bytes or metadata of '{}' changed",
+            file.path
+        )))
+    }
+}
+
+async fn prepare_backup(
+    copies: &Copies<'_>,
+    attempt: &mut Attempt,
+    path: &str,
+    current: &[u8],
+    expected: Content,
+) -> Result<String, Fault> {
+    let bulk = copies.bulk;
+    let stem = format!("{path}.nexterm-{}", Utc::now().format("%Y%m%d-%H%M%S"));
+    for sequence in 0..BACKUP_NAMES {
+        copies.budget.check()?;
+        let candidate = if sequence == 0 {
+            format!("{stem}.bak")
+        } else {
+            format!("{stem}-{sequence}.bak")
+        };
+        if bulk.rename_capabilities().posix {
+            if copies
+                .create(
+                    &mut attempt.backup,
+                    candidate.clone(),
+                    current,
+                    expected,
+                    |_| {},
+                )
+                .await?
+            {
+                return Ok(candidate);
+            }
+        } else {
+            match bulk.raw().lstat(&candidate).await {
+                Err(error) if is_no_such_file(&error) => return Ok(candidate),
+                Err(error) => return Err(Fault::sftp("Check backup name", &candidate, error)),
+                Ok(_) => continue,
+            }
+        }
+    }
+    Err(Fault::other(format!(
+        "All backup names for '{stem}' are in use"
+    )))
 }
 
 async fn publish(
     bulk: &BulkSession,
+    requested: &str,
     attempt: &mut Attempt,
-    current: &[u8],
-    original: FileStamp,
+    original: Evidence,
     backup: String,
-    new: &[u8],
 ) -> Result<String, Fault> {
     // No caller cancellation after this point, including between fallback renames.
     let raw = bulk.raw();
     let path = &attempt.destination;
     let stage = attempt.stage.as_ref().expect("stage created");
-    let staged = stage.stamp.expect("verified stage stamp");
-    let caps = bulk.rename_capabilities();
-    let recovery_cancel = CancellationToken::new();
-    let recovery_budget = Budget::new(&recovery_cancel, RECOVERY_READ_TIME);
-    if !caps.posix {
-        // Plain SFTP v3 RENAME is specified to refuse an existing destination.
-        // There is no atomic no-replace capability probe for arbitrary servers.
+    let staged = stage.evidence.expect("stage verified");
+    let atomic = bulk.rename_capabilities().posix;
+    let cancel = CancellationToken::new();
+    let recovery = Budget::new(&cancel, PUBLISH_VERIFY_TIME);
+    if !atomic {
+        // There is no protocol guarantee that an arbitrary server advertising
+        // OpenSSH extensions actually implements v3 no-replace RENAME.
         let moved = raw.rename(path, &backup).await;
-        match moved {
-            Ok(_) => {}
-            Err(error) if overwrite::uncertain(&error) => {
-                attempt.keep_backup = true;
-                attempt.backup = Some(Artifact {
-                    path: backup.clone(),
-                    stamp: Some(original),
-                });
-                let at_destination = inspect(
-                    bulk,
-                    path,
-                    original,
-                    current.len(),
-                    &recovery_budget,
-                    matches_bytes(current),
-                )
-                .await;
-                let at_backup = inspect(
-                    bulk,
+        if let Err(error) = &moved {
+            if !overwrite::uncertain(error) {
+                return Err(Fault::sftp(
+                    "Move original to backup",
                     &backup,
-                    original,
-                    current.len(),
-                    &recovery_budget,
-                    matches_bytes(current),
-                )
-                .await;
-                // A missing or unchanged destination alone does not prove that
-                // a request with a lost reply cannot still take effect. Restore
-                // only after reading the original at the backup name; never
-                // go on to publish following an ambiguous first rename.
-                if matches!(at_destination, Ok(false)) && matches!(at_backup, Ok(true)) {
-                    let failure =
-                        Fault::sftp("Lost reply moving original to backup", &backup, error);
-                    return Err(restore(
-                        bulk,
-                        attempt,
-                        current,
-                        original,
-                        &recovery_budget,
-                        failure,
-                    )
-                    .await);
-                }
-                return Err(Fault::Uncertain(format!(
-                    "Lost reply moving '{path}' to its backup: {error}"
-                )));
+                    error.clone(),
+                ));
             }
-            Err(error) => return Err(Fault::sftp("Move original to backup", &backup, error)),
         }
         attempt.keep_backup = true;
         attempt.backup = Some(Artifact {
             path: backup.clone(),
-            stamp: Some(original),
+            evidence: Some(original),
+            complete: true,
         });
-        if !original.matches(raw, &backup).await || !overwrite::absent(raw, path).await {
+        if let Err(error) = moved {
+            let destination = original.verify(bulk, path, &recovery).await;
+            let backed_up = original.verify(bulk, &backup, &recovery).await;
+            if matches!(destination, Ok(false)) && matches!(backed_up, Ok(true)) {
+                let fault = Fault::sftp("Lost reply moving original to backup", &backup, error);
+                return Err(restore(bulk, attempt, original, &recovery, fault).await);
+            }
+            return Err(Fault::Uncertain(format!(
+                "Lost reply moving '{path}' to its backup: {error}"
+            )));
+        }
+        if !matches!(original.verify(bulk, &backup, &recovery).await, Ok(true))
+            || !overwrite::absent(raw, path).await
+        {
             return Err(Fault::Uncertain(
-                "Could not verify that the original moved to the backup".into(),
+                "Could not read back the original at the backup path".into(),
             ));
         }
-        if !stage.intact(raw).await {
-            let failure = Fault::other(format!(
+        if !matches!(stage.verified(bulk, &recovery).await, Ok(true)) {
+            let fault = Fault::other(format!(
                 "Temporary file '{}' changed before publishing",
                 stage.path
             ));
-            return Err(restore(bulk, attempt, current, original, &recovery_budget, failure).await);
+            return Err(restore(bulk, attempt, original, &recovery, fault).await);
         }
     }
-    let published = if caps.posix {
+
+    let replied = if atomic {
         overwrite::posix_rename(raw, &stage.path, path).await
     } else {
         raw.rename(&stage.path, path).await.map(drop)
     };
-    let saved = match published {
-        Ok(()) => staged.matches(raw, path).await,
-        Err(error) if overwrite::uncertain(&error) => {
-            // Compare the data, not just size/mtime. An identical old file at
-            // the destination is not enough: our stage must also have moved.
-            matches!(
-                inspect(
-                    bulk,
-                    path,
-                    staged,
-                    new.len(),
-                    &recovery_budget,
-                    matches_bytes(new)
-                )
-                .await,
-                Ok(true)
-            ) && overwrite::absent(raw, &stage.path).await
-        }
-        Err(error) => {
-            let failure = Fault::sftp("Publish temporary file to", path, error);
-            return Err(if caps.posix {
-                failure
+    if let Err(error) = replied {
+        if !overwrite::uncertain(&error) {
+            let fault = Fault::sftp("Publish temporary file to", path, error);
+            return Err(if atomic {
+                fault
             } else {
-                restore(bulk, attempt, current, original, &recovery_budget, failure).await
+                restore(bulk, attempt, original, &recovery, fault).await
             });
         }
-    };
+    }
     attempt.keep_stage = true;
     attempt.keep_backup = true;
-    if saved
-        && attempt
+
+    // Even an acknowledged rename is not evidence about the destination's
+    // contents. Read both names, and do not infer identity from a stamp alone.
+    let new_matches = matches!(staged.verify(bulk, path, &recovery).await, Ok(true));
+    let backup_matches = matches!(
+        attempt
             .backup
             .as_ref()
-            .expect("backup exists before publication")
-            .intact(raw)
-            .await
-    {
+            .expect("backup exists before publishing")
+            .verified(bulk, &recovery)
+            .await,
+        Ok(true)
+    );
+    let stage_absent = overwrite::absent(raw, &stage.path).await;
+    match resolve(raw, requested).await {
+        Ok(now) if now != *path => {
+            let detail = format!("'{requested}' moved from '{path}' to '{now}' during publication");
+            attempt.current_link_target = Some(now);
+            return Err(Fault::Uncertain(detail));
+        }
+        Err(fault) => {
+            return Err(Fault::Uncertain(format!(
+                "Could not resolve '{requested}' after publication to '{path}': {}",
+                fault.detail()
+            )))
+        }
+        _ => {}
+    }
+    if new_matches && backup_matches && stage_absent && staged.stamp.matches(raw, path).await {
         Ok(backup)
     } else {
         Err(Fault::Uncertain(format!(
@@ -927,8 +1356,7 @@ async fn publish(
 async fn restore(
     bulk: &BulkSession,
     attempt: &mut Attempt,
-    current: &[u8],
-    original: FileStamp,
+    original: Evidence,
     budget: &Budget<'_>,
     failure: Fault,
 ) -> Fault {
@@ -938,31 +1366,14 @@ async fn restore(
         .backup
         .as_ref()
         .expect("original moved before restoration");
-    // Share the overwrite path's conservative no-replace restoration policy.
-    if backup.intact(raw).await
+    if matches!(backup.verified(bulk, budget).await, Ok(true))
         && overwrite::can_restore(raw, path, bulk.rename_capabilities()).await
     {
-        let restored = match raw.rename(&backup.path, path).await {
-            Ok(_) => {
-                original.matches(raw, path).await && overwrite::absent(raw, &backup.path).await
-            }
-            Err(error) if overwrite::uncertain(&error) => {
-                matches!(
-                    inspect(
-                        bulk,
-                        path,
-                        original,
-                        current.len(),
-                        budget,
-                        matches_bytes(current)
-                    )
-                    .await,
-                    Ok(true)
-                ) && overwrite::absent(raw, &backup.path).await
-            }
-            Err(_) => false,
-        };
-        if restored {
+        let reply = raw.rename(&backup.path, path).await;
+        if (reply.is_ok() || matches!(&reply, Err(error) if overwrite::uncertain(error)))
+            && matches!(original.verify(bulk, path, budget).await, Ok(true))
+            && overwrite::absent(raw, &backup.path).await
+        {
             attempt.backup = None;
             return failure;
         }
