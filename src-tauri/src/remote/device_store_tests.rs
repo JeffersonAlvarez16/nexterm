@@ -540,6 +540,50 @@ async fn reset_in_a_locked_folder_offers_the_disable_retry_only_while_enabled() 
 }
 
 #[tokio::test]
+async fn repair_with_an_unsafe_folder_offers_the_disable_retry() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, data) = data();
+    let remote = RemoteAccess::with_store(file_store(&data, Arc::default()));
+    let vault = tests::test_vault(&data);
+    let parent = data.join("remote");
+    let bytes = paired(Uuid::new_v4());
+    remote.store().write(&bytes).unwrap();
+    save_setting(&parent, true).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).unwrap();
+    let result = remote.repair(&data, &vault).await;
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(result.is_err());
+    assert_eq!(fs::read(registry_path(&data)).unwrap(), bytes);
+    assert!(load_setting(&parent).unwrap());
+    assert!(remote.disable_pending.load(Relaxed));
+    remote.disable(&data).await.unwrap();
+    assert!(!load_setting(&parent).unwrap());
+    assert!(!remote.disable_pending.load(Relaxed));
+}
+
+#[tokio::test]
+async fn rollback_failure_after_access_was_saved_as_off_does_not_offer_the_retry() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, data) = data();
+    let remote = RemoteAccess::with_store(file_store(&data, Arc::default()));
+    let parent = data.join("remote");
+    remote.store().write(&paired(Uuid::new_v4())).unwrap();
+    save_setting(&parent, true).unwrap();
+    let result = remote
+        .reset_for_vault(&data, || {
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o500))?;
+            Err(AppError::Other("Injected vault deletion failure".into()))
+        })
+        .await;
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(result.is_err());
+    assert!(!load_setting(&parent).unwrap());
+    assert!(!remote.disable_pending.load(Relaxed));
+}
+
+#[tokio::test]
 async fn registry_is_already_invalid_when_vault_deletion_starts_and_rolls_back_on_error() {
     let (_dir, data) = data();
     let parent = data.join("remote");

@@ -351,17 +351,25 @@ impl RemoteAccess {
     ) -> Result<(), AppError> {
         let mut active = self.active.lock().await;
         let repair_only = commit_vault.is_none();
-        if repair_only {
-            let _io = lock(&SETTINGS_IO)?;
+        let checked = if repair_only {
             // The vault and active-slot locks also fence pairing, revocation
             // and lifecycle writes until the selected recovery commits.
-            if !settings_damaged(&data.join("remote"))? && !self.store().needs_repair()? {
+            let damaged = (|| -> Result<bool, AppError> {
+                let _io = lock(&SETTINGS_IO)?;
+                Ok(settings_damaged(&data.join("remote"))? || self.store().needs_repair()?)
+            })();
+            if matches!(damaged, Ok(false)) {
                 return Ok(());
             }
-        }
+            damaged.map(drop)
+        } else {
+            Ok(())
+        };
         stop_listener(active.take()).await;
         let audit = self.audit_at(data);
+        let mut saved_off = false;
         let result = (|| {
+            checked?;
             let _io = lock(&SETTINGS_IO)?;
             let has_parent = match fs::symlink_metadata(&audit.parent) {
                 Ok(_) => {
@@ -388,6 +396,7 @@ impl RemoteAccess {
                     .inspect_err(|_| self.disable_pending.store(true, Relaxed))?;
             }
             self.disable_pending.store(false, Relaxed);
+            saved_off = true;
             let mut commit = || match commit_vault.take() {
                 Some(commit_vault) => commit_vault(),
                 None => Ok(()),
@@ -401,6 +410,7 @@ impl RemoteAccess {
         // on disk with the listener stopped. Offer the retry unless it is known
         // to be off; damaged settings have their own recovery action.
         if result.is_err()
+            && !saved_off
             && !matches!(load_setting(&audit.parent), Ok(false))
             && !matches!(settings_damaged(&audit.parent), Ok(true))
         {
