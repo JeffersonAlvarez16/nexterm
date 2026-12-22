@@ -300,3 +300,10 @@ describe("AppLayout — sidebar resize handle", () => {
     expect(layout.style.getPropertyValue("--sidebar-width")).toBe("");
   });
 });
+
+it("never hides the connect button behind hover", () => {
+  for (const css of [globalsCss, shellCss]) {
+    const hiding = [...css.matchAll(/([^{}]+)\{[^{}]*opacity:\s*0;[^{}]*\}/g)].map(([, selector]) => selector);
+    expect(hiding.filter((selector) => selector?.includes(".lp-action-btn-connect"))).toEqual([]);
+  }
+});

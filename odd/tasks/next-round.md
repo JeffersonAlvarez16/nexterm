@@ -30,6 +30,9 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - S21: encrypted PEM with an unsupported cipher returns a clear KeyError naming the cipher and suggesting conversion with `ssh-keygen -p`.
 - S22: exporting with credentials, or importing a file that contains them, with a locked vault returns VaultLocked and changes nothing. Partial import errors are shown to the user.
 
+- S23: a remembered secret is stored after authentication only if the profile still has the same server, bastion and login as when the attempt started, and no newer secret for that user was saved meanwhile.
+- S24: async work started in the profile form never changes the form after it was closed or loaded another profile. A cancelled save does not connect and reports late errors as a toast; a cancelled connection test saves nothing.
+
 ## Tasks
 
 - T1 — S1, S5 — worker: release.yml builds universal extra binaries (lipo) before bundling, signs them, keeps the verify step — pending
@@ -40,7 +43,8 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 
 - T6 — S6-S13 — worker: fix the credential review findings — 38ea6b8; second review pending
 - T7 — S14 — parent: visible connect button, double click, Save & Connect
-- T8 — S15-S22 — worker: fix the second review findings — done, third review pending
+- T8 — S15-S22 — worker: fix the second review findings — f4727df; third review rejected it (B1, B2)
+- T9 — S14, S23, S24 — parent: third review fixes and the connect button — fourth review pending
 
 ## Log
 
@@ -52,3 +56,4 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - L6 (user, verbatim): "No sale nada el error ni muestra nada o que debo hacer" / "No se conecta nada desde el programa desde la terminal ya se conectó" / "Ahora se conectó directo". Cause: clicking a profile only expands it and the connect button was hidden until hover (user drives the Mac from a phone). Engine verified against a local sshd with an encrypted RSA-4096 key.
 - L7 (verifier, d000bc7): not approved. Root cause of the silent failure found: Dialog.tsx calls onClose on the native close event after a programmatic close, so submitting AuthPrompt ran cancelConnect and the session was dropped without a message (pre-existing, also in 0.5.0). This corrects L6: the hidden connect button was a separate usability problem. Specs S15-S22.
 - L8 (decision, parent): S16 covers the target user only. The bastion secret is still stored on save, as before, because connect resolves it from the vault only; deferring it is a follow-up (commands/connection.rs, ssh/session.rs).
+- L9 (verifier, f4727df): S15 confirmed, but two credential races (S23, S24) and shell.css still hid the connect button. The real app (isolated copy, local sshd, encrypted RSA key) opened the session after typing the passphrase. Accepted follow-up: a dialog reopened and dismissed with Escape before the previous native close event may notify twice; no current consumer is affected.

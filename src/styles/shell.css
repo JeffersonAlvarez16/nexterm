@@ -463,7 +463,7 @@
 
 @media (hover: hover) and (pointer: fine) {
   .sidebar .sidebar-live-row:not(:hover, :focus-within) :is(.lp-elapsed, .sidebar-live-disconnect, .lp-action-btn-overflow[aria-expanded="false"]),
-  .sidebar .lp-profile-row:not(:hover, :focus-within) :is(.lp-drag-handle, .lp-action-btn-overflow[aria-expanded="false"], .lp-action-btn-connect:not(:disabled, [aria-expanded="true"])) {
+  .sidebar .lp-profile-row:not(:hover, :focus-within) :is(.lp-drag-handle, .lp-action-btn-overflow[aria-expanded="false"]) {
     opacity: 0;
   }
 

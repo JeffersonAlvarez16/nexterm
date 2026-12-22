@@ -6,7 +6,7 @@ import { useCallback, useRef, useState } from "react";
 import { Channel } from "@tauri-apps/api/core";
 import { tauriInvoke } from "../../lib/tauri";
 import { useSessionStore } from "../../stores/sessionStore";
-import { useProfileStore } from "../../stores/profileStore";
+import { credentialRevision, useProfileStore } from "../../stores/profileStore";
 import { isVaultLockedError } from "../../stores/profileErrors";
 import { useToastStore } from "../../stores/toastStore";
 import { useTerminal } from "../terminal/useTerminal";
@@ -36,6 +36,8 @@ type AuthRequest = Exclude<SessionStateEvent, { event: "stateChanged" }>;
 const QUEUED_CONNECT_TIMEOUT_MS = 180_000;
 
 interface ConnectionAttempt {
+	/** Credential writes seen for this user when the attempt started. */
+	credentialRevision: number;
 	profile: ConnectionProfile;
 	user: UserCredential;
 	phase: "connecting" | "password" | "retryingPassword" | "cancelled";
@@ -102,6 +104,19 @@ interface UseConnectionReturn {
 	 *  not overwrite the prompt the user is still looking at. */
 	waitForPendingPassword: () => Promise<void>;
 	runStartupCommands: (sessionId: string, commands: string[]) => Promise<void>;
+}
+
+/** The user may edit the profile while authentication is pending. The secret
+ *  that worked is only worth keeping if the profile still points to the same
+ *  server and login, and no newer secret was saved meanwhile. */
+function isSecretStillCurrent({ profile, user, credentialRevision: started }: ConnectionAttempt): boolean {
+	const current = useProfileStore.getState().profiles.find((p) => p.id === profile.id);
+	const currentUser = current?.users.find((u) => u.id === user.id);
+	if (!current || !currentUser) return false;
+	const target = (p: typeof profile, u: typeof user) =>
+		JSON.stringify([p.host, p.port, p.jumpHost ?? null, u.username, u.authMethod]);
+	return target(current, currentUser) === target(profile, user)
+		&& credentialRevision(profile.id, user.id) === started;
 }
 
 export function useConnection(
@@ -202,7 +217,7 @@ export function useConnection(
 				}
 
 				connected = true;
-				if (remember && password) {
+				if (remember && password && isSecretStillCurrent(attempt)) {
 					void storeCredential(
 						profile.id,
 						user.id,
@@ -306,7 +321,14 @@ export function useConnection(
 
 				let release!: () => void;
 				const finished = new Promise<void>((resolve) => { release = resolve; });
-				const attempt: ConnectionAttempt = { profile, user, phase: "connecting", finished, release };
+				const attempt: ConnectionAttempt = {
+					profile,
+					user,
+					credentialRevision: credentialRevision(profile.id, user.id),
+					phase: "connecting",
+					finished,
+					release,
+				};
 				activeAttemptRef.current = attempt;
 				setConnectionTarget(attempt);
 				setConnectError(null);

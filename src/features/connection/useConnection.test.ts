@@ -8,6 +8,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, renderHook, act, fireEvent, screen } from "@testing-library/react";
 import { AuthPrompt } from "./AuthPrompt";
+import { ConnectionDialog } from "./ConnectionDialog";
 import { MfaChallengeDialog } from "./MfaChallengeDialog";
 import { en } from "../../lib/i18n/en";
 import { escapeNativeDialog, flushNativeDialogEvents, installNativeDialog } from "../../test/nativeDialog";
@@ -1168,4 +1169,80 @@ describe("useConnection — runStartupCommands", () => {
 		);
 		expect(writeCalls).toHaveLength(1);
 	});
+});
+
+it("a late Save & Connect cannot replace a newer password", async () => {
+  installNativeDialog();
+  resetStore();
+  let row = makeProfile("p");
+  useProfileStore.setState({ profiles: [row] });
+  const pending = deferConnect();
+  let latest = false;
+  vi.mocked(tauriInvoke).mockReset().mockImplementation(async (cmd, a) => {
+    if (cmd === "save_profile") { row = a!.profileData as ConnectionProfile; return row.id; }
+    if (cmd === "load_profiles") return [row];
+    if (cmd === "connect") return pending.promise;
+    if (cmd === "store_credential") latest = a!.value === "  ";
+    return [];
+  });
+  const { result } = renderConnection();
+  const edit = async (value: string, connect: boolean) => {
+    const view = render(createElement(I18nProvider, null, createElement(ConnectionDialog, {
+      open: true, editProfileId: "p", onClose: vi.fn(),
+      onConnectAfterSave: (id, pw, uid) => void result.current.connect(id, pw, uid, true),
+    })));
+    fireEvent.change(view.container.querySelector("#profile-host")!, { target: {value: connect ? "a.example" : "b.example"} });
+    fireEvent.change(view.container.querySelector('input[type="password"]')!, {target: {value}});
+    await act(async () => { fireEvent.click(screen.getByText(en[connect ? "connection.saveConnect" : "connection.save"])); });
+    view.unmount();
+  };
+  await edit(" ", true);
+  expect(result.current.connecting).toBe(true);
+  await edit("  ", false);
+  expect(latest && row.host === "b.example").toBe(true);
+  await act(async () => { pending.resolve("s"); });
+  expect(latest).toBe(true);
+});
+
+it("a failed late save does not retarget a reopened editor",async()=>{
+  installNativeDialog();
+  const a=makeProfile("a"), b=makeProfile("b");
+  a.jumpHost={id:"j",host:"bastion.example",port:22,user:"ops",authMethod:{type:"password"}};
+  b.name="other"; b.users[0]!.id="other-user";
+  useProfileStore.setState({profiles:[a,b]});
+  const pending=deferConnect(); const ids:string[]=[];
+  vi.mocked(tauriInvoke).mockReset().mockImplementation(async (cmd,args)=>{
+    if(cmd==="load_profiles") return [a,b];
+    if(cmd==="save_profile"){ids.push((args!.profileData as ConnectionProfile).id); return pending.promise;}
+    if(cmd==="store_credential") throw new Error("disk");
+    return [];
+  });
+  const editor=(id:string)=>createElement(I18nProvider,null,createElement(ConnectionDialog,{open:!!id,editProfileId:id,onClose:vi.fn()}));
+  const v=render(editor("a"));
+  fireEvent.change(v.container.querySelector("#jump-password")!,{target:{value:" "}});
+  fireEvent.click(screen.getByText(en["connection.save"]));
+  fireEvent.click(screen.getByText(en["connection.cancel"]));
+  v.rerender(editor("")); await act(flushNativeDialogEvents); v.rerender(editor("b"));
+  await act(async()=>{pending.resolve("a");});
+  expect(screen.getByDisplayValue("other")).toBeVisible();
+  await act(async()=>{fireEvent.click(screen.getByText(en["connection.save"]));});
+  expect(ids).toEqual(["a","b"]);
+});
+
+it("a late Save & Connect cannot replace a password saved meanwhile for the same server", async () => {
+	resetStore();
+	useProfileStore.setState({ profiles: [makeProfile("p")] });
+	const pending = deferConnect();
+	const stored: unknown[] = [];
+	vi.mocked(tauriInvoke).mockReset().mockImplementation(async (cmd, args) => {
+		if (cmd === "connect") return pending.promise;
+		if (cmd === "store_credential") stored.push(args!.value);
+		return [];
+	});
+	const { result } = renderConnection();
+	const userId = makeProfile("p").users[0]!.id;
+	act(() => void result.current.connect("p", "old", userId, true));
+	await act(async () => useProfileStore.getState().storeCredential("p", userId, "new"));
+	await act(async () => pending.resolve("s"));
+	expect(stored).toEqual(["new"]);
 });

@@ -10,6 +10,7 @@ import { Input } from "../../components/ui/Input";
 import { Select } from "../../components/ui/Select";
 import { Button } from "../../components/ui/Button";
 import { useProfileStore } from "../../stores/profileStore";
+import { useToastStore } from "../../stores/toastStore";
 import { isVaultLockedError } from "../../stores/profileErrors";
 import { tauriInvoke } from "../../lib/tauri";
 import { DEFAULT_SSH_PORT } from "../../lib/constants";
@@ -229,8 +230,14 @@ export function ConnectionDialog({
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
-  function reportSaveError(error: unknown, kind: "connection.saveFailed" | "vault.storeCredentialFailed") {
-    setSaveError(t(isVaultLockedError(error) ? "vault.unlockToContinue" : kind));
+  function reportSaveError(
+    formSession: symbol,
+    error: unknown,
+    kind: "connection.saveFailed" | "vault.storeCredentialFailed",
+  ) {
+    const message = t(isVaultLockedError(error) ? "vault.unlockToContinue" : kind);
+    if (formSession === formSessionRef.current) setSaveError(message);
+    else useToastStore.getState().showToast("error", message);
   }
   // Per-user password map: userId -> password string
   const [passwords, setPasswords] = useState<Record<string, string>>({});
@@ -265,15 +272,21 @@ export function ConnectionDialog({
   // `profiles` change while the dialog is open (a save from inside the dialog)
   // reloads the form and discards everything the user typed.
   const loadedTargetRef = useRef<string | null>(null);
+  // Changes whenever the form closes or loads another target. Async work must
+  // compare it before touching the form: it may now show a different profile.
+  const formSessionRef = useRef(Symbol());
 
   useEffect(() => {
     if (!open) {
       loadedTargetRef.current = null;
+      formSessionRef.current = Symbol();
       return;
     }
     const target = editProfileId ?? "__new__";
     if (loadedTargetRef.current === target) return;
     loadedTargetRef.current = target;
+    formSessionRef.current = Symbol();
+    setSaving(false);
 
     if (editProfileId) {
       const existing = profiles.find((p) => p.id === editProfileId);
@@ -316,6 +329,7 @@ export function ConnectionDialog({
     setTestResults({});
     setManualKeyUserIds(new Set());
     loadedTargetRef.current = null;
+    formSessionRef.current = Symbol();
     onClose();
   }
 
@@ -479,6 +493,8 @@ export function ConnectionDialog({
     setSaveError(null);
     if (!validate()) return;
     setSaving(true);
+    const formSession = formSessionRef.current;
+    const isCurrent = () => formSession === formSessionRef.current;
     let errorKind: "connection.saveFailed" | "vault.storeCredentialFailed" = "connection.saveFailed";
     try {
       const normalized = normalizeStartupCommands(
@@ -490,7 +506,7 @@ export function ConnectionDialog({
         jumpHost: enableJumpHost ? jumpHost : undefined,
       };
       const id = await saveProfile(profileToSave);
-      setProfile((p) => ({ ...p, id }));
+      if (isCurrent()) setProfile((p) => ({ ...p, id }));
       const target = connectAfter ? profile.users.find((u) => u.isDefault) ?? profile.users[0] : undefined;
       errorKind = "vault.storeCredentialFailed";
       for (const user of profile.users) {
@@ -505,12 +521,13 @@ export function ConnectionDialog({
           await storeCredential(jumpHost.id, null, value, usesKey ? "passphrase" : "password");
         }
       }
+      if (!isCurrent()) return; // Cancelled while saving: nothing to close or connect.
       handleClose();
       if (target) onConnectAfterSave?.(id, passwords[target.id] || undefined, target.id);
     } catch (error) {
-      reportSaveError(error, errorKind);
+      reportSaveError(formSession, error, errorKind);
     } finally {
-      setSaving(false);
+      if (isCurrent()) setSaving(false);
     }
   }
 
@@ -524,6 +541,8 @@ export function ConnectionDialog({
 
     setSaveError(null);
     setTestingUser(userId);
+    const formSession = formSessionRef.current;
+    const isCurrent = () => formSession === formSessionRef.current;
     setTestResults((prev) => {
       const next = { ...prev };
       delete next[userId];
@@ -547,6 +566,8 @@ export function ConnectionDialog({
         },
       );
 
+      if (!isCurrent()) return; // Cancelled while testing: save nothing.
+
       const cls = classifyTestResult(result);
 
       // Save profile + credential ONLY when authentication was confirmed
@@ -560,19 +581,21 @@ export function ConnectionDialog({
             ),
           });
           // Keep the saved ID even if the following credential write fails.
-          setProfile((p) => ({ ...p, id }));
+          if (isCurrent()) setProfile((p) => ({ ...p, id }));
           errorKind = "vault.storeCredentialFailed";
           if (pw) await storeCredential(id, user.id, pw, secretType(user));
         } catch (error) {
-          reportSaveError(error, errorKind);
+          reportSaveError(formSession, error, errorKind);
         }
       }
 
+      if (!isCurrent()) return;
       setTestResults((prev) => ({
         ...prev,
         [userId]: { tone: cls.tone, message: result.message },
       }));
     } catch (err) {
+      if (!isCurrent()) return;
       // The test never reached authentication (network, unreadable key…)
       setTestResults((prev) => ({
         ...prev,
@@ -582,7 +605,7 @@ export function ConnectionDialog({
         },
       }));
     } finally {
-      setTestingUser(null);
+      if (isCurrent()) setTestingUser(null);
     }
   }
 
