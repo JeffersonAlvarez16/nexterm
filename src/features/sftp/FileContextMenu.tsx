@@ -4,6 +4,7 @@
 
 import { useEffect, useRef } from "react";
 import { useI18n } from "../../lib/i18n";
+import { isArchiveName } from "../archive/archiveModel";
 import type { FileEntry } from "../../lib/types";
 import type { PaneSource, FileAction } from "./sftp.types";
 
@@ -88,7 +89,10 @@ export function FileContextMenu({
   if (entry) {
     // Open action — for regular files and symlinks to files
     if (isFilelike(entry)) {
-      items.push({ label: t("ctx.open"), action: { type: "open", entry } });
+      items.push({
+        label: t(source === "remote" && isArchiveName(entry.name) ? "archive.openAsArchive" : "ctx.open"),
+        action: { type: "open", entry },
+      });
       items.push({
         label: t("ctx.openWith"),
         action: { type: "openWith", entry },

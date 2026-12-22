@@ -1,0 +1,11 @@
+# Edit an archive over SFTP
+
+In **Files**, open a remote `.jar`, `.war`, `.ear`, or `.zip` with a double-click, Enter, or **Open as archive** in the context menu. **Download** and **Open With** still work on the original file. The archive view is separate from the ordinary editor and stays open when you switch views in the same SSH session.
+
+Open folders and inner libraries from the list. The name filter searches the entire current archive level, including entries inside its folders, but not entries in unopened libraries. Use the breadcrumbs or Backspace to go back. Use the arrow keys to move through the list, Enter to open, and Cmd/Ctrl-click or Shift-click to select several items. Delete asks for confirmation. Ambiguous duplicate names are marked and cannot be changed. Extraction writes to the local folder you choose without replacing existing local files; the result lists skipped entries.
+
+A file is opened as text only if the archive can read it as text. UTF-8 is tried first. If it fails with an encoding error, confirm Latin-1 explicitly. Binary files can be replaced or extracted. In the text editor, **Apply to archive** or Cmd/Ctrl+S stages the edit; it does not change the server file. Outside the text editor, Cmd/Ctrl+S opens the archive save summary. **Pending changes** includes all open levels and lets you undo edits individually or discard them together.
+
+Only **Save archive** replaces the server file. The save summary shows the number of changes, where the backup is kept, and whether saving affects a signed archive. NexTerm does not remove or renew signatures. If the server file changes or its ownership or permissions cannot be preserved, review the specific warning before confirming a retry. Cancel is the default. If cancellation or a conflict leaves a recovery backup, copy the path before closing. An uncertain outcome lists the paths to check; it is not a successful save. After a successful save, restart the application that uses the archive to load the change; NexTerm does not restart it for you.
+
+Closing with pending work asks first. Closing during a save requests cancellation and waits for its outcome. If the SSH session is lost, the changes that were not saved are no longer available.

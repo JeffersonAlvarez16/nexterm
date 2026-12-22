@@ -3,7 +3,9 @@
 // Left pane: local filesystem. Right pane: remote SFTP.
 // Per-pane action buttons in each FilePane header. Wires up useSftp hook.
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ArchiveBrowser } from "../archive/ArchiveBrowser";
+import { useArchiveState } from "../archive/archiveModel";
 import { FilePane } from "./FilePane";
 import { TransferOverlay } from "./TransferOverlay";
 import { FileContextMenu } from "./FileContextMenu";
@@ -78,6 +80,15 @@ export function SftpBrowser({
 
 	// Pane refs — used for keyboard pane-switching and pane-container layout.
 	const remotePaneRef = useRef<HTMLDivElement>(null);
+	const archiveOpen = useArchiveState(state => !!state.archives[sessionId]);
+	const lastArchiveSession = useRef<string | null>(null);
+	useLayoutEffect(() => {
+		if (archiveOpen) lastArchiveSession.current = sessionId;
+		else if (lastArchiveSession.current === sessionId) {
+			lastArchiveSession.current = null;
+			remotePaneRef.current?.querySelector<HTMLElement>(".sftp-table-body")?.focus({ preventScroll: true });
+		}
+	}, [archiveOpen, sessionId]);
 
 	// Active pane tracking (PR3 — focus management)
 	const [activePane, setActivePane] = useState<PaneSource>("local");
@@ -176,6 +187,7 @@ export function SftpBrowser({
 	]);
 
 	useSftpShortcuts({
+		enabled: !archiveOpen,
 		sftp,
 		activePane,
 		setActivePane,
@@ -211,7 +223,7 @@ export function SftpBrowser({
 	// ─── Render ───────────────────────────────────────────
 
 	// Show init state
-	if (!sftp.sftpInitialized) {
+	if (!sftp.sftpInitialized && !archiveOpen) {
 		return (
 			<div className="sftp-init">
 				{sftp.initError ? (
@@ -233,7 +245,8 @@ export function SftpBrowser({
 	}
 
 	return (
-		<div className="sftp-browser" onClick={closeContextMenu}>
+		<>
+		<div className="sftp-browser" style={archiveOpen ? { display: "none" } : undefined} inert={archiveOpen} onClick={closeContextMenu}>
 			<SftpBanners
 				externalDownload={download.externalDownload}
 				tooLargeMessage={download.tooLargeMessage}
@@ -358,5 +371,7 @@ export function SftpBrowser({
 				onClose={conflicts.closeDialog}
 			/>
 		</div>
+		{archiveOpen && <ArchiveBrowser sessionId={sessionId} />}
+		</>
 	);
 }
