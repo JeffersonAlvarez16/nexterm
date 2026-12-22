@@ -1,14 +1,13 @@
-//! Bounded per-handle SFTP transfers. russh-sftp 2.1.1's high-level `File`
+//! Bounded per-handle SFTP transfers. russh-sftp's high-level `File`
 //! only polls one read/write future at a time and keeps its handle private.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::stream::{FuturesOrdered, FuturesUnordered};
 use futures_util::{Stream, StreamExt};
 use russh_sftp::client::{error::Error, rawsession::Limits, RawSftpSession};
 use russh_sftp::extensions;
-use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
+use russh_sftp::protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
@@ -80,7 +79,7 @@ impl BulkSession {
             .init()
             .await
             .map_err(sftp_error("Failed to initialize SFTP transfer channel"))?;
-        session.set_timeout(30).await;
+        session.set_timeout(30);
         let mut limits = Limits::default();
         let mut packet_len = None;
         if version
@@ -109,7 +108,7 @@ impl BulkSession {
             .open_handles
             .unwrap_or(FOLDER_FILES)
             .min(FOLDER_FILES) as usize;
-        session.set_limits(Arc::new(limits));
+        session.set_limits(limits);
         Ok(Self {
             session,
             read_len,
@@ -146,7 +145,7 @@ impl BulkSession {
         &self.session
     }
 
-    pub(super) async fn fstat(&self, handle: &str) -> Result<FileAttributes, Error> {
+    pub(super) async fn fstat(&self, handle: &SftpHandle) -> Result<FileAttributes, Error> {
         Ok(self.session.fstat(handle).await?.attrs)
     }
 
@@ -155,7 +154,7 @@ impl BulkSession {
     }
 
     #[cfg(test)]
-    pub(super) async fn open(&self, path: &str, flags: OpenFlags) -> Result<String, Error> {
+    pub(super) async fn open(&self, path: &str, flags: OpenFlags) -> Result<SftpHandle, Error> {
         self.open_with_attrs(path, flags, FileAttributes::empty())
             .await
     }
@@ -165,13 +164,13 @@ impl BulkSession {
         path: &str,
         flags: OpenFlags,
         attrs: FileAttributes,
-    ) -> Result<String, Error> {
+    ) -> Result<SftpHandle, Error> {
         Ok(self.session.open(path, flags, attrs).await?.handle)
     }
 
-    pub(super) async fn finish(&self, handle: String, writing: bool) -> Result<(), Error> {
+    pub(super) async fn finish(&self, handle: SftpHandle, writing: bool) -> Result<(), Error> {
         let sync = if writing && self.fsync {
-            self.session.fsync(handle.as_str()).await.map(|_| ())
+            self.session.fsync(&handle).await.map(|_| ())
         } else {
             Ok(())
         };
@@ -181,7 +180,7 @@ impl BulkSession {
 
     async fn read_range(
         &self,
-        handle: &str,
+        handle: &SftpHandle,
         start: u64,
         stop: &CancellationToken,
     ) -> Result<Vec<u8>, AppError> {
@@ -212,7 +211,7 @@ impl BulkSession {
 
     pub(super) async fn download(
         &self,
-        handle: &str,
+        handle: &SftpHandle,
         local: &mut tokio::fs::File,
         size_hint: Option<u64>,
         cancel: &CancellationToken,
@@ -269,7 +268,7 @@ impl BulkSession {
 
     async fn write_chunk(
         &self,
-        handle: &str,
+        handle: &SftpHandle,
         offset: u64,
         data: Vec<u8>,
         stop: &CancellationToken,
@@ -289,13 +288,16 @@ impl BulkSession {
 
     pub(super) async fn upload(
         &self,
-        handle: &str,
+        handle: &SftpHandle,
         mut local: tokio::fs::File,
         cancel: &CancellationToken,
         progress: impl Fn(u64),
     ) -> Result<u64, AppError> {
         let len = (self.write_len as u64)
-            .min(self.write_packet_budget.saturating_sub(handle.len() as u64))
+            .min(
+                self.write_packet_budget
+                    .saturating_sub(handle.as_bytes().len() as u64),
+            )
             .max(1) as usize;
         let stop = cancel.child_token();
         let mut pending = FuturesUnordered::new();
@@ -333,6 +335,7 @@ impl BulkSession {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::sync::Arc;
     use std::time::Duration;
 
     use russh_sftp::protocol::{Data, Handle, Packet, Status, Version};
@@ -423,7 +426,7 @@ mod tests {
                 let Packet::Read(read) = request(&mut peer).await else {
                     panic!("expected READ")
                 };
-                assert_eq!(read.handle, "file");
+                assert_eq!(read.handle.as_bytes(), b"file");
                 assert_eq!(read.offset, index as u64 * DEFAULT_REQUEST);
                 assert_eq!(read.len, DEFAULT_REQUEST as u32);
                 window.push(read);
@@ -508,7 +511,7 @@ mod tests {
                     panic!("expected WRITE")
                 };
                 let start = index * DEFAULT_REQUEST as usize;
-                assert_eq!(write.handle, "file");
+                assert_eq!(write.handle.as_bytes(), b"file");
                 assert_eq!(write.offset, start as u64);
                 assert_eq!(
                     write.data,
@@ -616,7 +619,7 @@ mod tests {
             let Packet::Close(close) = request(&mut peer).await else {
                 panic!("expected CLOSE, not another data request")
             };
-            assert_eq!(close.handle, "file");
+            assert_eq!(close.handle.as_bytes(), b"file");
             assert_not_finished(&done, "CLOSE was acknowledged").await;
             status(&mut peer, close.id, StatusCode::Ok).await;
             // The dedicated subsystem is now done; not even a queued write may follow CLOSE.
@@ -677,7 +680,7 @@ mod tests {
             let Packet::Close(close) = request(&mut peer).await else {
                 panic!("expected CLOSE")
             };
-            assert_eq!(close.handle, "file");
+            assert_eq!(close.handle.as_bytes(), b"file");
             status(&mut peer, close.id, StatusCode::Ok).await;
         };
         let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
@@ -743,7 +746,7 @@ mod tests {
             let Packet::Close(close) = request(&mut peer).await else {
                 panic!("expected CLOSE")
             };
-            assert_eq!(close.handle, "file");
+            assert_eq!(close.handle.as_bytes(), b"file");
             if cancel_during_close {
                 cancel.cancel();
                 assert_not_finished(&done, "CLOSE was acknowledged").await;

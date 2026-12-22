@@ -656,10 +656,17 @@ impl russh_sftp::server::Handler for Files {
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, StatusCode> {
         assert_eq!(path, "/exact//dir/");
-        Ok(Handle { id, handle: path })
+        Ok(Handle {
+            id,
+            handle: path.into(),
+        })
     }
 
-    async fn readdir(&mut self, id: u32, _: String) -> Result<Name, StatusCode> {
+    async fn readdir(
+        &mut self,
+        id: u32,
+        _: russh_sftp::protocol::SftpHandle,
+    ) -> Result<Name, StatusCode> {
         if std::mem::replace(&mut self.listed, true) {
             return Err(StatusCode::Eof);
         }
@@ -684,26 +691,34 @@ impl russh_sftp::server::Handler for Files {
     ) -> Result<Handle, StatusCode> {
         assert_eq!(flags.bits(), OpenFlags::READ.bits());
         assert_ne!(path, "/big");
-        Ok(Handle { id, handle: path })
+        Ok(Handle {
+            id,
+            handle: path.into(),
+        })
     }
 
-    async fn fstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
-        Ok(attrs(id, &path))
+    async fn fstat(
+        &mut self,
+        id: u32,
+        path: russh_sftp::protocol::SftpHandle,
+    ) -> Result<Attrs, StatusCode> {
+        Ok(attrs(id, std::str::from_utf8(path.as_bytes()).unwrap()))
     }
 
     async fn read(
         &mut self,
         id: u32,
-        path: String,
+        path: russh_sftp::protocol::SftpHandle,
         offset: u64,
         len: u32,
     ) -> Result<Data, StatusCode> {
+        let path = std::str::from_utf8(path.as_bytes()).unwrap();
         let offset = offset as usize;
         let data = if path == "/grown" {
             let left = (1024usize * 1024 + 1).saturating_sub(offset);
             vec![b'x'; left.min(len as usize)]
         } else {
-            let bytes: &[u8] = match path.as_str() {
+            let bytes: &[u8] = match path {
                 "/binary" => b"\x00\xff",
                 "/exact//text" => b"PASSWORD=fixture\nhello",
                 _ => return Err(StatusCode::NoSuchFile),
@@ -720,7 +735,11 @@ impl russh_sftp::server::Handler for Files {
         }
     }
 
-    async fn close(&mut self, _: u32, _: String) -> Result<Status, StatusCode> {
+    async fn close(
+        &mut self,
+        _: u32,
+        _: russh_sftp::protocol::SftpHandle,
+    ) -> Result<Status, StatusCode> {
         Err(StatusCode::Ok)
     }
 }

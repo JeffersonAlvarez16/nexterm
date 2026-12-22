@@ -17,3 +17,6 @@ pub mod sftp;
 pub mod socks5;
 pub mod terminal;
 pub mod tunnel;
+
+#[cfg(all(test, unix))]
+mod openssh_interop_tests;

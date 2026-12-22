@@ -198,7 +198,7 @@ pub fn terminal_diag_log(terminal_id: TerminalId, report: TerminalDiagReport) {
 mod tests {
     use super::*;
     use crate::state::{test_connected_session, TerminalChannelHandle, TerminalCommand};
-    use russh::keys::ssh_encoding::Decode;
+    use russh::keys::ssh_encoding::{Decode, Decoder};
     use tokio::sync::mpsc;
     use uuid::Uuid;
 
@@ -213,7 +213,8 @@ mod tests {
             id,
             TerminalChannelHandle {
                 id,
-                channel_id: russh::ChannelId::decode(&mut &[0; 4][..]).unwrap(),
+                channel_id: russh::ChannelId::decode(&mut Decoder::new(&[0; 4][..]).unwrap())
+                    .unwrap(),
                 command_tx,
                 reader_task: None,
                 cols: 80,

@@ -957,14 +957,15 @@ impl russh::client::Handler for TestClient {
     type Error = russh::Error;
     async fn check_server_key(
         &mut self,
-        key: &russh::keys::PublicKey,
+        key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        Ok(key == &self.0)
+        crate::ssh::known_hosts::verify_fixture_key(key, &self.0)
     }
 }
 
-use russh::{server, ChannelId, CryptoVec, Pty};
+use russh::{server, ChannelId, Pty};
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::bytes::Bytes;
 
 struct TestServer {
     events: mpsc::UnboundedSender<&'static str>,
@@ -982,13 +983,15 @@ impl server::Handler for TestServer {
     async fn channel_open_session(
         &mut self,
         _: russh::Channel<server::Msg>,
+        reply: server::ChannelOpenHandle,
         _: &mut server::Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         self.events.send("open").unwrap();
         if let Some(stall) = self.stall.take() {
             stall.await.unwrap();
         }
-        Ok(true)
+        reply.accept().await;
+        Ok(())
     }
 
     async fn pty_request(
@@ -1028,8 +1031,8 @@ impl server::Handler for TestServer {
             } else {
                 b"PASSWORD=example\nhello\n"
             };
-            s.data(id, CryptoVec::from_slice(data))?;
-            s.extended_data(id, 1, CryptoVec::from_slice(b"error output"))?;
+            s.data(id, Bytes::copy_from_slice(data))?;
+            s.extended_data(id, 1, Bytes::from_static(b"error output"))?;
             s.exit_status_request(id, 7)?;
             s.eof(id)?;
         }
@@ -1071,7 +1074,7 @@ impl server::Handler for TestServer {
         if self.interleave_flow_control && bytes == FLOW_CONTROL_PROBE {
             return Ok(());
         }
-        s.data(id, CryptoVec::from_slice(bytes))?;
+        s.data(id, Bytes::copy_from_slice(bytes))?;
         s.eof(id)
     }
 
@@ -1098,7 +1101,7 @@ pub(super) async fn make_test_ssh(
         cfg.window_size = FLOW_CONTROL_PROBE.len() as u32;
     }
     let key =
-        russh::keys::PrivateKey::random(&mut rand::rngs::OsRng, russh::keys::Algorithm::Ed25519)
+        russh::keys::PrivateKey::random(&mut ssh_rand::rng(), russh::keys::Algorithm::Ed25519)
             .unwrap();
     let client = TestClient(key.public_key().clone());
     cfg.keys.push(key);

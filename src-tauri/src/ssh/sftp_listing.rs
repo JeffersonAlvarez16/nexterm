@@ -136,7 +136,7 @@ pub(super) async fn initialize(
         .init()
         .await
         .map_err(|err| AppError::Sftp(format!("Failed to initialize SFTP listing: {err}")))?;
-    session.set_timeout(30).await;
+    session.set_timeout(30);
     Ok(session)
 }
 
@@ -269,7 +269,7 @@ async fn read_raw(
         // Consume replies in request order. Once EOF arrives, drain the rest of
         // the window without replenishing it, and only then send CLOSE.
         while !eof && pending.len() < READDIR_WINDOW {
-            pending.push_back(session.readdir(handle.as_str()));
+            pending.push_back(session.readdir(&handle));
         }
         let start = Instant::now();
         let reply = pending.next().await;

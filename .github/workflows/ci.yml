@@ -6,6 +6,7 @@
 #
 #   frontend job → tsc --noEmit (typecheck) + vitest
 #   rust job     → cargo fmt --check + cargo clippy -D warnings + cargo test
+#   rust-windows → cargo check --all-targets
 # ============================================================================
 
 name: CI
@@ -89,3 +90,23 @@ jobs:
 
       - name: Tests
         run: cargo test
+
+  rust-windows:
+    name: Rust (Windows check)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: src-tauri
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Check all targets
+        run: cargo check --all-targets

@@ -4,7 +4,6 @@
 // Supports Ed25519 (default), RSA 2048/4096, ECDSA P-256/P-384.
 // Private key is always OpenSSH format; passphrase encryption via AES-256-CTR + bcrypt-pbkdf.
 
-use rand::rngs::OsRng;
 use russh::keys::ssh_key::{
     private::{KeypairData, RsaKeypair},
     Algorithm, EcdsaCurve, LineEnding, PrivateKey,
@@ -60,6 +59,7 @@ pub fn generate_keypair(
     // PrivateKey::random() uses DEFAULT_RSA_KEY_SIZE (4096) for *all* RSA
     // variants, so we must use RsaKeypair::random() directly and wrap it.
     // Ed25519 / ECDSA have no user-visible size parameter and use PrivateKey::random().
+    let mut rng = ssh_rand::rng();
     let mut key: PrivateKey = match algorithm {
         KeyAlgorithm::Rsa2048 | KeyAlgorithm::Rsa4096 => {
             let bits = match algorithm {
@@ -67,22 +67,22 @@ pub fn generate_keypair(
                 KeyAlgorithm::Rsa4096 => 4096_usize,
                 _ => unreachable!(),
             };
-            let kp = RsaKeypair::random(&mut OsRng, bits)
+            let kp = RsaKeypair::random(&mut rng, bits)
                 .map_err(|e| AppError::KeyError(format!("RSA generation failed: {e}")))?;
             PrivateKey::new(KeypairData::from(kp), "")
                 .map_err(|e| AppError::KeyError(format!("RSA key construction failed: {e}")))?
         }
-        KeyAlgorithm::Ed25519 => PrivateKey::random(&mut OsRng, Algorithm::Ed25519)
+        KeyAlgorithm::Ed25519 => PrivateKey::random(&mut rng, Algorithm::Ed25519)
             .map_err(|e| AppError::KeyError(format!("Key generation failed: {e}")))?,
         KeyAlgorithm::EcdsaP256 => PrivateKey::random(
-            &mut OsRng,
+            &mut rng,
             Algorithm::Ecdsa {
                 curve: EcdsaCurve::NistP256,
             },
         )
         .map_err(|e| AppError::KeyError(format!("Key generation failed: {e}")))?,
         KeyAlgorithm::EcdsaP384 => PrivateKey::random(
-            &mut OsRng,
+            &mut rng,
             Algorithm::Ecdsa {
                 curve: EcdsaCurve::NistP384,
             },
@@ -107,7 +107,7 @@ pub fn generate_keypair(
                 .map_err(|e| AppError::KeyError(format!("Failed to encode private key: {e}")))?
         } else {
             let encrypted = key
-                .encrypt(&mut OsRng, pass)
+                .encrypt(&mut rng, pass)
                 .map_err(|e| AppError::KeyError(format!("Failed to encrypt private key: {e}")))?;
             encrypted
                 .to_openssh(LineEnding::LF)
@@ -158,28 +158,11 @@ mod tests {
             .expect("RSA private PEM must be parseable");
 
         let rsa_pub = match reparsed.key_data() {
-            russh::keys::ssh_key::private::KeypairData::Rsa(kp) => &kp.public,
+            russh::keys::ssh_key::private::KeypairData::Rsa(kp) => kp.public(),
             other => panic!("Expected RSA keypair, got {:?}", other),
         };
 
-        // The modulus `n` is stored as a big-endian mpint. Strip the leading
-        // sign byte (0x00) that OpenSSH prepends when the MSB is set, then
-        // count the significant bits: byte_count * 8, adjusted for leading
-        // zero bits in the first data byte.
-        let n_bytes = rsa_pub
-            .n
-            .as_positive_bytes()
-            .expect("RSA modulus must be a positive integer");
-        let bit_len = (n_bytes.len() * 8)
-            - n_bytes
-                .first()
-                .map(|b| b.leading_zeros() as usize)
-                .unwrap_or(0);
-
-        assert_eq!(
-            bit_len, 2048,
-            "RSA 2048 key must have a 2048-bit modulus, got {bit_len} bits"
-        );
+        assert_eq!(rsa_pub.key_size(), 2048);
     }
 
     /// RSA 4096: generated key must have a 4096-bit modulus.
@@ -192,24 +175,11 @@ mod tests {
             .expect("RSA 4096 private PEM must be parseable");
 
         let rsa_pub = match reparsed.key_data() {
-            russh::keys::ssh_key::private::KeypairData::Rsa(kp) => &kp.public,
+            russh::keys::ssh_key::private::KeypairData::Rsa(kp) => kp.public(),
             other => panic!("Expected RSA keypair, got {:?}", other),
         };
 
-        let n_bytes = rsa_pub
-            .n
-            .as_positive_bytes()
-            .expect("RSA modulus must be a positive integer");
-        let bit_len = (n_bytes.len() * 8)
-            - n_bytes
-                .first()
-                .map(|b| b.leading_zeros() as usize)
-                .unwrap_or(0);
-
-        assert_eq!(
-            bit_len, 4096,
-            "RSA 4096 key must have a 4096-bit modulus, got {bit_len} bits"
-        );
+        assert_eq!(rsa_pub.key_size(), 4096);
     }
 
     /// Passphrase: encrypted key decrypts with correct passphrase, fails with wrong one

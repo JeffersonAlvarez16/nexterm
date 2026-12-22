@@ -710,7 +710,7 @@ async fn list_dir(
     let mut entries = Vec::new();
     let mut size = 0usize;
     loop {
-        match session.readdir(handle.as_str()).await {
+        match session.readdir(&handle).await {
             Ok(reply) => {
                 for entry in reply.files {
                     if [".", ".."].contains(&entry.filename.as_str()) {
