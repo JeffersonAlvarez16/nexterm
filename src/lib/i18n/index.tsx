@@ -3,6 +3,7 @@
 import { createContext, useContext, useEffect, useState, useCallback, useMemo, type ReactNode } from "react";
 import { en, type TranslationKey } from "./en";
 import { es } from "./es";
+import { readPreference, writePreference } from "../preferenceStorage";
 
 export type { TranslationKey };
 export type Locale = "en" | "es";
@@ -21,7 +22,7 @@ const I18nContext = createContext<I18nContextValue | null>(null);
 
 function detectLocale(): Locale {
   // 1. Check localStorage
-  const stored = localStorage.getItem("locale");
+  const stored = readPreference("locale");
   if (stored === "en" || stored === "es") return stored;
 
   // 2. Check browser/OS language
@@ -58,7 +59,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
 
   const setLocale = useCallback((newLocale: Locale) => {
     setLocaleState(newLocale);
-    localStorage.setItem("locale", newLocale);
+    writePreference("locale", newLocale);
   }, []);
 
   const value = useMemo<I18nContextValue>(() => ({ t, locale, setLocale }), [t, locale, setLocale]);

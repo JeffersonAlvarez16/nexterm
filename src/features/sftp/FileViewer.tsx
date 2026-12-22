@@ -291,6 +291,9 @@ export function FileViewer({ file, loading, error, onClose, onLoadFullFile }: Fi
     <div
       ref={overlayRef}
       className="file-viewer-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-label={file?.fileName ?? t("viewer.loading")}
       onClick={handleOverlayClick}
     >
       <div className="file-viewer-modal">

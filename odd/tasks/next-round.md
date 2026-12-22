@@ -67,9 +67,9 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - T1 — S1, S5 — worker: release.yml builds universal extra binaries (lipo) before bundling, signs them, keeps the verify step — pending
 - T2 — S1 — parent+user: agent E2E on certificacion as Staging (df -h direct, uptime approval, "df -h; id" not direct, Esc, audit), push feat/header-ux, merge PR #4 — done (000e284), see L18 and L20
 - T3 — S2 — user+parent: updater keypair + notarization credentials as GitHub secrets (user creates them; never in agent context), tag v0.6.0 release — pending
-- T4 — S3, S41-S47 — worker, branch feat/ux-polish, then independent review of S42-S44 focus and approval behavior — in progress
+- T4 — S3, S41-S47 — worker, branch feat/ux-polish, then independent review of S42-S44 focus and approval behavior — done, PR #10 (review approved b970571), pending install
 - T5a — S4 — protected Keychain — blocked: needs a provisioning profile from the Apple Developer portal (L36)
-- T5b — S4, S48-S50 — worker, branch feat/russh-cert-authority, then independent review — in progress
+- T5b — S4, S48-S50 — worker, branch feat/russh-cert-authority, then independent review — done: PR #9 merged as c98a5d7, pending install
 
 - T6 — S6-S13 — worker: fix the credential review findings — 38ea6b8; second review pending
 - T7 — S14 — parent: visible connect button, double click, Save & Connect
@@ -78,9 +78,10 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - T10 — S23, S25-S31 — done (9aff48a), reviewed (L14-L16) and checked in the real app (L17): a password prompt opened while the profile reload is pending or failed names the previous server; a second Save & Connect queued for the same profile is ignored and prompts again
 - T11 — S32 — done (f4f1dd2, 2235413), reviewed (L19, L21) and checked against OpenSSH (L20): `exitCode` was null for every agent command on `certificacion`; Docker and Proxmox actions that require exit 0 could report a failure after succeeding
 - T12 — S33 — done: PR #5 merged as f176252 (review 5 approved 29a2288, CI green): bastion secret stored after the bastion authenticates (follow-up of L8)
-- T13 — S34-S38 — security review done (L24); worker on feat/jarvis-linking, then independent review, then a real check with the user's phone; own PR — in progress
+- T13 — S34-S38 — security review done (L24); worker on feat/jarvis-linking, then independent review, then a real check with the user's phone; own PR — merged (275a6cc); real phone check pending
 - T14 — S39 — same worker and branch as T13, own commit — implemented, review approved (L31)
-- T15 — S40 — inline, branch fix/sidebar-footer-buttons — implemented, CI pending
+- T15 — S40 — inline, branch fix/sidebar-footer-buttons — done: PR #7 merged as bf259a1, pending install
+- T16 — S37 — inline: follow-ups of T13, disable retry after a failed reset or repair and manual recovery guide — done: PR #8 merged as 0a43931
 
 ## Log
 
@@ -119,3 +120,8 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - L33 (T13/T14): review 3 approved cdd5e8a, CI green, PR #6 merged as 275a6cc. Signed build of the same tree installed on the user's Mac with permission; the December settings file opened no control.sock. Real phone check pending. Low-severity follow-ups: offer the disable retry when the remote folder is read-only; document manual recovery after a double failure in vault reset.
 - L34 (user, verbatim, about the footer actions): "no parecen botones".
 - L35 (user, verbatim): "termina todo y validamos". Decision (parent): design choices for S41-S47 are made here; one install at the end, then the user validates everything, the phone included.
+- L36 (parent, checked): a minimal program signed with the Developer ID and the keychain-access-groups entitlement is killed at launch (exit 137); without it, it runs. The protected Keychain needs a Developer ID provisioning profile created in the Apple Developer portal for the app and nexterm-mcp. T5a is blocked on that; agent keys stay in the login keychain.
+- L37 (T16): review found an uncovered early failure in repair and a false retry after access was saved as off; fixed in 8ce3034 and approved. CI exposed an older intermittent failure in the registry read; 64 immediate retries (bae14cc) did not fix it, a bounded 1 ms wait (dc44dfb) did in the next CI run.
+- L38 (T4): two review rounds. Fixed: held Enter and quick clicks could approve an agent request, shortcuts opened over host key verification, a session closed during its reconnect came back, lost names, unbounded notices, late theme. Ctrl+K inside a terminal on Linux and Windows now opens the switcher; on macOS it still reaches the shell.
+- L39 (T5b): HMAC-SHA1 stays offered, last. Review fixed: Windows build, hashed entries with upper-case names, certificates offered without an authority, unconfirmed upload progress, unclear user-certificate error, and an open session ended by an expired certificate. russh does not expose a different host identity sent during a rekey, same as 0.50.4. Not measured: SFTP speed. Not tested against OpenSSH: password and keyboard-interactive login.
+- L40 (user, verbatim): "si y firma el app dmg con la llave de apple del llavero porque ya firmo apps para ios". The Developer ID Application identity signs the DMG; the iOS distribution certificate cannot. Notarization still needs a credential created by the user.

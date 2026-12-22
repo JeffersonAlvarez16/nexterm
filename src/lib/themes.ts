@@ -34,6 +34,7 @@ export interface ThemePreset {
 }
 
 export const DEFAULT_THEME_ID: ThemeId = "graphite-orange";
+export const THEME_STORAGE_KEY = "nexterm-theme";
 
 // Match the Graphite UI accents in shell.css. ANSI colors remain independent
 // of the chrome accent so CLI output is consistent between Graphite variants.
@@ -281,7 +282,7 @@ export function isThemeId(v: unknown): v is ThemeId {
 /**
  * Parses the Zustand persist envelope stored in localStorage["nexterm-theme"].
  * Zustand persist writes: {"state":{"themeId":"dark"},"version":0}
- * The FOUC inline script in index.html shares the same parse logic.
+ * The classic bootstrap shares the theme IDs and persisted envelope.
  *
  * @param raw - Raw string from localStorage.getItem(), or null
  * @returns ThemeId — valid id or DEFAULT_THEME_ID as fallback

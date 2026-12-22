@@ -272,6 +272,18 @@ describe("AppLayout — sidebar resize handle", () => {
     expect(localStorage.getItem("nexterm.sidebar.width")).toBe("350");
   });
 
+  it("uses the default sidebar width when preference storage is blocked", () => {
+    const read = vi.spyOn(localStorage, "getItem").mockImplementation(() => { throw new Error("blocked"); });
+    const write = vi.spyOn(localStorage, "setItem").mockImplementation(() => { throw new Error("blocked"); });
+    try {
+      renderLayout();
+      expect(screen.getByRole("separator", { name: "Resize sidebar" })).toHaveAttribute("aria-valuenow", "300");
+    } finally {
+      read.mockRestore();
+      write.mockRestore();
+    }
+  });
+
   it("restores the persisted width on mount", () => {
     localStorage.setItem("nexterm.sidebar.width", "420");
     const { container } = renderLayout();

@@ -18,9 +18,8 @@ import {
 	verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import type { SessionEntry } from "../../../stores/sessionStore";
 import { isLegacyGroupKey, type ProfileGroup } from "../sidebarGrouping";
-import { SortableProfileCard } from "./SortableProfileCard";
+import type { ConnectionProfile } from "../../../lib/types";
 import { ChevronIcon, FolderIcon } from "./icons";
 import { fromGroupDndId, toGroupDndId, type Translate } from "./sidebarLogic";
 
@@ -98,41 +97,23 @@ function SortableGroup({
 
 interface ProfileListProps {
 	profileGroups: ProfileGroup[];
-	profileSessionMap: Map<string, SessionEntry[]>;
-	expandedProfiles: Set<string>;
 	collapsedGroups: Set<string>;
 	canReorderGroups: boolean;
 	onToggleGroup: (key: string) => void;
-	focusedProfileId: string | null;
-	isProfileConnected: (id: string) => boolean;
-	isProfileConnecting: (id: string) => boolean;
 	onDragEnd: (event: DragEndEvent) => void;
 	onListKeyDown: (e: React.KeyboardEvent<HTMLDivElement>) => void;
-	onProfileClick: (id: string) => void;
-	onConnect: (id: string, userId?: string) => void;
-	onEditProfile: (id: string) => void;
-	onDeleteClick: (id: string, name: string) => void;
-	onSetActiveSession: (id: string) => void;
+	renderProfile: (profile: ConnectionProfile) => React.ReactNode;
 	t: Translate;
 }
 
 export function ProfileList({
 	profileGroups,
-	profileSessionMap,
-	expandedProfiles,
 	collapsedGroups,
 	canReorderGroups,
 	onToggleGroup,
-	focusedProfileId,
-	isProfileConnected,
-	isProfileConnecting,
 	onDragEnd,
 	onListKeyDown,
-	onProfileClick,
-	onConnect,
-	onEditProfile,
-	onDeleteClick,
-	onSetActiveSession,
+	renderProfile,
 	t,
 }: ProfileListProps) {
 	const sensors = useSensors(
@@ -162,23 +143,7 @@ export function ProfileList({
 							onToggleGroup={onToggleGroup}
 							t={t}
 						>
-							{group.profiles.map((profile) => (
-								<SortableProfileCard
-									key={profile.id}
-									profile={profile}
-									connected={isProfileConnected(profile.id)}
-									connecting={isProfileConnecting(profile.id)}
-									isExpanded={expandedProfiles.has(profile.id)}
-									profileSessions={profileSessionMap.get(profile.id)}
-									onProfileClick={onProfileClick}
-									onConnect={onConnect}
-									onEditProfile={onEditProfile}
-									onDeleteClick={onDeleteClick}
-									onSetActiveSession={onSetActiveSession}
-									isFocused={focusedProfileId === profile.id}
-									t={t}
-								/>
-							))}
+							{group.profiles.map(renderProfile)}
 						</SortableGroup>
 					))}
 				</SortableContext>

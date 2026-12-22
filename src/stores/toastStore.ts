@@ -9,11 +9,19 @@ export interface Toast {
   kind: ToastKind;
   message: string;
   createdAt: number;
+  persistent?: boolean;
+  diagnostic?: string;
+  dedupeKey?: string;
 }
 
 export interface ToastOptions {
   /** Overrides the kind-based auto-dismiss delay. */
   durationMs?: number;
+  /** Do not expire automatically; the stack cap still applies. */
+  persistent?: boolean;
+  diagnostic?: string;
+  /** Replace this notice in place by identity, then move it to newest. */
+  dedupeKey?: string;
 }
 
 export const MAX_TOASTS = 5;
@@ -44,17 +52,27 @@ export const useToastStore = create<ToastStoreState>()((set, get) => ({
   toasts: [],
 
   showToast: (kind, message, opts) => {
-    const id = `toast-${++nextToastId}`;
-    const toast: Toast = { id, kind, message, createdAt: Date.now() };
+    const duplicate = opts?.dedupeKey === undefined ? undefined : get().toasts.find(
+      (entry) => entry.kind === kind && entry.dedupeKey === opts.dedupeKey,
+    );
+    const id = duplicate?.id ?? `toast-${++nextToastId}`;
+    if (duplicate) cancelTimer(id);
+    const toast: Toast = {
+      id, kind, message, createdAt: Date.now(),
+      ...(opts?.persistent ? { persistent: true } : {}),
+      ...(opts?.diagnostic ? { diagnostic: opts.diagnostic } : {}),
+      ...(opts?.dedupeKey !== undefined ? { dedupeKey: opts.dedupeKey } : {}),
+    };
 
     set((state) => {
-      const next = [...state.toasts, toast];
-      while (next.length > MAX_TOASTS) {
-        const dropped = next.shift();
-        if (dropped) cancelTimer(dropped.id);
+      const next = [...state.toasts.filter((entry) => entry.id !== id), toast];
+      for (const dropped of next.splice(0, Math.max(0, next.length - MAX_TOASTS))) {
+        cancelTimer(dropped.id);
       }
       return { toasts: next };
     });
+
+    if (toast.persistent) return id;
 
     const duration =
       opts?.durationMs ??

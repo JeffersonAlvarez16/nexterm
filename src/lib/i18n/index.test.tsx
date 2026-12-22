@@ -2,7 +2,7 @@
 // the active locale (mount + on change), so screen readers announce content in
 // the correct language.
 
-import { describe, it, expect, beforeAll, beforeEach } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
 import { I18nProvider, useI18n } from "./index";
 
@@ -82,6 +82,19 @@ describe("I18nProvider — html lang sync", () => {
   beforeEach(() => {
     localStorage.clear();
     document.documentElement.removeAttribute("lang");
+  });
+
+  it("starts with the browser locale even when reading and writing localStorage throws", () => {
+    vi.spyOn(localStorage, "getItem").mockImplementation(() => { throw new Error("Storage denied"); });
+    vi.spyOn(localStorage, "setItem").mockImplementation(() => { throw new Error("Storage denied"); });
+    try {
+      render(<I18nProvider><LocaleProbe /></I18nProvider>);
+      expect(screen.getByTestId("locale")).toHaveTextContent("en");
+      fireEvent.click(screen.getByRole("button", { name: "to-es" }));
+      expect(screen.getByTestId("locale")).toHaveTextContent("es");
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 
   it("sets document.documentElement.lang to the active locale on mount", () => {

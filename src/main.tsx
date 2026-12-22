@@ -9,7 +9,7 @@ import "./styles/shell.css";
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     {/* ThemeProvider is the outermost wrapper so data-theme is applied before
-        any child renders, idempotent with the FOUC inline script in index.html */}
+        any child renders, idempotent with the early theme bootstrap */}
     <ThemeProvider>
       <I18nProvider>
         <App />

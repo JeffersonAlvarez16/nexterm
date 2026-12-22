@@ -12,12 +12,61 @@ vi.mock("../lib/tauri", () => ({
 
 import type { ConnectionProfile } from "../lib/types";
 import { ProfileCredentialWriteError, useProfileStore } from "./profileStore";
+import { useWorkspaceStore } from "./workspaceStore";
 
 const oldProfile: ConnectionProfile = {
   id: "p1", name: "Fixture", host: "old.example", port: 22,
   users: [{ id: "u1", username: "admin", authMethod: { type: "password" }, isDefault: true }],
   tunnels: [], createdAt: "2026-01-01", updatedAt: "2026-01-01",
 };
+
+it("keeps favorite IDs local, rehydrates them, and forgets a deleted profile", async () => {
+  useWorkspaceStore.setState({ favoriteProfileIds: [] });
+  useWorkspaceStore.getState().toggleFavoriteProfile(oldProfile.id);
+  const saved = localStorage.getItem("nexterm-workspaces")!;
+  useWorkspaceStore.setState({ favoriteProfileIds: [] });
+  localStorage.setItem("nexterm-workspaces", saved);
+  await useWorkspaceStore.persist.rehydrate();
+  expect(useWorkspaceStore.getState().favoriteProfileIds).toEqual([oldProfile.id]);
+  expect(oldProfile).not.toHaveProperty("favorite");
+  mockTauriInvoke.mockReset().mockImplementation(async (command) =>
+    command === "load_profiles" ? [] : undefined);
+  await useProfileStore.getState().deleteProfile(oldProfile.id);
+  expect(mockTauriInvoke.mock.calls).toEqual([
+    ["delete_profile", { profileId: oldProfile.id }],
+    ["load_profiles"],
+  ]);
+  expect(useProfileStore.getState().profiles).toEqual([]);
+  expect(useWorkspaceStore.getState().favoriteProfileIds).toEqual([]);
+});
+
+it("reports a rejected reorder while restoring the backend order", async () => {
+  const saved = [oldProfile, { ...oldProfile, id: "p2" }];
+  mockTauriInvoke.mockReset().mockImplementation(async (command) => {
+    if (command === "reorder_profiles") throw new Error("disk write failed");
+    return saved;
+  });
+  useProfileStore.setState({ profiles: saved });
+  const operation = useProfileStore.getState().reorderProfiles(["p2", "p1"]);
+  expect(useProfileStore.getState().profiles.map((profile) => profile.id)).toEqual(["p2", "p1"]);
+  await operation;
+  expect(useProfileStore.getState()).toMatchObject({
+    profiles: saved, reorderError: "Error: disk write failed",
+  });
+});
+
+it("rolls back to the last acknowledged order when reorder and reload both fail", async () => {
+  const saved = [oldProfile, { ...oldProfile, id: "p2" }, { ...oldProfile, id: "p3" }];
+  mockTauriInvoke.mockReset().mockResolvedValueOnce(saved).mockResolvedValueOnce(undefined)
+    .mockRejectedValueOnce(new Error("reorder refused")).mockRejectedValueOnce(new Error("reload refused"));
+  const { loadProfiles, reorderProfiles } = useProfileStore.getState();
+  await loadProfiles();
+  const a = reorderProfiles(["p2", "p1", "p3"]);
+  const b = reorderProfiles(["p3", "p1", "p2"]);
+  await Promise.all([a, b]);
+  expect(useProfileStore.getState().profiles.map(({ id }) => id)).toEqual(["p2", "p1", "p3"]);
+  expect(useProfileStore.getState().reorderError).toBe("Error: reorder refused");
+});
 
 it.each(["p1", "p2"])("serializes saves to p1 and %s without swallowing failures", async (id) => {
   const first = { ...oldProfile, host: "first.example" };

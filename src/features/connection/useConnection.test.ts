@@ -16,7 +16,7 @@ import { escapeNativeDialog, flushNativeDialogEvents, installNativeDialog } from
 import { createElement, type ReactNode } from "react";
 import { I18nProvider } from "../../lib/i18n";
 import { Toaster } from "../../components/ui/Toaster";
-import { useToastStore } from "../../stores/toastStore";
+import { MAX_TOASTS, useToastStore } from "../../stores/toastStore";
 
 // ─── Mocks ───────────────────────────────────────────────────────────────────
 
@@ -765,6 +765,155 @@ describe("useConnection — attempt lifecycle", () => {
 			for (const toast of toasts) dismissToast(toast.id);
 		});
 		vi.useRealTimers();
+	});
+
+	it("retains every original failure diagnostic until individually dismissed despite queued connects", async () => {
+		vi.useFakeTimers();
+		const first = deferConnect();
+		const error = new AppError("connect", "Key error: Key file not found: /fixture");
+		const detail = String(error);
+		vi.mocked(tauriInvoke).mockReturnValueOnce(first.promise)
+			.mockRejectedValueOnce(new Error("Unknown fixture failure"));
+		const { result } = renderConnection();
+		const toaster = render(createElement(I18nProvider, null, createElement(Toaster)));
+		let second!: Promise<void>;
+		act(() => {
+			void result.current.connect("profile-a");
+			second = result.current.connect("profile-b");
+		});
+		await act(async () => { first.reject(error); await second; });
+		await act(async () => { await vi.advanceTimersByTimeAsync(9000); });
+		const original = toaster.getByText(detail);
+		expect(original.closest("details")).toBeInTheDocument();
+		expect(toaster.getByText(/Unknown fixture failure/)).toBeVisible();
+		fireEvent.click(original.closest('[role="status"]')!.querySelector("button")!);
+		expect(toaster.queryByText(detail)).not.toBeInTheDocument();
+		expect(toaster.getByText(/Unknown fixture failure/)).toBeVisible();
+	});
+
+	function addDead(id: string, displayName?: string) {
+		useSessionStore.getState().addSession({
+			...makeSession(id), profileId: "profile-b", state: "disconnected", displayName,
+		});
+	}
+
+	it("discards a reconnect that finishes after its original closes without remembering credentials", async () => {
+		addDead("dead");
+		const late = deferConnect();
+		vi.mocked(tauriInvoke).mockReturnValueOnce(late.promise);
+		const { result } = renderConnection();
+		act(() => { void result.current.connect("profile-b", "typed", "user-1", true, undefined, undefined, "dead"); });
+		act(() => useSessionStore.getState().removeSession("dead"));
+		await act(async () => { late.resolve("late"); });
+		expect(useSessionStore.getState().sessions.size).toBe(0);
+		expect(tauriInvoke).toHaveBeenCalledWith("disconnect", { sessionId: "late" });
+		expect(vi.mocked(tauriInvoke).mock.calls.map(([command]) => command)).not.toContain("store_credential");
+	});
+
+	it("rejects a reconnect host key prompt when its original closes", async () => {
+		addDead("dead");
+		const pending = deferConnect();
+		vi.mocked(tauriInvoke).mockReturnValueOnce(pending.promise);
+		const { result } = renderConnection();
+		act(() => { void result.current.connect("profile-b", undefined, "user-1", false, undefined, undefined, "dead"); });
+		act(() => lastChannelInstance.onmessage?.(hostKeyEvent("pending-id")));
+		expect(result.current.hostKeyRequest).not.toBeNull();
+		act(() => useSessionStore.getState().removeSession("dead"));
+		expect(result.current.hostKeyRequest).toBeNull();
+		expect(tauriInvoke).toHaveBeenCalledWith("respond_host_key_verification", { sessionId: "pending-id", response: "reject" });
+		await act(async () => { pending.resolve("late"); });
+		expect(tauriInvoke).toHaveBeenCalledWith("disconnect", { sessionId: "late" });
+		expect(useSessionStore.getState().sessions.size).toBe(0);
+	});
+
+	it("cancels a reconnect at the credential prompt and ignores subsequent submission", async () => {
+		addDead("dead");
+		vi.mocked(tauriInvoke).mockRejectedValueOnce(new Error("Password or passphrase required"));
+		const { result } = renderConnection();
+		await act(async () => result.current.connect("profile-b", undefined, "user-1", false, undefined, undefined, "dead"));
+		expect(result.current.needsPassword).toBe(true);
+		act(() => useSessionStore.getState().removeSession("dead"));
+		expect(result.current.needsPassword).toBe(false);
+		await act(async () => result.current.submitPassword("fixture", true));
+		expect(tauriInvoke).toHaveBeenCalledTimes(1);
+	});
+
+	it("settles a closed queued reconnect without waiting for another session's handshake", async () => {
+		vi.useFakeTimers();
+		addDead("dead");
+		const blocking = deferConnect();
+		const closed = vi.fn();
+		vi.mocked(tauriInvoke).mockReturnValueOnce(blocking.promise);
+		const { result } = renderConnection();
+		act(() => {
+			void result.current.connect("profile-a");
+			void result.current.connect("profile-b", undefined, "user-1", false, undefined, undefined, "dead").then(closed);
+		});
+		await act(async () => { useSessionStore.getState().removeSession("dead"); });
+		expect(closed).toHaveBeenCalledOnce();
+		expect(tauriInvoke).toHaveBeenCalledTimes(1);
+		await act(async () => { await vi.advanceTimersByTimeAsync(180_000); });
+		expect(result.current.connectingProfileId).toBe("profile-a");
+		await act(async () => { blocking.resolve("other"); });
+		expect(tauriInvoke).toHaveBeenCalledTimes(1);
+		expect([...useSessionStore.getState().sessions.keys()]).toEqual(["other"]);
+	});
+
+	it.each(["new name", ""])("publishes the original's latest reconnect name (%j)", async (name) => {
+		addDead("dead", "stale name");
+		const pending = deferConnect();
+		vi.mocked(tauriInvoke).mockReturnValueOnce(pending.promise);
+		const { result } = renderConnection();
+		let connected!: Promise<void>;
+		act(() => {
+			connected = result.current.connect("profile-b", undefined, "user-1", false, undefined, "stale name", "dead");
+			useSessionStore.getState().renameSession("dead", name);
+		});
+		await act(async () => { pending.resolve("replacement"); await connected; });
+		expect(useSessionStore.getState().sessions.get("replacement")?.displayName).toBe(name || undefined);
+		expect(useSessionStore.getState().sessions.has("dead")).toBe(false);
+	});
+
+	it("bounds repeated persistent connection failures and moves the same profile's notice to newest", async () => {
+		const diagnostic = "Key error: Key file not found: /fixture";
+		const error = new AppError("connect", diagnostic);
+		vi.mocked(tauriInvoke).mockRejectedValue(error);
+		const { result } = renderConnection();
+		await act(async () => {
+			await result.current.connect("profile-a");
+			await result.current.connect("profile-b");
+			for (let i = 0; i < 20; i++) await result.current.connect("profile-a");
+		});
+		const { toasts } = useToastStore.getState();
+		expect(toasts.length).toBeLessThanOrEqual(MAX_TOASTS);
+		expect(toasts).toHaveLength(2);
+		expect(toasts[toasts.length - 1]).toMatchObject({ message: expect.stringMatching(/^Profile A:/), diagnostic: String(error) });
+	});
+
+	it("reconnects distinct dead entries independently and removes only the accepted original", async () => {
+		const first = deferConnect();
+		const next = deferConnect();
+		vi.mocked(tauriInvoke).mockReturnValueOnce(first.promise).mockReturnValueOnce(next.promise);
+		const dead = (id: string) => ({
+			...makeSession(id), profileId: "profile-b", state: "disconnected" as const, displayName: id,
+		});
+		useSessionStore.getState().addSession(dead("dead-one"));
+		useSessionStore.getState().addSession(dead("dead-two"));
+		const { result } = renderConnection();
+		let a!: Promise<void>, b!: Promise<void>;
+		act(() => {
+			a = result.current.connect("profile-b", undefined, "user-1", false, undefined, "dead-one", "dead-one");
+			void result.current.connect("profile-b", undefined, "user-1", false, undefined, "dead-one", "dead-one");
+			b = result.current.connect("profile-b", undefined, "user-1", false, undefined, "dead-two", "dead-two");
+		});
+		expect(tauriInvoke).toHaveBeenCalledTimes(1);
+		expect([...useSessionStore.getState().sessions.keys()]).toEqual(["dead-one", "dead-two"]);
+		await act(async () => { first.resolve("reborn"); await a; });
+		expect(tauriInvoke).toHaveBeenCalledTimes(2);
+		expect([...useSessionStore.getState().sessions.keys()]).toEqual(["dead-two", "reborn"]);
+		expect(useSessionStore.getState().sessions.get("reborn")?.displayName).toBe("dead-one");
+		await act(async () => { next.reject(new Error("fixture failure")); await b; });
+		expect([...useSessionStore.getState().sessions.keys()]).toEqual(["dead-two", "reborn"]);
 	});
 
 	it("times out a hung connect when another profile is queued and discards the late session", async () => {
@@ -1638,6 +1787,27 @@ describe("secrets saved while another connection is pending", () => {
 		const destination = attempts[1]?.expectedTarget as { bastionOverride?: { value: string } } | undefined;
 		expect(destination?.bastionOverride?.value === " ").toBe(change === "rename");
 		expect(calls("store_credential")).toHaveLength(change === "newer save" ? 1 : 0);
+	});
+
+	it("carries a reconnect display name through the password prompt without sending it over IPC", async () => {
+		const profile = makeProfile("p");
+		useProfileStore.setState({ profiles: [profile] });
+		vi.mocked(tauriInvoke).mockImplementation(async (command, args) => {
+			if (command !== "connect") return undefined;
+			if (!args?.password) throw new Error("Password or passphrase required");
+			return "renamed-session";
+		});
+		const { result } = renderConnection();
+		await act(async () => result.current.connect(profile.id, undefined, userId, false, undefined, "Incident notes"));
+		expect(result.current.needsPassword).toBe(true);
+		await act(async () => result.current.submitPassword("fixture", false));
+		expect(useSessionStore.getState().sessions.get("renamed-session")).toMatchObject({
+			displayName: "Incident notes",
+			profileName: profile.name,
+		});
+		expect(calls("connect")).toHaveLength(2);
+		expect(calls("connect").every((args) => !("displayName" in args))).toBe(true);
+		expect(calls("store_credential")).toHaveLength(0);
 	});
 
 	it("keeps a typed bastion secret through host-key approval and a target password retry", async () => {

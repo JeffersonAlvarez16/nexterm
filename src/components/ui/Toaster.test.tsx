@@ -1,7 +1,7 @@
 // Toaster renders the live toast stack and lets each toast be dismissed.
 
 import { describe, it, expect, beforeEach } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Toaster } from "./Toaster";
 import { useToastStore } from "../../stores/toastStore";
@@ -32,6 +32,18 @@ describe("Toaster", () => {
       "aria-live",
       "polite",
     );
+  });
+
+  it("scrolls the newest notice into the visible region when the stack overflows", () => {
+    const { container } = renderToaster();
+    const viewport = container.querySelector<HTMLElement>(".toaster")!;
+    Object.defineProperties(viewport, {
+      clientHeight: { value: 120 },
+      scrollHeight: { value: 480 },
+    });
+    act(() => { useToastStore.getState().showToast("error", "Newest failure", { persistent: true }); });
+    expect(viewport.scrollTop).toBe(480);
+    expect(screen.getByText("Newest failure")).toBeVisible();
   });
 
   it("removes a toast when its dismiss button is clicked", async () => {

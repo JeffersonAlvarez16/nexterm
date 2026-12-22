@@ -58,6 +58,7 @@ export function SidebarActions({
 					type="text"
 					placeholder={t("sidebar.search")}
 					aria-label={t("sidebar.search")}
+					aria-keyshortcuts="Meta+Shift+K Control+Shift+K"
 					value={searchQuery}
 					onChange={(e) => onSearchChange(e.target.value)}
 					autoComplete="off"

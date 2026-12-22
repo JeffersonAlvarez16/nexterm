@@ -4,7 +4,7 @@
 // - UNKNOWN (first connection): friendly, simple, details collapsed
 // - CHANGED (key mismatch): red warning, dangerous, safe default is "Disconnect"
 
-import { useCallback, useState } from "react";
+import { useCallback, useId, useState } from "react";
 import { useI18n } from "../../lib/i18n";
 import type {
   HostKeyVerificationRequest,
@@ -108,6 +108,8 @@ function FingerprintValue({ value, label }: { value: string; label?: string }) {
 export function HostKeyDialog({ open, request, onRespond }: HostKeyDialogProps) {
   const { t } = useI18n();
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const titleId = useId();
+  const modal = { "aria-modal": true, "aria-labelledby": titleId } as const;
 
   if (!request || !open) return null;
 
@@ -120,14 +122,14 @@ export function HostKeyDialog({ open, request, onRespond }: HostKeyDialogProps) 
   if (isChanged && request.status.type === "changed" && request.status.oldKeyType) {
     return (
       <div className="hk-overlay" onClick={() => onRespond("reject")}>
-        <div className="hk-modal hk-modal-danger" onClick={(e) => e.stopPropagation()}>
+        <div className="hk-modal hk-modal-danger" role="alertdialog" {...modal} onClick={(e) => e.stopPropagation()}>
           {/* Header */}
           <div className="hk-header hk-header-danger">
             <div className="hk-header-icon hk-icon-danger">
               <ShieldAlertIcon />
             </div>
             <div className="hk-header-text">
-              <h3 className="hk-title">{t("hostKey.keyTypeChangedTitle")}</h3>
+              <h3 className="hk-title" id={titleId}>{t("hostKey.keyTypeChangedTitle")}</h3>
             </div>
           </div>
 
@@ -196,14 +198,14 @@ export function HostKeyDialog({ open, request, onRespond }: HostKeyDialogProps) 
   if (isChanged && request.status.type === "changed") {
     return (
       <div className="hk-overlay" onClick={() => onRespond("reject")}>
-        <div className="hk-modal hk-modal-danger" onClick={(e) => e.stopPropagation()}>
+        <div className="hk-modal hk-modal-danger" role="alertdialog" {...modal} onClick={(e) => e.stopPropagation()}>
           {/* Header */}
           <div className="hk-header hk-header-danger">
             <div className="hk-header-icon hk-icon-danger">
               <ShieldAlertIcon />
             </div>
             <div className="hk-header-text">
-              <h3 className="hk-title">{t("hostKey.changedTitle")}</h3>
+              <h3 className="hk-title" id={titleId}>{t("hostKey.changedTitle")}</h3>
             </div>
           </div>
 
@@ -267,14 +269,14 @@ export function HostKeyDialog({ open, request, onRespond }: HostKeyDialogProps) 
   // ─── UNKNOWN: Friendly first-connection flow ────────
   return (
     <div className="hk-overlay" onClick={() => onRespond("reject")}>
-      <div className="hk-modal" onClick={(e) => e.stopPropagation()}>
+      <div className="hk-modal" role="dialog" {...modal} onClick={(e) => e.stopPropagation()}>
         {/* Header */}
         <div className="hk-header">
           <div className="hk-header-icon hk-icon-accent">
             <ShieldCheckIcon />
           </div>
           <div className="hk-header-text">
-            <h3 className="hk-title">{t("hostKey.unknownTitle")}</h3>
+            <h3 className="hk-title" id={titleId}>{t("hostKey.unknownTitle")}</h3>
             <p className="hk-subtitle">
               {t("hostKey.unknownMessage", { host: hostStr })}
             </p>

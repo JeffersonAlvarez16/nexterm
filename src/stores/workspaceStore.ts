@@ -61,11 +61,16 @@ interface WorkspaceStoreState {
   // content area as a full-screen view — it is NOT docked in the per-session rail.
   passwordsViewOpen: boolean;
   setPasswordsViewOpen: (open: boolean) => void;
+  agentsViewOpen: boolean;
+  setAgentsViewOpen: (open: boolean) => void;
   // User-defined order of the sidebar profile groups, by group key. Keys whose
   // group is currently empty are kept so a folder that temporarily has no
   // profiles reclaims its slot instead of jumping to the end.
   sidebarGroupOrder: string[];
   setSidebarGroupOrder: (keys: string[]) => void;
+  favoriteProfileIds: string[];
+  toggleFavoriteProfile: (id: string) => void;
+  pruneFavoriteProfiles: (existing: ReadonlySet<string>) => void;
   getOrCreateWorkspace: (
     profileId: string,
     userId: string,
@@ -157,11 +162,31 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
 
       passwordsViewOpen: false,
 
-      setPasswordsViewOpen: (open) => set({ passwordsViewOpen: open }),
+      setPasswordsViewOpen: (open) => set({ passwordsViewOpen: open, agentsViewOpen: false }),
+
+      agentsViewOpen: false,
+
+      setAgentsViewOpen: (open) => set(open
+        ? { agentsViewOpen: true, passwordsViewOpen: false }
+        : { agentsViewOpen: false }),
 
       sidebarGroupOrder: [],
 
       setSidebarGroupOrder: (keys) => set({ sidebarGroupOrder: [...keys] }),
+
+      favoriteProfileIds: [],
+
+      toggleFavoriteProfile: (id) => set(({ favoriteProfileIds }) => ({
+        favoriteProfileIds: favoriteProfileIds.includes(id)
+          ? favoriteProfileIds.filter((item) => item !== id)
+          : [...favoriteProfileIds, id],
+      })),
+
+      pruneFavoriteProfiles: (existing) => {
+        const { favoriteProfileIds } = get();
+        const kept = favoriteProfileIds.filter((id) => existing.has(id));
+        if (kept.length !== favoriteProfileIds.length) set({ favoriteProfileIds: kept });
+      },
 
       getOrCreateWorkspace: (profileId, userId) => {
         const key = buildWorkspaceKey(profileId, userId);
@@ -298,6 +323,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
         workspaces: state.workspaces,
         openSessions: state.openSessions,
         sidebarGroupOrder: state.sidebarGroupOrder,
+        favoriteProfileIds: state.favoriteProfileIds,
       }),
     },
   ),

@@ -26,6 +26,8 @@ export interface SessionEntry {
   id: SessionId;
   profileId: string;
   profileName: string;
+  /** Presentation only, scoped to this open SSH session. */
+  displayName?: string;
   host: string;
   userId: string;
   username: string;
@@ -45,6 +47,7 @@ interface SessionStoreState {
   removeSession: (sessionId: string) => void;
   setActiveSession: (sessionId: string | null) => void;
   updateSessionState: (sessionId: string, state: SessionState) => void;
+  renameSession: (sessionId: string, name: string) => void;
   clearSessionTerminals: (sessionId: string) => void;
   setStartupPreview: (preview: StartupPreview) => void;
   clearStartupPreview: () => void;
@@ -152,6 +155,17 @@ export const useSessionStore = create<SessionStoreState>((set) => ({
         sessions: next,
         activeSessionId: sessionId,
       };
+    }),
+
+  renameSession: (sessionId, name) =>
+    set((state) => {
+      const session = state.sessions.get(sessionId);
+      if (!session) return state;
+      const displayName = name.trim() || undefined;
+      if (session.displayName === displayName) return state;
+      const sessions = new Map(state.sessions);
+      sessions.set(sessionId, { ...session, displayName });
+      return { sessions };
     }),
 
   updateSessionState: (sessionId, newState) =>

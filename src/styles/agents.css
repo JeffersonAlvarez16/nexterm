@@ -1,4 +1,15 @@
 /* Local AI agent access: use the app's theme tokens for every surface. */
+/* Hide without unmounting an open terminal or file workspace. */
+.shell-main-panel > .app-content-agents > :not(.agents-page) { display: none; }
+.agents-page {
+  align-self: stretch;
+  width: min(100%, 960px);
+  min-height: 0;
+  margin-inline: auto;
+  padding: clamp(16px, 3vw, 32px);
+  overflow: auto;
+}
+.agents-page h1 { margin: 0 0 16px; font-size: 22px; }
 .agent-settings { margin-top: 4px; }
 .agent-stack { display: grid; gap: 12px; min-width: 0; }
 .agent-list { list-style: none; padding: 0; margin: 0; }
@@ -116,3 +127,10 @@
 .agent-code:focus-visible,
 .agent-table-scroll:focus-visible,
 .agent-audit-drawer:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+
+/* The heading takes focus only so screen readers announce the page. */
+.agents-page > h1:focus,
+.agents-page > h1:focus-visible {
+  outline: none;
+  box-shadow: none;
+}

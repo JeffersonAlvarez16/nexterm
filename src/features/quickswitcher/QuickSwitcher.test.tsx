@@ -96,6 +96,47 @@ describe("QuickSwitcher", () => {
 		expect(screen.getByText("Staging")).toBeInTheDocument();
 	});
 
+	it("matches a folder for its profile and open sessions, and restores the origin on Escape", () => {
+		const props = {
+			open: true,
+			sessions: [SESSION],
+			profiles: [{ ...PROFILE, id: SESSION.profileId, name: "Database", folder: "Europe" }],
+			activeSessionId: null,
+			onSelectSession: vi.fn(),
+			onConnect: vi.fn(),
+			onClose: vi.fn(),
+		};
+		const renderView = (open: boolean) => <><button>Origin</button><QuickSwitcher {...props} open={open} /></>;
+		const { rerender } = render(renderView(false));
+		const origin = screen.getByRole("button", { name: "Origin" });
+		origin.focus();
+		rerender(renderView(true));
+		fireEvent.change(searchbox(), { target: { value: "Europe" } });
+		expect(screen.getAllByRole("option")).toHaveLength(2);
+		fireEvent.keyDown(searchbox(), { key: "Escape" });
+		expect(props.onClose).toHaveBeenCalledOnce();
+		expect(props.onConnect).not.toHaveBeenCalled();
+		expect(props.onSelectSession).not.toHaveBeenCalled();
+		rerender(renderView(false));
+		expect(origin).toHaveFocus();
+	});
+
+	it("does not restore the search origin when selecting the already active session", () => {
+		const props = {
+			sessions: [SESSION], profiles: [], activeSessionId: SESSION.id,
+			onSelectSession: vi.fn(), onConnect: vi.fn(), onClose: vi.fn(),
+		};
+		const view = (open: boolean) => <><button>Sidebar search</button><QuickSwitcher {...props} open={open} /></>;
+		const { rerender } = render(view(false));
+		const origin = screen.getByRole("button", { name: "Sidebar search" });
+		origin.focus();
+		rerender(view(true));
+		fireEvent.keyDown(searchbox(), { key: "Enter" });
+		rerender(view(false));
+		expect(props.onSelectSession).toHaveBeenCalledExactlyOnceWith(SESSION.id);
+		expect(origin).not.toHaveFocus();
+	});
+
 	it("shows an empty message when nothing matches", () => {
 		renderPalette();
 		fireEvent.change(searchbox(), { target: { value: "zzzz" } });

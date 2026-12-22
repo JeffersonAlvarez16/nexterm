@@ -8,6 +8,9 @@ import { useToastStore } from "../../stores/toastStore";
 import { operationLabel, visibleText } from "./agentDisplay";
 
 type Pending = AgentApprovalRequest & { deadline: number };
+// Native double-click counting may reset when React replaces the button.
+const POINTER_APPROVAL_GUARD_MS = 500;
+type PointerApproval = { requestId: string; at: number };
 
 export function AgentApprovalDialog({ onPendingChange }: { onPendingChange?: (pending: boolean) => void } = {}) {
   const [queue, setQueue] = useState<Pending[]>([]);
@@ -54,25 +57,44 @@ export function AgentApprovalDialog({ onPendingChange }: { onPendingChange?: (pe
 
   const request = queue[0];
   const requestId = request?.request_id;
+  // Keep the gesture history even when there is no prompt mounted.
+  const lastPointerApproval = useRef<PointerApproval | null>(null);
   const consume = useCallback(() => setQueue((previous) => {
     const time = Date.now();
     return previous.filter((item) => item.request_id !== requestId && item.deadline > time);
   }), [requestId]);
   return request ? (
-    <ApprovalPrompt key={request.request_id} request={request} now={now} count={queue.length} consume={consume} />
+    <ApprovalPrompt key={request.request_id} request={request} now={now} count={queue.length} consume={consume} lastPointerApproval={lastPointerApproval} />
   ) : null;
 }
 
-function ApprovalPrompt({ request, now, count, consume }: {
+function ApprovalPrompt({ request, now, count, consume, lastPointerApproval }: {
   request: Pending; now: number; count: number; consume: () => void;
+  lastPointerApproval: { current: PointerApproval | null };
 }) {
   const { t } = useI18n();
   const title = useId();
   const hint = useId();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const responding = useRef(false);
+  const approvePointer = useRef<{ id: number; eligible: boolean; released: boolean } | null>(null);
+  const previous = lastPointerApproval.current;
+  const acceptsPointerAfter = previous && previous.requestId !== request.request_id
+    ? previous.at + POINTER_APPROVAL_GUARD_MS : 0;
+  const [pointerBlocked, setPointerBlocked] = useState(() => acceptsPointerAfter > performance.now());
   const [busy, setBusy] = useState(false);
   const operation = operationLabel(request.operation);
+
+  useLayoutEffect(() => {
+    const remaining = acceptsPointerAfter - performance.now();
+    if (remaining <= 0) {
+      setPointerBlocked(false);
+      return;
+    }
+    setPointerBlocked(true);
+    const timer = window.setTimeout(() => setPointerBlocked(false), Math.ceil(remaining));
+    return () => window.clearTimeout(timer);
+  }, [acceptsPointerAfter]);
 
   useLayoutEffect(() => {
     const dialog = dialogRef.current!;
@@ -94,13 +116,16 @@ function ApprovalPrompt({ request, now, count, consume }: {
     return () => { observer.disconnect(); if (dialog.open) dialog.close(); };
   }, []);
 
-  const decide = useCallback(async (approve: boolean) => {
+  const decide = useCallback(async (approve: boolean, withPointer = false) => {
     if (responding.current) return;
     if (Date.now() >= request.deadline) {
       consume();
       return;
     }
     responding.current = true;
+    if (approve && withPointer) {
+      lastPointerApproval.current = { requestId: request.request_id, at: performance.now() };
+    }
     setBusy(true);
     dialogRef.current?.querySelector("pre")?.focus();
     try {
@@ -112,7 +137,7 @@ function ApprovalPrompt({ request, now, count, consume }: {
     } finally {
       consume();
     }
-  }, [consume, request.deadline, request.request_id, t]);
+  }, [consume, lastPointerApproval, request.deadline, request.request_id, t]);
 
   useLayoutEffect(() => {
     const onEscape = (event: KeyboardEvent) => {
@@ -130,6 +155,17 @@ function ApprovalPrompt({ request, now, count, consume }: {
   return (
     <dialog ref={dialogRef} className="dialog agent-approval" aria-labelledby={title} aria-describedby={hint}
       onCancel={(event) => { event.preventDefault(); void decide(false); }}
+      onKeyDownCapture={(event) => {
+        if (event.repeat && (event.key === "Enter" || event.key === " ")) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      }}
+      onKeyUpCapture={(event) => {
+        // Space normally activates on keyup; never let a release begun on an
+        // earlier request synthesize a click on the currently focused button.
+        if (event.key === " " || event.key === "Enter") event.preventDefault();
+      }}
       onKeyDown={(event) => {
         if (event.key === "Tab") {
           const focusable = event.currentTarget.querySelectorAll<HTMLElement>("pre, button:not(:disabled)");
@@ -160,8 +196,49 @@ function ApprovalPrompt({ request, now, count, consume }: {
           })}</span>
         </div>
         <div className="dialog-actions">
-          <Button data-agent-deny type="button" variant="secondary" disabled={busy} onClick={() => void decide(false)}>{t("agents.deny")}</Button>
-          <Button type="button" disabled={busy} onClick={() => void decide(true)}>{t("agents.approve")}</Button>
+          <Button data-agent-deny type="button" variant="secondary" disabled={busy}
+            onKeyDown={(event) => {
+              if ((event.key !== "Enter" && event.key !== " ") || event.nativeEvent.isComposing) return;
+              event.preventDefault();
+              event.stopPropagation();
+              if (!event.repeat) void decide(false);
+            }}
+            onClick={() => void decide(false)}>{t("agents.deny")}</Button>
+          <Button data-agent-approve type="button" disabled={busy} aria-disabled={pointerBlocked || undefined}
+            onKeyDown={(event) => {
+              if ((event.key !== "Enter" && event.key !== " ") || event.nativeEvent.isComposing) return;
+              event.preventDefault();
+              event.stopPropagation();
+              if (!event.repeat) void decide(true);
+            }}
+            onPointerDown={(event) => {
+              approvePointer.current = {
+                id: event.pointerId,
+                eligible: event.button === 0 && performance.now() >= acceptsPointerAfter,
+                released: false,
+              };
+            }}
+            onPointerUp={(event) => {
+              const press = approvePointer.current;
+              if (press && press.id === event.pointerId && event.button === 0) press.released = true;
+            }}
+            onPointerCancel={() => { approvePointer.current = null; }}
+            onPointerLeave={() => {
+              if (!approvePointer.current?.released) approvePointer.current = null;
+            }}
+            onClick={(event) => {
+              const press = approvePointer.current;
+              approvePointer.current = null;
+              // Keyboard activation is handled on a fresh keydown. An
+              // accessibility click has neither a pointer press nor a pointer type.
+              const native = event.nativeEvent;
+              const pointer = press || event.detail !== 0 || ("pointerType" in native && native.pointerType);
+              if (!pointer) {
+                void decide(true);
+              } else if (press?.eligible && press.released && performance.now() >= acceptsPointerAfter) {
+                void decide(true, true);
+              }
+            }}>{t("agents.approve")}</Button>
         </div>
       </div>
     </dialog>

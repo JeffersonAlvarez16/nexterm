@@ -6,7 +6,7 @@ import { CSS } from "@dnd-kit/utilities";
 import type { SessionEntry } from "../../../stores/sessionStore";
 import type { ConnectionProfile } from "../../../lib/types";
 import { formatEndpoint, getSessionStateKey, isDeadSession, type Translate } from "./sidebarLogic";
-import { ChevronIcon, DragGripIcon, EditIcon, PlayIcon, PlusIcon, TerminalIcon, TrashIcon } from "./icons";
+import { ChevronIcon, DragGripIcon, EditIcon, PlayIcon, PlusIcon, StarIcon, TerminalIcon, TrashIcon } from "./icons";
 import { SidebarRowOverflow } from "./SidebarRowOverflow";
 
 interface SortableProfileCardProps {
@@ -20,11 +20,19 @@ interface SortableProfileCardProps {
 	onEditProfile: (id: string) => void;
 	onDeleteClick: (id: string, name: string) => void;
 	onSetActiveSession: (id: string) => void;
+	onRenameSession: (id: string) => void;
 	t: Translate;
 	isFocused: boolean;
+	isFavorite: boolean;
+	onToggleFavorite: (id: string) => void;
 }
 
-export function SortableProfileCard({
+export function SortableProfileCard(props: SortableProfileCardProps) {
+	const sorting = useSortable({ id: props.profile.id });
+	return <ProfileCard {...props} sorting={sorting} />;
+}
+
+export function ProfileCard({
 	profile: p,
 	connected,
 	connecting,
@@ -35,11 +43,14 @@ export function SortableProfileCard({
 	onEditProfile,
 	onDeleteClick,
 	onSetActiveSession,
+	onRenameSession,
 	t,
 	isFocused,
-}: SortableProfileCardProps) {
-	const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } =
-		useSortable({ id: p.id });
+	isFavorite,
+	onToggleFavorite,
+	sorting,
+}: SortableProfileCardProps & { sorting?: ReturnType<typeof useSortable> }) {
+	const favoriteAction = t(isFavorite ? "sidebar.removeFavorite" : "sidebar.addFavorite");
 	const childrenId = useId();
 	const [pickerOpen, setPickerOpen] = useState(false);
 	const pickerRef = useRef<HTMLDivElement>(null);
@@ -75,13 +86,13 @@ export function SortableProfileCard({
 
 	return (
 		<div
-			ref={setNodeRef}
+			ref={sorting?.setNodeRef}
 			role="listitem"
-			style={{
-				transform: CSS.Transform.toString(transform),
-				transition,
-				opacity: isDragging ? 0.5 : undefined,
-				zIndex: isDragging ? 10 : undefined,
+			style={sorting && {
+				transform: CSS.Transform.toString(sorting.transform),
+				transition: sorting.transition,
+				opacity: sorting.isDragging ? 0.5 : undefined,
+				zIndex: sorting.isDragging ? 10 : undefined,
 			}}
 		>
 			<div className={`lp-profile-row${isFocused ? " lp-profile-row-focused" : ""}${connecting ? " lp-profile-row-connecting" : ""}`}>
@@ -102,15 +113,18 @@ export function SortableProfileCard({
 				)}
 
 				<div className="lp-profile-actions">
-					<div
-						ref={setActivatorNodeRef}
-						className="lp-drag-handle"
-						{...attributes}
-						{...listeners}
-						aria-label={t("sidebar.reorderProfile", { name: p.name })}
-					>
-						<DragGripIcon />
-					</div>
+					{sorting && (
+						<div ref={sorting.setActivatorNodeRef} className="lp-drag-handle"
+							{...sorting.attributes} {...sorting.listeners}
+							aria-label={t("sidebar.reorderProfile", { name: p.name })}>
+							<DragGripIcon />
+						</div>
+					)}
+					<button type="button" className="lp-action-btn lp-action-btn-favorite"
+						aria-label={t("sidebar.favoriteProfile", { name: p.name })}
+						aria-pressed={isFavorite} title={favoriteAction} onClick={() => onToggleFavorite(p.id)}>
+						<StarIcon />
+					</button>
 					<div
 						className="lp-connect-wrapper"
 						ref={pickerRef}
@@ -161,6 +175,10 @@ export function SortableProfileCard({
 					</div>
 
 					<SidebarRowOverflow t={t}>
+						<button type="button" className="lp-overflow-item" onClick={() => onToggleFavorite(p.id)}>
+							<StarIcon />
+							{favoriteAction}
+						</button>
 						<button type="button" className="lp-overflow-item" onClick={() => onEditProfile(p.id)}>
 							<EditIcon />
 							{t("sidebar.edit")}
@@ -181,8 +199,13 @@ export function SortableProfileCard({
 						const title = formatEndpoint(s.host, s.port, s.username || undefined);
 						return (
 							<li key={s.id} className={`sidebar-nested-session${dead ? " sidebar-nested-session-dead" : ""}`} title={title}>
-								<button type="button" className="sidebar-nested-session-left" title={title} onClick={() => onSetActiveSession(s.id)}>
-									<span className="sidebar-nested-session-username">{username}</span>
+								<button type="button" className="sidebar-nested-session-left" title={title}
+									onClick={() => onSetActiveSession(s.id)} onDoubleClick={() => onRenameSession(s.id)}
+									aria-keyshortcuts="F2"
+									onKeyDown={(event) => {
+										if (event.key === "F2") { event.preventDefault(); onRenameSession(s.id); }
+									}}>
+									<span className="sidebar-nested-session-username">{s.displayName ?? username}</span>
 									{dead && <>{" "}<span className="sidebar-nested-session-state">{t(getSessionStateKey(s.state))}</span></>}
 								</button>
 							</li>

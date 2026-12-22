@@ -102,6 +102,117 @@ it("opens in the modal top layer, traps focus, defaults to Deny and sends one de
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 });
 
+it("denies on Enter at the initial focus without relying on the native activation click", async () => {
+  render(<AgentApprovalDialog />, { wrapper: I18nProvider });
+  send("one");
+  const deny = screen.getByRole("button", { name: "Deny" });
+  expect(deny).toHaveFocus();
+  await act(async () => {
+    expect(fireEvent.keyDown(deny, { key: "Enter" })).toBe(false);
+  });
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("agent_approval_respond", { requestId: "one", approve: false });
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+});
+
+it("cancels held activation throughout the dialog and requires a fresh gesture for the next request", async () => {
+  render(<AgentApprovalDialog />, { wrapper: I18nProvider });
+  send("one");
+  send("two", { target: "/second" });
+  const approve = () => screen.getByRole("button", { name: "Approve" });
+  expect(fireEvent.keyDown(document.activeElement!, { key: "Enter", repeat: true })).toBe(false);
+  fireEvent.keyDown(document.activeElement!, { key: "Tab" });
+  expect(approve()).toHaveFocus();
+  expect(fireEvent.keyDown(approve(), { key: "Enter", repeat: true })).toBe(false);
+  expect(fireEvent.keyDown(approve(), { key: " ", repeat: true })).toBe(false);
+  expect(invoke).not.toHaveBeenCalled();
+
+  await pointerApprove();
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("agent_approval_respond", { requestId: "one", approve: true });
+  expect(screen.getByText("/second")).toBeVisible();
+  await pointerApprove(2);
+  await pointerApprove();
+  expect(invoke).toHaveBeenCalledOnce();
+  act(() => { vi.advanceTimersByTime(500); });
+  approve().focus();
+  expect(fireEvent.keyUp(approve(), { key: " " })).toBe(false);
+  await act(async () => { fireEvent.keyDown(approve(), { key: " ", repeat: false }); });
+  expect(invoke).toHaveBeenLastCalledWith("agent_approval_respond", { requestId: "two", approve: true });
+});
+
+async function pointerApprove(detail = 1) {
+  const approve = screen.getByRole("button", { name: "Approve" });
+  await act(async () => {
+    fireEvent.pointerDown(approve, { button: 0, pointerId: 1 });
+    fireEvent.pointerUp(approve, { button: 0, pointerId: 1 });
+    fireEvent.click(approve, { detail });
+  });
+}
+
+it("guards a second pointer approval 244 ms later even after an empty queue, then re-enables without moving focus", async () => {
+  render(<AgentApprovalDialog />, { wrapper: I18nProvider });
+  send("one");
+  await pointerApprove();
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  act(() => { vi.advanceTimersByTime(244); });
+  send("two");
+  await pointerApprove();
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("agent_approval_respond", { requestId: "one", approve: true });
+  const second = screen.getByRole("button", { name: "Approve" });
+  expect(second).toHaveAttribute("aria-disabled", "true");
+  second.focus();
+  act(() => { vi.advanceTimersByTime(256); });
+  expect(second).not.toHaveAttribute("aria-disabled", "true");
+  expect(second).toHaveFocus();
+  await pointerApprove();
+  expect(invoke).toHaveBeenLastCalledWith("agent_approval_respond", { requestId: "two", approve: true });
+});
+
+it("does not treat assistive clicks or keyboard approvals as pointer gestures", async () => {
+  render(<AgentApprovalDialog />, { wrapper: I18nProvider });
+  send("one");
+  send("two");
+  send("three");
+  await pointerApprove();
+  const second = screen.getByRole("button", { name: "Approve" });
+  expect(second).toHaveAttribute("aria-disabled", "true");
+  await act(async () => { fireEvent.click(second, { detail: 0 }); });
+  expect(invoke).toHaveBeenLastCalledWith("agent_approval_respond", { requestId: "two", approve: true });
+  act(() => { vi.advanceTimersByTime(300); });
+  const third = screen.getByRole("button", { name: "Approve" });
+  third.focus();
+  await act(async () => { fireEvent.keyDown(third, { key: "Enter" }); });
+  send("four");
+  act(() => { vi.advanceTimersByTime(200); });
+  await pointerApprove(2);
+  expect(invoke).toHaveBeenCalledTimes(4);
+  expect(invoke).toHaveBeenLastCalledWith("agent_approval_respond", { requestId: "four", approve: true });
+});
+
+it("accepts fresh accessibility activation after keyboard denial", async () => {
+  render(<AgentApprovalDialog />, { wrapper: I18nProvider });
+  send("one");
+  send("two");
+  await act(async () => { fireEvent.keyDown(document.activeElement!, { key: "Escape" }); });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Approve" }), { detail: 0 }); });
+  expect(invoke.mock.calls.map(([, args]) => args)).toEqual([
+    { requestId: "one", approve: false },
+    { requestId: "two", approve: true },
+  ]);
+});
+
+it("accepts a new mouse approval 260 ms after a denial", async () => {
+  render(<AgentApprovalDialog />, { wrapper: I18nProvider });
+  send("one");
+  send("two");
+  await act(async () => { fireEvent.keyDown(document.activeElement!, { key: "Escape" }); });
+  act(() => { vi.advanceTimersByTime(260); });
+  await pointerApprove();
+  expect(invoke.mock.calls.map(([, args]) => args)).toEqual([
+    { requestId: "one", approve: false },
+    { requestId: "two", approve: true },
+  ]);
+});
+
 it("captures Escape dispatched on the body, denies only the current request, and focuses the next", async () => {
   render(<AgentApprovalDialog />, { wrapper: I18nProvider });
   send("one");
@@ -161,6 +272,7 @@ it("queues in order, drops expired entries, and never approves a stale request",
   expect(screen.getByText("/third")).toBeInTheDocument();
   expect(screen.queryByText("Protegido")).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Denegar" })).toHaveFocus();
+  // Accessibility activation has no pointerdown and expiry did not start a guard.
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Aprobar" })); });
   expect(invoke).toHaveBeenCalledExactlyOnceWith("agent_approval_respond", { requestId: "three", approve: true });
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();

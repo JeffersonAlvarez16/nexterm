@@ -2,7 +2,7 @@
 //
 // Manages: connect, disconnect, host key verification, auth prompts
 
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Channel } from "@tauri-apps/api/core";
 import { tauriInvoke } from "../../lib/tauri";
 import { useSessionStore } from "../../stores/sessionStore";
@@ -12,6 +12,7 @@ import { useToastStore } from "../../stores/toastStore";
 import { useTerminal } from "../terminal/useTerminal";
 import { useI18n } from "../../lib/i18n";
 import { normalizeStartupCommands } from "./startupCommands";
+import { connectionErrorLabel } from "./ConnectionErrorMessage";
 import { targetFromProfile, sameConnectionTarget, type ConnectDestination, type ExpectedConnectionTarget } from "./connectionTarget";
 import type {
 	ConnectionProfile,
@@ -46,6 +47,7 @@ interface SecretBinding {
 
 interface ConnectRequest {
 	userId?: string;
+	displayName?: string;
 	password?: string;
 	bastionSecret?: string;
 	remember: boolean;
@@ -61,9 +63,14 @@ interface BastionOverride {
 interface QueuedConnect {
 	request: ConnectRequest;
 	result: Promise<void>;
+	originalSessionId?: SessionId;
+	cancel?: () => void;
 }
 
 interface ConnectionAttempt {
+	/** UI-only metadata for a reconnect; never sent to the backend. */
+	displayName?: string;
+	originalSessionId?: SessionId;
 	/** Successful credential writes for this user when this attempt started. */
 	credentialRevision: number;
 	profile: ConnectionProfile;
@@ -98,8 +105,11 @@ function rejectAuthRequest(request: AuthRequest, fallbackSessionId?: SessionId) 
 	void rejection.catch(() => {});
 }
 
-function notifyConnectFailure(profile: ConnectionProfile, message: string) {
-	useToastStore.getState().showToast("error", `${profile.name}: ${message}`);
+function notifyConnectFailure(profile: ConnectionProfile, message: string, diagnostic?: string) {
+	useToastStore.getState().showToast("error", `${profile.name}: ${message}`, {
+		persistent: true, diagnostic,
+		dedupeKey: JSON.stringify([profile.id, diagnostic ?? message]),
+	});
 }
 
 interface UseConnectionOptions {
@@ -122,6 +132,8 @@ interface UseConnectionReturn {
 		userId?: string,
 		remember?: boolean,
 		expectedTarget?: ConnectDestination,
+		displayName?: string,
+		originalSessionId?: SessionId,
 	) => Promise<void>;
 	disconnect: (sessionId: string) => Promise<void>;
 	respondHostKey: (response: HostKeyVerificationResponse) => void;
@@ -194,6 +206,28 @@ export function useConnection(
 		finishAttempt(attempt);
 	}, [finishAttempt]);
 
+	// Any route that closes the original (including state-driven closes) must
+	// invalidate its reconnect, not just remove the visible entry.
+	useEffect(() => useSessionStore.subscribe(({ sessions }, previous) => {
+		if (sessions === previous.sessions) return;
+		const wasClosed = (id: SessionId) => previous.sessions.has(id) && !sessions.has(id);
+		let removedQueued = false;
+		for (const [key, queued] of queuedConnects.current) {
+			if (queued.originalSessionId && wasClosed(queued.originalSessionId)) {
+				queuedConnects.current.delete(key);
+				queued.cancel?.();
+				removedQueued = true;
+			}
+		}
+		const active = activeAttemptRef.current;
+		if (active?.originalSessionId && wasClosed(active.originalSessionId)) {
+			cancelAttempt(active);
+		} else if (active && removedQueued && queuedConnects.current.size === 0) {
+			clearTimeout(active.queueTimeout);
+			active.queueTimeout = undefined;
+		}
+	}), [cancelAttempt]);
+
 	const waitForPendingPassword = useCallback(async () => {
 		const attempt = activeAttemptRef.current;
 		if (attempt?.phase === "password" || attempt?.phase === "retryingPassword") {
@@ -258,7 +292,9 @@ export function useConnection(
 					onEvent,
 				});
 
-				if (attempt.phase === "cancelled") {
+				const originalId = attempt.originalSessionId;
+				const original = originalId ? useSessionStore.getState().sessions.get(originalId) : undefined;
+				if (attempt.phase === "cancelled" || (originalId && !original)) {
 					// The backend registers the session before returning its id.
 					await tauriInvoke<void>("disconnect", { sessionId }).catch((err) => {
 						console.warn("Failed to close a cancelled connection", err);
@@ -285,10 +321,15 @@ export function useConnection(
 						));
 					});
 				}
+				// Use the live alias, including a deliberately cleared name.
+				const displayName = originalId ? original?.displayName : attempt.displayName;
+				// The removal after successful registration is not a user close.
+				attempt.originalSessionId = undefined;
 				addSession({
 					id: sessionId,
 					profileId: profile.id,
 					profileName: profile.name,
+					...(displayName ? { displayName } : {}),
 					host: `${profile.host}:${profile.port}`,
 					userId: user.id,
 					username: user.username,
@@ -299,13 +340,18 @@ export function useConnection(
 					activeTerminalId: null,
 				});
 
+				// Add first so removing the dead entry cannot discard a shared workspace.
+				if (originalId && originalId !== sessionId) {
+					useSessionStore.getState().removeSession(originalId);
+				}
+
 				// Trigger startup commands preview if the profile has any
 				const commands = normalizeStartupCommands(profile.startupCommands ?? []);
 				if (commands.length > 0) {
 					setStartupPreview({
 						sessionId,
 						commands,
-						profileName: profile.name,
+						profileName: displayName ?? profile.name,
 					});
 				}
 			} catch (err) {
@@ -316,7 +362,7 @@ export function useConnection(
 					finishAttempt(attempt);
 					onVaultLocked?.();
 				} else if ((err instanceof Error ? err.message : msg) === TARGET_CHANGED) {
-					notifyConnectFailure(profile, t("connection.errorTargetChanged"));
+					notifyConnectFailure(profile, t("connection.errorTargetChanged"), msg);
 				} else if (msg.includes("Password or passphrase required")) {
 					if (!isAttemptTargetCurrent(attempt)) {
 						notifyConnectFailure(profile, t("connection.errorTargetChanged"));
@@ -329,7 +375,8 @@ export function useConnection(
 					setNeedsPassword(true);
 				} else {
 					// A queued connect may start before React renders the inline error.
-					notifyConnectFailure(profile, msg);
+					const label = connectionErrorLabel(msg);
+					notifyConnectFailure(profile, label ? t(label) : msg, label ? msg : undefined);
 				}
 			} finally {
 				running = false;
@@ -354,11 +401,14 @@ export function useConnection(
 	);
 
 	const connect = useCallback(
-		async (profileId: string, password?: string, userId?: string, remember = false, destination?: ConnectDestination) => {
+		async (profileId: string, password?: string, userId?: string, remember = false, destination?: ConnectDestination, displayName?: string, originalSessionId?: SessionId) => {
+			if (originalSessionId && !useSessionStore.getState().sessions.has(originalSessionId)) return;
+			const queueKey = originalSessionId ? `session:${originalSessionId}` : `profile:${profileId}`;
 			const bastionSecret = destination?.bastionSecret;
 			const hasOverride = !!(password || bastionSecret);
 			const active = activeAttemptRef.current;
-			if (active?.profile.id === profileId) {
+			if (originalSessionId && active?.originalSessionId === originalSessionId) return;
+			if (!originalSessionId && active?.profile.id === profileId) {
 				if (!hasOverride) return;
 				cancelAttempt(active);
 			}
@@ -372,23 +422,31 @@ export function useConnection(
 				revision: credentialRevision(profileId, initial.user.id),
 				bastionRevision: jumpId && bastionSecret ? credentialRevision(jumpId, null) : undefined,
 			} : undefined;
-			const request = { userId, password, bastionSecret, remember, secret };
-			const queued = queuedConnects.current.get(profileId);
+			const request = { userId, password, bastionSecret, remember, secret, displayName };
+			const queued = queuedConnects.current.get(queueKey);
 			if (queued) {
+				if (originalSessionId) return queued.result;
 				if (hasOverride || !(queued.request.password || queued.request.bastionSecret)) queued.request = request;
 				return queued.result;
 			}
 
 			let settle!: () => void;
+			let cancel: (() => void) | undefined;
+			const cancelled = originalSessionId
+				? new Promise<void>((resolve) => { cancel = resolve; })
+				: undefined;
 			const entry: QueuedConnect = {
-				request,
+				request, originalSessionId, cancel,
 				result: new Promise<void>((resolve) => { settle = resolve; }),
 			};
-			queuedConnects.current.set(profileId, entry);
+			queuedConnects.current.set(queueKey, entry);
 			try {
-				for (;;) {
+				while (queuedConnects.current.get(queueKey) === entry) {
 					const saves = waitForProfileSaves(profileId);
-					if (saves) { await saves; continue; }
+					if (saves) {
+						await (cancelled ? Promise.race([saves, cancelled]) : saves);
+						continue;
+					}
 					const active = activeAttemptRef.current;
 					if (!active) break;
 					// Keep one auth flow at a time, but don't let it hold the queue indefinitely.
@@ -397,9 +455,11 @@ export function useConnection(
 						cancelAttempt(active);
 						notifyConnectFailure(active.profile, "Connection attempt timed out");
 					}, QUEUED_CONNECT_TIMEOUT_MS);
-					await active.finished;
+					await (cancelled ? Promise.race([active.finished, cancelled]) : active.finished);
 				}
-				queuedConnects.current.delete(profileId);
+				if (queuedConnects.current.get(queueKey) !== entry) return;
+				queuedConnects.current.delete(queueKey);
+				if (originalSessionId && !useSessionStore.getState().sessions.has(originalSessionId)) return;
 
 				const winner = entry.request;
 				const { profile, user } = resolveTarget(profileId, winner.userId);
@@ -420,6 +480,8 @@ export function useConnection(
 				let release!: () => void;
 				const finished = new Promise<void>((resolve) => { release = resolve; });
 				const attempt: ConnectionAttempt = {
+					displayName: winner.displayName,
+					originalSessionId,
 					profile,
 					user,
 					credentialRevision: revision,

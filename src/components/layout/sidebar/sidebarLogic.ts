@@ -82,7 +82,8 @@ function matchesProfile(profile: ConnectionProfile, matches: SearchMatcher) {
 }
 
 function matchesSession(session: SessionEntry, matches: SearchMatcher) {
-	return matches(formatEndpoint(session.host, session.port, session.username)) ||
+	return Boolean(session.displayName && matches(session.displayName)) ||
+		matches(formatEndpoint(session.host, session.port, session.username)) ||
 		(session.state === "connected" && matches(formatElapsed(session.connectedAt)));
 }
 

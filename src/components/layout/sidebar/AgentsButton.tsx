@@ -1,17 +1,20 @@
 import { useId } from "react";
 import { useI18n } from "../../../lib/i18n";
 
-export function AgentsButton({ compact, enabled, onOpen }: {
+export function AgentsButton({ compact, enabled, active, onOpen }: {
   compact: boolean;
   enabled: boolean;
+  active: boolean;
   onOpen: () => void;
 }) {
   const { t } = useI18n();
   const description = useId();
   const label = t("agents.navigation");
   return (
-    <button type="button" className={compact ? "sidebar-rail-btn" : "sidebar-footer-btn"}
-      title={label} aria-label={label} aria-haspopup="dialog"
+    <button type="button" className={compact
+      ? `sidebar-rail-btn${active ? " sidebar-rail-btn-active" : ""}`
+      : `sidebar-footer-btn${active ? " sidebar-footer-btn-active" : ""}`}
+      title={label} aria-label={label} aria-pressed={active}
       aria-describedby={enabled ? description : undefined} onClick={onOpen}>
       <span className={`agent-entry-icon${compact ? "" : " sidebar-footer-icon"}`} aria-hidden="true">
         <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor"

@@ -2,33 +2,29 @@
 <html lang="en" data-theme="graphite-orange">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>NexTerm</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap" rel="stylesheet" />
-    <!-- Restore the persisted palette before the first CSS paint. Keep this
-         allowlist and the HTML default in sync with src/lib/themes.ts. -->
-    <script>
-      (function () {
-        var themes = [
-          "graphite-orange", "graphite-rose", "graphite-blue", "graphite-green",
-          "lamplight", "dark", "solarized-dark", "gruvbox-dark", "catppuccin-mocha", "nord"
-        ];
-        var id;
-        try {
-          var parsed = JSON.parse(localStorage.getItem("nexterm-theme"));
-          id = parsed && parsed.state && parsed.state.themeId;
-        } catch {
-          // Malformed or unavailable storage leaves the default palette.
-        }
-        document.documentElement.dataset.theme = themes.includes(id) ? id : "graphite-orange";
-      })();
-    </script>
+    <!-- This canvas is available before the application stylesheet loads.
+         Its fallback matches the native window background. -->
+    <style>
+      html {
+        color-scheme: dark;
+        background-color: var(--startup-canvas, #202124);
+      }
+      @supports (background-color: color-mix(in srgb, black, white)) {
+        html { background-color: var(--shell-window, var(--startup-canvas, #202124)); }
+      }
+      html[data-theme="lamplight"] { --startup-canvas: #15120f; }
+      html[data-theme="dark"] { --startup-canvas: #131620; }
+      html[data-theme="solarized-dark"] { --startup-canvas: #073642; }
+      html[data-theme="gruvbox-dark"] { --startup-canvas: #282828; }
+      html[data-theme="catppuccin-mocha"] { --startup-canvas: #24273a; }
+      html[data-theme="nord"] { --startup-canvas: #363c4a; }
+    </style>
+    <script src="/theme-bootstrap.js" blocking="render" vite-ignore></script>
+    <script type="module" src="/src/main.tsx"></script>
   </head>
   <body>
     <div id="root"></div>
-    <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
