@@ -14,6 +14,12 @@ pub(crate) struct RenameCapabilities {
     restore_no_replace: bool,
 }
 
+impl RenameCapabilities {
+    pub(super) fn plain_no_replace(self) -> bool {
+        self.restore_no_replace
+    }
+}
+
 impl From<&Version> for RenameCapabilities {
     fn from(version: &Version) -> Self {
         Self {
@@ -144,7 +150,7 @@ pub(super) async fn can_restore(
     destination: &str,
     rename: RenameCapabilities,
 ) -> bool {
-    rename.restore_no_replace && absent(sftp, destination).await
+    rename.plain_no_replace() && absent(sftp, destination).await
 }
 
 pub(crate) fn uncertain(error: &Error) -> bool {

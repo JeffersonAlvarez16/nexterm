@@ -347,6 +347,7 @@ async fn openssh_loopback_interop() {
     let mut running_reader = std::fs::File::open(path).unwrap();
     let link = home.join("sftp-link");
     symlink("sftp-probe", &link).unwrap();
+    let opened_canonical = files.canonicalize(path).await.unwrap();
     let stream = sftp::open_sftp_stream(ssh, &handle.cancel_token)
         .await
         .unwrap();
@@ -354,6 +355,7 @@ async fn openssh_loopback_interop() {
         stream,
         Replacement {
             path: link.to_str().unwrap(),
+            opened_canonical_path: Some(std::str::from_utf8(opened_canonical.as_bytes()).unwrap()),
             opened: b"SFTP fixture",
             new: b"updated fixture",
             confirmations: Confirmations::default(),
