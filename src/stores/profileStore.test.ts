@@ -10,7 +10,41 @@ vi.mock("../lib/tauri", () => ({
   tauriInvoke: mockTauriInvoke,
 }));
 
+import type { ConnectionProfile } from "../lib/types";
 import { useProfileStore } from "./profileStore";
+
+it("publishes the saved profile before refresh and does not restore an older snapshot", async () => {
+  const oldProfile: ConnectionProfile = {
+    id: "p1", name: "Fixture", host: "old.example", port: 22,
+    users: [{ id: "u1", username: "admin", authMethod: { type: "password" }, isDefault: true }],
+    tunnels: [], createdAt: "2026-01-01", updatedAt: "2026-01-01",
+  };
+  const edited = { ...oldProfile, host: "new.example" };
+  const canonical = { ...edited, updatedAt: "2026-02-02", displayOrder: 4 };
+  let finishOldLoad!: (profiles: ConnectionProfile[]) => void;
+  let finishRefresh!: (profiles: ConnectionProfile[]) => void;
+  mockTauriInvoke.mockReset()
+    .mockReturnValueOnce(new Promise<ConnectionProfile[]>((resolve) => { finishOldLoad = resolve; }))
+    .mockResolvedValueOnce("p1")
+    .mockReturnValueOnce(new Promise<ConnectionProfile[]>((resolve) => { finishRefresh = resolve; }));
+  useProfileStore.setState({ profiles: [oldProfile] });
+
+  const oldLoad = useProfileStore.getState().loadProfiles();
+  const save = useProfileStore.getState().saveProfile(edited);
+  await Promise.resolve();
+  expect(useProfileStore.getState().profiles).toEqual([edited]);
+  await expect(save).resolves.toBe("p1");
+  expect(mockTauriInvoke.mock.calls).toEqual([
+    ["load_profiles"], ["save_profile", { profileData: edited }], ["load_profiles"],
+  ]);
+
+  finishOldLoad([oldProfile]);
+  await oldLoad;
+  expect(useProfileStore.getState().profiles).toEqual([edited]);
+  finishRefresh([canonical]);
+  await Promise.resolve();
+  expect(useProfileStore.getState().profiles).toEqual([canonical]);
+});
 
 
 describe("profileStore.storeCredential types", () => {

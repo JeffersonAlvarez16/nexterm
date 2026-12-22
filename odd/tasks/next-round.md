@@ -33,6 +33,8 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - S23: a remembered secret is stored after authentication only if the profile still has the same server, bastion and login as when the attempt started, and no newer secret for that user was saved meanwhile.
 - S24: async work started in the profile form never changes the form after it was closed or loaded another profile. A cancelled save does not connect and reports late errors as a toast; a cancelled connection test saves nothing.
 
+- S25: when the UI sends a typed secret to `connect`, it also sends the target it was typed for (host, port, username, auth method, bastion). The backend compares it with the profile copy it will use, before opening any connection. On a mismatch it returns a clear error, sends nothing and stores nothing. Calls without a typed secret behave as before.
+
 ## Tasks
 
 - T1 — S1, S5 — worker: release.yml builds universal extra binaries (lipo) before bundling, signs them, keeps the verify step — pending
@@ -45,7 +47,7 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - T7 — S14 — parent: visible connect button, double click, Save & Connect
 - T8 — S15-S22 — worker: fix the second review findings — f4727df; third review rejected it (B1, B2)
 - T9 — S14, S23, S24 — parent: third and fourth review fixes and the connect button — b220912; two follow-ups open, see L11
-- T10 — S23 — pending: a password prompt opened while the profile reload is pending or failed names the previous server; a second Save & Connect queued for the same profile is ignored and prompts again
+- T10 — S23, S25 — in progress: a password prompt opened while the profile reload is pending or failed names the previous server; a second Save & Connect queued for the same profile is ignored and prompts again
 
 ## Log
 
@@ -60,3 +62,4 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - L9 (verifier, f4727df): S15 confirmed, but two credential races (S23, S24) and shell.css still hid the connect button. The real app (isolated copy, local sshd, encrypted RSA key) opened the session after typing the passphrase. Accepted follow-up: a dialog reopened and dismissed with Escape before the previous native close event may notify twice; no current consumer is affected.
 - L10 (verifier, 7fabcab): S24 form retarget fixed; S23 still had two gaps (a queued connect kept an old secret; the reload after a save arrives later than the backend change). Fixed by counting profile and credential saves before the backend call and dropping a queued secret when they changed. Accepted follow-up: Escape pressed in the instant between the native cancel and close events does not yet mark the form as closed.
 - L11 (verifier, b220912): not approved, two sequences left (T10). Both need another connection pending plus an edit of the queued profile, and both existed before. Decision (parent): hand over the build because it is strictly safer than the one in use, tell the user about the open cases, and fix T10 before merging PR #4. Real-app check of b220912 not possible: the Mac was locked and the window stayed blank; the compiled UI renders in a browser and the connect button has opacity 1 without hover.
+- L12: the user installed b220912; the coworker confirmed it connects ("me dijo que ya funcionaba"). Decision (parent): close the race at its source in the backend (S25) instead of adding more UI cases.

@@ -1254,6 +1254,7 @@ describe("secrets saved while another connection is pending", () => {
 
 	beforeEach(() => {
 		resetStore();
+		useToastStore.setState({ toasts: [] });
 		useProfileStore.setState({ profiles: [makeProfile("p"), makeProfile("q")] });
 		vi.mocked(tauriInvoke).mockReset();
 	});
@@ -1297,6 +1298,155 @@ describe("secrets saved while another connection is pending", () => {
 		await act(async () => first.resolve("q-session"));
 		expect(calls("connect").map(({ profileId, password }) => [profileId, password])).toEqual([["q", null], ["p", null]]);
 		expect(calls("store_credential").map(({ value }) => value)).toEqual(["new"]);
+	});
+
+	it.each(["pending", "failed"] as const)("names the saved server even when the profile reload is %s", async (reloadState) => {
+		installNativeDialog();
+		const initial = makeProfile("p");
+		const edited = { ...initial, host: "new.example", port: 2200 };
+		const q = deferConnect();
+		const auth = deferConnect();
+		let resolveReload!: (profiles: ConnectionProfile[]) => void;
+		let rejectReload!: (error: Error) => void;
+		const reload = new Promise<ConnectionProfile[]>((resolve, reject) => {
+			resolveReload = resolve;
+			rejectReload = reject;
+		});
+		let backendProfile = initial;
+		const targets: string[] = [];
+		vi.mocked(tauriInvoke).mockImplementation(async (cmd, args) => {
+			if (cmd === "save_profile") {
+				backendProfile = args!.profileData as ConnectionProfile;
+				return backendProfile.id;
+			}
+			if (cmd === "load_profiles") return reload;
+			if (cmd !== "connect") return;
+			if (args!.profileId === "q") return q.promise;
+			targets.push(`${backendProfile.host}:${backendProfile.port}`);
+			if (args!.password === null) throw new Error("Password or passphrase required");
+			return auth.promise;
+		});
+
+		const { result } = renderConnection();
+		act(() => {
+			void result.current.connect("q");
+			void result.current.connect("p", "original fixture", userId, true);
+		});
+		await act(async () => {
+			void useProfileStore.getState().saveProfile(edited).catch(() => {});
+		});
+		if (reloadState === "failed") await act(async () => rejectReload(new Error("Profile reload failed")));
+		await act(async () => q.resolve("q-session"));
+
+		expect(result.current.needsPassword).toBe(true);
+		expect(calls("connect").map(({ profileId, password }) => [profileId, password])).toEqual([["q", null], ["p", null]]);
+		const prompt = render(createElement(I18nProvider, null, createElement(AuthPrompt, {
+			open: result.current.needsPassword, host: result.current.pendingHost,
+			username: result.current.pendingUser!.username, profileId: result.current.pendingProfileId,
+			onSubmit: result.current.submitPassword, onCancel: result.current.cancelConnect,
+		})));
+		expect(prompt.getByText(/admin@/)).toHaveTextContent(`admin@${targets[0]}`);
+		fireEvent.change(prompt.getByLabelText(en["auth.password"]), { target: { value: "new fixture" } });
+		fireEvent.click(prompt.getByRole("switch"));
+		fireEvent.click(prompt.getByRole("button", { name: en["auth.connect"] }));
+		await act(flushNativeDialogEvents);
+		expect(targets).toEqual(["new.example:2200", "new.example:2200"]);
+		expect(calls("connect")[2]).toMatchObject({ profileId: "p", userId, password: "new fixture" });
+		expect(calls("store_credential")).toEqual([]);
+		await act(async () => auth.resolve("p-session"));
+		expect(calls("store_credential")).toEqual([{ profileId: "p", userId, credentialType: "password", value: "new fixture" }]);
+		expect([...useSessionStore.getState().sessions.keys()]).toEqual(["q-session", "p-session"]);
+		if (reloadState === "pending") await act(async () => resolveReload([edited, makeProfile("q")]));
+	});
+
+	it.each(["completed", "pending"] as const)("uses the latest queued Save & Connect when the second reload is %s", async (reloadState) => {
+		installNativeDialog();
+		const q = deferConnect();
+		const auth = deferConnect();
+		let resolveReload!: (profiles: ConnectionProfile[]) => void;
+		const reload = new Promise<ConnectionProfile[]>((resolve) => { resolveReload = resolve; });
+		let backendProfile = makeProfile("p");
+		let reloads = 0;
+		const targets: string[] = [];
+		vi.mocked(tauriInvoke).mockImplementation(async (cmd, args) => {
+			if (cmd === "save_profile") {
+				backendProfile = args!.profileData as ConnectionProfile;
+				return backendProfile.id;
+			}
+			if (cmd === "load_profiles") {
+				if (++reloads === 2 && reloadState === "pending") return reload;
+				return [backendProfile, makeProfile("q")];
+			}
+			if (cmd === "list_ssh_keys") return [];
+			if (cmd !== "connect") return;
+			if (args!.profileId === "q") return q.promise;
+			targets.push(backendProfile.host);
+			if (args!.password === null) throw new Error("Password or passphrase required");
+			return auth.promise;
+		});
+
+		const { result } = renderConnection();
+		const settled = vi.fn();
+		const saveAndConnect = vi.fn((id: string, password?: string, uid?: string) => {
+			void result.current.connect(id, password, uid, true).then(settled);
+		});
+		async function editAndConnect(host: string, password: string) {
+			const editor = render(createElement(I18nProvider, null, createElement(ConnectionDialog, {
+				open: true, editProfileId: "p", onClose: vi.fn(), onConnectAfterSave: saveAndConnect,
+			})));
+			fireEvent.change(editor.container.querySelector("#profile-host")!, { target: { value: host } });
+			fireEvent.change(editor.container.querySelector(".cd-user-row input[type=password]")!, { target: { value: password } });
+			await act(async () => { fireEvent.click(editor.getByText(en["connection.saveConnect"])); });
+			return editor;
+		}
+		act(() => void result.current.connect("q"));
+		const first = await editAndConnect("first.example", "first fixture");
+		expect(saveAndConnect).toHaveBeenCalledExactlyOnceWith("p", "first fixture", userId);
+		first.unmount();
+		const second = await editAndConnect("second.example", "  latest fixture  ");
+		expect(calls("connect").map(({ profileId }) => profileId)).toEqual(["q"]);
+		expect(calls("store_credential")).toEqual([]);
+		await act(async () => q.resolve("q-session"));
+
+		expect(calls("connect").map(({ profileId, password }) => [profileId, password])).toEqual([
+			["q", null], ["p", "  latest fixture  "],
+		]);
+		expect(targets).toEqual(["second.example"]);
+		expect(saveAndConnect).toHaveBeenCalledTimes(2);
+		expect(result.current.needsPassword).toBe(false);
+		expect(settled).not.toHaveBeenCalled();
+		expect(calls("store_credential")).toEqual([]);
+		await act(async () => auth.resolve("p-session"));
+		expect(settled).toHaveBeenCalledTimes(2);
+		expect(calls("store_credential")).toEqual([{ profileId: "p", userId, credentialType: "password", value: "  latest fixture  " }]);
+		expect([...useSessionStore.getState().sessions.keys()]).toEqual(["q-session", "p-session"]);
+		if (reloadState === "pending") await act(async () => resolveReload([backendProfile, makeProfile("q")]));
+		second.unmount();
+	});
+
+	it.each(["in flight", "acknowledged"] as const)("refuses a password for an open prompt when a server change is %s", async (saveState) => {
+		const save = deferConnect();
+		const edited = { ...makeProfile("p"), host: "new.example" };
+		vi.mocked(tauriInvoke).mockImplementation(async (cmd, args) => {
+			if (cmd === "save_profile") return save.promise;
+			if (cmd === "load_profiles") return [edited, makeProfile("q")];
+			if (cmd === "connect" && args!.password === null) throw new Error("Password or passphrase required");
+			return "unexpected-session";
+		});
+		const { result } = renderConnection();
+		const toaster = render(createElement(I18nProvider, null, createElement(Toaster)));
+		await startConnect(result, "p");
+		expect(result.current.needsPassword).toBe(true);
+		await act(async () => { void useProfileStore.getState().saveProfile(edited); });
+		if (saveState === "acknowledged") await act(async () => save.resolve("p"));
+		await act(async () => result.current.submitPassword("original fixture", true));
+
+		expect(calls("connect").map(({ password }) => password)).toEqual([null]);
+		expect(calls("store_credential")).toEqual([]);
+		expect(useSessionStore.getState().sessions.size).toBe(0);
+		expect(result.current.needsPassword).toBe(false);
+		expect(toaster.getByRole("status")).toHaveTextContent("Test Profile: Connection target changed or could not be confirmed. Start the connection again.");
+		if (saveState === "in flight") await act(async () => save.resolve("p"));
 	});
 
 	it("a queued connect keeps its secret when nothing changed", async () => {

@@ -356,6 +356,7 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 		hostKeyRequest,
 		mfaChallenge,
 		needsPassword,
+		pendingHost,
 		pendingProfileId,
 		pendingUser,
 		connect,
@@ -602,11 +603,6 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 			: "terminal",
 	);
 
-	// Find profile info for auth prompt
-	const pendingProfile = pendingProfileId
-		? profiles.find((p) => p.id === pendingProfileId)
-		: null;
-
 	// ── Show vault screen if not ready ───────────────────
 	if (!vaultReady) {
 		// Still checking vault status
@@ -760,7 +756,7 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 
 			<AuthPrompt
 				open={needsPassword}
-				host={pendingProfile ? `${pendingProfile.host}:${pendingProfile.port}` : ""}
+				host={pendingHost}
 				username={pendingUser?.username ?? ""}
 				profileId={pendingProfileId}
 				keyPassphrase={pendingUser?.authMethod.type === "publicKey"}
