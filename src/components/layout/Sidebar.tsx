@@ -13,7 +13,10 @@ import { FOCUS_SEARCH_EVENT } from "../../lib/useGlobalShortcuts";
 import { groupProfiles } from "./sidebarGrouping";
 import { PadlockIcon, PlusIcon } from "./sidebar/icons";
 import { ProfileList } from "./sidebar/ProfileList";
+import { ProfileCard, SortableProfileCard } from "./sidebar/SortableProfileCard";
+import type { ConnectionProfile } from "../../lib/types";
 import { LiveSessionList } from "./sidebar/LiveSessionList";
+import { SessionRenameDialog } from "../../features/terminal/SessionRenameDialog";
 import { SidebarActions } from "./sidebar/SidebarActions";
 import { SidebarRail } from "./sidebar/SidebarRail";
 import {
@@ -33,6 +36,7 @@ import {
 	orderGroups,
 } from "./sidebar/sidebarLogic";
 import { useProfileTransfer } from "./sidebar/useProfileTransfer";
+import { ConnectionErrorMessage, connectionErrorLabel } from "../../features/connection/ConnectionErrorMessage";
 
 // ─── Props ────────────────────────────────────────────────
 interface SidebarProps {
@@ -66,22 +70,27 @@ export function Sidebar({
 }: SidebarProps) {
 	const { t } = useI18n();
 	const directoryHeadingId = useId();
+	const favoritesHeadingId = useId();
 	const {
 		profiles,
 		loading,
 		loadProfiles,
 		deleteProfile,
 		reorderProfiles,
+		reorderError,
 		exportProfiles,
 		importProfiles,
 	} = useProfileStore();
-	const { sessions, activeSessionId, setActiveSession } = useSessionStore();
+	const { sessions, activeSessionId, setActiveSession, renameSession } = useSessionStore();
+	const [renameId, setRenameId] = useState<string | null>(null);
 
 	// Top-level passwords section toggle. Opening it takes over the main area as a
 	// full-screen view; navigating to a session closes it.
 	const passwordsViewOpen = useWorkspaceStore((s) => s.passwordsViewOpen);
 	const setPasswordsViewOpen = useWorkspaceStore((s) => s.setPasswordsViewOpen);
 
+	const favoriteProfileIds = useWorkspaceStore((s) => s.favoriteProfileIds);
+	const toggleFavoriteProfile = useWorkspaceStore((s) => s.toggleFavoriteProfile);
 	const sidebarGroupOrder = useWorkspaceStore((s) => s.sidebarGroupOrder);
 	const setSidebarGroupOrder = useWorkspaceStore((s) => s.setSidebarGroupOrder);
 
@@ -127,6 +136,7 @@ export function Sidebar({
 	const [expandedProfiles, setExpandedProfiles] = useState<Set<string>>(
 		new Set(),
 	);
+	const [expandedFavorites, setExpandedFavorites] = useState<Set<string>>(new Set());
 
 	// Keep keyboard selection tied to the profile across filtering or reordering.
 	const [focusedProfileId, setFocusedProfileId] = useState<string | null>(null);
@@ -149,13 +159,14 @@ export function Sidebar({
 		void loadProfiles();
 	}, [loadProfiles]);
 
-	// Auto-clear error after 5 seconds
+	const knownConnectError = Boolean(connectError && connectionErrorLabel(connectError));
+	// Keep actionable diagnostics available; generic errors retain their old timeout.
 	useEffect(() => {
-		if (connectError) {
+		if (connectError && !knownConnectError) {
 			const timer = setTimeout(onClearError, 5000);
 			return () => clearTimeout(timer);
 		}
-	}, [connectError, onClearError]);
+	}, [connectError, knownConnectError, onClearError]);
 
 	// Build a map: profileId -> sessions for that profile
 	const profileSessionMap = useMemo(() => {
@@ -172,6 +183,8 @@ export function Sidebar({
 		() => filterProfiles(profiles, searchQuery, profileSessionMap),
 		[profiles, searchQuery, profileSessionMap],
 	);
+
+	const favoriteProfiles = filteredProfiles.filter(({ id }) => favoriteProfileIds.includes(id));
 
 	const profileGroups = useMemo(
 		() => orderGroups(groupProfiles(filteredProfiles), sidebarGroupOrder),
@@ -246,18 +259,25 @@ export function Sidebar({
 			}
 			await deleteProfile(deleteConfirm.profileId);
 			setDeleteConfirm(null);
-		} catch {
+		} catch (firstFailure) {
 			try {
+				if (!(firstFailure instanceof Error ? firstFailure.message : String(firstFailure))
+					.startsWith("Profile error: Cannot delete profile: it has an active session")) {
+					throw firstFailure;
+				}
 				const ps = profileSessionMap.get(deleteConfirm.profileId);
 				const activeSess = ps?.filter((s) => isLiveSessionState(s.state)) ?? [];
 				for (const s of activeSess) onDisconnect(s.id);
 				await new Promise((r) => setTimeout(r, 500));
 				await deleteProfile(deleteConfirm.profileId);
 				setDeleteConfirm(null);
-			} catch {
-				setDeleteConfirm((prev) =>
-					prev ? { ...prev, hasActiveSession: true } : null,
-				);
+			} catch (failure) {
+				setDeleteConfirm(null);
+				setBanner({ type: "error", message: `${t("sidebar.deleteFailed")} ${String(failure)}` });
+				// A deletion can persist before vault cleanup reports an error.
+				await loadProfiles();
+				const reloadError = useProfileStore.getState().error;
+				if (reloadError) setBanner({ type: "error", message: `${t("sidebar.deleteFailed")} ${String(failure)} ${t("sidebar.reloadFailed")}` });
 			}
 		} finally {
 			setDeleteLoading(false);
@@ -278,8 +298,9 @@ export function Sidebar({
 		return ps?.some((s) => s.state === "connected") ?? false;
 	}
 
-	function handleProfileClick(profileId: string) {
-		setExpandedProfiles((prev) => {
+	function handleProfileClick(profileId: string, sortable: boolean) {
+		const updateExpansion = sortable ? setExpandedProfiles : setExpandedFavorites;
+		updateExpansion((prev) => {
 			const next = new Set(prev);
 			if (next.has(profileId)) {
 				next.delete(profileId);
@@ -288,7 +309,27 @@ export function Sidebar({
 			}
 			return next;
 		});
-		setFocusedProfileId(profileId);
+		if (sortable) setFocusedProfileId(profileId);
+	}
+
+	function renderProfile(profile: ConnectionProfile, sortable: boolean) {
+		const Card = sortable ? SortableProfileCard : ProfileCard;
+		return <Card key={profile.id} profile={profile}
+			connected={isProfileConnected(profile.id)}
+			connecting={isProfileConnecting(profile.id)}
+			isExpanded={(sortable ? expandedProfiles : expandedFavorites).has(profile.id)}
+			profileSessions={profileSessionMap.get(profile.id)}
+			onProfileClick={(id) => handleProfileClick(id, sortable)}
+			onConnect={onConnect}
+			onEditProfile={onEditProfile}
+			onDeleteClick={handleDeleteClick}
+			onSetActiveSession={handleSelectSession}
+			onRenameSession={setRenameId}
+			isFocused={sortable && focusedProfileId === profile.id}
+			isFavorite={favoriteProfileIds.includes(profile.id)}
+			onToggleFavorite={toggleFavoriteProfile}
+			t={t}
+		/>;
 	}
 
 	function handleListKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
@@ -336,6 +377,7 @@ export function Sidebar({
 					onExportClick={handleExportClick}
 					onConnect={onConnect}
 					onSelectSession={handleSelectSession}
+					onRenameSession={setRenameId}
 					agentsAction={agentsAction}
 					settingsAction={settingsAction}
 					t={t}
@@ -377,10 +419,19 @@ export function Sidebar({
 					/>
 
 					<div className="sidebar-browser">
+						{favoriteProfiles.length > 0 && (
+							<section className="sidebar-directory sidebar-favorites-group" aria-labelledby={favoritesHeadingId}>
+								<h2 className="sidebar-heading" id={favoritesHeadingId}>{t("sidebar.favorites")}</h2>
+								<div className="lp-profile-list" role="list" aria-labelledby={favoritesHeadingId}>
+									{favoriteProfiles.map((profile) => renderProfile(profile, false))}
+								</div>
+							</section>
+						)}
 						<LiveSessionList
 							rows={liveRows}
 							activeSessionId={activeSessionId}
 							onSelectSession={handleSelectSession}
+							onRenameSession={setRenameId}
 							onDisconnect={onDisconnect}
 							onEditProfile={onEditProfile}
 							t={t}
@@ -409,21 +460,12 @@ export function Sidebar({
 							{!loading && filteredProfiles.length > 0 && (
 								<ProfileList
 									profileGroups={profileGroups}
-									profileSessionMap={profileSessionMap}
-									expandedProfiles={expandedProfiles}
+									renderProfile={(profile) => renderProfile(profile, true)}
 									collapsedGroups={hiddenGroups}
 									canReorderGroups={!searching && profileGroups.length > 1}
 									onToggleGroup={handleToggleGroup}
-									focusedProfileId={focusedProfileId}
-									isProfileConnected={isProfileConnected}
-									isProfileConnecting={isProfileConnecting}
 									onDragEnd={handleDragEnd}
 									onListKeyDown={handleListKeyDown}
-									onProfileClick={handleProfileClick}
-									onConnect={onConnect}
-									onEditProfile={onEditProfile}
-									onDeleteClick={handleDeleteClick}
-									onSetActiveSession={handleSelectSession}
 									t={t}
 								/>
 							)}
@@ -479,7 +521,18 @@ export function Sidebar({
 				</div>
 			)}
 
-			{connectError && (
+			{reorderError && (
+				<div className="sidebar-banner sidebar-banner-error" role="alert">
+					{t("sidebar.reorderFailed")} {reorderError}
+				</div>
+			)}
+
+			{connectError && (knownConnectError ? (
+				<div className="sidebar-error" role="alert">
+					<ConnectionErrorMessage message={connectError} />
+					<button type="button" className="btn btn-ghost btn-sm" onClick={onClearError}>{t("general.close")}</button>
+				</div>
+			) : (
 				<div
 					className="sidebar-error"
 					onClick={onClearError}
@@ -492,7 +545,13 @@ export function Sidebar({
 				>
 					{connectError}
 				</div>
-			)}
+			))}
+
+			<SessionRenameDialog
+				session={renameId ? sessions.get(renameId) : undefined}
+				onRename={renameSession}
+				onClose={() => setRenameId(null)}
+			/>
 
 			<DeleteConfirmDialog
 				deleteConfirm={deleteConfirm}

@@ -10,6 +10,7 @@ import { ConnectionDialog } from "./features/connection/ConnectionDialog";
 import { HostKeyDialog } from "./features/connection/HostKeyDialog";
 import { MfaChallengeDialog } from "./features/connection/MfaChallengeDialog";
 import { AuthPrompt } from "./features/connection/AuthPrompt";
+import { ConnectionErrorMessage } from "./features/connection/ConnectionErrorMessage";
 import { StartupCommandsDialog } from "./features/connection/StartupCommandsDialog";
 import { SnippetPickerModal } from "./features/snippets/SnippetPickerModal";
 import { SnippetVariableModal } from "./features/snippets/SnippetVariableModal";
@@ -50,6 +51,7 @@ import { useI18n } from "./lib/i18n";
 import {
 	useGlobalShortcuts,
 	QUICK_SWITCHER_EVENT,
+	hasOpenDialog,
 } from "./lib/useGlobalShortcuts";
 import { QuickSwitcher } from "./features/quickswitcher/QuickSwitcher";
 import { tauriInvoke } from "./lib/tauri";
@@ -206,7 +208,7 @@ function WelcomeLaunchpad({
 						{t("welcome.cancelConnect")}
 					</button>
 				</div>
-				{connectError && <div className="lp-welcome-error">{connectError}</div>}
+				{connectError && <div className="lp-welcome-error"><ConnectionErrorMessage message={connectError} /></div>}
 			</div>
 		);
 	}
@@ -246,7 +248,7 @@ function WelcomeLaunchpad({
 				<p className="lp-welcome-hint">{t("welcome.hint")}</p>
 
 				{/* Error if any */}
-				{connectError && <div className="lp-welcome-error">{connectError}</div>}
+				{connectError && <div className="lp-welcome-error"><ConnectionErrorMessage message={connectError} /></div>}
 
 				{/* Recent connections */}
 				{recentProfiles.length > 0 && (
@@ -337,6 +339,7 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 	// ── Vault state ──────────────────────────────────────
 	const [vaultReady, setVaultReady] = useState(false);
 	const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
+	const [vaultStatusFailed, setVaultStatusFailed] = useState(false);
 
 	useGlobalShortcuts(vaultReady && !agentApprovalOpen);
 
@@ -373,20 +376,20 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 		runStartupCommands,
 	} = useConnection({ onVaultLocked: handleVaultLocked });
 
-	useEffect(() => {
-		void (async () => {
-			try {
-				const status = await tauriInvoke<VaultStatus>("vault_status");
-				if (status.unlocked) {
-					setVaultReady(true);
-				}
-				setVaultStatus(status);
-			} catch {
-				// If vault_status fails, show create screen
-				setVaultStatus({ exists: false, unlocked: false });
-			}
-		})();
+	const checkVaultStatus = useCallback(async () => {
+		setVaultStatusFailed(false);
+		try {
+			const status = await tauriInvoke<VaultStatus>("vault_status");
+			setVaultStatus(status);
+			if (status.unlocked) setVaultReady(true);
+		} catch {
+			setVaultStatusFailed(true);
+		}
 	}, []);
+
+	useEffect(() => {
+		void checkVaultStatus();
+	}, [checkVaultStatus]);
 
 	// ── Session restore ───────────────────────────
 	// After the vault is unlocked, reconnect every session that was open when
@@ -483,15 +486,21 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 	// ── Dialog state ─────────────────────────────────────
 	const [showProfileDialog, setShowProfileDialog] = useState(false);
 
-	// ── Quick switcher (Cmd/Ctrl+P) ──────────────────────
+	// ── Quick switcher (Cmd/Ctrl+K; P remains an alias) ──
 	const [quickSwitcherOpen, setQuickSwitcherOpen] = useState(false);
 	const sessionList = useMemo(() => [...sessions.values()], [sessions]);
 
 	useEffect(() => {
-		const open = () => setQuickSwitcherOpen(true);
+		const open = () => {
+			if (vaultReady && !agentApprovalOpen && !hasOpenDialog()) setQuickSwitcherOpen(true);
+		};
 		window.addEventListener(QUICK_SWITCHER_EVENT, open);
 		return () => window.removeEventListener(QUICK_SWITCHER_EVENT, open);
-	}, []);
+	}, [vaultReady, agentApprovalOpen]);
+
+	useEffect(() => {
+		if (agentApprovalOpen || !vaultReady) setQuickSwitcherOpen(false);
+	}, [agentApprovalOpen, vaultReady]);
 	const [editProfileId, setEditProfileId] = useState<string | null>(null);
 
 	// ── Snippet state ─────────────────────────────────────
@@ -591,7 +600,7 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 		(session: SessionEntry) => {
 			// Drop the dead entry first so the reconnect does not leave a duplicate tab.
 			removeSession(session.id);
-			void connect(session.profileId, undefined, session.userId);
+			void connect(session.profileId, undefined, session.userId, false, undefined, session.displayName);
 		},
 		[connect, removeSession],
 	);
@@ -608,9 +617,13 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 
 	// ── Show vault screen if not ready ───────────────────
 	if (!vaultReady) {
-		// Still checking vault status
 		if (vaultStatus === null) {
-			return null; // Brief flash while checking
+			return (
+				<div className="startup-screen" role={vaultStatusFailed ? "alert" : "status"}>
+					<p>{t(vaultStatusFailed ? "startup.checkFailed" : "startup.checking")}</p>
+					{vaultStatusFailed && <Button onClick={() => void checkVaultStatus()}>{t("startup.retry")}</Button>}
+				</div>
+			);
 		}
 		return (
 			<VaultScreen
@@ -652,9 +665,9 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 										{t("session.disconnectedHint", { host: activeSession.host })}
 									</p>
 									{deadSessionError(activeSession) && (
-										<p className="session-dead-error">
-											{deadSessionError(activeSession)}
-										</p>
+										<div className="session-dead-error">
+											<ConnectionErrorMessage message={deadSessionError(activeSession)!} />
+										</div>
 									)}
 									<div className="session-dead-actions">
 										<Button
@@ -819,7 +832,10 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 				sessions={sessionList}
 				profiles={profiles}
 				activeSessionId={activeSessionId}
-				onSelectSession={setActiveSession}
+				onSelectSession={(id) => {
+					setPasswordsViewOpen(false);
+					setActiveSession(id);
+				}}
 				onConnect={handleConnect}
 				onClose={() => setQuickSwitcherOpen(false)}
 			/>

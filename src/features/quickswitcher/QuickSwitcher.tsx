@@ -1,12 +1,12 @@
-// features/quickswitcher/QuickSwitcher.tsx — Cmd/Ctrl+P quick switcher
+// features/quickswitcher/QuickSwitcher.tsx — keyboard quick switcher
 //
-// Keyboard-first palette listing open sessions first, then the profiles that
-// can still be connected. Enter activates the highlighted row: a session is
-// focused, a profile is connected.
+// Keyboard-first palette listing open sessions first, then profiles.
+// Enter focuses a session or connects a profile.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Dialog } from "../../components/ui/Dialog";
 import { useI18n } from "../../lib/i18n";
+import { hasOpenDialog } from "../../lib/useGlobalShortcuts";
 import {
 	buildQuickSwitcherItems,
 	filterQuickSwitcherItems,
@@ -45,6 +45,19 @@ export function QuickSwitcher({
 	const [query, setQuery] = useState("");
 	const [selected, setSelected] = useState(0);
 	const listRef = useRef<HTMLUListElement>(null);
+	const listId = useId();
+	const origin = useRef<HTMLElement | null>(null);
+	const captureOrigin = useCallback((input: HTMLInputElement | null) => {
+		// The input mounts before Dialog calls showModal and focuses its first field.
+		if (input && document.activeElement instanceof HTMLElement) {
+			origin.current = document.activeElement;
+		}
+	}, []);
+	useLayoutEffect(() => {
+		if (open) return;
+		if (!hasOpenDialog()) origin.current?.focus();
+		origin.current = null;
+	}, [open]);
 
 	const items = useMemo(
 		() => buildQuickSwitcherItems(sessions, profiles, activeSessionId),
@@ -54,6 +67,8 @@ export function QuickSwitcher({
 		() => filterQuickSwitcherItems(items, query),
 		[items, query],
 	);
+
+	const highlighted = Math.min(selected, Math.max(0, filtered.length - 1));
 
 	useEffect(() => {
 		if (!open) return;
@@ -68,8 +83,8 @@ export function QuickSwitcher({
 	useEffect(() => {
 		listRef.current
 			?.querySelector('[aria-selected="true"]')
-			?.scrollIntoView({ block: "nearest" });
-	}, [selected]);
+			?.scrollIntoView?.({ block: "nearest" });
+	}, [highlighted, filtered]);
 
 	const statusLabel = useCallback(
 		(status: QuickSwitcherStatus) =>
@@ -101,18 +116,16 @@ export function QuickSwitcher({
 				event.preventDefault();
 				if (filtered.length === 0) return;
 				const offset = event.key === "ArrowDown" ? 1 : -1;
-				setSelected(
-					(current) => (current + offset + filtered.length) % filtered.length,
-				);
+				setSelected((highlighted + offset + filtered.length) % filtered.length);
 				return;
 			}
 			if (event.key === "Enter") {
 				event.preventDefault();
-				const item = filtered[selected];
+				const item = filtered[highlighted];
 				if (item) activate(item);
 			}
 		},
-		[filtered, selected, activate, onClose],
+		[filtered, highlighted, activate, onClose],
 	);
 
 	const firstProfileIndex = filtered.findIndex(
@@ -138,15 +151,17 @@ export function QuickSwitcher({
 					aria-label={t("quickSwitcher.placeholder")}
 					value={query}
 					onChange={(e) => setQuery(e.target.value)}
-					autoFocus
+					ref={captureOrigin}
+					aria-controls={filtered.length ? listId : undefined}
+					aria-activedescendant={filtered[highlighted] ? `${listId}-${highlighted}` : undefined}
 				/>
 
 				{filtered.length === 0 ? (
 					<div className="qs-empty">{t("quickSwitcher.empty")}</div>
 				) : (
-					<ul className="qs-list" role="listbox" ref={listRef}>
+					<ul id={listId} className="qs-list" role="listbox" aria-label={t("quickSwitcher.title")} ref={listRef}>
 						{filtered.map((item, index) => (
-							<li key={item.key}>
+							<li key={item.key} role="presentation">
 								{index === 0 && item.kind === "session" && (
 									<div className="qs-section">{t("quickSwitcher.sessions")}</div>
 								)}
@@ -154,9 +169,11 @@ export function QuickSwitcher({
 									<div className="qs-section">{t("quickSwitcher.profiles")}</div>
 								)}
 								<div
+									id={`${listId}-${index}`}
 									role="option"
-									aria-selected={index === selected}
-									className={`qs-row ${index === selected ? "qs-row-selected" : ""}`}
+									aria-selected={index === highlighted}
+									aria-current={item.kind === "session" && item.active ? "true" : undefined}
+									className={`qs-row ${index === highlighted ? "qs-row-selected" : ""}`}
 									onClick={() => activate(item)}
 									onMouseEnter={() => setSelected(index)}
 								>

@@ -34,8 +34,6 @@ vi.mock("../terminal/useTerminal", () => ({
   applyFontSizeToAllTerminals: vi.fn(),
 }));
 
-vi.mock("../agents/AgentsSettings", () => ({ AgentsSettings: () => <div>Agent panel loaded</div> }));
-
 import { SettingsDialog } from "./SettingsDialog";
 import { THEME_IDS } from "../../lib/themes";
 import { useThemeStore } from "../../stores/themeStore";
@@ -82,19 +80,12 @@ describe("SettingsDialog — sections", () => {
   });
 });
 
-it("opens Agents from Settings, returns to the existing settings, and resets the view on close", () => {
-  const props = { open: true, onClose: vi.fn() };
-  const { rerender } = render(<SettingsDialog {...props} />);
+it("offers one navigation link to Agents without replacing the settings sections", () => {
+  const onOpenAgents = vi.fn();
+  render(<SettingsDialog open onClose={vi.fn()} onOpenAgents={onOpenAgents} />);
   fireEvent.click(screen.getByRole("button", { name: "agents.title" }));
-  expect(screen.getByText("Agent panel loaded")).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "agents.backSettings" }));
+  expect(onOpenAgents).toHaveBeenCalledOnce();
   expect(screen.getByText("settings.theme")).toBeInTheDocument();
-  expect(screen.queryByText("Agent panel loaded")).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "agents.title" }));
-  rerender(<SettingsDialog {...props} open={false} />);
-  rerender(<SettingsDialog {...props} />);
-  expect(screen.getByText("settings.theme")).toBeInTheDocument();
-  expect(screen.queryByText("Agent panel loaded")).not.toBeInTheDocument();
 });
 
 describe("SettingsDialog — theme", () => {

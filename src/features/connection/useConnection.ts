@@ -12,6 +12,7 @@ import { useToastStore } from "../../stores/toastStore";
 import { useTerminal } from "../terminal/useTerminal";
 import { useI18n } from "../../lib/i18n";
 import { normalizeStartupCommands } from "./startupCommands";
+import { connectionErrorLabel } from "./ConnectionErrorMessage";
 import { targetFromProfile, sameConnectionTarget, type ConnectDestination, type ExpectedConnectionTarget } from "./connectionTarget";
 import type {
 	ConnectionProfile,
@@ -46,6 +47,7 @@ interface SecretBinding {
 
 interface ConnectRequest {
 	userId?: string;
+	displayName?: string;
 	password?: string;
 	bastionSecret?: string;
 	remember: boolean;
@@ -64,6 +66,8 @@ interface QueuedConnect {
 }
 
 interface ConnectionAttempt {
+	/** UI-only metadata for a reconnect; never sent to the backend. */
+	displayName?: string;
 	/** Successful credential writes for this user when this attempt started. */
 	credentialRevision: number;
 	profile: ConnectionProfile;
@@ -122,6 +126,7 @@ interface UseConnectionReturn {
 		userId?: string,
 		remember?: boolean,
 		expectedTarget?: ConnectDestination,
+		displayName?: string,
 	) => Promise<void>;
 	disconnect: (sessionId: string) => Promise<void>;
 	respondHostKey: (response: HostKeyVerificationResponse) => void;
@@ -289,6 +294,7 @@ export function useConnection(
 					id: sessionId,
 					profileId: profile.id,
 					profileName: profile.name,
+					...(attempt.displayName ? { displayName: attempt.displayName } : {}),
 					host: `${profile.host}:${profile.port}`,
 					userId: user.id,
 					username: user.username,
@@ -305,7 +311,7 @@ export function useConnection(
 					setStartupPreview({
 						sessionId,
 						commands,
-						profileName: profile.name,
+						profileName: attempt.displayName ?? profile.name,
 					});
 				}
 			} catch (err) {
@@ -329,7 +335,9 @@ export function useConnection(
 					setNeedsPassword(true);
 				} else {
 					// A queued connect may start before React renders the inline error.
-					notifyConnectFailure(profile, msg);
+					const label = connectionErrorLabel(msg);
+					if (label) setConnectError(msg);
+					notifyConnectFailure(profile, label ? t(label) : msg);
 				}
 			} finally {
 				running = false;
@@ -354,7 +362,7 @@ export function useConnection(
 	);
 
 	const connect = useCallback(
-		async (profileId: string, password?: string, userId?: string, remember = false, destination?: ConnectDestination) => {
+		async (profileId: string, password?: string, userId?: string, remember = false, destination?: ConnectDestination, displayName?: string) => {
 			const bastionSecret = destination?.bastionSecret;
 			const hasOverride = !!(password || bastionSecret);
 			const active = activeAttemptRef.current;
@@ -372,7 +380,7 @@ export function useConnection(
 				revision: credentialRevision(profileId, initial.user.id),
 				bastionRevision: jumpId && bastionSecret ? credentialRevision(jumpId, null) : undefined,
 			} : undefined;
-			const request = { userId, password, bastionSecret, remember, secret };
+			const request = { userId, password, bastionSecret, remember, secret, displayName };
 			const queued = queuedConnects.current.get(profileId);
 			if (queued) {
 				if (hasOverride || !(queued.request.password || queued.request.bastionSecret)) queued.request = request;
@@ -420,6 +428,7 @@ export function useConnection(
 				let release!: () => void;
 				const finished = new Promise<void>((resolve) => { release = resolve; });
 				const attempt: ConnectionAttempt = {
+					displayName: winner.displayName,
 					profile,
 					user,
 					credentialRevision: revision,

@@ -6,7 +6,7 @@
 
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
-import { type ThemeId, DEFAULT_THEME_ID, THEMES, isThemeId } from "../lib/themes";
+import { type ThemeId, DEFAULT_THEME_ID, THEMES, THEME_STORAGE_KEY, isThemeId } from "../lib/themes";
 import { applyThemeToAllTerminals } from "../features/terminal/useTerminal";
 
 interface ThemeStoreState {
@@ -18,7 +18,7 @@ interface ThemeStoreState {
  * Applies theme side-effects: updates the CSS [data-theme] attribute on <html>
  * and re-colors all live xterm terminal instances.
  *
- * ThemeProvider also calls this on mount, matching the pre-React bootstrap in index.html.
+ * ThemeProvider also calls this on mount, matching the pre-React theme bootstrap.
  */
 export function applyThemeSideEffects(id: ThemeId): void {
   document.documentElement.dataset.theme = id;
@@ -36,11 +36,11 @@ export const useThemeStore = create<ThemeStoreState>()(
       },
     }),
     {
-      name: "nexterm-theme",
+      name: THEME_STORAGE_KEY,
       partialize: (s) => ({ themeId: s.themeId }),
       // version: 0 (Zustand default) — matches workspaceStore convention
       // INVARIANT: themeId is always at path .state.themeId in the persisted JSON.
-      // The FOUC inline script in index.html reads this path; keep it stable.
+      // The theme bootstrap reads this path; keep it stable.
       //
       // MAJOR-3: validate rehydrated themeId — reject unknown values (e.g., "blue")
       // and fall back to DEFAULT_THEME_ID so a corrupt store never crashes.

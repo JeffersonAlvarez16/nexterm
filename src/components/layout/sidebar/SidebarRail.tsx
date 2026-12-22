@@ -28,6 +28,7 @@ interface SidebarRailProps {
 	onExportClick: () => void;
 	onConnect: (id: string) => void;
 	onSelectSession: (id: string) => void;
+	onRenameSession: (id: string) => void;
 	agentsAction?: ReactNode;
 	settingsAction?: ReactNode;
 	t: Translate;
@@ -46,6 +47,7 @@ export function SidebarRail({
 	onExportClick,
 	onConnect,
 	onSelectSession,
+	onRenameSession,
 	agentsAction,
 	settingsAction,
 	t,
@@ -54,18 +56,8 @@ export function SidebarRail({
 		.filter((p) => isProfileConnected(p.id) || isProfileConnecting(p.id))
 		.slice(0, 8);
 
-	function handleRailProfileClick(profileId: string) {
-		const activeSession = profileSessionMap
-			.get(profileId)
-			?.find((s) => isLiveSessionState(s.state));
-
-		if (activeSession) {
-			onSelectSession(activeSession.id);
-			return;
-		}
-
-		onConnect(profileId);
-	}
+	const currentSession = (profileId: string) =>
+		profileSessionMap.get(profileId)?.find((s) => isLiveSessionState(s.state));
 
 	return (
 		<div className="sidebar-rail" aria-label={t("sidebar.profiles")}>
@@ -108,6 +100,8 @@ export function SidebarRail({
 					<span className="sidebar-rail-empty-dot" title={t("sidebar.noProfiles")} />
 				) : (
 					activeRailProfiles.map((p) => {
+						const session = currentSession(p.id);
+						const name = session?.displayName ?? p.name;
 						const connected = isProfileConnected(p.id);
 						const connecting = isProfileConnecting(p.id);
 						const railStateLabel = connecting
@@ -120,12 +114,17 @@ export function SidebarRail({
 							<button
 								key={p.id}
 								className={`sidebar-rail-profile ${connected ? "sidebar-rail-profile-live" : ""} ${connecting ? "sidebar-rail-profile-connecting" : ""}`}
-								onClick={() => handleRailProfileClick(p.id)}
-								title={`${p.name} · ${railStateLabel}`}
-								aria-label={`${p.name}, ${railStateLabel}`}
+								onClick={() => session ? onSelectSession(session.id) : onConnect(p.id)}
+								onDoubleClick={session && (() => onRenameSession(session.id))}
+								aria-keyshortcuts={session ? "F2" : undefined}
+								onKeyDown={session && ((event) => {
+									if (event.key === "F2") { event.preventDefault(); onRenameSession(session.id); }
+								})}
+								title={`${name} · ${railStateLabel}`}
+								aria-label={`${name}, ${railStateLabel}`}
 							>
 								<StatusDot connected={connected} connecting={connecting} />
-								<span>{p.name.slice(0, 1).toUpperCase()}</span>
+								<span>{name.slice(0, 1).toUpperCase()}</span>
 							</button>
 						);
 					})

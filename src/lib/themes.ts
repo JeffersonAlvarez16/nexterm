@@ -34,6 +34,7 @@ export interface ThemePreset {
 }
 
 export const DEFAULT_THEME_ID: ThemeId = "graphite-orange";
+export const THEME_STORAGE_KEY = "nexterm-theme";
 
 // Match the Graphite UI accents in shell.css. ANSI colors remain independent
 // of the chrome accent so CLI output is consistent between Graphite variants.

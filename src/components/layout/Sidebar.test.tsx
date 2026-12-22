@@ -36,23 +36,28 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
 
 // ── profileStore mock ───────────────────────────────────────────────────────────
 const mockLoadProfiles = vi.fn();
+const mockDeleteProfile = vi.fn();
+const mockToggleFavorite = vi.fn();
+let reorderError: string | null;
 const mockExportProfiles = vi.fn();
 const mockImportProfiles = vi.fn();
 let _profiles: ConnectionProfile[] = [];
 vi.mock("../../stores/profileStore", () => ({
-  useProfileStore: vi.fn(() => ({
+  useProfileStore: Object.assign(vi.fn(() => ({
     profiles: _profiles,
     loading: false,
     loadProfiles: mockLoadProfiles,
-    deleteProfile: vi.fn(),
+    deleteProfile: mockDeleteProfile,
+    reorderError,
     reorderProfiles: vi.fn(),
     exportProfiles: mockExportProfiles,
     importProfiles: mockImportProfiles,
-  })),
+  })), { getState: () => ({ error: null }) }),
 }));
 
 // ── sessionStore mock ───────────────────────────────────────────────────────────
 const mockSetActiveSession = vi.fn();
+const mockRenameSession = vi.fn();
 let _sessions = new Map<string, SessionEntry>();
 let _activeSessionId: string | null = null;
 vi.mock("../../stores/sessionStore", () => ({
@@ -60,6 +65,7 @@ vi.mock("../../stores/sessionStore", () => ({
     sessions: _sessions,
     activeSessionId: _activeSessionId,
     setActiveSession: mockSetActiveSession,
+    renameSession: mockRenameSession,
   })),
 }));
 
@@ -70,6 +76,8 @@ let _workspaceState: {
   passwordsViewOpen: boolean;
   setPasswordsViewOpen: typeof mockSetPasswordsViewOpen;
   sidebarGroupOrder: string[];
+  favoriteProfileIds: string[];
+  toggleFavoriteProfile: typeof mockToggleFavorite;
   setSidebarGroupOrder: typeof mockSetSidebarGroupOrder;
 };
 vi.mock("../../stores/workspaceStore", () => ({
@@ -213,14 +221,95 @@ function renderSidebar(collapsed = false, onNewProfile = noop, onConnect = noop,
 beforeEach(() => {
   vi.clearAllMocks();
   _profiles = [];
+  reorderError = null;
   _sessions = new Map();
   _activeSessionId = null;
   _workspaceState = {
     passwordsViewOpen: false,
     setPasswordsViewOpen: mockSetPasswordsViewOpen,
     sidebarGroupOrder: [],
+    favoriteProfileIds: [],
+    toggleFavoriteProfile: mockToggleFavorite,
     setSidebarGroupOrder: mockSetSidebarGroupOrder,
   };
+});
+
+it("offers session rename with a double-click and from the live row menu", () => {
+  HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  HTMLDialogElement.prototype.close = function () { this.open = false; };
+  _profiles = [profile];
+  _sessions.set("s1", session("s1", "connected", "deploy"));
+  renderSidebar();
+  const row = within(screen.getByRole("region", { name: "Connected (1)" }));
+  fireEvent.doubleClick(row.getByRole("button", { name: "Prod box › deploy" }));
+  const input = screen.getByRole("textbox", { name: "session.name" });
+  fireEvent.change(input, { target: { value: "Job review" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(mockRenameSession).toHaveBeenCalledWith("s1", "Job review");
+  fireEvent.click(row.getByRole("button", { name: "sidebar.overflow" }));
+  fireEvent.click(row.getByRole("button", { name: "session.rename" }));
+  fireEvent.keyDown(screen.getByRole("textbox", { name: "session.name" }), { key: "Escape" });
+  expect(mockRenameSession).toHaveBeenCalledOnce();
+});
+
+it("offers a favorite from the row and menu and keeps pinned profiles in their folders", () => {
+  _profiles = [profile];
+  const view = renderSidebar();
+  expect(screen.queryByRole("list", { name: "sidebar.favorites" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "sidebar.favoriteProfile" }));
+  expect(mockToggleFavorite).toHaveBeenCalledWith(profile.id);
+  _workspaceState.favoriteProfileIds = [profile.id];
+  view.rerender(<Sidebar onConnect={noop} onDisconnect={noop} onNewProfile={noop} onEditProfile={noop}
+    connectingProfileId={null} connectError={null} onClearError={noop} collapsed={false} onToggleCollapsed={noop} />);
+  const favorites = screen.getByRole("list", { name: "sidebar.favorites" });
+  const folder = screen.getByRole("list", { name: "sidebar.group.production" });
+  expect(favorites.compareDocumentPosition(folder) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(within(folder).getByText(profile.name)).toBeVisible();
+  const row = within(favorites);
+  expect(row.getByRole("button", { name: "sidebar.favoriteProfile" })).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(row.getByRole("button", { name: "sidebar.overflow" }));
+  fireEvent.click(row.getByRole("button", { name: "sidebar.removeFavorite" }));
+  expect(mockToggleFavorite).toHaveBeenCalledTimes(2);
+});
+
+it("reports failed deletes and reorders in the sidebar and reloads after a failed delete", async () => {
+  HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  HTMLDialogElement.prototype.close = function () { this.open = false; };
+  _profiles = [profile];
+  reorderError = "reorder failed";
+  mockDeleteProfile.mockRejectedValue("delete failed");
+  renderSidebar();
+  expect(screen.getByRole("alert")).toHaveTextContent("reorder failed");
+  fireEvent.click(screen.getByRole("button", { name: "sidebar.overflow" }));
+  fireEvent.click(screen.getByRole("button", { name: "sidebar.delete" }));
+  fireEvent.click(screen.getByRole("button", { name: "sidebar.deleteConfirmDelete" }));
+  await waitFor(() => expect(screen.getAllByRole("alert").some((node) => node.textContent?.includes("delete failed"))).toBe(true));
+  expect(mockLoadProfiles).toHaveBeenCalledTimes(2);
+  expect(screen.getByText(profile.name)).toBeVisible();
+});
+
+it("explains known connection failures and leaves the original diagnostic available, without changing unknown errors", () => {
+  const renderError = (connectError: string) => <Sidebar onConnect={noop} onDisconnect={noop}
+    onNewProfile={noop} onEditProfile={noop} connectingProfileId={null} connectError={connectError}
+    onClearError={noop} collapsed={false} onToggleCollapsed={noop} />;
+  const cases = [
+    ["AppError: Key error: Failed to decrypt key /fixtures/key: cryptographic error", "connection.errorPassphrase"],
+    ["Authentication failed: Server rejected authentication for user 'demo'", "connection.errorLoginRejected"],
+    ["Key error: Failed to read key file /fixtures/key: Permission denied", "connection.errorUnreadableKey"],
+  ] as const;
+  const view = render(renderError(cases[0][0]));
+  for (const [error, label] of cases) {
+    view.rerender(renderError(error));
+    const alert = within(screen.getByRole("alert"));
+    expect(alert.getByText(label)).toBeVisible();
+    const details = alert.getByText(error).closest("details");
+    expect(details).not.toHaveAttribute("open");
+    expect(alert.getByText("connection.errorDetails").parentElement).toBe(details);
+  }
+  const unknown = "Authentication failed: Password or passphrase required";
+  view.rerender(renderError(unknown));
+  expect(screen.getByRole("alert")).toHaveTextContent(unknown);
+  expect(screen.queryByText("connection.errorDetails")).not.toBeInTheDocument();
 });
 
 describe("Sidebar profile export", () => {

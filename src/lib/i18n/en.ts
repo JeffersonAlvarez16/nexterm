@@ -21,6 +21,13 @@ export const en = {
   "sidebar.disconnect": "Disconnect",
   "sidebar.edit": "Edit",
   "sidebar.delete": "Delete",
+  "sidebar.favorites": "Favorites",
+  "sidebar.favoriteProfile": "Favorite: {name}",
+  "sidebar.addFavorite": "Add to Favorites",
+  "sidebar.removeFavorite": "Remove from Favorites",
+  "sidebar.deleteFailed": "Could not delete the profile.",
+  "sidebar.reorderFailed": "Could not reorder the profiles.",
+  "sidebar.reloadFailed": "Could not refresh the saved list.",
   "sidebar.deleteConfirm": "Click again to confirm",
   "sidebar.deleteConfirmTitle": "Delete Profile",
   "sidebar.deleteConfirmMessage":
@@ -61,6 +68,15 @@ export const en = {
   "session.connecting": "Connecting...",
   "session.authenticating": "Authenticating...",
   "session.disconnected": "Disconnected",
+  "session.rename": "Rename session",
+  "session.name": "Session name",
+  "connection.errorPassphrase": "Could not unlock the key. Check the passphrase and try again.",
+  "connection.errorLoginRejected": "The server rejected the login. Check the username and credentials.",
+  "connection.errorUnreadableKey": "Could not read the key file. Check the path and file permissions.",
+  "connection.errorDetails": "Technical details",
+  "startup.checking": "Checking the vault…",
+  "startup.checkFailed": "Could not check the vault. Try again.",
+  "startup.retry": "Try again",
   "session.error": "Error",
   "session.disconnectedHint": "The connection to {host} was closed.",
   "session.reconnect": "Reconnect",
@@ -1063,7 +1079,7 @@ export const en = {
   "toast.region": "Notifications",
   "toast.dismiss": "Dismiss notification",
 
-  // ── Quick switcher (Cmd/Ctrl+P) ──
+  // ── Quick switcher ──
   "quickSwitcher.title": "Quick switcher",
   "quickSwitcher.placeholder": "Search sessions and profiles...",
   "quickSwitcher.sessions": "Open sessions",

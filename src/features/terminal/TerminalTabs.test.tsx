@@ -10,6 +10,7 @@ import { resolve } from "node:path";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, act, fireEvent, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { installNativeDialog } from "../../test/nativeDialog";
 import { useSessionStore } from "../../stores/sessionStore";
 import { useProfileStore } from "../../stores/profileStore";
 import { useToastStore } from "../../stores/toastStore";
@@ -406,6 +407,29 @@ describe("TerminalTabs — inline tab rename", () => {
     });
     expect(getTabLabel()).toBe("Terminal 1");
     expect(document.querySelector(".terminal-tab-rename")).toBeNull();
+  });
+
+  it("renames the session from the tab bar without changing the terminal tab or profile name", () => {
+    installNativeDialog();
+    render(<TerminalTabs sessionId="sid-r" />);
+    const openRename = () => {
+      fireEvent.click(screen.getByRole("button", { name: "terminal.moreActions" }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "session.rename" }));
+      return screen.getByRole("textbox", { name: "session.name" });
+    };
+    const input = openRename();
+    fireEvent.change(input, { target: { value: "Other work" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByRole("button", { name: /terminal.connectionDetails: Other work/ })).toBeVisible();
+    expect(getTabLabel()).toBe("Terminal 1");
+    const cancel = openRename();
+    fireEvent.change(cancel, { target: { value: "Discard" } });
+    fireEvent.keyDown(cancel, { key: "Escape" });
+    expect(screen.getByRole("button", { name: /terminal.connectionDetails: Other work/ })).toBeVisible();
+    const clear = openRename();
+    fireEvent.change(clear, { target: { value: "  " } });
+    fireEvent.keyDown(clear, { key: "Enter" });
+    expect(screen.getByRole("button", { name: /terminal.connectionDetails: Test Server/ })).toBeVisible();
   });
 
   it("blur commits the draft", () => {

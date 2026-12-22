@@ -4,6 +4,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render } from "@testing-library/react";
 import indexHtml from "../../../index.html?raw";
 import { THEME_IDS } from "../themes";
+import { applyStartupTheme } from "./startupTheme";
 
 // ── localStorage stub (same pattern as i18n/index.test.tsx) ──
 const { localStorageMap } = vi.hoisted(() => {
@@ -97,21 +98,22 @@ describe("ThemeProvider", () => {
 });
 
 describe("theme bootstrap before React", () => {
-  const inlineScript = new DOMParser().parseFromString(indexHtml, "text/html")
-    .querySelector("head script:not([src])")!.textContent!;
-  function bootstrap() {
-    new Function("document", "localStorage", inlineScript)(document, localStorage);
-  }
+  it("uses a same-origin module and does not rely on inline script permission", () => {
+    const html = new DOMParser().parseFromString(indexHtml, "text/html");
+    const script = html.querySelector("head script[type='module']");
+    expect(script?.getAttribute("src")).toBe("/src/lib/theme/startup.ts");
+    expect(html.querySelector("script:not([src])")).toBeNull();
+  });
 
   it.each(THEME_IDS)("applies saved %s before mounting any components", (id) => {
     localStorage.setItem("nexterm-theme", JSON.stringify({ state: { themeId: id }, version: 0 }));
-    bootstrap();
+    applyStartupTheme();
     expect(document.documentElement.dataset.theme).toBe(id);
   });
 
   it.each([null, "bad json", '{"state":{"themeId":"unknown"}}'])("falls back to Graphite Orange for %s", (value) => {
     if (value !== null) localStorage.setItem("nexterm-theme", value);
-    bootstrap();
+    applyStartupTheme();
     expect(document.documentElement.dataset.theme).toBe("graphite-orange");
   });
 });

@@ -3,12 +3,17 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
   type ReactNode,
+  type Ref,
 } from "react";
 import { SettingsDialog } from "../../features/settings/SettingsDialog";
+import { AgentsSettings } from "../../features/agents/AgentsSettings";
+import { useI18n } from "../../lib/i18n";
+import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { tauriInvoke } from "../../lib/tauri";
 import type { AgentRegistry } from "../../lib/types";
 import { Sidebar } from "./Sidebar";
@@ -51,6 +56,19 @@ function readStoredSidebarWidth(): number {
   return n;
 }
 
+function AgentsScreen({ headingRef, onAccessChanged }: {
+  headingRef: Ref<HTMLHeadingElement>;
+  onAccessChanged: () => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <section className="agents-page" aria-labelledby="agents-page-title">
+      <h1 id="agents-page-title" ref={headingRef} tabIndex={-1}>{t("agents.title")}</h1>
+      <AgentsSettings onAccessChanged={onAccessChanged} />
+    </section>
+  );
+}
+
 export function AppLayout({
   children,
   sidePanel,
@@ -70,9 +88,23 @@ export function AppLayout({
   const [sidebarWidth, setSidebarWidth] = useState(readStoredSidebarWidth);
   const [resizing, setResizing] = useState(false);
   const dragRef = useRef<{ startX: number; startWidth: number } | null>(null);
-  const [settingsEntry, setSettingsEntry] = useState<"settings" | "agents" | null>(null);
-  const openSettings = () => setSettingsEntry("settings");
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const openSettings = () => setSettingsOpen(true);
+  const agentsOpen = useWorkspaceStore((s) => s.agentsViewOpen);
+  const setAgentsOpen = useWorkspaceStore((s) => s.setAgentsViewOpen);
+  const agentsHeading = useRef<HTMLHeadingElement>(null);
   const [agentsEnabled, setAgentsEnabled] = useState(false);
+
+  function navigateAgents(open: boolean) {
+    if (document.querySelector("dialog.agent-approval[open]")) return;
+    setSettingsOpen(false);
+    setAgentsOpen(open);
+    if (open && agentsOpen) agentsHeading.current?.focus();
+  }
+
+  useLayoutEffect(() => {
+    if (!settingsOpen) agentsHeading.current?.focus();
+  }, [agentsOpen, settingsOpen]);
   const accessRevision = useRef(0);
 
   const refreshAgentAccess = useCallback(() => {
@@ -168,8 +200,8 @@ export function AppLayout({
         onClearError={onClearError}
         collapsed={sidebarCollapsed}
         onToggleCollapsed={() => setSidebarCollapsed((prev) => !prev)}
-        agentsAction={<AgentsButton compact={sidebarCollapsed} enabled={agentsEnabled}
-          onOpen={() => setSettingsEntry("agents")} />}
+        agentsAction={<AgentsButton compact={sidebarCollapsed} enabled={agentsEnabled} active={agentsOpen}
+          onOpen={() => navigateAgents(!agentsOpen)} />}
         settingsAction={<SettingsButton compact={sidebarCollapsed} onOpen={openSettings} />}
       />
       {!sidebarCollapsed && (
@@ -191,13 +223,16 @@ export function AppLayout({
       )}
       <div className="shell-workspace">
         <div className="shell-main-panel">
-          <main className="app-content">{children}</main>
+          <main className={agentsOpen ? "app-content app-content-agents" : "app-content"}>
+            {children}
+            {agentsOpen && <AgentsScreen headingRef={agentsHeading} onAccessChanged={refreshAgentAccess} />}
+          </main>
           <StatusBar onStartTour={onStartTour} onOpenSettings={openSettings} />
         </div>
-        {sidePanel}
+        {!agentsOpen && sidePanel}
       </div>
-      <SettingsDialog open={settingsEntry !== null} startInAgents={settingsEntry === "agents"}
-        onClose={() => setSettingsEntry(null)} onAgentAccessChanged={refreshAgentAccess} />
+      <SettingsDialog open={settingsOpen} onClose={() => setSettingsOpen(false)}
+        onOpenAgents={() => navigateAgents(true)} />
     </div>
   );
 }

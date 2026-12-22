@@ -6,6 +6,7 @@ import { create } from "zustand";
 import { sameBastionLogin, type ExpectedConnectionTarget } from "../features/connection/connectionTarget";
 import type { ConnectionProfile } from "../lib/types";
 import { tauriInvoke } from "../lib/tauri";
+import { useWorkspaceStore } from "./workspaceStore";
 
 let saveQueue = Promise.resolve();
 const profileSaves = new Map<string, Promise<void>>();
@@ -21,7 +22,10 @@ async function refreshProfiles() {
   const version = profilesVersion;
   const profiles = await tauriInvoke<ConnectionProfile[]>("load_profiles");
   // An older IPC response must not overwrite a newer acknowledged write.
-  if (version === profilesVersion) useProfileStore.setState({ profiles });
+  if (version === profilesVersion) {
+    useProfileStore.setState({ profiles });
+    useWorkspaceStore.getState().pruneFavoriteProfiles(new Set(profiles.map(({ id }) => id)));
+  }
 }
 
 function publishProfile(saved: ConnectionProfile) {
@@ -142,6 +146,7 @@ interface ProfileStoreState {
   profiles: ConnectionProfile[];
   loading: boolean;
   error: string | null;
+  reorderError: string | null;
 
   loadProfiles: () => Promise<void>;
   saveProfile: (profile: ConnectionProfile, options?: SaveOptions) => Promise<string>;
@@ -170,6 +175,7 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
   profiles: [],
   loading: false,
   error: null,
+  reorderError: null,
 
   loadProfiles: async () => {
     set({ loading: true, error: null });
@@ -226,6 +232,8 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
     profilesVersion++;
     try {
       await tauriInvoke<void>("delete_profile", { profileId: id });
+      const { favoriteProfileIds, pruneFavoriteProfiles } = useWorkspaceStore.getState();
+      pruneFavoriteProfiles(new Set(favoriteProfileIds.filter((favoriteId) => favoriteId !== id)));
       profilesVersion++;
       await refreshProfiles();
     } catch (err) {
@@ -250,7 +258,7 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
       // Keep profiles added after the drag started; the backend has them too.
       return { profiles: [...reordered, ...state.profiles.filter((p) => !ids.includes(p.id))] };
     });
-    set({ error: null });
+    set({ error: null, reorderError: null });
     latestReorder = ids;
     applyOrder(); // Optimistic: the list moves before earlier saves finish.
     return enqueueWrite(async () => {
@@ -261,7 +269,7 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
         await tauriInvoke<void>("reorder_profiles", { profileIds: ids });
         profilesVersion++;
       } catch (err) {
-        set({ error: String(err) });
+        set({ error: String(err), reorderError: String(err) });
         // Reload from backend on error to restore correct order
         try {
           await refreshProfiles();

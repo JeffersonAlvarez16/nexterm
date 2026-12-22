@@ -1640,6 +1640,27 @@ describe("secrets saved while another connection is pending", () => {
 		expect(calls("store_credential")).toHaveLength(change === "newer save" ? 1 : 0);
 	});
 
+	it("carries a reconnect display name through the password prompt without sending it over IPC", async () => {
+		const profile = makeProfile("p");
+		useProfileStore.setState({ profiles: [profile] });
+		vi.mocked(tauriInvoke).mockImplementation(async (command, args) => {
+			if (command !== "connect") return undefined;
+			if (!args?.password) throw new Error("Password or passphrase required");
+			return "renamed-session";
+		});
+		const { result } = renderConnection();
+		await act(async () => result.current.connect(profile.id, undefined, userId, false, undefined, "Incident notes"));
+		expect(result.current.needsPassword).toBe(true);
+		await act(async () => result.current.submitPassword("fixture", false));
+		expect(useSessionStore.getState().sessions.get("renamed-session")).toMatchObject({
+			displayName: "Incident notes",
+			profileName: profile.name,
+		});
+		expect(calls("connect")).toHaveLength(2);
+		expect(calls("connect").every((args) => !("displayName" in args))).toBe(true);
+		expect(calls("store_credential")).toHaveLength(0);
+	});
+
 	it("keeps a typed bastion secret through host-key approval and a target password retry", async () => {
 		const profile = makeProfile("p");
 		profile.jumpHost = { id: "relay", host: "relay.example", port: 22, user: "ops", authMethod: { type: "password" } };

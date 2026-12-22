@@ -232,12 +232,15 @@ describe("ConnectionDialog — test result message", () => {
     });
   }
 
-  it("shows why the test failed without blaming the host key", async () => {
-    await runTest(() => Promise.reject("Key error: Key file not found: /tmp/key"));
+  it("explains an unreadable key without blaming the host key, and keeps the diagnostic in Details", async () => {
+    const diagnostic = "Key error: Key file not found: /tmp/key";
+    await runTest(() => Promise.reject(diagnostic));
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent(
-      "connection.testFailed: Key error: Key file not found: /tmp/key",
-    );
+    expect(alert).toHaveTextContent("connection.errorUnreadableKey");
+    const details = alert.querySelector("details");
+    expect(details).not.toHaveAttribute("open");
+    expect(details).toHaveTextContent("connection.errorDetails");
+    expect(details).toHaveTextContent(diagnostic);
     expect(alert).not.toHaveTextContent("connection.testMitm");
     expect(STABLE_SAVE).not.toHaveBeenCalled();
   });

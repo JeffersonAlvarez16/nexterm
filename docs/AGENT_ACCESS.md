@@ -48,6 +48,8 @@ Representative errors include `INVALID_REQUEST`, `HOST_NOT_GRANTED`, `PROTECTED_
 
 ## Setup for agents
 
+Open **Agents** from the sidebar, or choose **Agent access** in Settings. The Agents screen opens in the main workspace; pending approval dialogs stay on top. On an approval’s initial focus, Enter denies the request, as does Escape.
+
 NexTerm must be running on the same Mac as the MCP client, with agent access enabled, a separate identity enrolled for that client, and live SSH sessions for its explicitly granted profiles. Enable access and grant the minimum set of hosts and exact command rules in NexTerm. Approve requests on the desktop only after checking the agent, host and exact command or path. An approval applies to one request, not future calls. Protected and unclassified hosts prohibit commands and require approval for each read.
 
 ### Install and store the credential

@@ -35,6 +35,7 @@ import {
   type TestTone,
 } from "./testResult";
 import { normalizeStartupCommands } from "./startupCommands";
+import { ConnectionErrorMessage, connectionErrorLabel } from "./ConnectionErrorMessage";
 import { targetFromProfile, type ConnectDestination } from "./connectionTarget";
 import { KeygenDialog } from "./KeygenDialog";
 
@@ -1307,7 +1308,9 @@ export function ConnectionDialog({
                   )}
                   {testResult && testResult.tone !== "success" && (
                     <div className="cd-field-error" role="alert">
-                      {t(TEST_FAILURE_LABELS[testResult.tone])}: {testResult.message}
+                      {connectionErrorLabel(testResult.message)
+                        ? <ConnectionErrorMessage message={testResult.message} />
+                        : <>{t(TEST_FAILURE_LABELS[testResult.tone])}: {testResult.message}</>}
                     </div>
                   )}
                 </div>

@@ -102,6 +102,18 @@ it("opens in the modal top layer, traps focus, defaults to Deny and sends one de
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 });
 
+it("denies on Enter at the initial focus without relying on the native activation click", async () => {
+  render(<AgentApprovalDialog />, { wrapper: I18nProvider });
+  send("one");
+  const deny = screen.getByRole("button", { name: "Deny" });
+  expect(deny).toHaveFocus();
+  await act(async () => {
+    expect(fireEvent.keyDown(deny, { key: "Enter" })).toBe(false);
+  });
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("agent_approval_respond", { requestId: "one", approve: false });
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+});
+
 it("captures Escape dispatched on the body, denies only the current request, and focuses the next", async () => {
   render(<AgentApprovalDialog />, { wrapper: I18nProvider });
   send("one");

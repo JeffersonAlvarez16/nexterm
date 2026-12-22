@@ -160,7 +160,14 @@ function ApprovalPrompt({ request, now, count, consume }: {
           })}</span>
         </div>
         <div className="dialog-actions">
-          <Button data-agent-deny type="button" variant="secondary" disabled={busy} onClick={() => void decide(false)}>{t("agents.deny")}</Button>
+          <Button data-agent-deny type="button" variant="secondary" disabled={busy}
+            onKeyDown={(event) => {
+              if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+              event.preventDefault();
+              event.stopPropagation();
+              if (!event.repeat) void decide(false);
+            }}
+            onClick={() => void decide(false)}>{t("agents.deny")}</Button>
           <Button type="button" disabled={busy} onClick={() => void decide(true)}>{t("agents.approve")}</Button>
         </div>
       </div>

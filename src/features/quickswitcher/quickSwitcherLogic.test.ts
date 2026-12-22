@@ -94,7 +94,7 @@ describe("buildQuickSwitcherItems", () => {
 		});
 	});
 
-	it("omits the profile backing the active session", () => {
+	it("keeps the active session first without hiding its underlying profile", () => {
 		const session = makeSession("s1", { profileId: "p1" });
 		const items = buildQuickSwitcherItems(
 			[session],
@@ -102,8 +102,8 @@ describe("buildQuickSwitcherItems", () => {
 			"s1",
 		);
 		const profileItems = items.filter((i) => i.kind === "profile");
-		expect(profileItems).toHaveLength(1);
-		expect(profileItems[0]).toMatchObject({ profileId: "p2" });
+		expect(items[0]).toMatchObject({ sessionId: "s1", active: true });
+		expect(profileItems).toMatchObject([{ profileId: "p1" }, { profileId: "p2" }]);
 	});
 
 	it("keeps every profile when no session is active", () => {

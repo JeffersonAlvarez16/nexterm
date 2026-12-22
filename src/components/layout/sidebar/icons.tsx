@@ -21,6 +21,15 @@ export function ChevronIcon({ collapsed }: { collapsed: boolean }) {
 	);
 }
 
+export function StarIcon() {
+	return (
+		<svg viewBox="0 0 16 16" width="13" height="13" fill="none"
+			stroke="currentColor" strokeWidth="1.25" strokeLinejoin="round" aria-hidden="true">
+			<path d="m8 1.75 1.9 3.85 4.25.62-3.08 3 0.73 4.23-3.8-2-3.8 2 .73-4.23-3.08-3 4.25-.62Z" />
+		</svg>
+	);
+}
+
 export function FolderIcon() {
 	return (
 		<svg className="sidebar-directory-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor"

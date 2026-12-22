@@ -11622,7 +11622,7 @@ dialog::backdrop {
 	outline-offset: 1px;
 }
 
-/* ─── Quick Switcher (Cmd/Ctrl+P) ─────────────────── */
+/* ─── Quick Switcher ─────────────────── */
 
 /* Palettes sit near the top of the viewport, not dead centre. */
 dialog:has(> .quick-switcher) {

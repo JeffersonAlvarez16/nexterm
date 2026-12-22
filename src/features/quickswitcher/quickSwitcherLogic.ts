@@ -1,7 +1,7 @@
 // features/quickswitcher/quickSwitcherLogic.ts — Quick switcher item model
 //
-// Pure helpers behind the Cmd/Ctrl+P palette: build the ordered item list
-// (open sessions first, then profiles that can still be connected) and narrow
+// Pure helpers behind the quick switcher: build the ordered item list
+// (open sessions first, then profiles) and narrow
 // it with a subsequence match over the visible text.
 
 import type { SessionEntry } from "../../stores/sessionStore";
@@ -16,7 +16,9 @@ export interface QuickSwitcherSessionItem {
 	sessionId: string;
 	label: string;
 	detail: string;
+	folder?: string;
 	status: QuickSwitcherStatus;
+	active: boolean;
 }
 
 export interface QuickSwitcherProfileItem {
@@ -25,6 +27,7 @@ export interface QuickSwitcherProfileItem {
 	profileId: string;
 	label: string;
 	detail: string;
+	folder?: string;
 }
 
 export type QuickSwitcherItem =
@@ -51,29 +54,29 @@ export function buildQuickSwitcherItems(
 	activeSessionId: string | null,
 ): QuickSwitcherItem[] {
 	const sessionItems: QuickSwitcherSessionItem[] = [];
-	let activeProfileId: string | null = null;
+	const profilesById = new Map(profiles.map((profile) => [profile.id, profile]));
 
 	for (const session of sessions) {
-		if (session.id === activeSessionId) activeProfileId = session.profileId;
 		sessionItems.push({
 			kind: "session",
 			key: `session:${session.id}`,
 			sessionId: session.id,
-			label: session.profileName,
+			label: session.displayName ?? session.profileName,
 			detail: `${session.username}@${session.host}`,
+			folder: profilesById.get(session.profileId)?.folder,
 			status: sessionStatus(session),
+			active: session.id === activeSessionId,
 		});
 	}
 
-	const profileItems: QuickSwitcherProfileItem[] = profiles
-		.filter((profile) => profile.id !== activeProfileId)
-		.map((profile) => ({
-			kind: "profile",
-			key: `profile:${profile.id}`,
-			profileId: profile.id,
-			label: profile.name,
-			detail: profileDetail(profile),
-		}));
+	const profileItems: QuickSwitcherProfileItem[] = profiles.map((profile) => ({
+		kind: "profile",
+		key: `profile:${profile.id}`,
+		profileId: profile.id,
+		label: profile.name,
+		detail: profileDetail(profile),
+		folder: profile.folder,
+	}));
 
 	return [...sessionItems, ...profileItems];
 }
@@ -98,6 +101,7 @@ export function filterQuickSwitcherItems(
 	const trimmed = query.trim();
 	if (!trimmed) return items;
 	return items.filter((item) =>
-		matchesQuery(`${item.label} ${item.detail}`, trimmed),
+		matchesQuery(`${item.label} ${item.detail}`, trimmed) ||
+		Boolean(item.folder && matchesQuery(item.folder, trimmed)),
 	);
 }

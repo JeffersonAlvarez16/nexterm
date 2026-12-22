@@ -455,7 +455,28 @@
   border-radius: var(--radius-sm);
 }
 
-.sidebar :is(.lp-action-btn-connect, .lp-action-btn-overflow, .lp-drag-handle) {
+.sidebar .sidebar-favorites-group {
+  padding-block-end: 5px;
+  border-block-end: 1px solid var(--border-subtle);
+}
+
+.sidebar :is(.sidebar-error, .sidebar-banner-error) {
+  overflow-wrap: anywhere;
+}
+
+.sidebar .sidebar-error details summary {
+  cursor: pointer;
+}
+
+.sidebar .lp-action-btn-favorite[aria-pressed="true"] {
+  color: var(--accent);
+}
+
+.sidebar .lp-action-btn-favorite[aria-pressed="true"] svg {
+  fill: currentColor;
+}
+
+.sidebar :is(.lp-action-btn-connect, .lp-action-btn-overflow, .lp-action-btn-favorite, .lp-drag-handle) {
   opacity: 1;
   transform: none;
   pointer-events: auto;
@@ -712,8 +733,19 @@
   outline-offset: -2px;
 }
 
-.vault-overlay {
+.vault-overlay,
+.startup-screen {
   background: var(--shell-window);
+}
+
+.startup-screen {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 12px;
+  color: var(--text-secondary);
 }
 
 .vault-overlay .vault-card {

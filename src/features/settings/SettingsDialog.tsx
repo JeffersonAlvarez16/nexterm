@@ -7,12 +7,10 @@
 //   4. Auto-lock      -> read-only mirror of passwordStore status; the write path stays
 //      in PasswordSettingsDialog, which needs an unlocked vault to call pw_set_idle_timeout.
 
-import { useEffect, useState } from "react";
 import { Dialog } from "../../components/ui/Dialog";
 import { Button } from "../../components/ui/Button";
 import { RemoteSettings } from "../remote/RemoteSettings";
 import { useRemoteAvailability } from "../remote/useRemoteAvailability";
-import { AgentsSettings } from "../agents/AgentsSettings";
 import { useI18n, type Locale } from "../../lib/i18n";
 import { useThemeStore } from "../../stores/themeStore";
 import { usePasswordStore } from "../../stores/passwordStore";
@@ -26,21 +24,14 @@ import {
 interface SettingsDialogProps {
   open: boolean;
   onClose: () => void;
-  startInAgents?: boolean;
-  onAgentAccessChanged?: () => void;
+  onOpenAgents?: () => void;
 }
 
 const LOCALES: readonly Locale[] = ["en", "es"] as const;
 
-export function SettingsDialog({ open, onClose, startInAgents = false, onAgentAccessChanged }: SettingsDialogProps) {
+export function SettingsDialog({ open, onClose, onOpenAgents }: SettingsDialogProps) {
   const { t, locale, setLocale } = useI18n();
-  const [sectionOverride, setSectionOverride] = useState<boolean>();
-  const showAgents = open && (sectionOverride ?? startInAgents);
-  const remoteAvailable = useRemoteAvailability(open && !showAgents);
-
-  useEffect(() => {
-    if (!open) setSectionOverride(undefined);
-  }, [open]);
+  const remoteAvailable = useRemoteAvailability(open);
 
   const themeId = useThemeStore((s) => s.themeId);
   const setTheme = useThemeStore((s) => s.setTheme);
@@ -62,22 +53,17 @@ export function SettingsDialog({ open, onClose, startInAgents = false, onAgentAc
     <Dialog
       open={open}
       onClose={onClose}
-      title={t(showAgents ? "agents.title" : "settings.title")}
-      width={showAgents ? "min(960px, calc(100vw - 32px))" : "480px"}
+      title={t("settings.title")}
+      width="480px"
     >
-      {showAgents ? (
-        <>
-          <Button type="button" variant="secondary" size="sm" onClick={() => setSectionOverride(false)}>
-            {t("agents.backSettings")}
-          </Button>
-          <AgentsSettings onAccessChanged={onAgentAccessChanged} />
-        </>
-      ) : <div className="settings-dialog">
-        <section className="settings-section">
-          <Button type="button" variant="secondary" onClick={() => setSectionOverride(true)}>
-            {t("agents.title")}
-          </Button>
-        </section>
+      <div className="settings-dialog">
+        {onOpenAgents && (
+          <section className="settings-section">
+            <Button type="button" variant="secondary" onClick={onOpenAgents}>
+              {t("agents.title")}
+            </Button>
+          </section>
+        )}
 
         {/* ── Theme ── */}
         <section className="settings-section">
@@ -206,7 +192,7 @@ export function SettingsDialog({ open, onClose, startInAgents = false, onAgentAc
             {t("general.close")}
           </Button>
         </div>
-      </div>}
+      </div>
     </Dialog>
   );
 }

@@ -38,6 +38,7 @@ import {
 } from "../../stores/paneLayoutStore";
 import { PaneSplitView } from "./PaneSplitView";
 import { TerminalView } from "./TerminalView";
+import { SessionRenameDialog } from "./SessionRenameDialog";
 import {
   useTerminal,
   clearTerminal,
@@ -104,6 +105,7 @@ function ConnectionSummary({ session }: { session: SessionEntry }) {
     : "disconnected";
   const statusLabel = t(`session.${status}`);
   const detailsLabel = t("terminal.connectionDetails");
+  const name = session.displayName ?? session.profileName;
   const connectedAt = session.connectedAt > 0 ? new Date(session.connectedAt) : null;
 
   const closeAndRestoreFocus = useCallback(() => {
@@ -167,11 +169,11 @@ function ConnectionSummary({ session }: { session: SessionEntry }) {
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={open ? id : undefined}
-        aria-label={`${detailsLabel}: ${session.profileName}, ${target}, ${statusLabel}`}
-        title={`${session.profileName}\n${target}\n${statusLabel}`}
+        aria-label={`${detailsLabel}: ${name}, ${target}, ${statusLabel}`}
+        title={`${name}\n${target}\n${statusLabel}`}
       >
         <span className="terminal-connection-dot" data-status={status} aria-hidden="true" />
-        <span className="terminal-connection-profile">{session.profileName}</span>
+        <span className="terminal-connection-profile">{name}</span>
         <span className="terminal-connection-separator" aria-hidden="true">·</span>
         <span className="terminal-connection-target">{target}</span>
       </button>
@@ -186,6 +188,7 @@ function ConnectionSummary({ session }: { session: SessionEntry }) {
         >
           <h2 id={`${id}-title`}>{detailsLabel}</h2>
           <dl>
+            {session.displayName && <><dt>{t("session.name")}</dt><dd>{session.displayName}</dd></>}
             <dt>{t("terminal.connectionProfile")}</dt><dd>{session.profileName}</dd>
             <dt>{t("connection.username")}</dt><dd>{session.username}</dd>
             <dt>{t("connection.host")}</dt><dd>{host}</dd>
@@ -295,6 +298,8 @@ export function TerminalTabs({
 
   // Overflow menu holding the secondary bar actions.
   const [overflowOpen, setOverflowOpen] = useState(false);
+  const [renameId, setRenameId] = useState<SessionId | null>(null);
+  const renameSession = useSessionStore((state) => state.renameSession);
   const overflowRef = useRef<HTMLDivElement>(null);
   const overflowTriggerRef = useRef<HTMLButtonElement>(null);
 
@@ -716,10 +721,16 @@ export function TerminalTabs({
                 role="tab"
                 aria-selected={isActive}
                 aria-label={tab.label}
+                aria-keyshortcuts="F2"
                 tabIndex={isActive ? 0 : -1}
                 className={`terminal-tab ${isActive ? "terminal-tab-active" : ""}`}
                 onClick={() => setActiveTerminal(sessionId, tab.id)}
-                onKeyDown={(e) => handleTabKeyDown(e, i)}
+                onKeyDown={(e) => {
+                  if (e.key === "F2") {
+                    e.preventDefault();
+                    setRenameId(sessionId);
+                  } else handleTabKeyDown(e, i);
+                }}
               >
                 {editingTabId === tab.id ? (
                   <input
@@ -875,6 +886,14 @@ export function TerminalTabs({
             </button>
             {overflowOpen && (
               <div className="terminal-tabbar-menu" role="menu">
+                <button type="button" role="menuitem" className="terminal-tabbar-menu-item"
+                  onClick={() => {
+                    overflowTriggerRef.current?.focus();
+                    setOverflowOpen(false);
+                    setRenameId(sessionId);
+                  }}>
+                  {t("session.rename")}
+                </button>
                 {onOpenSnippets && (
                   <button
                     type="button"
@@ -928,6 +947,12 @@ export function TerminalTabs({
           </div>
         </div>
       </div>
+
+      <SessionRenameDialog
+        session={renameId === sessionId ? session : undefined}
+        onClose={() => setRenameId(null)}
+        onRename={renameSession}
+      />
 
       {/* Terminal views — rendering mode depends on split state:
           - Single-pane (slots <= 1 OR no layout): render ALL tabs via TerminalView

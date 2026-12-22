@@ -13,6 +13,7 @@ interface LiveSessionListProps {
 	rows: ReturnType<typeof filterLiveSessions>;
 	activeSessionId: string | null;
 	onSelectSession: (id: string) => void;
+	onRenameSession: (id: string) => void;
 	onDisconnect: (id: string) => void;
 	onEditProfile: (id: string) => void;
 	t: Translate;
@@ -22,6 +23,7 @@ export function LiveSessionList({
 	rows,
 	activeSessionId,
 	onSelectSession,
+	onRenameSession,
 	onDisconnect,
 	onEditProfile,
 	t,
@@ -36,7 +38,7 @@ export function LiveSessionList({
 			</h2>
 			<ul className="sidebar-live-list" role="list">
 				{rows.map(({ session, profile }) => {
-					const name = profile?.name ?? session.profileName;
+					const name = session.displayName ?? profile?.name ?? session.profileName;
 					const user = profile?.users.length === 0 || !session.username
 						? t("sidebar.directSession")
 						: session.username;
@@ -56,6 +58,7 @@ export function LiveSessionList({
 								aria-current={active ? "true" : undefined}
 								title={details}
 								onClick={() => onSelectSession(session.id)}
+								onDoubleClick={() => onRenameSession(session.id)}
 							>
 								<StatusDot connected connecting={false} />
 								<span className="sidebar-live-name">{name}</span>
@@ -73,14 +76,18 @@ export function LiveSessionList({
 								>
 									<DisconnectIcon />
 								</button>
-								{profile && (
-									<SidebarRowOverflow t={t}>
+								<SidebarRowOverflow t={t}>
+									<button type="button" className="lp-overflow-item" onClick={() => onRenameSession(session.id)}>
+										<EditIcon />
+										{t("session.rename")}
+									</button>
+									{profile && (
 										<button type="button" className="lp-overflow-item" onClick={() => onEditProfile(profile.id)}>
 											<EditIcon />
 											{t("sidebar.edit")}
 										</button>
-									</SidebarRowOverflow>
-								)}
+									)}
+								</SidebarRowOverflow>
 							</div>
 						</li>
 					);

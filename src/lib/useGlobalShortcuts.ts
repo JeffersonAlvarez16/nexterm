@@ -3,8 +3,8 @@
 // Shortcuts:
 //   mod+1..mod+9        activate the Nth session
 //   mod+shift+[ / ]     previous / next session (wraps)
-//   mod+k               focus the sidebar search input
-//   mod+p               open the quick switcher (also while a terminal has focus)
+//   mod+shift+k         focus the sidebar search input
+//   mod+k / mod+p       open the quick switcher (also while a terminal has focus)
 //
 // "mod" is Cmd on Apple platforms and Ctrl elsewhere, matching the platform
 // detection used by the terminal key handler (features/terminal/useTerminal.ts).
@@ -21,6 +21,11 @@ function isApplePlatform(): boolean {
 
 function isInsideTerminal(target: EventTarget | null): boolean {
   return target instanceof Element && target.closest(".xterm") !== null;
+}
+
+export function hasOpenDialog(): boolean {
+  return [...document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"]')]
+    .some((dialog) => !dialog.closest('[hidden], [aria-hidden="true"]'));
 }
 
 function activateSessionAt(index: number): boolean {
@@ -62,16 +67,14 @@ export function useGlobalShortcuts(enabled = true): void {
           handled = activateRelativeSession(-1);
         } else if (event.code === "BracketRight") {
           handled = activateRelativeSession(1);
+        } else if (event.code === "KeyK" && !isInsideTerminal(event.target)) {
+          window.dispatchEvent(new CustomEvent(FOCUS_SEARCH_EVENT));
+          handled = true;
         }
       } else if (/^Digit[1-9]$/.test(event.code)) {
         handled = activateSessionAt(Number(event.code.slice(5)) - 1);
-      } else if (event.code === "KeyK" && !isInsideTerminal(event.target)) {
-        // Everything else inside a terminal belongs to xterm's own handler.
-        window.dispatchEvent(new CustomEvent(FOCUS_SEARCH_EVENT));
-        handled = true;
-      } else if (event.code === "KeyP") {
-        // Claimed even inside a terminal: xterm passes mod+p through to the
-        // shell, and the palette is worth more than that keystroke.
+      } else if (event.code === "KeyK" || event.code === "KeyP") {
+        if (hasOpenDialog()) return;
         window.dispatchEvent(new CustomEvent(QUICK_SWITCHER_EVENT));
         handled = true;
       }
