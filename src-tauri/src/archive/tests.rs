@@ -601,6 +601,158 @@ fn checks_raw_identity_creation_extraction_and_folder_boundaries() {
 }
 
 #[test]
+fn decoded_duplicate_names_are_ambiguous_across_zip_encodings() {
+    use super::editor::{Document, Encoding};
+
+    let legacy = File {
+        utf8: false,
+        ..file(b"caf\x82.txt", b"first")
+    };
+    let original = fixture(
+        &[
+            legacy,
+            file("café.txt".as_bytes(), b"second"),
+            file(b"other.txt", b"unrelated"),
+        ],
+        &[],
+        false,
+        false,
+    );
+    let archive = open(&original.bytes);
+    let mut doc = Document::open(
+        uuid::Uuid::nil(),
+        "a.jar".into(),
+        "/tmp/a.jar".into(),
+        original.bytes.clone(),
+    )
+    .unwrap();
+    let view = doc.view().unwrap();
+    for (entry, visible) in archive.entries()[..2].iter().zip(&view.level.entries) {
+        assert_eq!(entry.display_name, "café.txt");
+        assert_eq!(entry.ambiguity, Some(Error::DuplicateName));
+        assert_eq!(visible.name, "café.txt");
+        assert!(visible.ambiguous);
+        assert_eq!(
+            doc.read_text(&[], &visible.id, Encoding::Utf8)
+                .unwrap_err()
+                .code,
+            "duplicate_name"
+        );
+        assert_eq!(
+            doc.write_text(&[], &visible.id, "changed", Encoding::Utf8)
+                .unwrap_err()
+                .code,
+            "duplicate_name"
+        );
+        assert_eq!(
+            archive.apply(&[Change::Delete(entry.id)], when()),
+            Err(Error::DuplicateName)
+        );
+    }
+    assert_eq!(doc.level(&[]).unwrap().revision, view.level.revision);
+    assert_eq!(doc.build().unwrap().as_slice(), original.bytes);
+    let next = archive
+        .apply(
+            &[Change::Replace {
+                entry: archive.entries()[2].id,
+                data: b"changed",
+            }],
+            when(),
+        )
+        .unwrap();
+    let original_legacy = fixture(&[legacy], &[], false, false);
+    assert_eq!(
+        open(&original_legacy.bytes).apply(
+            &[Change::Add {
+                name: "café.txt",
+                data: b"new"
+            }],
+            when(),
+        ),
+        Err(Error::DuplicateName),
+    );
+    for index in [0, 1] {
+        assert_eq!(&original.bytes[original.local[index].clone()], {
+            let parsed = open(&next);
+            &next[parsed.records[index].local.clone()]
+        });
+    }
+}
+
+#[test]
+fn mixed_line_endings_preserve_the_edited_text_including_empty_lines() {
+    use super::editor::{Document, Encoding};
+
+    fn check(original: &str, edited: &str) {
+        let original_bytes = fixture(
+            &[file(b"config.txt", original.as_bytes())],
+            &[],
+            false,
+            false,
+        )
+        .bytes;
+        let mut doc = Document::open(
+            uuid::Uuid::nil(),
+            "a.jar".into(),
+            "/tmp/a.jar".into(),
+            original_bytes,
+        )
+        .unwrap();
+        let view = doc.view().unwrap();
+        let before_id = &view.level.entries[0].id;
+        let level = doc
+            .write_text(&[], before_id, edited, Encoding::Utf8)
+            .unwrap();
+        assert_ne!(&level.entries[0].id, before_id);
+        assert_eq!(level.edited_entry_id.as_ref(), Some(&level.entries[0].id));
+        let written = doc.build().unwrap();
+        let result = String::from_utf8(contents(&mut independent(&written), 0)).unwrap();
+        let normalized = result.replace("\r\n", "\n").replace('\r', "\n");
+        assert_eq!(
+            normalized, edited,
+            "original {original:?}, rebuilt {result:?}"
+        );
+    }
+
+    check("a\rb\nc\nd", "a\n\nC\nd");
+    let mut seed = 0x5eed_1293_u32;
+    let mut pick = |n| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) as usize % n
+    };
+    let lines = ["", "a", "bé", "c", "d"];
+    let endings = ["\n", "\r", "\r\n"];
+    for _ in 0..256 {
+        let source: Vec<_> = (0..1 + pick(16))
+            .map(|_| lines[pick(lines.len())])
+            .collect();
+        let mut original = String::new();
+        for (i, line) in source.iter().enumerate() {
+            original.push_str(line);
+            if i + 1 < source.len() {
+                original.push_str(endings[pick(endings.len())]);
+            }
+        }
+        let normalized = original.replace("\r\n", "\n").replace('\r', "\n");
+        let mut edited: Vec<_> = normalized.split('\n').collect();
+        for _ in 0..1 + pick(6) {
+            match pick(3) {
+                0 => edited.insert(pick(edited.len() + 1), lines[pick(lines.len())]),
+                1 if !edited.is_empty() => {
+                    edited.remove(pick(edited.len()));
+                }
+                _ if !edited.is_empty() => {
+                    let index = pick(edited.len());
+                    edited[index] = lines[pick(lines.len())];
+                }
+                _ => {}
+            }
+        }
+        check(&original, &edited.join("\n"));
+    }
+}
+
+#[test]
 fn signatures_are_direct_meta_inf_files_case_insensitively() {
     let f = fixture(
         &[

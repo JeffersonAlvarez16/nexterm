@@ -6,6 +6,19 @@ import { tauriInvoke } from "../../lib/tauri";
 import { useEditorStore } from "../../stores/editorStore";
 import { installNativeDialog } from "../../test/nativeDialog";
 import { FileEditor } from "./FileEditor";
+import { TextEditorSurface } from "./TextEditorSurface";
+
+it("keeps the line-number gutter bounded and follows the textarea scroll", () => {
+  const { container } = render(<TextEditorSurface value={"x\n".repeat(20_000)} label="Long editor" onChange={() => {}} />);
+  const gutter = container.querySelector(".editor-gutter")!;
+  expect(gutter.children.length).toBeLessThan(3);
+  expect(gutter.textContent?.split("\n").slice(0, 2)).toEqual(["1", "2"]);
+  const editor = screen.getByRole<HTMLTextAreaElement>("textbox", { name:"Long editor" });
+  editor.scrollTop = 12_000 * 19;
+  fireEvent.scroll(editor);
+  expect(gutter.textContent?.split("\n")).toContain("12001");
+  expect(gutter.textContent?.split("\n").length).toBeLessThan(100);
+});
 
 vi.mock("../../lib/tauri", () => ({ tauriInvoke: vi.fn() }));
 afterEach(cleanup);

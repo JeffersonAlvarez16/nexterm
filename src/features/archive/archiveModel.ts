@@ -24,11 +24,12 @@ export interface Level {
   chain: string[];
   signed: boolean;
   entries: Entry[];
+  editedEntryId?: string;
   changes: { id: string; path: string[]; kind: ChangeKind; size: number | null }[];
 }
 export interface ArchiveView { archiveId: string; name: string; path: string; size: number; level: Level }
 export interface ReadText { text: string; encoding: Encoding; bom: boolean; lineEnding: "lf" | "crlf" | "mixed" }
-export interface Draft { name: string; source: ReadText; content: string; baseline: string }
+export interface Draft { name: string; entryId: string; revision: number; source: ReadText; content: string; baseline: string }
 export interface ExtractResult { written: number; skipped: { name: string; code: string }[] }
 export interface SavedMetadata { uid: number | null; gid: number | null; mode: number }
 export interface MetadataChange { file: SavedMetadata; backup: SavedMetadata }
@@ -51,6 +52,7 @@ const errorKeys = {
   not_found: "archive.error.not_found",
   session_closed: "archive.error.session_closed",
   stale: "archive.error.stale",
+  text_target_changed: "archive.error.text_target_changed",
   binary: "archive.error.binary",
   not_utf8: "archive.error.not_utf8",
   not_encodable: "archive.error.not_encodable",
@@ -124,6 +126,7 @@ export interface ArchiveRecord {
   extract?: ExtractResult;
   save?: { attempt: string; result: SaveOutcome; flags: SaveFlags; review: boolean };
   recoveryPaths: string[];
+  uncertainSave?: { detail: string; paths: string[] };
 }
 
 export const useArchiveState = create<{ archives: Record<SessionId, ArchiveRecord> }>(() => ({ archives: {} }));
@@ -268,38 +271,23 @@ export function saveArchive(sessionId: SessionId, expected: Level, flags: SaveFl
       if (!latest) return;
       const backup = (result.outcome === "remoteChanged" || result.outcome === "cancelled") && result.backupPath;
       const recoveryPaths = backup ? [...new Set([...latest.recoveryPaths, backup])] : latest.recoveryPaths;
+      const uncertainSave = result.outcome === "uncertain"
+        ? { detail: result.detail, paths: [...new Set([...(latest.uncertainSave?.paths ?? []), ...result.paths])] }
+        : latest.uncertainSave;
       const saved = result.outcome === "saved" && !latest.lost ? {
         view: result.view, path: result.path, draft: undefined,
         ...levelPatch({ ...latest, signedTrails: [] }, result.view.level, [], ""),
       } : {};
-      updateArchive(sessionId, token, { ...saved, activity: undefined, recoveryPaths, save: { attempt: id, result, flags, review: !latest.lost && !latest.activity?.cancelRequested } });
+      updateArchive(sessionId, token, { ...saved, activity: undefined, recoveryPaths, uncertainSave, save: { attempt: id, result, flags, review: !latest.lost && !latest.activity?.cancelRequested } });
     })
     .catch((cause) => { if (alive()) applyError(sessionId, token, cause); });
 }
 
 export function pathsToCheck(record: ArchiveRecord): string[] {
   const result = record.save?.result;
-  const paths = result && (result.outcome === "uncertain" || result.outcome === "failed") ? result.paths : [];
+  const paths = result?.outcome === "failed" ? result.paths : [];
   const backup = result?.outcome === "saved" ? [result.backupPath] : [];
-  return [...new Set([...record.recoveryPaths, ...paths, ...backup])];
+  return [...new Set([...record.recoveryPaths, ...(record.uncertainSave?.paths ?? []), ...paths, ...backup])];
 }
 
 export const normalizeText = (text: string) => text.replace(/\r\n?/g, "\n");
-export function encodeDraft(draft: Draft) {
-  if (draft.source.lineEnding === "lf") return draft.content;
-  if (draft.source.lineEnding === "crlf") return draft.content.replace(/\n/g, "\r\n");
-  // A textarea normalizes CRLF. Keep the original separators for the unchanged
-  // prefix/suffix and reuse corresponding separators within the edited block.
-  const before = draft.source.text.split(/\r\n|\r|\n/);
-  const endings = draft.source.text.match(/\r\n|\r|\n/g) ?? [];
-  const after = draft.content.split("\n");
-  let prefix = 0;
-  while (prefix < Math.min(before.length, after.length) && before[prefix] === after[prefix]) prefix++;
-  let suffix = 0;
-  while (suffix < Math.min(before.length, after.length) - prefix && before[before.length - 1 - suffix] === after[after.length - 1 - suffix]) suffix++;
-  return after.map((line, i) => {
-    if (i === after.length - 1) return line;
-    const original = i >= after.length - suffix ? i + before.length - after.length : i;
-    return line + (original < before.length - 1 && (i < before.length - suffix - 1 || i >= after.length - suffix) ? endings[original] : endings[Math.max(0, prefix - 1)] ?? "\n");
-  }).join("");
-}

@@ -780,6 +780,68 @@ async fn save_conflict_metadata_question_cancellation_and_disconnect_preserve_pe
     );
 }
 
+#[test]
+fn extracts_projected_nested_libraries_by_file_and_folder_without_publishing() {
+    let deep = jar(&[("config.properties", b"old")]);
+    let inner = jar(&[("components/deep.jar", &deep)]);
+    let original = jar(&[("lib/inner.jar", &inner), ("lib/untouched.txt", b"same")]);
+    let mut doc = Document::open(
+        Uuid::nil(),
+        "/srv/app.jar".into(),
+        "/srv/app.jar".into(),
+        original.clone(),
+    )
+    .unwrap();
+    let inner_id = id(&doc.level(&[]).unwrap(), "lib/inner.jar");
+    let deep_id = id(
+        &doc.level(std::slice::from_ref(&inner_id)).unwrap(),
+        "components/deep.jar",
+    );
+    let chain = [inner_id, deep_id];
+    let config = id(&doc.level(&chain).unwrap(), "config.properties");
+    doc.write_text(&chain, &config, "new", Encoding::Utf8)
+        .unwrap();
+
+    let current_inner = id(&doc.level(&[]).unwrap(), "lib/inner.jar");
+    let mut limited = Budget::new(Limits {
+        total_bytes: inner.len(),
+        ..Limits::default()
+    });
+    let selected = doc
+        .select(&[], std::slice::from_ref(&current_inner), &[], &mut limited)
+        .unwrap();
+    let read = selected.reader().unwrap();
+    assert_eq!(
+        read(&selected.entries[0], &mut limited).unwrap_err().code,
+        "total_limit"
+    );
+    let cancel = CancellationToken::new();
+    for (ids, folders, written) in [
+        (vec![current_inner], vec![], 1),
+        (vec![], vec!["lib".to_owned()], 2),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let result = extract(&doc, &[], &ids, &folders, &root, false, &cancel).unwrap();
+        assert_eq!(result.written, written);
+        assert!(result.skipped.is_empty());
+        let extracted = std::fs::read(root.join("lib/inner.jar")).unwrap();
+        let newest = content(&extracted, "components/deep.jar");
+        assert_eq!(content(&newest, "config.properties"), b"new");
+    }
+    assert_eq!(doc.opened.as_slice(), original.as_slice());
+    assert_eq!(
+        content(
+            &content(
+                &content(&doc.opened, "lib/inner.jar"),
+                "components/deep.jar"
+            ),
+            "config.properties"
+        ),
+        b"old"
+    );
+}
+
 #[tokio::test]
 async fn extracts_without_traversing_links_or_overwriting_by_default() {
     let f = Fixture::new(jar(&[
@@ -872,9 +934,16 @@ fn ipc_contract_matches_the_fixture_consumed_by_vitest() {
                 kind: "deleted",
                 size: None,
             }],
+            edited_entry_id: None,
         },
     };
     assert_eq!(serde_json::to_value(view()).unwrap(), fixture["view"]);
+    let mut applied = view().level;
+    applied.edited_entry_id = Some(applied.entries[0].id.clone());
+    assert_eq!(
+        serde_json::to_value(applied).unwrap()["editedEntryId"],
+        fixture["view"]["level"]["entries"][0]["id"]
+    );
     assert_eq!(
         serde_json::to_value(Extracted {
             written: 1,

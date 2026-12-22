@@ -1,8 +1,8 @@
 use super::Error;
 use std::{borrow::Cow, path::PathBuf};
 
-// PKWARE's default code page when bit 11 is clear. Display/extraction decoding
-// never participates in lookup, duplicate detection or rewriting the name.
+// PKWARE's default code page when bit 11 is clear. Lookup and rewriting use
+// raw identity; decoded names are also checked for ambiguity.
 const CP437: [char; 128] = [
     'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å', 'É', 'æ', 'Æ',
     'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ', 'á', 'í', 'ó', 'ú', 'ñ', 'Ñ',
@@ -96,7 +96,22 @@ pub(super) fn validate_new(name: &str) -> Result<(), Error> {
     validate_portable(name)
 }
 
-pub(super) fn ambiguities<'a>(names: impl Iterator<Item = &'a [u8]>) -> Vec<Option<Error>> {
+pub(super) fn ambiguities<'a>(
+    entries: impl Iterator<Item = (&'a [u8], &'a str)>,
+) -> Vec<Option<Error>> {
+    let entries: Vec<_> = entries.collect();
+    let raw = spelling_ambiguities(entries.iter().map(|&(raw, _)| raw));
+    if entries.iter().all(|&(raw, name)| raw == name.as_bytes()) {
+        return raw;
+    }
+    let decoded = spelling_ambiguities(entries.iter().map(|&(_, name)| name.as_bytes()));
+    raw.into_iter()
+        .zip(decoded)
+        .map(|(raw, decoded)| raw.or(decoded))
+        .collect()
+}
+
+fn spelling_ambiguities<'a>(names: impl Iterator<Item = &'a [u8]>) -> Vec<Option<Error>> {
     let mut sorted: Vec<_> = names.enumerate().collect();
     sorted.sort_unstable_by_key(|&(_, name)| name);
     let mut flags = vec![None; sorted.len()];

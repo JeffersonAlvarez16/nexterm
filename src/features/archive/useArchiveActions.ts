@@ -4,7 +4,7 @@ import { tauriInvoke } from "../../lib/tauri";
 import type { SessionId } from "../../lib/types";
 import { archiveParent, selectedTargets, type ArchiveRow } from "./archiveEntries";
 import {
-  closeArchive, currentArchive, encodeDraft, hasPendingArchiveWork, isDraftDirty, levelPatch, normalizeText,
+  closeArchive, currentArchive, hasPendingArchiveWork, isDraftDirty, levelPatch, normalizeText,
   requestArchiveCancel, runArchiveOperation, updateArchive, type ArchiveRecord, type Encoding,
   type ExtractResult, type Level, type ReadText,
 } from "./archiveModel";
@@ -77,7 +77,7 @@ export function useArchiveActions({ sessionId, record, prompt, onLocation, focus
       const source = await tauriInvoke<ReadText>("archive_read_text", { ...args(current), entryId: entry.id, encoding });
       if (!alive()) return;
       const content = normalizeText(source.text);
-      return { draft: { source, name: row.name, content, baseline: content } };
+      return { draft: { source, name: row.name, entryId: entry.id, revision: current.level.revision, content, baseline: content } };
     }, (error) => {
       if (error.code !== "not_utf8" || encoding !== "utf-8" || !/\.properties$/i.test(entry.name)) return false;
       prompt({ title: "archive.encoding", body: "archive.latinPrompt", button: "archive.openText", latin: true, confirm: () => read(row, "latin-1") });
@@ -101,12 +101,25 @@ export function useArchiveActions({ sessionId, record, prompt, onLocation, focus
 
   function writeText() {
     if (!draft || !isDraftDirty(draft)) return;
-    const entry = level?.entries.find(entry => entry.name === draft.name && !entry.ambiguous && !entry.directory);
-    if (!entry) { patch({ error: { code: "stale" } }); return; }
+    const changed = { code: "text_target_changed" };
+    if (level?.revision !== draft.revision || !level.entries.some(entry => entry.id === draft.entryId && !entry.ambiguous && !entry.directory)) {
+      patch({ error: changed });
+      return;
+    }
     run(async (current) => {
-      const text = encodeDraft(draft);
-      const result = await tauriInvoke<Level>("archive_write_text", { ...args(current), entryId: entry.id, text, encoding: draft.source.encoding });
-      return { ...levelPatch(current, result), draft: { ...draft, baseline: draft.content, source: { ...draft.source, text } } };
+      // The textarea provides normalized text. Rust owns restoring line endings and BOM.
+      const result = await tauriInvoke<Level>("archive_write_text", {
+        ...args(current), entryId: draft.entryId, text: draft.content, encoding: draft.source.encoding,
+      });
+      const next = result.entries.find(entry => entry.id === result.editedEntryId && !entry.ambiguous && !entry.directory);
+      return next
+        ? { ...levelPatch(current, result), draft: { ...draft, entryId: next.id, revision: result.revision, baseline: draft.content } }
+        : { ...levelPatch(current, result), error: changed };
+    }, (error) => {
+      if (error.code !== "stale" && error.code !== "not_found" && error.code !== "missing_entry" &&
+          error.code !== "duplicate_name" && error.code !== "name_collision") return false;
+      patch({ error: changed });
+      return true;
     });
   }
 

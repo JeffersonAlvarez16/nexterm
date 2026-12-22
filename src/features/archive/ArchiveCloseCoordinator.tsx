@@ -20,7 +20,7 @@ export function protectArchiveClose(kind: CloseRequest["kind"], onConfirm: () =>
   const { queue } = useCloseRequests.getState();
   if (queue.some(item => item.kind === kind && item.sessionId === sessionId)) return true;
   const targets = affected(useArchiveState.getState().archives, sessionId);
-  const confirm = targets.some(([, record]) => hasPendingArchiveWork(record) || record.activity?.kind === "save" || record.recoveryPaths.length || record.save?.result.outcome === "uncertain");
+  const confirm = targets.some(([, record]) => hasPendingArchiveWork(record) || record.activity?.kind === "save" || record.recoveryPaths.length || record.uncertainSave);
   if (!confirm) {
     if (kind === "session" && sessionId) closeArchive(sessionId);
     return false;
@@ -45,7 +45,7 @@ export function ArchiveCloseCoordinator() {
   if (request) {
     const targets = affected(archives, request.sessionId);
     const waiting = targets.some(([, record]) => record.activity?.kind === "save");
-    const uncertain = targets.some(([, record]) => record.save?.result.outcome === "uncertain");
+    const uncertain = targets.some(([, record]) => record.uncertainSave);
     const recovery = [...new Set(targets.flatMap(([, record]) => record.recoveryPaths))];
     const paths = [...new Set(targets.flatMap(([, record]) => pathsToCheck(record)))].filter(path => !recovery.includes(path));
     const finish = (accepted: boolean) => {

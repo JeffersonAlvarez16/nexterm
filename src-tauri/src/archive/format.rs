@@ -404,7 +404,11 @@ pub(super) fn parse(bytes: &[u8], limits: Limits) -> Result<Archive<'_>, Error> 
         at = range.end;
     }
     check_gap(bytes, at..end.start)?;
-    let ambiguities = names::ambiguities(entries.iter().map(|entry| entry.id.raw_name));
+    let ambiguities = names::ambiguities(
+        entries
+            .iter()
+            .map(|entry| (entry.id.raw_name, entry.display_name.as_ref())),
+    );
     for (entry, ambiguity) in entries.iter_mut().zip(ambiguities) {
         entry.ambiguity = ambiguity;
     }

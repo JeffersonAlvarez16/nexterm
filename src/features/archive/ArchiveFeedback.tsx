@@ -62,13 +62,15 @@ export function ArchiveMetadata({ change }: { change: MetadataChange }) {
   })}</ul>;
 }
 
-export function ArchiveFeedback({ record, ambiguous, onCancel }: { record: ArchiveRecord; ambiguous: boolean; onCancel: () => void }) {
+export function ArchiveFeedback({ record, ambiguous, onCancel, onDismissUncertain }: {
+  record: ArchiveRecord; ambiguous: boolean; onCancel: () => void; onDismissUncertain: () => void;
+}) {
   const { t, locale } = useI18n();
-  const { activity, error, extract } = record;
+  const { activity, error, extract, uncertainSave } = record;
   const result = record.save?.result;
   const conflict = record.save?.review && isSaveQuestion(result);
   const recovering = record.recoveryPaths.length > 0 && !conflict;
-  if (!activity && !error && !extract && !result && !recovering && !ambiguous) return null;
+  if (!activity && !error && !extract && !result && !recovering && !uncertainSave && !ambiguous) return null;
   const errorText = error ? t(errorKey(error.code), { code: error.code }) : ambiguous ? t(errorKey("ambiguous")) : null;
   return <div className="archive-feedback">
     {activity && <div className="archive-progress">
@@ -93,9 +95,15 @@ export function ArchiveFeedback({ record, ambiguous, onCancel }: { record: Archi
     {result?.outcome === "cancelled" && <p className="archive-notice" role="status">{t("archive.saveCancelled")}</p>}
     {result?.outcome === "remoteChanged" && !conflict && <div className="archive-notice" role="alert"><strong>{t("archive.remoteTitle")}</strong><p>{t(result.linkMoved ? "archive.linkMoved" : result.canConfirm ? "archive.remoteBody" : "archive.remoteUnstable")}</p></div>}
     {result?.outcome === "metadataChange" && !conflict && <div className="archive-notice" role="alert"><strong>{t("archive.metadataTitle")}</strong><p>{t("archive.metadataBody")}</p><p>{result.detail}</p><ArchiveMetadata change={result.change} /></div>}
-    {(result?.outcome === "failed" || result?.outcome === "uncertain") && <div className="archive-notice archive-notice-error" role="alert">
-      <strong>{t(result.outcome === "uncertain" ? "archive.uncertain" : result.reason === "permission" ? "archive.savePermission" : result.reason === "space" ? "archive.saveSpace" : "archive.saveIo")}</strong>
+    {result?.outcome === "failed" && <div className="archive-notice archive-notice-error" role="alert">
+      <strong>{t(result.reason === "permission" ? "archive.savePermission" : result.reason === "space" ? "archive.saveSpace" : "archive.saveIo")}</strong>
       {result.detail && <p>{result.detail}</p>}<ArchivePaths paths={result.paths} />
+    </div>}
+    {uncertainSave && <div className="archive-notice archive-notice-error" role="alert">
+      <strong>{t("archive.uncertain")}</strong>
+      {uncertainSave.detail && <p>{uncertainSave.detail}</p>}
+      <ArchivePaths paths={uncertainSave.paths} />
+      <Button size="sm" variant="ghost" onClick={onDismissUncertain}>{t("archive.dismissUncertain")}</Button>
     </div>}
     {recovering && <ArchiveRecovery paths={record.recoveryPaths} />}
   </div>;
