@@ -219,6 +219,7 @@ export function ConnectionDialog({
   open,
   onClose,
   editProfileId,
+  onConnectAfterSave,
 }: ConnectionDialogProps) {
   const { t } = useI18n();
   const { profiles, saveProfile, storeCredential } = useProfileStore();
@@ -467,7 +468,7 @@ export function ConnectionDialog({
 
   // ─── Save / Save & Connect ───────────────────────────
 
-  async function handleSave() {
+  async function handleSave(connectAfter = false) {
     if (!validate()) return;
     setSaving(true);
     try {
@@ -499,6 +500,10 @@ export function ConnectionDialog({
         }
       }
       handleClose();
+      const target = profile.users.find((u) => u.isDefault) ?? profile.users[0];
+      if (connectAfter && target) {
+        onConnectAfterSave?.(id, passwords[target.id] || undefined, target.id);
+      }
     } catch {
       // Error handled by store
     } finally {
@@ -1305,9 +1310,18 @@ export function ConnectionDialog({
           {t("connection.cancel")}
         </Button>
         <div className="cd-actions-right">
-          <Button onClick={handleSave} disabled={saving}>
+          <Button
+            variant={onConnectAfterSave ? "ghost" : undefined}
+            onClick={() => void handleSave()}
+            disabled={saving}
+          >
             {t("connection.save")}
           </Button>
+          {onConnectAfterSave && (
+            <Button onClick={() => void handleSave(true)} disabled={saving}>
+              {t("connection.saveConnect")}
+            </Button>
+          )}
         </div>
       </div>
 

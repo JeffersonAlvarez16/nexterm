@@ -185,6 +185,14 @@ it("keeps the directory connect picker and edit actions separate from profile ex
   expect(disclosure).toHaveAttribute("aria-expanded", "false");
 });
 
+it("connects on double click without needing the hover button", () => {
+  _profiles = [profile];
+  const onConnect = vi.fn();
+  renderSidebar(false, noop, onConnect);
+  fireEvent.doubleClick(screen.getByTitle(new RegExp(profile.name + " ·")));
+  expect(onConnect).toHaveBeenCalledExactlyOnceWith(profile.id);
+});
+
 function renderSidebar(collapsed = false, onNewProfile = noop, onConnect = noop, onDisconnect = noop, onEditProfile = noop) {
   return render(
     <Sidebar

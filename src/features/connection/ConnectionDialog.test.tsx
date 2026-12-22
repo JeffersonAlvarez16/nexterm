@@ -409,6 +409,59 @@ describe("ConnectionDialog — key passphrase", () => {
   });
 });
 
+// ─── Save & connect ───────────────────────────────────────────────────────────
+
+describe("ConnectionDialog — save and connect", () => {
+  async function fillAndRender(onConnectAfterSave?: () => void) {
+    vi.clearAllMocks();
+    currentMockProfiles = STABLE_PROFILES;
+    vi.mocked(STABLE_SAVE).mockResolvedValue("new-id");
+    mockTauriInvoke.mockResolvedValue([]);
+    const onClose = vi.fn();
+    await act(async () => {
+      render(
+        <ConnectionDialog open onClose={onClose} onConnectAfterSave={onConnectAfterSave} />,
+      );
+    });
+    for (const [label, value] of [
+      ["connection.name", "srv"],
+      ["connection.host", "10.0.0.1"],
+      ["connection.username", "dev"],
+    ] as const) {
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    }
+    fireEvent.change(screen.getByPlaceholderText("connection.passwordPlaceholder"), {
+      target: { value: "pw" },
+    });
+    return onClose;
+  }
+
+  it("saves, closes and connects as the default user", async () => {
+    const onConnect = vi.fn();
+    const onClose = await fillAndRender(onConnect);
+    await act(async () => {
+      fireEvent.click(screen.getByText("connection.saveConnect"));
+    });
+    expect(STABLE_SAVE).toHaveBeenCalledOnce();
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(onConnect).toHaveBeenCalledExactlyOnceWith("new-id", "pw", expect.any(String));
+  });
+
+  it("does not connect when the save fails or with plain save", async () => {
+    const onConnect = vi.fn();
+    await fillAndRender(onConnect);
+    vi.mocked(STABLE_SAVE).mockRejectedValueOnce(new Error("disk"));
+    await act(async () => {
+      fireEvent.click(screen.getByText("connection.saveConnect"));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByText("connection.save"));
+    });
+    expect(STABLE_SAVE).toHaveBeenCalledTimes(2);
+    expect(onConnect).not.toHaveBeenCalled();
+  });
+});
+
 // ─── Folder input ─────────────────────────────────────────────────────────────
 
 describe("ConnectionDialog — folder field", () => {

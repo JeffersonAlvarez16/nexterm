@@ -3607,12 +3607,10 @@ body {
 	cursor: not-allowed;
 }
 
-/* Connect is a hover/focus affordance: the row itself stays clickable, so the
-   button only needs to appear once the pointer or keyboard is on the row. */
+/* Clicking the row only expands it, so connect must stay visible: there is no
+   hover on touch or remote-desktop input. */
 .lp-action-btn-connect {
-	color: var(--text-faint);
-	opacity: 0;
-	pointer-events: none;
+	color: var(--text-muted);
 }
 
 .lp-profile-row:hover .lp-action-btn-connect,
@@ -3620,8 +3618,6 @@ body {
 .lp-profile-row-focused .lp-action-btn-connect,
 .lp-profile-row-active .lp-action-btn-connect,
 .lp-profile-row-connecting .lp-action-btn-connect {
-	opacity: 1;
-	pointer-events: auto;
 	color: var(--text-secondary);
 }
 

@@ -19,6 +19,8 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - S12: store_credential wraps `value` in Zeroizing before any await.
 - S13: pressing the already active auth method keeps the typed secret; switching method clears it, both ways.
 
+- S14 (user confirmed connecting works once told where to click): the connect button is always visible, double click on a profile connects, and the profile form offers "Guardar y Conectar" next to "Guardar". Plain save never connects; a failed save never connects.
+
 ## Tasks
 
 - T1 — S1, S5 — worker: release.yml builds universal extra binaries (lipo) before bundling, signs them, keeps the verify step — pending
@@ -27,7 +29,8 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - T4 — S3 — design decisions then workers — pending
 - T5 — S4 — explorer: russh/russh-sftp upgrade feasibility, then workers — pending
 
-- T6 — S6-S13 — worker: fix the credential review findings — pending
+- T6 — S6-S13 — worker: fix the credential review findings — 38ea6b8; second review pending
+- T7 — S14 — parent: visible connect button, double click, Save & Connect
 
 ## Log
 
@@ -36,3 +39,4 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - L3 (user, verbatim): "desde el sistema no lo deja" (profile 2.79 Backup-Hub, key id_ed25519_glituma_macmini works with `ssh -i`, not in NexTerm; no error text supplied). Found: resolve_auth_method/resolve_jump_auth turned EVERY key-load error into a passphrase prompt. Fixed with load_key_or_needs_passphrase (RED 3 failing tests, GREEN 710). Root cause on the coworker machine still unconfirmed.
 - L4 (user, verbatim): "Revisa sigue el error" (profile NodoRed, path now correct). Cause observed: the key is encrypted and the form had no passphrase field, so the test always failed; "remember" also stored the passphrase as a password, which was never read. Fixed: passphrase field, stored as `passphrase`, vault lookup no longer depends on passphraseInKeychain, stale stored passphrase prompts again. Server acceptance of the key not verified (needs the user passphrase).
 - L5 (verifier, cc17f59): not approved. High: remember stores before auth, test trims the passphrase, export/remove-user ignore passphrases (pre-existing). Medium: truncated headers prompt, permission error shown as not found, non-Zeroizing value. Low: re-pressing the active method clears the secret. Specs S6-S13.
+- L6 (user, verbatim): "No sale nada el error ni muestra nada o que debo hacer" / "No se conecta nada desde el programa desde la terminal ya se conectó" / "Ahora se conectó directo". Cause: clicking a profile only expands it and the connect button was hidden until hover (user drives the Mac from a phone). Engine verified against a local sshd with an encrypted RSA-4096 key.

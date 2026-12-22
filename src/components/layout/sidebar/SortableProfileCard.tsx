@@ -93,6 +93,7 @@ export function SortableProfileCard({
 						aria-expanded={isExpanded}
 						aria-controls={childrenId}
 						onClick={() => onProfileClick(p.id)}
+						onDoubleClick={() => onConnect(p.id)}
 					>
 						{profileIdentity}
 					</button>
@@ -134,7 +135,7 @@ export function SortableProfileCard({
 							aria-label={connectLabel}
 							aria-expanded={isSingleUser ? undefined : pickerOpen}
 						>
-							{connecting ? <span className="lp-spinner" /> : <PlusIcon size={12} strokeWidth={2.25} hidden />}
+							{connecting ? <span className="lp-spinner" /> : connected ? <PlusIcon size={12} strokeWidth={2.25} hidden /> : <PlayIcon />}
 						</button>
 						{pickerOpen && !isSingleUser && (
 							<div className="sidebar-user-picker">
