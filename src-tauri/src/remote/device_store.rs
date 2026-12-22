@@ -12,6 +12,8 @@ pub(super) trait DeviceStore: Send + Sync {
     fn confirm_durable(&self) -> Result<(), AppError> {
         Ok(())
     }
+    // Only the macOS migration from the legacy keychain entry calls it.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn clear(&self) -> Result<(), AppError>;
     fn needs_repair(&self) -> Result<bool, AppError> {
         Ok(false)
