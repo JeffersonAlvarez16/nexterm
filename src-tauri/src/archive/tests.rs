@@ -935,6 +935,63 @@ fn l5_streamed_local_zip64_is_tolerated_only_with_classic_central_sizes() {
 }
 
 #[test]
+fn l5_redundant_local_zip64_without_descriptor_is_tolerated_when_sizes_agree() {
+    // lombok, tomcat-embed and groovy: classic sizes plus a redundant field.
+    let extra = [1, 0, 16, 0, 4, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0];
+    let build = |extra: &[u8]| {
+        fixture(
+            &[
+                File {
+                    local_only_extra: extra,
+                    ..file(b"redundant", b"data")
+                },
+                file(b"other", b"before"),
+            ],
+            &[],
+            false,
+            false,
+        )
+    };
+    let f = build(&extra);
+    let archive = open(&f.bytes);
+    assert_eq!(archive.apply(&[], when()).unwrap(), f.bytes);
+    let next = archive
+        .apply(
+            &[Change::Replace {
+                entry: archive.entries()[1].id,
+                data: b"after",
+            }],
+            when(),
+        )
+        .unwrap();
+    assert_eq!(next[f.local[0].clone()], f.bytes[f.local[0].clone()]);
+    let next = archive
+        .apply(
+            &[Change::Replace {
+                entry: archive.entries()[0].id,
+                data: b"updated",
+            }],
+            when(),
+        )
+        .unwrap();
+    assert_eq!(get16(&next, 28), 0);
+    assert_eq!(contents(&mut independent(&next), 0), b"updated");
+
+    let refused = |at: usize, value: u8, expected| {
+        let mut wrong = extra;
+        wrong[at] = value;
+        assert_eq!(
+            Archive::open(&build(&wrong).bytes, Limits::default()).unwrap_err(),
+            expected
+        );
+    };
+    for (at, value) in [(4, 5), (12, 5), (4, 0), (12, 0)] {
+        refused(at, value, Error::HeaderMismatch);
+    }
+    refused(8, 1, Error::Zip64);
+}
+
+#[test]
 fn l5_duplicate_or_colliding_entries_can_be_preserved_but_not_changed() {
     for (entries, error) in [
         (

@@ -243,7 +243,7 @@ fn local_zip64(extra: &[u8], streamed: bool, expected: &[u8]) -> Result<bool, Er
         if id != 1 {
             return;
         }
-        if !streamed || field.is_some() || bytes.len() != 20 {
+        if field.is_some() || bytes.len() != 20 {
             invalid = true;
         } else {
             field = Some((
@@ -263,9 +263,9 @@ fn local_zip64(extra: &[u8], streamed: bool, expected: &[u8]) -> Result<bool, Er
         }
         let size = size?;
         let compressed = compressed?;
-        if (size != 0 && size != dword(expected, 8)?)
-            || (compressed != 0 && compressed != dword(expected, 4)?)
-        {
+        // Zero means "see the descriptor", so it is only valid when streamed.
+        let agrees = |value, real| value == real || (streamed && value == 0);
+        if !agrees(size, dword(expected, 8)?) || !agrees(compressed, dword(expected, 4)?) {
             return Err(Error::HeaderMismatch);
         }
     }
