@@ -307,6 +307,21 @@ mod tests {
         io::Error::from_raw_os_error(code)
     }
 
+    /// macOS keeps extended attributes in `._name` next to `name` on exFAT.
+    /// Ignore only those companions, so our own leftovers still count.
+    fn files(path: &Path) -> usize {
+        std::fs::read_dir(path)
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                !name
+                    .to_str()
+                    .and_then(|name| name.strip_prefix("._"))
+                    .is_some_and(|owner| path.join(owner).is_file())
+            })
+            .count()
+    }
+
     #[test]
     fn extracts_to_a_filesystem_without_hard_links() {
         let temp = tempfile::tempdir().unwrap();
@@ -323,7 +338,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(std::fs::read(path.join(output)).unwrap(), b"complete");
-        assert_eq!(std::fs::read_dir(path).unwrap().count(), 1);
+        assert_eq!(files(&path), 1);
     }
 
     #[test]
@@ -346,7 +361,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(path.join(output)).unwrap(), b"keep me");
-        assert_eq!(std::fs::read_dir(path).unwrap().count(), 1);
+        assert_eq!(files(&path), 1);
     }
 
     #[test]
@@ -438,7 +453,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(path.join(rival)).unwrap(), b"already there");
-        assert_eq!(std::fs::read_dir(path).unwrap().count(), 2);
+        assert_eq!(files(&path), 2);
     }
 
     #[test]
@@ -476,6 +491,6 @@ mod tests {
             assert_eq!(skip_code(&error), "duplicate_name");
             assert_eq!(std::fs::read(path.join(output)).unwrap(), b"other writer");
         }
-        assert_eq!(std::fs::read_dir(path).unwrap().count(), 2);
+        assert_eq!(files(&path), 2);
     }
 }
