@@ -5,7 +5,10 @@ use crate::{
     state::AppState,
 };
 use serde_json::json;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::{
+    io::Read,
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+};
 use zeroize::Zeroizing;
 
 #[derive(Default)]
@@ -51,6 +54,83 @@ fn paired(id: Uuid) -> Vec<u8> {
 
 fn registry_path(data: &Path) -> PathBuf {
     data.join("remote/devices.json")
+}
+
+#[tokio::test]
+async fn release_settings_legacy_or_unknown_consent_stays_off_but_lists_devices_and_revocations() {
+    let (_dir, data) = data();
+    let store = file_store(&data, Arc::default());
+    let device = Uuid::new_v4();
+    let revoked = Uuid::new_v4();
+    let mut registry: serde_json::Value = serde_json::from_slice(&paired(device)).unwrap();
+    registry["revoked"] = json!([revoked]);
+    let original = serde_json::to_vec(&registry).unwrap();
+    store.write(&original).unwrap();
+    let settings_path = data.join("remote/settings.json");
+    for settings in [
+        br#"{"enabled":true}"#.as_slice(),
+        br#"{"enabled":true,"consentVersion":2}"#,
+        br#"{"enabled":true,"consentVersion":1}"#,
+        br#"{"enabled":true,"consentVersion":1,"consentHost":"00000000-0000-0000-0000-000000000002"}"#,
+    ] {
+        secure_write_durable(&settings_path, settings).unwrap();
+        let remote = RemoteAccess::with_store(store.clone());
+        let locked = VaultHandle::default();
+        remote
+            .restore_with_notifications(&data, locked.clone(), Default::default(), &[], || {})
+            .await
+            .unwrap();
+        assert!(!data.join("remote/control.sock").exists());
+        let status = serde_json::to_value(remote.status(&locked).await).unwrap();
+        assert_eq!(status["enabled"], false);
+        assert_eq!(status["devices"], json!([{"id":device,"name":"Fixture phone","connected":false}]));
+        assert_eq!(status["revoked"], json!([revoked]));
+        assert_eq!(fs::read(&settings_path).unwrap(), settings);
+        assert_eq!(fs::read(registry_path(&data)).unwrap(), original);
+    }
+}
+
+#[tokio::test]
+async fn release_settings_invalid_registry_blocks_enable_and_locked_restore() {
+    let (_dir, data) = data();
+    let path = registry_path(&data);
+    check_parent(path.parent().unwrap(), true).unwrap();
+    let state = RemoteAccess::with_store(file_store(&data, Arc::default()));
+    let vault = tests::test_vault(&data);
+    let settings_path = data.join("remote/settings.json");
+    save_setting(path.parent().unwrap(), true).unwrap();
+    let settings = fs::read(&settings_path).unwrap();
+    let valid = paired(Uuid::new_v4());
+    let mut oversized = valid.clone();
+    oversized.resize(1024 * 1024 + 1, b' ');
+    for (mode, bytes) in [
+        (0o644, valid.as_slice()),
+        (0o600, b"{corrupt"),
+        (0o600, &oversized),
+    ] {
+        secure_write_durable(&path, bytes).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        assert!(state
+            .restore_with_notifications(
+                &data,
+                VaultHandle::default(),
+                Default::default(),
+                &[],
+                || {}
+            )
+            .await
+            .is_err());
+        assert!(state
+            .enable(&data, vault.clone(), Default::default())
+            .await
+            .is_err());
+        assert!(!data.join("remote/control.sock").exists());
+        let status = serde_json::to_value(state.status(&vault).await).unwrap();
+        assert_eq!(status["devicesUnavailable"], true);
+        assert_eq!(status["enabled"], false);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read(&settings_path).unwrap(), settings);
+    }
 }
 
 #[test]

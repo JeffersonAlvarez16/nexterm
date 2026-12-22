@@ -366,7 +366,7 @@ async fn chunk(phone: &mut UnixStream, id: u32, seq: u64, bytes: &[u8], total: u
 #[tokio::test]
 async fn n6_publish_tracks_capabilities_conflicts_and_lost_result() {
     for extensions in [false, true] {
-        let (_desktop, _, _, mut phone, disk, _) =
+        let (desktop, device, _, mut phone, disk, _) =
             setup(Some(Environment::Staging), extensions).await;
         let a = alias(&mut phone).await;
         for (rid, race, lose, cleanup_failure) in [
@@ -405,6 +405,21 @@ async fn n6_publish_tracks_capabilities_conflicts_and_lost_result() {
             assert_eq!(snapshot.target.as_ref(), Some(&existing));
             assert_eq!(snapshot.actions, actions);
         }
+        desktop.assert_audit(
+            "sftp.upload",
+            device.id,
+            a,
+            &[
+                "ok",
+                "EXISTS",
+                "EXISTS",
+                "EXISTS",
+                "OUTCOME_UNKNOWN",
+                "EXISTS",
+                if extensions { "cleanup_warning" } else { "ok" },
+                "EXISTS",
+            ],
+        );
     }
 }
 

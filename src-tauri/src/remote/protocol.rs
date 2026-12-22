@@ -1,5 +1,6 @@
 //! Transport-independent v1 desktop peer. Negotiation is not authentication.
 use super::{
+    audit::Event as AuditEvent,
     auth_peer::Peer,
     flow::WINDOW,
     policy::Share,
@@ -22,6 +23,7 @@ use tokio::{
     time::{sleep_until, timeout, timeout_at, Instant},
 };
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 pub(super) use super::{flow::Channels, wire::Code};
 
@@ -409,7 +411,7 @@ async fn drive(
                     let closed = if app.ptys.get(&id).is_some_and(Pty::closing) {
                         app.desktop_close(id, &mut channels)
                     } else {
-                        app.ptys.remove(&id);
+                        app.finish_pty(id, Some(Code::Backpressure));
                         channels.close(id).map(|()| Packet::closed(id, Some(Code::Backpressure)))
                     };
                     if let Err(code) = closed.and_then(|packet| writer.respond(packet)) {
@@ -464,8 +466,16 @@ async fn dispatch(
             if rid.is_empty() || rid.len() > 64 || op.is_empty() {
                 return Err(Code::ProtocolError);
             }
+            let event = AuditEvent::operation(&op);
+            let session = event.and_then(|_| params.get("session")?.as_str()?.parse::<Uuid>().ok());
             let Some((peer, device)) = security.as_ref().and_then(|p| p.device().map(|id| (p, id)))
             else {
+                if let (Some(peer), Some(event)) = (security, event) {
+                    peer.guard()
+                        .0
+                        .audit
+                        .record(event, None, session, Code::Unauthenticated);
+                }
                 return Ok(Some(Packet::response(rid, Err(Code::Unauthenticated))));
             };
             if app.requests.len() == 4096 {
@@ -475,6 +485,12 @@ async fn dispatch(
                 return Err(Code::ProtocolError);
             }
             let (gate, _) = peer.guard();
+            let audit = gate.audit.clone();
+            let rejected = |code| {
+                if let Some(event) = event {
+                    audit.record(event, Some(device), session, code);
+                }
+            };
             let params = Value::Object(params);
             let result = match op.as_str() {
                 "sessions.list" => {
@@ -522,7 +538,10 @@ async fn dispatch(
                         "sftp.stat" => (sftp::Kind::Stat, None),
                         _ => match channels.open() {
                             Ok(id) => (sftp::Kind::Download, Some(id)),
-                            Err(code) => return Ok(Some(Packet::response(rid, Err(code)))),
+                            Err(code) => {
+                                rejected(code);
+                                return Ok(Some(Packet::response(rid, Err(code))));
+                            }
                         },
                     };
                     match sftp::start(
@@ -574,6 +593,9 @@ async fn dispatch(
                 },
                 _ => Err(Code::Unsupported),
             };
+            if let Some(code) = result.as_ref().err() {
+                rejected(*code);
+            }
             Packet::response(rid, result)
         }
         Frame::Control(Control::Ping) => Packet::json(json!({"type":"pong"})),
@@ -604,7 +626,9 @@ async fn dispatch(
                     return Ok(None);
                 }
                 if app.download_announced(id) {
-                    app.downloads.remove(&id);
+                    if let Some(mut download) = app.downloads.remove(&id) {
+                        download.audit.finish(Some(Code::Canceled));
+                    }
                     channels.desktop_close(id)?;
                     return Ok(Some(Packet::closed(id, code)));
                 }
@@ -615,7 +639,7 @@ async fn dispatch(
                     if app.announced(id)?.closing() {
                         return Ok(Some(app.desktop_close(id, channels)?));
                     }
-                    app.ptys.remove(&id);
+                    app.finish_pty(id, code);
                 }
                 channels.close(id)?;
                 Packet::closed(id, code)
@@ -648,7 +672,7 @@ async fn dispatch(
                     return Ok(None);
                 }
                 if pty.input.try_send(Input::Data(data)).is_err() {
-                    app.ptys.remove(&id);
+                    app.finish_pty(id, Some(Code::Backpressure));
                     channels.close(id)?;
                     return Ok(Some(Packet::closed(id, Some(Code::Backpressure))));
                 }
@@ -783,6 +807,7 @@ impl Application {
         writer: &mut Writer,
     ) -> Result<(), Code> {
         let mut download = self.downloads.remove(&id).expect("active download");
+        download.audit.finish(code);
         if download.pending.is_some() && writer.discard_open(id) {
             channels.close(id)?;
             let rid = download.pending.take().expect("pending open");
@@ -907,8 +932,6 @@ impl Application {
             Output::Consumed(bytes) => return writer.respond(Packet::credit(id, bytes)),
             Output::End(code) => {
                 if let Some(rid) = pty.pending.take() {
-                    self.ptys.remove(&id);
-                    channels.close(id)?;
                     let code = code.unwrap_or_else(|| {
                         tracing::warn!(
                             stage = "open_completion",
@@ -916,6 +939,8 @@ impl Application {
                         );
                         Code::TerminalFailed
                     });
+                    self.finish_pty(id, Some(code));
+                    channels.close(id)?;
                     return writer.respond(Packet::response(rid, Err(code)));
                 }
                 if let Some(code) = code {
@@ -926,13 +951,19 @@ impl Application {
                 }
             }
         };
-        self.ptys.remove(&id);
+        self.finish_pty(id, Some(code));
         channels.close(id)?;
         writer.respond(Packet::closed(id, Some(code)))
     }
 
+    fn finish_pty(&mut self, id: u32, code: Option<Code>) {
+        if let Some(mut pty) = self.ptys.remove(&id) {
+            pty.audit.finish(code);
+        }
+    }
+
     fn desktop_close(&mut self, id: u32, channels: &mut Channels) -> Result<Packet, Code> {
-        self.ptys.remove(&id);
+        self.finish_pty(id, Some(Code::Canceled));
         channels.desktop_close(id)?;
         Ok(Packet::closed(id, Some(Code::Canceled)))
     }
@@ -956,7 +987,7 @@ impl Application {
                     .as_ref()
                     .is_some_and(|w| matches!(w.packet.1, Effect::Data(writing) if writing == **id))
         }) {
-            self.ptys.remove(&id);
+            self.finish_pty(id, None);
             channels.close(id)?;
             writer.respond(Packet::closed(id, None))?;
         }

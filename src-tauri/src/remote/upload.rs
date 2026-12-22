@@ -15,6 +15,7 @@ use crate::ssh::{
 };
 
 use super::{
+    audit::{Event as AuditEvent, LocalResult, Outcome},
     auth_peer::Peer,
     desktop::Fence,
     pairing::Gate,
@@ -146,6 +147,18 @@ pub(super) async fn start(
             receive,
         };
         let result = worker.run(target).await;
+        // Publication may finish even after the phone disconnects.
+        let outcome = match &result {
+            Ok(published) if published.cleanup_warning => LocalResult::CleanupWarning.into(),
+            Ok(_) => LocalResult::Ok.into(),
+            Err(error) => Outcome::from(error.code),
+        };
+        worker.gate.audit.record(
+            AuditEvent::Upload,
+            Some(device),
+            Some(worker.params.session),
+            outcome,
+        );
         let _ = worker.events.send((id, Event::End(result))).await;
     });
     Ok(upload)

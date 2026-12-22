@@ -11,6 +11,8 @@ interface Status {
   pending: { id: string } | null;
   devices: { id: string; name: string; connected: boolean }[];
   devicesUnavailable?: boolean;
+  settingsUnavailable?: boolean;
+  revoked?: string[];
   terminals?: { id: string; device: string; sessionLabel: string; openedAt: number }[];
 }
 
@@ -75,10 +77,11 @@ export function RemoteSettings() {
       {state && !state.unlocked && <p className="settings-hint">{t("remote.unlockHint")}</p>}
       <label className="checkbox-label">
         <input type="checkbox" checked={state?.enabled ?? false}
-          disabled={busy || (!state?.enabled && !state?.unlocked)}
+          disabled={busy || (!state?.enabled && (!state?.unlocked || state.devicesUnavailable || state.settingsUnavailable))}
           onChange={e => void act(() => invoke(e.target.checked ? "enable_remote_access" : "disable_remote_access"))} />
         {t("remote.toggle")}
       </label>
+      {state?.settingsUnavailable && <p role="alert">{t("remote.settingsUnavailable")}</p>}
       {state?.devicesUnavailable && <p role="alert">{t("remote.devicesUnavailable")}</p>}
       {error && <p role="alert">{t("remote.error")}</p>}
       {state?.enabled && (
@@ -104,6 +107,14 @@ export function RemoteSettings() {
             </li>
           ))}
         </ul>
+      )}
+      {!!state?.revoked?.length && (
+        <>
+          <h4>{t("remote.revokedDevices")}</h4>
+          <ul aria-label={t("remote.revokedDevices")}>
+            {state.revoked.map(id => <li key={id}><bdi>{id}</bdi></li>)}
+          </ul>
+        </>
       )}
       {state?.enabled && !!state.terminals?.length && (
         <>

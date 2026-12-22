@@ -178,6 +178,20 @@ async fn n5_metadata_pages_access_and_validation() {
     let entry = crate::ssh::sftp::stat(&sftp, PATH).await.unwrap();
     assert_eq!(entry.path, PATH);
     assert_eq!(entry.permissions, 0o100644);
+    desktop.assert_audit(
+        "sftp.list",
+        device.id,
+        alias.clone(),
+        &[
+            "INVALID_PARAMS",
+            "INVALID_PARAMS",
+            "INVALID_PARAMS",
+            "INVALID_PARAMS",
+            "ok",
+            "ok",
+        ],
+    );
+    desktop.assert_audit("sftp.stat", device.id, alias.clone(), &["ok"]);
 }
 
 async fn opened_download(phone: &mut UnixStream, rid: &str) -> u32 {
@@ -242,6 +256,12 @@ async fn n5_credit_progress_cancel_and_disconnect() {
             assert!(crate::ssh::sftp::stat(&sftp, PATH).await.is_ok());
         }
     }
+    desktop.assert_audit(
+        "sftp.download",
+        device.id,
+        alias,
+        &["ok", "CANCELED", "SESSION_GONE"],
+    );
 }
 
 #[tokio::test]

@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
+    audit::{Event, LocalResult},
     pair_crypto::{decode, encode, Transcript},
     pairing::{valid_name, Gate, Link, Registry},
     wire::{Code, Control},
@@ -90,8 +91,18 @@ impl Peer {
                 sleep_until(*expires).await;
                 Err(Code::PairingExpired)
             }
-            Phase::Auth { expires, .. } => {
+            Phase::Auth {
+                transcript,
+                expires,
+            } => {
                 sleep_until(*expires).await;
+                self.gate.audit.record(
+                    Event::Authenticate,
+                    Some(transcript.device),
+                    None,
+                    Code::Timeout,
+                );
+                self.phase = Phase::Done;
                 Err(Code::Timeout)
             }
             Phase::Approval { expires, reply } => {
@@ -107,6 +118,38 @@ impl Peer {
     }
 
     pub(super) async fn control(&mut self, control: Control) -> Result<Value, Code> {
+        let attempt = match &control {
+            Control::AuthStart { device_id, .. } => Some((Some(*device_id), false)),
+            Control::AuthProof { .. } => Some((
+                match &self.phase {
+                    Phase::Auth { transcript, .. } => Some(transcript.device),
+                    _ => None,
+                },
+                true,
+            )),
+            _ => None,
+        };
+        let result = self.control_inner(control).await;
+        if let Some((device, proof)) = attempt {
+            match result {
+                Err(code) => {
+                    self.gate
+                        .audit
+                        .record(Event::Authenticate, device, None, code);
+                    self.phase = Phase::Done;
+                }
+                Ok(_) if proof => {
+                    self.gate
+                        .audit
+                        .record(Event::Authenticate, device, None, LocalResult::Ok)
+                }
+                Ok(_) => {}
+            }
+        }
+        result
+    }
+
+    async fn control_inner(&mut self, control: Control) -> Result<Value, Code> {
         let gate = &self.gate;
         // Only enrollment needs the SSH vault unlocked. Authentication and
         // subsequent operations never access the vault or its activity clock.
@@ -121,7 +164,10 @@ impl Peer {
             None
         };
         let mut state = gate.state()?;
-        let registry = Registry::load(gate.store.as_ref()).map_err(|_| Code::Unauthenticated)?;
+        let registry = Registry::load(gate.store.as_ref()).map_err(|_| {
+            gate.stop.cancel();
+            Code::Unauthenticated
+        })?;
         if self.link.stop.is_cancelled() {
             return Err(Code::Unauthenticated);
         }
@@ -246,7 +292,6 @@ impl Peer {
                 }
                 self.phase = Phase::Authenticated(transcript.device);
                 self.link.authenticated.store(true, Ordering::Relaxed);
-                tracing::info!(device_id = %transcript.device, "Remote device authenticated");
                 Ok(json!({"type":"auth.ok"}))
             }
             _ => Err(Code::Unauthenticated),
@@ -256,6 +301,14 @@ impl Peer {
 
 impl Drop for Peer {
     fn drop(&mut self) {
+        if let Phase::Auth { transcript, .. } = &self.phase {
+            self.gate.audit.record(
+                Event::Authenticate,
+                Some(transcript.device),
+                None,
+                Code::Canceled,
+            );
+        }
         self.link.stop.cancel();
     }
 }

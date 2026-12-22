@@ -18,19 +18,20 @@ mod file {
     use super::*;
     use crate::fs_secure::{secure_write_durable, sync_parent_dir, ReplaceOutcome};
     use std::{
-        fs::{self, Metadata},
-        os::unix::fs::MetadataExt,
         path::{Path, PathBuf},
         sync::{Arc, Once},
     };
 
     use super::super::{
-        endpoint::{check_parent, uid},
+        endpoint::check_parent,
         pairing::Registry,
+        storage::{checked_private_file, read_private_file},
     };
 
     // A reset must not allow an undeletable legacy Keychain item to be re-imported.
     const RESET_MARKER: &[u8] = b"null";
+    const LIMIT: usize = 1024 * 1024;
+    const LABEL: &str = "remote device registry";
 
     pub(in crate::remote) struct FileStore {
         parent: PathBuf,
@@ -51,7 +52,7 @@ mod file {
         }
 
         fn import_legacy(&self) -> Result<(), AppError> {
-            if self.metadata()?.is_some() {
+            if self.read_current()?.is_some() {
                 return Ok(());
             }
             if let Some(data) = self.legacy.read()? {
@@ -65,20 +66,27 @@ mod file {
             Ok(())
         }
 
-        fn metadata(&self) -> Result<Option<Metadata>, AppError> {
+        fn read_current(&self) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
             match check_parent(&self.parent, false) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-                result => {
-                    result?;
-                    checked_file(&self.path)
-                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                result => result?,
             }
+            let mut bytes = Zeroizing::new(Vec::new());
+            Ok(read_private_file(&self.path, LABEL, LIMIT, &mut bytes)?.then_some(bytes))
         }
 
         fn publish(&self, data: &[u8]) -> Result<ReplaceOutcome, AppError> {
             check_parent(&self.parent, true)?;
-            checked_file(&self.path)?;
-            checked_file(&self.path.with_extension("json.tmp"))?;
+            if data.len() > LIMIT {
+                return Err(AppError::Other("Oversized remote device registry".into()));
+            }
+            if let Some(existing) = self
+                .read_current()?
+                .filter(|data| data.as_slice() != RESET_MARKER)
+            {
+                Registry::decode(&existing)?;
+            }
+            checked_private_file(&self.path.with_extension("json.tmp"), LABEL)?;
             let outcome = secure_write_durable(&self.path, data)?;
             #[cfg(target_os = "macos")]
             exclude_from_backup(&self.path);
@@ -89,30 +97,24 @@ mod file {
     impl DeviceStore for FileStore {
         fn prepare(&self) {
             self.migrate_once.call_once(|| {
-                if let Err(error) = self.import_legacy() {
-                    tracing::warn!(%error, "Could not finish legacy remote device migration");
+                if self.import_legacy().is_err() {
+                    tracing::warn!("Could not finish legacy remote device migration");
                 }
             });
         }
 
         fn read(&self) -> Result<Option<Zeroizing<Vec<u8>>>, AppError> {
             self.prepare();
-            let Some(meta) = self.metadata()? else {
-                return Ok(None);
-            };
-            if meta.mode() & 0o7777 != 0o600 {
-                return Err(AppError::Other(
-                    "Unsafe remote device registry permissions".into(),
-                ));
-            }
-            let data = Zeroizing::new(fs::read(&self.path)?);
-            Ok((data.as_slice() != RESET_MARKER).then_some(data))
+            Ok(self
+                .read_current()
+                .map_err(|err| AppError::Other(err.to_string()))?
+                .filter(|data| data.as_slice() != RESET_MARKER))
         }
 
         fn write(&self, data: &[u8]) -> Result<(), AppError> {
-            if let ReplaceOutcome::DurabilityUnconfirmed(error) = self.publish(data)? {
+            if let ReplaceOutcome::DurabilityUnconfirmed(_) = self.publish(data)? {
                 // The replacement is already visible; do not deny a pairing that committed.
-                tracing::warn!(%error, "Remote device registry is visible, but durability is unconfirmed");
+                tracing::warn!("Remote device registry is visible, but durability is unconfirmed");
             }
             Ok(())
         }
@@ -126,17 +128,6 @@ mod file {
                 ReplaceOutcome::Published => Ok(()),
                 ReplaceOutcome::DurabilityUnconfirmed(error) => Err(error.into()),
             }
-        }
-    }
-
-    fn checked_file(path: &Path) -> Result<Option<Metadata>, AppError> {
-        match fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_file() && meta.uid() == uid() && meta.nlink() == 1 => {
-                Ok(Some(meta))
-            }
-            Ok(_) => Err(AppError::Other("Unsafe remote device registry file".into())),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.into()),
         }
     }
 

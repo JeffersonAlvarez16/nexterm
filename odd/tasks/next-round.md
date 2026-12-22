@@ -67,7 +67,7 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - T11 — S32 — done (f4f1dd2, 2235413), reviewed (L19, L21) and checked against OpenSSH (L20): `exitCode` was null for every agent command on `certificacion`; Docker and Proxmox actions that require exit 0 could report a failure after succeeding
 - T12 — S33 — worker, then independent review: bastion secret stored after the bastion authenticates (follow-up of L8) — in progress
 - T13 — S34-S38 — security review done (L24); worker on feat/jarvis-linking, then independent review, then a real check with the user's phone; own PR — in progress
-- T14 — S39 — same worker and branch as T13, own commit — in progress
+- T14 — S39 — same worker and branch as T13, own commit — implemented, review pending
 
 ## Log
 
@@ -96,3 +96,4 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - L23 (user, verbatim): "y la parte de nextterm para vincular con jarvis que paso". Finding: linking is compiled out of release builds (`EXPERIMENTAL_AVAILABLE` in src-tauri/src/remote/mod.rs, `import.meta.env.DEV` in SettingsDialog.tsx and App.tsx). Decision (user): enable it next, before the UX polish.
 - L24 (verifier, 032956a): not ready. Removing the gate alone would restore access from an old development setting. Also: incomplete audit, unbounded reads, no off switch while the vault is locked, no evidence with a packaged app and a real phone. A linked phone reaches every connected session, production included; the warning and biometrics are on the phone only, as decided before (audit-fixes.md L18). SFTP directory enumeration stays unbounded (documented limit).
 - L25 (user, verbatim): "otra cosa no hay el boton ajustes solo agentes". Settings opened only from an unlabelled gear in the status bar.
+- L29 (T13/T14 implemented, independent review pending): consent is versioned and bound to this Mac, so an old or copied settings file never opens the socket. 761 Rust and 1566 frontend tests passed. Not checked yet: signed build and a real phone.

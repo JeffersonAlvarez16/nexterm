@@ -534,13 +534,23 @@ impl AuditLog {
     /// error after writing may leave an already-visible record; do not retry
     /// blindly if the caller needs exactly-once logging.
     pub fn append(&self, event: AuditEvent<'_>) -> io::Result<()> {
+        self.append_with(|| AuditRecord::from(event))
+    }
+
+    // Phone audit uses the same writer, but a separate file and a schema
+    // incapable of carrying a command, path or output.
+    #[cfg(all(desktop, unix))]
+    pub(crate) fn append_record(&self, record: impl Serialize) -> io::Result<()> {
+        self.append_with(|| record)
+    }
+
+    fn append_with<T: Serialize>(&self, record: impl FnOnce() -> T) -> io::Result<()> {
         let _guard = self
             .lock
             .lock()
             .map_err(|_| io::Error::other("Audit lock poisoned"))?;
         check_parent(self.path.parent().expect("validated audit path"))?;
-        let record = AuditRecord::from(event);
-        let mut line = serde_json::to_vec(&record)?;
+        let mut line = serde_json::to_vec(&record())?;
         line.push(b'\n');
 
         let mut file = open_log_file(&self.path, true)?;

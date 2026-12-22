@@ -1,6 +1,6 @@
 use std::{
     fs::{self, Metadata},
-    io::{self, Read},
+    io,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex as StdMutex, OnceLock},
@@ -18,6 +18,7 @@ use crate::{error::AppError, profile::ConnectionProfile, state::SharedSessions, 
 
 #[cfg(any(target_os = "macos", test))]
 pub(crate) mod agent;
+mod audit;
 mod auth_peer;
 mod desktop;
 mod device_store;
@@ -28,22 +29,26 @@ mod pairing;
 mod policy;
 mod protocol;
 mod sftp;
+mod storage;
 mod terminal;
 mod upload;
 mod wire;
+use audit::{Audit, Event, LocalResult};
 use device_store::DeviceStore;
 use endpoint::{check_parent, check_peer, owned_socket, socket_path, uid, CONNECT_TIMEOUT};
 use pairing::{Gate, Registry, VaultHandle};
 pub(crate) use pairing::{InvitationView, RemoteStatus};
 use policy::Policy;
+use storage::{checked_private_file, read_private_file};
 
 const MAX_PEERS: usize = 32;
-pub(crate) const EXPERIMENTAL_AVAILABLE: bool = cfg!(all(debug_assertions, target_os = "macos"));
+pub(crate) const AVAILABLE: bool = cfg!(target_os = "macos");
 
 #[cfg_attr(not(test), derive(Default))]
 pub(crate) struct RemoteAccess {
     active: Mutex<Option<Listener>>,
     store: OnceLock<Arc<dyn DeviceStore>>,
+    audit: OnceLock<Arc<Audit>>,
 }
 
 #[cfg(test)]
@@ -59,11 +64,13 @@ impl RemoteAccess {
         Self {
             active: Mutex::default(),
             store: OnceLock::from(store),
+            audit: OnceLock::new(),
         }
     }
 
     #[cfg(all(target_os = "macos", not(test)))]
     pub(crate) fn configure_store(&self, data: &Path) {
+        self.audit_at(data);
         self.store.get_or_init(|| {
             Arc::new(device_store::FileStore::new(
                 data,
@@ -78,6 +85,11 @@ impl RemoteAccess {
         self.store.get().unwrap_or(&UNAVAILABLE)
     }
 
+    fn audit_at(&self, data: &Path) -> &Arc<Audit> {
+        self.audit
+            .get_or_init(|| Arc::new(Audit::new(data.join("remote"))))
+    }
+
     pub(crate) async fn restore_with_notifications(
         &self,
         data: &Path,
@@ -87,8 +99,10 @@ impl RemoteAccess {
         pairing_changed: impl Fn() + Send + Sync + 'static,
     ) -> Result<(), AppError> {
         let mut active = self.active.lock().await;
-        self.store().prepare();
-        if load_setting(&data.join("remote"))? {
+        let audit = self.audit_at(data);
+        let enabled = load_setting(&audit.parent)?;
+        Registry::load(self.store().as_ref())?;
+        if enabled {
             self.start(
                 &mut active,
                 data,
@@ -122,18 +136,25 @@ impl RemoteAccess {
         pairing_changed: impl Fn() + Send + Sync + 'static,
     ) -> Result<(), AppError> {
         // Lock order: shared vault, listener slot, then gate state.
+        socket_path(data)?;
         let guard = vault.lock().await;
-        unlocked(guard.as_ref())?;
         let mut active = self.active.lock().await;
-        self.start(
-            &mut active,
-            data,
-            vault.clone(),
-            Policy::new(sessions, profiles),
-            pairing_changed,
-            true,
-        )
-        .await
+        let audit = self.audit_at(data);
+        let result = async {
+            unlocked(guard.as_ref())?;
+            self.start(
+                &mut active,
+                data,
+                vault.clone(),
+                Policy::new(sessions, profiles),
+                pairing_changed,
+                true,
+            )
+            .await
+        }
+        .await;
+        audit.record(Event::Enable, None, None, local_result(&result));
+        result
     }
 
     async fn start(
@@ -145,6 +166,17 @@ impl RemoteAccess {
         pairing_changed: impl Fn() + Send + Sync + 'static,
         persist: bool,
     ) -> Result<(), AppError> {
+        let path = socket_path(data)?;
+        let audit = self.audit_at(data);
+        if persist {
+            let valid = load_setting(&audit.parent)
+                .map_err(AppError::from)
+                .and_then(|enabled| Registry::load(self.store().as_ref()).map(|_| enabled));
+            if !matches!(valid, Ok(true)) {
+                stop_listener(active.take()).await;
+            }
+            valid?;
+        }
         if active.as_ref().is_some_and(|listener| listener.gate.live()) {
             return Ok(());
         }
@@ -154,8 +186,8 @@ impl RemoteAccess {
             self.store().clone(),
             policy,
             desktop::Desktop::new(pairing_changed),
+            audit.clone(),
         ));
-        let path = socket_path(data)?;
         let (listener, file) = bind_socket(path).await?;
         if persist {
             save_setting(parent_for(&file.path), true)?;
@@ -173,10 +205,19 @@ impl RemoteAccess {
 
     pub(crate) async fn status(&self, vault: &VaultHandle) -> RemoteStatus {
         let vault = vault.lock().await;
-        let active = self.active.lock().await;
+        let mut active = self.active.lock().await;
+        let setting = self
+            .audit
+            .get()
+            .map_or(Ok(false), |audit| load_setting(&audit.parent));
+        let registry = Registry::load(self.store().as_ref());
+        if (!matches!(setting, Ok(true)) || registry.is_err()) && active.is_some() {
+            stop_listener(active.take()).await;
+        }
         pairing::status(
             active.as_ref().map(|l| l.gate.clone()),
-            self.store().as_ref(),
+            registry,
+            setting.is_err(),
             unlocked(vault.as_ref()).is_ok(),
         )
     }
@@ -219,7 +260,11 @@ impl RemoteAccess {
 
     pub(crate) async fn revoke(&self, id: Uuid) -> Result<(), AppError> {
         let active = self.active.lock().await;
-        pairing::revoke(active.as_ref().map(|l| &l.gate), self.store().as_ref(), id)
+        let result = pairing::revoke(active.as_ref().map(|l| &l.gate), self.store().as_ref(), id);
+        if let Some(audit) = self.audit.get() {
+            audit.record(Event::Revoke, Some(id), None, local_result(&result));
+        }
+        result
     }
 
     pub(crate) async fn sync_profiles(&self, profiles: &[ConnectionProfile]) {
@@ -232,9 +277,11 @@ impl RemoteAccess {
         let mut active = self.active.lock().await;
         // Disable even when the filesystem can no longer persist the preference.
         stop_listener(active.take()).await;
-        let parent = data.join("remote");
-        check_parent(&parent, true)?;
-        save_setting(&parent, false)
+        let audit = self.audit_at(data);
+        let result =
+            check_parent(&audit.parent, true).and_then(|()| save_setting(&audit.parent, false));
+        audit.record(Event::Disable, None, None, local_result(&result));
+        result
     }
 
     pub(crate) async fn reset(&self, data: &Path) -> Result<(), AppError> {
@@ -261,6 +308,14 @@ impl RemoteAccess {
     }
 }
 
+fn local_result<T, E>(result: &Result<T, E>) -> LocalResult {
+    if result.is_ok() {
+        LocalResult::Ok
+    } else {
+        LocalResult::Failed
+    }
+}
+
 fn unlocked(vault: Option<&Vault>) -> Result<&Vault, AppError> {
     vault
         .filter(|v| v.is_unlocked())
@@ -275,62 +330,100 @@ fn parent_for(path: &Path) -> &Path {
     path.parent().expect("socket has a parent")
 }
 
-fn checked_setting(path: &Path) -> io::Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() && meta.uid() == uid() && meta.nlink() == 1 => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Unsafe remote access settings file",
-        )),
+const SETTINGS_LABEL: &str = "remote access settings";
+const CONSENT_VERSION: u32 = 1;
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Settings {
+    enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    consent_version: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    consent_host: Option<Uuid>,
+}
+
+#[cfg(test)]
+fn consent_host() -> io::Result<Uuid> {
+    Ok(Uuid::from_u128(1))
+}
+
+#[cfg(all(not(test), not(target_os = "macos")))]
+fn consent_host() -> io::Result<Uuid> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(all(not(test), target_os = "macos"))]
+fn consent_host() -> io::Result<Uuid> {
+    unsafe extern "C" {
+        fn gethostuuid(id: *mut u8, wait: *const libc::timespec) -> libc::c_int;
     }
+    static HOST: OnceLock<Uuid> = OnceLock::new();
+    if let Some(host) = HOST.get() {
+        return Ok(*host);
+    }
+    let mut bytes = [0; 16];
+    let wait = libc::timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
+    };
+    // SAFETY: Darwin writes exactly 16 UUID bytes; both pointers are valid for the call.
+    if unsafe { gethostuuid(bytes.as_mut_ptr(), &wait) } != 0 || bytes == [0; 16] {
+        return Err(io::Error::other(
+            "Cannot identify this Mac for phone access consent",
+        ));
+    }
+    let host = Uuid::from_bytes(bytes);
+    let _ = HOST.set(host);
+    Ok(host)
+}
+
+fn read_setting(parent: &Path) -> io::Result<Option<Settings>> {
+    match check_parent(parent, false) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    }
+    let mut bytes = Vec::new();
+    if !read_private_file(
+        &parent.join("settings.json"),
+        SETTINGS_LABEL,
+        1024,
+        &mut bytes,
+    )? {
+        return Ok(None);
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid remote access settings"))
 }
 
 fn load_setting(parent: &Path) -> io::Result<bool> {
-    match check_parent(parent, false) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        result => result?,
-    }
-    let path = parent.join("settings.json");
-    if !checked_setting(&path)? {
+    let Some(settings) = read_setting(parent)? else {
         return Ok(false);
-    }
-    #[derive(serde::Deserialize)]
-    struct Settings {
-        enabled: bool,
-    }
-    let file = fs::File::open(&path)?;
-    let mut bytes = Vec::new();
-    file.take(1025).read_to_end(&mut bytes)?;
-    if bytes.len() > 1024 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Oversized remote settings",
-        ));
-    }
-    Ok(serde_json::from_slice::<Settings>(&bytes)?.enabled)
+    };
+    Ok(match settings.consent_host {
+        Some(host) if settings.enabled && settings.consent_version == Some(CONSENT_VERSION) => {
+            host == consent_host()?
+        }
+        _ => false,
+    })
 }
 
 fn save_setting(parent: &Path, enabled: bool) -> io::Result<()> {
     // secure_write stages to .tmp; don't let an existing symlink or hard link
     // redirect that write, even in the private directory.
-    for name in ["settings.json", "settings.json.tmp"] {
-        checked_setting(&parent.join(name))?;
-    }
+    read_setting(parent)?;
+    checked_private_file(&parent.join("settings.json.tmp"), SETTINGS_LABEL)?;
     use crate::fs_secure::{secure_write_durable, ReplaceOutcome};
-    let outcome = secure_write_durable(
-        &parent.join("settings.json"),
-        if enabled {
-            br#"{"enabled":true}"#
-        } else {
-            br#"{"enabled":false}"#
-        },
-    )?;
-    if let ReplaceOutcome::DurabilityUnconfirmed(error) = outcome {
-        tracing::warn!(%error, "Remote settings are visible, but durability is unconfirmed");
+    let bytes = serde_json::to_vec(&Settings {
+        enabled,
+        consent_version: enabled.then_some(CONSENT_VERSION),
+        consent_host: enabled.then(consent_host).transpose()?,
+    })?;
+    match secure_write_durable(&parent.join("settings.json"), &bytes)? {
+        ReplaceOutcome::Published => Ok(()),
+        ReplaceOutcome::DurabilityUnconfirmed(error) => Err(error),
     }
-    Ok(())
 }
 
 async fn bind_socket(path: PathBuf) -> io::Result<(UnixListener, SocketFile)> {
@@ -417,11 +510,20 @@ async fn serve(listener: UnixListener, gate: Arc<Gate>, file: SocketLease) {
     let own_uid = uid();
     let mut sweep = tokio::time::interval(Duration::from_millis(250));
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut storage_check = tokio::time::interval(Duration::from_secs(2));
+    storage_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             biased;
             _ = gate.stop.cancelled() => break,
             _ = sweep.tick() => { if gate.state().is_err() { break; } }
+            _ = storage_check.tick() => {
+                if !matches!(load_setting(&gate.audit.parent), Ok(true))
+                    || Registry::load(gate.store.as_ref()).is_err()
+                {
+                    break;
+                }
+            }
             _ = peers.join_next(), if !peers.is_empty() => {}
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) if gate.live() && check_peer(&stream, own_uid).is_ok() && peers.len() < MAX_PEERS => {

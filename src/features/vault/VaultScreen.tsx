@@ -4,13 +4,14 @@
 // - If vault doesn't exist: create master password (with confirmation)
 // - If vault exists but locked: enter master password to unlock
 
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect } from "react";
 import { Input } from "../../components/ui/Input";
 import { Button } from "../../components/ui/Button";
 import { Spinner } from "../../components/ui/Spinner";
 import { PasswordStrength } from "./PasswordStrength";
 import { tauriInvoke } from "../../lib/tauri";
 import { useI18n } from "../../lib/i18n";
+import { useRemoteAvailability } from "../remote/useRemoteAvailability";
 
 interface VaultScreenProps {
   vaultExists: boolean;
@@ -20,6 +21,55 @@ interface VaultScreenProps {
 
 /** Minimum length enforced when creating a new master password. */
 const MIN_MASTER_PASSWORD_LENGTH = 8;
+
+function LockedRemoteNotice() {
+  const { t } = useI18n();
+  const available = useRemoteAvailability();
+  const [enabled, setEnabled] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(false);
+
+  useEffect(() => {
+    if (!available || busy) return;
+    let mounted = true;
+    let timer: number;
+    async function refresh() {
+      const status = await tauriInvoke<{ enabled: boolean }>("remote_status").catch(() => undefined);
+      if (!mounted) return;
+      if (status) setEnabled(status.enabled === true);
+      // Startup can restore the listener after the first status read.
+      timer = window.setTimeout(refresh, 1000);
+    }
+    void refresh();
+    return () => { mounted = false; window.clearTimeout(timer); };
+  }, [available, busy]);
+
+  async function disable() {
+    setBusy(true);
+    setError(false);
+    try {
+      await tauriInvoke("disable_remote_access");
+      setEnabled(false);
+    } catch {
+      setError(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!available || (!enabled && !error)) return null;
+  return (
+    <div className="vault-remote-notice">
+      {enabled && <>
+        <p>{t("remote.lockedNotice")}</p>
+        <Button type="button" size="sm" variant="secondary" disabled={busy} onClick={() => void disable()}>
+          {t("remote.turnOff")}
+        </Button>
+      </>}
+      {error && <p role="alert">{t("remote.disableError")}</p>}
+    </div>
+  );
+}
 
 export function VaultScreen({ vaultExists, onUnlocked, onVaultReset }: VaultScreenProps) {
   const { t } = useI18n();
@@ -140,6 +190,8 @@ export function VaultScreen({ vaultExists, onUnlocked, onVaultReset }: VaultScre
         <p className="vault-subtitle">
           {vaultExists ? t("vault.enterPassword") : t("vault.createMessage")}
         </p>
+
+        <LockedRemoteNotice />
 
         <form onSubmit={handleSubmit} className="vault-form" autoComplete="off">
           <div className="vault-field">

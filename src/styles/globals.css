@@ -9431,6 +9431,15 @@ dialog::backdrop {
 	word-break: break-word;
 }
 
+.vault-remote-notice {
+  margin-block: 0 12px;
+  color: var(--text-secondary);
+  font-size: var(--fs-small);
+  display: grid;
+  gap: 6px;
+  justify-items: center;
+}
+
 /* ── Critical Update Screen (VaultScreen pattern) ── */
 
 .critical-update-overlay {

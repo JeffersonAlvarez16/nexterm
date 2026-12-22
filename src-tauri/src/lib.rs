@@ -357,6 +357,7 @@ pub fn run() {
         })
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
+            commands::remote::remote_access_available,
             commands::remote::enable_remote_access,
             commands::remote::disable_remote_access,
             commands::remote::remote_status,
