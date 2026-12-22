@@ -11,6 +11,7 @@ let saveQueue = Promise.resolve();
 const profileSaves = new Map<string, Promise<void>>();
 const revisions = new Map<string, number>();
 let profilesVersion = 0;
+let latestReorder: string[] = [];
 
 export function waitForProfileSaves(id: string) {
   return profileSaves.get(id);
@@ -223,11 +224,13 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
       return { profiles: [...reordered, ...state.profiles.filter((p) => !ids.includes(p.id))] };
     });
     set({ error: null });
+    latestReorder = ids;
     applyOrder(); // Optimistic: the list moves before earlier saves finish.
     return enqueueWrite(async () => {
       profilesVersion++;
       try {
-        applyOrder(); // An earlier save may have reloaded the previous order.
+        // An earlier save may have reloaded the previous order.
+        if (latestReorder === ids) applyOrder();
         await tauriInvoke<void>("reorder_profiles", { profileIds: ids });
         profilesVersion++;
       } catch (err) {
@@ -260,9 +263,10 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
     }
   },
 
-  importProfiles: (importPath: string, importPassword?: string) => enqueueWrite(async () => {
+  // Not queued: reading the file can take long, and it must not hold saves or
+  // connects. It only adds profiles and reloads the list when it finishes.
+  importProfiles: async (importPath: string, importPassword?: string) => {
     set({ error: null });
-    profilesVersion++;
     try {
       const result = await tauriInvoke<ImportResult>("import_profiles", {
         importPath,
@@ -275,7 +279,7 @@ export const useProfileStore = create<ProfileStoreState>((set) => ({
       set({ error: String(err) });
       throw err;
     }
-  }),
+  },
 
   clearError: () => set({ error: null }),
 }));

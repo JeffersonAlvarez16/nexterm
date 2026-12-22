@@ -1990,3 +1990,88 @@ it("a reorder keeps a profile whose save was still in progress", async () => {
   await act(async () => { save.resolve("new"); await saving; await reordered; });
   expect(useProfileStore.getState().profiles.map(({ id }) => id)).toEqual(["q", "p", "new"]);
 });
+
+it("a stalled JSON import cannot trap a remembered password and reconnect", async () => {
+  resetStore();
+  const p = makeProfile("p"), q = makeProfile("q"), pending = deferConnect();
+  useProfileStore.setState({profiles:[p,q]});
+  const trace: string[] = [];
+  vi.mocked(tauriInvoke).mockReset().mockImplementation(async (cmd, a) => {
+    if (cmd === "import_profiles") return pending.promise.then(() => ({imported:0,skipped:0,errors:[]}));
+    if (cmd === "load_profiles") return [p,q];
+    if (cmd === "store_credential") trace.push("stored");
+    if (cmd === "connect") {
+      trace.push(String(a!.profileId));
+      if (trace.length === 1) throw Error("Password or passphrase required");
+      return `s${trace.length}`;
+    }
+  });
+  const {result} = renderConnection();
+  vi.useFakeTimers();
+  try {
+    let importing!: Promise<unknown>;
+    await act(async () => { importing = useProfileStore.getState().importProfiles("fixture.json"); });
+    await act(async () => result.current.connect("p"));
+    await act(async () => result.current.submitPassword("fixture", true));
+    await act(async () => result.current.disconnect("s2"));
+    await act(async () => result.current.connect("q"));
+    let reconnect!: Promise<void>;
+    await act(async () => {reconnect = result.current.connect("p"); await vi.advanceTimersByTimeAsync(600000);});
+    const beforeRelease = [...trace];
+    await act(async () => {pending.resolve("ok"); await importing; await reconnect;});
+    expect(trace).toContain("stored");
+    expect(beforeRelease).toEqual(["p","p","stored","q","p"]);
+  } finally {vi.useRealTimers();}
+});
+
+it("the latest drag remains optimistic when an earlier drag starts", async () => {
+  const p = makeProfile("p"), q = makeProfile("q"), slow = deferConnect(), drag = deferConnect();
+  useProfileStore.setState({profiles:[p,q]});
+  vi.mocked(tauriInvoke).mockReset().mockImplementation(async (cmd) => {
+    if (cmd === "store_credential") return slow.promise;
+    if (cmd === "reorder_profiles") return drag.promise;
+  });
+  const {storeCredential, reorderProfiles} = useProfileStore.getState();
+  const ids = () => useProfileStore.getState().profiles.map(p=>p.id);
+  const saving = storeCredential(p.id,"user-1","fixture");
+  const a = reorderProfiles(["q","p"]);
+  expect(ids()).toEqual(["q","p"]);
+  const b = reorderProfiles(["p","q"]);
+  expect(ids()).toEqual(["p","q"]);
+  await act(async()=>{slow.resolve("ok"); await saving;});
+  const during = ids();
+  drag.resolve("ok"); await Promise.all([a,b]);
+  expect(ids()).toEqual(["p","q"]);
+  expect(during).toEqual(["p","q"]);
+});
+
+it.each(["import","delete","drag"])("a partly failed save still shows the saved server during a rejected %s",async(action)=>{
+  resetStore();
+  const p=makeProfile("p"), q=makeProfile("q"), fallback=deferConnect<ConnectionProfile>();
+  const saved={...p,host:"saved.example"};
+  useProfileStore.setState({profiles:[p,q]});
+  let reloading=true;
+  vi.mocked(tauriInvoke).mockReset().mockImplementation(async cmd=>{
+    if(cmd==="save_profile") throw Error("partial failure");
+    if(cmd==="load_profiles" && reloading) throw Error("disk");
+    if(cmd==="get_profile") return fallback.promise;
+    if(cmd==="connect") throw Error("Password or passphrase required");
+    if(cmd==="load_profiles") return [saved,q];
+    throw Error("rejected change");
+  });
+  const {result}=renderConnection();
+  const {saveProfile,deleteProfile,reorderProfiles,importProfiles}=useProfileStore.getState();
+  let failed!:Promise<unknown>, mutation!:Promise<unknown>, connecting!:Promise<void>;
+  await act(async()=>{failed=saveProfile(saved).catch(String);});
+  await act(async()=>{
+    mutation=(action==="delete"?deleteProfile("q"):action==="drag"?reorderProfiles(["q","p"]):importProfiles("fixture.json")).catch(String);
+    connecting=result.current.connect("p");
+  });
+  const before=vi.mocked(tauriInvoke).mock.calls.map(([cmd])=>cmd);
+  await act(async()=>{reloading=false;fallback.resolve(saved);await Promise.all([failed,mutation,connecting]);});
+  const host=result.current.pendingHost;
+  act(()=>result.current.cancelConnect());
+  // Import is not queued: a slow file must not hold saves or connects.
+  expect(before).toEqual(["save_profile","load_profiles","get_profile",...(action==="import"?["import_profiles"]:[])]);
+  expect(host).toBe("saved.example:22");
+});

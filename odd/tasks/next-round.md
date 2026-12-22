@@ -55,7 +55,7 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - T7 — S14 — parent: visible connect button, double click, Save & Connect
 - T8 — S15-S22 — worker: fix the second review findings — f4727df; third review rejected it (B1, B2)
 - T9 — S14, S23, S24 — parent: third and fourth review fixes and the connect button — b220912; two follow-ups open, see L11
-- T10 — S23, S25-S31 — implemented, review pending: a password prompt opened while the profile reload is pending or failed names the previous server; a second Save & Connect queued for the same profile is ignored and prompts again
+- T10 — S23, S25-S31 — implemented and reviewed (L14-L16), real-app check pending: a password prompt opened while the profile reload is pending or failed names the previous server; a second Save & Connect queued for the same profile is ignored and prompts again
 
 ## Log
 
@@ -74,3 +74,4 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - L13 (verifier, 0307505, partial): the review stopped before its final report because the provider safety filter flagged it. Two findings reproduced first: overlapping identical saves leave the profile marked unconfirmed and connect is never called (regression); a second Save & Connect is dropped when the queue advances while it still stores the bastion secret (pre-existing). Decision (parent): replace the pending/unconfirmed bookkeeping in profileStore.ts with S26 and S27, relying on the backend check of S25. A complete independent review is still owed.
 - L14 (verifier, d03eb1c): cannot be merged. A replaced attempt could read the newly stored password after its handshake with the previous server (regression of S27); form credential writes were outside the save queue; a rename dropped a queued secret; a partly failed save showed the previous server. Decision (parent): fix the two causes, late vault reads (S28) and split form saves (S29), plus S30 and S31.
 - L15 (verifier, 6525698): the backend part (S25, S28) is approved; two UI ordering defects left. Fixed by the parent: remembering the secret of an earlier connection no longer counts as a newer secret, and reorder, delete and import use the same queue as saves.
+- L16 (verifier, 8eb018a): B1 and B2 fixed; queuing the import let a slow file hold a reconnect (regression from L15). Parent: import left the queue again, and only the latest reorder is reapplied; checked with the reviewer probes. Follow-up for T4: delete and reorder failures are not shown in the sidebar (pre-existing).
