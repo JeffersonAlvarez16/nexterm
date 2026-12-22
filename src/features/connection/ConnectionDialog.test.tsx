@@ -97,7 +97,7 @@ vi.mock("../../components/ui/Dialog", () => ({
 // ─── Import after mocks ───────────────────────────────────────────────────────
 import { ConnectionDialog } from "./ConnectionDialog";
 import { ProfileCredentialWriteError } from "../../stores/profileStore";
-import type { ConnectionProfile, ProxyJumpConfig } from "../../lib/types";
+import type { ConnectionProfile } from "../../lib/types";
 
 function queuedCredentials() {
   return STABLE_SAVE.mock.calls.map(([, options]) => options.credentials);
@@ -469,20 +469,6 @@ describe("ConnectionDialog — save and connect", () => {
     expect(target?.jumpHost.host).toBe("relay.test");
   });
 
-  async function renderExistingBastion(jumpHost: ProxyJumpConfig, onConnectAfterSave: () => void) {
-    vi.clearAllMocks();
-    vi.mocked(STABLE_SAVE).mockResolvedValue("p-jump");
-    mockTauriInvoke.mockResolvedValue([]);
-    currentMockProfiles = [{
-      id: "p-jump", name: "srv", host: "10.0.0.1", port: 22, jumpHost,
-      users: [{ id: "u-1", username: "dev", authMethod: { type: "password" }, isDefault: true }],
-      tunnels: [], createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
-    }];
-    await act(async () => {
-      render(<ConnectionDialog open onClose={vi.fn()} editProfileId="p-jump" onConnectAfterSave={onConnectAfterSave} />);
-    });
-  }
-
   it("sends the bastion secret to the bastion shown when saving", async () => {
     const onConnect = vi.fn();
     await fillAndRender(onConnect);
@@ -498,55 +484,20 @@ describe("ConnectionDialog — save and connect", () => {
     });
   });
 
-  it.each([
-    ["another host", "#jump-host", "new-relay.test", "fixture", false],
-    ["another login", "#jump-user", "other", "fixture", false],
-    ["the same bastion", "#jump-host", "relay.test", "fixture", true],
-    ["another host without a typed secret", "#jump-host", "new-relay.test", "", true],
-  ] as const)("keeps the stored bastion entry only when it still applies: %s", async (_, field, value, secret, kept) => {
-    const jumpHost = { id: "jump-1", host: "relay.test", port: 22, user: "relay", authMethod: { type: "password" as const } };
+  it("connects to the bastion entry the store saved", async () => {
     const onConnect = vi.fn();
-    await renderExistingBastion(jumpHost, onConnect);
-    fireEvent.change(document.querySelector(field)!, { target: { value } });
-    if (secret) fireEvent.change(document.querySelector("#jump-password")!, { target: { value: secret } });
-    await act(async () => fireEvent.click(screen.getByText("connection.saveConnect")));
-    const saved = (STABLE_SAVE.mock.calls[0]![0] as ConnectionProfile).jumpHost!;
-    expect(saved.id === "jump-1").toBe(kept);
-    if (secret) expect(onConnect.mock.calls[0]?.[3]?.jumpHost).toEqual(saved);
-  });
-
-  it("separates the bastion entry on plain Save and keeps it after the credential write fails", async () => {
-    const jumpHost = { id: "jump-1", host: "relay.test", port: 22, user: "relay", authMethod: { type: "password" as const } };
-    const onConnect = vi.fn();
-    await renderExistingBastion(jumpHost, onConnect);
-    // Like the store: the profile is persisted before the credential write fails.
-    vi.mocked(STABLE_SAVE).mockImplementationOnce(async (saved: ConnectionProfile) => {
-      currentMockProfiles = [saved];
-      throw new ProfileCredentialWriteError("p-jump", "locked");
+    await fillAndRender(onConnect);
+    vi.mocked(STABLE_SAVE).mockImplementationOnce(async (profile: ConnectionProfile, options) => {
+      expect(options.bastionTyped).toBe(true);
+      options.onSaved({ ...profile, jumpHost: { ...profile.jumpHost!, id: "saved-entry" } });
+      return "new-id";
     });
-    fireEvent.change(document.querySelector("#jump-host")!, { target: { value: "new-relay.test" } });
-    fireEvent.change(document.querySelector("#jump-password")!, { target: { value: "fixture" } });
-    await act(async () => fireEvent.click(screen.getByText("connection.save")));
-    const persisted = currentMockProfiles[0]!.jumpHost!;
-    expect(persisted.host).toBe("new-relay.test");
-    expect(persisted.id).not.toBe("jump-1");
-
-    await act(async () => fireEvent.click(screen.getByText("connection.saveConnect")));
-    expect((STABLE_SAVE.mock.calls[1]![0] as ConnectionProfile).jumpHost).toEqual(persisted);
-    expect(onConnect.mock.calls[0]?.[3]?.jumpHost).toEqual(persisted);
-  });
-
-  it("keeps the stored bastion entry when a failed save is undone in the form", async () => {
-    const jumpHost = { id: "jump-1", host: "relay.test", port: 22, user: "relay", authMethod: { type: "password" as const } };
-    await renderExistingBastion(jumpHost, vi.fn());
-    vi.mocked(STABLE_SAVE).mockRejectedValueOnce(new Error("disk"));
-    const host = document.querySelector("#jump-host")!;
-    fireEvent.change(host, { target: { value: "new-relay.test" } });
+    fireEvent.click(screen.getByLabelText("connection.jumpHostEnable"));
+    fireEvent.change(document.querySelector("#jump-host")!, { target: { value: "relay.test" } });
+    fireEvent.change(document.querySelector("#jump-user")!, { target: { value: "relay" } });
     fireEvent.change(document.querySelector("#jump-password")!, { target: { value: "fixture" } });
     await act(async () => fireEvent.click(screen.getByText("connection.saveConnect")));
-    fireEvent.change(host, { target: { value: "relay.test" } });
-    await act(async () => fireEvent.click(screen.getByText("connection.saveConnect")));
-    expect((STABLE_SAVE.mock.calls[1]![0] as ConnectionProfile).jumpHost).toEqual(jumpHost);
+    expect(onConnect.mock.calls[0]?.[3]).toMatchObject({ bastionSecret: "fixture", jumpHost: { id: "saved-entry" } });
   });
 
   it("stores other users' secrets on Save & Connect", async () => {

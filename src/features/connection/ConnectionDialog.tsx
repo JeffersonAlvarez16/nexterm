@@ -35,7 +35,7 @@ import {
   type TestTone,
 } from "./testResult";
 import { normalizeStartupCommands } from "./startupCommands";
-import { sameBastionLogin, targetFromProfile, type ConnectDestination } from "./connectionTarget";
+import { targetFromProfile, type ConnectDestination } from "./connectionTarget";
 import { KeygenDialog } from "./KeygenDialog";
 
 interface ConnectionDialogProps {
@@ -539,24 +539,17 @@ export function ConnectionDialog({
         } else if (value) {
           bastionSecret = value;
         }
-        // The id names the vault entry. Derive it from the persisted profile on every
-        // save, so a failed save cannot leave the form pointing at the wrong entry. A
-        // value typed for another bastion gets its own entry: if it is rejected or not
-        // stored, a retry must not send the new bastion the previous one's credential.
-        const stored = profiles.find((p) => p.id === profile.id)?.jumpHost;
-        const keepsEntry = !value || (stored && sameBastionLogin(stored, profileToSave.jumpHost));
-        profileToSave.jumpHost = {
-          ...profileToSave.jumpHost,
-          id: keepsEntry ? (stored ?? profileToSave.jumpHost).id : crypto.randomUUID(),
-        };
       }
-      const id = await saveProfile(profileToSave, { credentials });
+      let saved: ConnectionProfile = profileToSave;
+      const id = await saveProfile(profileToSave, {
+        credentials, bastionTyped: !!bastionSecret, onSaved: (value) => { saved = value; },
+      });
       if (!isCurrent()) return; // Cancelled while saving: nothing to close or connect.
       handleClose();
       if (target) {
         const password = passwords[target.id] || undefined;
         const destination = password || bastionSecret ? {
-          ...targetFromProfile(profileToSave, target),
+          ...targetFromProfile(saved, target),
           ...(bastionSecret ? { bastionSecret } : {}),
         } : undefined;
         onConnectAfterSave?.(id, password, target.id, destination);

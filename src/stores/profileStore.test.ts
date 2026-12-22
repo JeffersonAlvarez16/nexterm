@@ -161,3 +161,88 @@ describe("profileStore.storeCredential", () => {
     await expect(useProfileStore.getState().storeCredential("p1", "u1", "fixture")).rejects.toBe(error);
   });
 });
+
+describe("profileStore bastion vault entries", () => {
+  const bastionA = { id: "entry-a", host: "a.example", port: 22, user: "relay", authMethod: { type: "password" as const } };
+  // The form keeps the entry id it loaded, whatever bastion the user types.
+  const bastionB = { ...bastionA, host: "b.example" };
+  const withA: ConnectionProfile = { ...oldProfile, jumpHost: bastionA };
+  const withB: ConnectionProfile = { ...oldProfile, jumpHost: bastionB };
+  const typedB = [{ userId: null, value: "fixture", type: "password" as const }];
+  let disk: ConnectionProfile;
+  let writes: string[];
+  let failSave: boolean;
+  let failWrite: boolean;
+
+  beforeEach(() => {
+    disk = withA;
+    writes = [];
+    failSave = failWrite = false;
+    useProfileStore.setState({ profiles: [withA] });
+    mockTauriInvoke.mockReset().mockImplementation(async (cmd, args) => {
+      if (cmd === "load_profiles") return [disk];
+      if (cmd === "save_profile") {
+        if (failSave) throw new Error("disk");
+        disk = args.profileData;
+        return disk.id;
+      }
+      if (cmd === "store_credential") {
+        if (failWrite) throw new Error("locked");
+        writes.push(args.profileId);
+      }
+    });
+  });
+
+  const save = async (profile: ConnectionProfile, options = {}) => {
+    let saved: ConnectionProfile | undefined;
+    await useProfileStore.getState().saveProfile(profile, { ...options, onSaved: (value: ConnectionProfile) => { saved = value; } });
+    expect(saved?.jumpHost).toEqual(disk.jumpHost);
+    return saved!.jumpHost!.id;
+  };
+
+  it.each([
+    ["host", { host: "b.example" }],
+    ["port", { port: 2222 }],
+    ["user", { user: "other" }],
+    ["authentication", { authMethod: { type: "publicKey" as const, privateKeyPath: "/k", passphraseInKeychain: true } }],
+  ])("gives a typed credential for another %s its own entry", async (_, change) => {
+    const profile = { ...withA, jumpHost: { ...bastionA, ...change } };
+    expect(await save(profile, { bastionTyped: true })).not.toBe("entry-a");
+  });
+
+  it("keeps the entry for the same bastion, or when nothing was typed", async () => {
+    expect(await save(withA, { credentials: typedB })).toBe("entry-a");
+    expect(writes).toEqual(["entry-a"]);
+    expect(await save(withB)).toBe("entry-a");
+  });
+
+  it("writes a plain Save under the new entry", async () => {
+    const id = await save(withB, { credentials: typedB });
+    expect(id).not.toBe("entry-a");
+    expect(writes).toEqual([id]);
+  });
+
+  it.each([true, false])("uses the entry of the save queued before it (typed again: %s)", async (typed) => {
+    const first = save(withB, { credentials: typedB });
+    const second = save(withB, { bastionTyped: typed });
+    const [firstId, secondId] = await Promise.all([first.catch(() => ""), second]);
+    expect(writes).toEqual([secondId]);
+    expect(secondId).not.toBe("entry-a");
+    expect(firstId === "" || firstId === secondId).toBe(true);
+  });
+
+  it("keeps the new entry when its credential write failed", async () => {
+    failWrite = true;
+    await expect(save(withB, { credentials: typedB })).rejects.toBeInstanceOf(ProfileCredentialWriteError);
+    const persisted = disk.jumpHost!.id;
+    expect(persisted).not.toBe("entry-a");
+    expect(await save(withB, { bastionTyped: true })).toBe(persisted);
+  });
+
+  it("keeps the original entry when a failed save is undone", async () => {
+    failSave = true;
+    await expect(save(withB, { bastionTyped: true })).rejects.toThrow("disk");
+    failSave = false;
+    expect(await save(withA, { bastionTyped: true })).toBe("entry-a");
+  });
+});
