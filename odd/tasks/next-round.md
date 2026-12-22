@@ -50,6 +50,7 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - S37: settings and device registry reads are bounded and require an owner-only regular file. Anything else fails closed (off) with a visible message, and is never overwritten silently.
 - S38: with the vault locked, the lock screen shows that phone access is on and lets the user turn it off. It never lets them turn it on or pair there.
 - S39: the sidebar footer shows a labelled "Ajustes" button with Agentes and Contraseñas, and the collapsed rail shows its icon. "Nuevo perfil" gets its own row so no label is cut at the default width. The status bar gear stays.
+- S40: the sidebar footer actions look like buttons: visible fill and border, a hover state, and "Nuevo perfil" first with the accent color. The active one stays distinct.
 
 ## Tasks
 
@@ -68,6 +69,7 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - T12 — S33 — done: PR #5 merged as f176252 (review 5 approved 29a2288, CI green): bastion secret stored after the bastion authenticates (follow-up of L8)
 - T13 — S34-S38 — security review done (L24); worker on feat/jarvis-linking, then independent review, then a real check with the user's phone; own PR — in progress
 - T14 — S39 — same worker and branch as T13, own commit — implemented, review approved (L31)
+- T15 — S40 — inline, branch fix/sidebar-footer-buttons — implemented, CI pending
 
 ## Log
 
@@ -103,3 +105,5 @@ Branch base `feat/header-ux` (contains feat/agent-access + header/sidebar redesi
 - L30 (T13/T14 implemented, independent review pending): consent is versioned and bound to this Mac, so an old or copied settings file never opens the socket. 761 Rust and 1566 frontend tests passed. Not checked yet: signed build and a real phone.
 - L31 (T13/T14 review 1 of cb10722: S35, S38, S39 approved; S34, S36, S37 NOT APPROVED): vault reset with damaged remote files failed and could drop pairings; reads overlapping an atomic replace closed the link; a failed enable came back on restart; audit writes delayed terminals; a stale temp file blocked turning access off. All fixed with failing tests first; second review pending.
 - L32 (T13 review 2 of 2628cf4: S36, S38 approved; S34, S37 NOT APPROVED): an immutable device registry left the vault deleted and old pairings valid; enable skipped the unlock check while a listener was active; vault reset refused symlinks that main accepted; recovery ran while locked or without damage. Fixed with failing tests first: reset invalidates pairings durably before deleting the vault and restores them if that fails; enable and recovery require an unlocked vault. 785 Rust and 1592 frontend tests passed.
+- L33 (T13/T14): review 3 approved cdd5e8a, CI green, PR #6 merged as 275a6cc. Signed build of the same tree installed on the user's Mac with permission; the December settings file opened no control.sock. Real phone check pending. Low-severity follow-ups: offer the disable retry when the remote folder is read-only; document manual recovery after a double failure in vault reset.
+- L34 (user, verbatim, about the footer actions): "no parecen botones".
