@@ -416,6 +416,7 @@ async fn openssh_loopback_interop() {
     .await
     .unwrap();
     println!("OpenSSH: interactive PTY exit 7 OK");
+    crate::commands::archive::tests::real_sshd_round_trip(home, handle).await;
 
     std::fs::write(
         &known_hosts,

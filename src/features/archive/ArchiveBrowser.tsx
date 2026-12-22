@@ -9,9 +9,9 @@ import { formatSize } from "../sftp/filePaneLogic";
 import { ArchiveEntryGrid, ArchiveIcon, type SelectModifiers } from "./ArchiveEntryGrid";
 import { ArchiveBreadcrumbs } from "./ArchiveBreadcrumbs";
 import { archiveBaseName, archiveParent, archiveRows, type ArchiveRow } from "./archiveEntries";
-import { ArchiveConfirm, ArchiveFeedback, ArchiveRecovery } from "./ArchiveFeedback";
+import { ArchiveConfirm, ArchiveFeedback, ArchiveMetadata, ArchiveRecovery } from "./ArchiveFeedback";
 import {
-  affectsSignedArchive, isDraftDirty, openRemoteArchive, requestArchiveCancel, saveArchive,
+  affectsSignedArchive, isDraftDirty, isSaveQuestion, openRemoteArchive, requestArchiveCancel, saveArchive,
   SAFE_FLAGS, useArchiveState, type ArchiveRecord, type Level,
 } from "./archiveModel";
 import { useArchiveActions, type ArchivePrompt } from "./useArchiveActions";
@@ -55,7 +55,7 @@ function ArchiveWorkspace({ sessionId, record }: { sessionId: SessionId; record:
   const usable = !!level && !draft && !busy;
   const ambiguous = targets.some(row => row.entry?.ambiguous);
   const saveReason = record.save?.review ? record.save.result : undefined;
-  const saveConflict = !!level && (saveReason?.outcome === "remoteChanged" || saveReason?.outcome === "metadataChange");
+  const saveConflict = !!level && isSaveQuestion(saveReason);
   const canSave = !!level && !!changes.length && !busy && !dirty;
 
   function focusGrid() {
@@ -230,10 +230,10 @@ function ArchiveWorkspace({ sessionId, record }: { sessionId: SessionId; record:
       onCancel={() => { ops.patch({ save: record.save ? { ...record.save, review: false } : undefined }); refocusAfterDialog(); }}
       onConfirm={() => {
         const flags = record.save!.flags;
-        saveArchive(sessionId, level, { allowRemoteChange: flags.allowRemoteChange || saveReason.outcome === "remoteChanged", allowMetadataChange: flags.allowMetadataChange || saveReason.outcome === "metadataChange" });
+        saveArchive(sessionId, level, { allowRemoteChange: flags.allowRemoteChange || saveReason.outcome === "remoteChanged", allowMetadataChange: saveReason.outcome === "metadataChange" });
       }}>
       <p>{t(saveReason.outcome === "remoteChanged" ? "archive.remoteBody" : "archive.metadataBody")}</p>
-      {saveReason.outcome === "metadataChange" && <p>{saveReason.detail}</p>}
+      {saveReason.outcome === "metadataChange" && <><p>{saveReason.detail}</p><ArchiveMetadata change={saveReason.change} /></>}
       <ArchiveRecovery paths={record.recoveryPaths} />
     </ArchiveConfirm>}
   </section>;

@@ -64,7 +64,11 @@ impl fs::Handler for Files {
         s::StatusCode::OpUnsupported
     }
     async fn init(&mut self, _: u32, _: HashMap<String, String>) -> Reply<s::Version> {
-        Ok(s::Version::new())
+        let mut version = s::Version::new();
+        version
+            .extensions
+            .insert("posix-rename@openssh.com".into(), "1".into());
+        Ok(version)
     }
     async fn realpath(&mut self, id: u32, path: String) -> Reply<s::Name> {
         Ok(s::Name {
@@ -202,6 +206,23 @@ impl fs::Handler for Files {
         disk.files.insert(to, file);
         Err(s::StatusCode::Ok)
     }
+    async fn extended(&mut self, _: u32, extension: String, data: Vec<u8>) -> Reply<s::Packet> {
+        assert_eq!(extension, "posix-rename@openssh.com");
+        let mut data = data.as_slice();
+        let mut name = || {
+            let n = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
+            let (field, rest) = data[4..].split_at(n);
+            data = rest;
+            std::str::from_utf8(field).unwrap().to_owned()
+        };
+        let from = name();
+        let to = name();
+        assert!(data.is_empty());
+        let mut disk = self.0.lock().unwrap();
+        let file = disk.files.remove(&from).ok_or(s::StatusCode::NoSuchFile)?;
+        disk.files.insert(to, file);
+        Err(s::StatusCode::Ok)
+    }
     async fn remove(&mut self, _: u32, path: String) -> Reply<s::Status> {
         self.0
             .lock()
@@ -260,6 +281,162 @@ fn jar(files: &[(&str, &[u8])]) -> Vec<u8> {
         writer.write_all(data).unwrap();
     }
     writer.finish().unwrap().into_inner()
+}
+
+#[cfg(unix)]
+fn record(bytes: &[u8], name: &str) -> (Vec<u8>, Vec<u8>) {
+    let mut zip = ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let entry = zip.by_name(name).unwrap();
+    let local =
+        entry.header_start() as usize..(entry.data_start() + entry.compressed_size()) as usize;
+    let start = entry.central_header_start() as usize;
+    let length = |at| u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap()) as usize;
+    let end = start + 46 + length(start + 28) + length(start + 30) + length(start + 32);
+    let mut central = bytes[start..end].to_vec();
+    // Its local offset is the only rewritten field of the untouched record.
+    central[42..46].fill(0);
+    (bytes[local].to_vec(), central)
+}
+
+#[cfg(unix)]
+pub(crate) async fn real_sshd_round_trip(home: &Path, session: SessionHandle) {
+    use std::os::unix::fs::PermissionsExt;
+    let original_inner = jar(&[
+        ("library.properties", b"option=old\n"),
+        ("library.keep", b"unchanged"),
+    ]);
+    let original_other = jar(&[("untouched.class", b"bytes")]);
+    const INNER: &str = "BOOT-INF/lib/edit.jar";
+    const OTHER: &str = "BOOT-INF/lib/keep.jar";
+    const CONFIG: &str = "BOOT-INF/classes/application.properties";
+    const MANIFEST: &str = "META-INF/MANIFEST.MF";
+    let original = jar(&[
+        (MANIFEST, b"Manifest-Version: 1.0\n"),
+        (CONFIG, b"port=8080\n"),
+        (INNER, &original_inner),
+        (OTHER, &original_other),
+        ("BOOT-INF/classes/App.class", b"not edited"),
+    ]);
+    let home = home.join("archive-command-interop");
+    std::fs::create_dir(&home).unwrap();
+    let path = home.join("boot.jar");
+    std::fs::write(&path, &original).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let session_id = session.id;
+    let app = AppState::default();
+    app.sessions.lock().await.insert(session_id, session);
+    let opened = open_inner(
+        app.archives.clone(),
+        app.sessions.clone(),
+        session_id,
+        path.to_str().unwrap().into(),
+        Uuid::new_v4(),
+        progress(),
+    )
+    .await
+    .unwrap();
+    let archive = opened.archive_id;
+    let entry = id(&opened.level, CONFIG);
+    let root = local_operation(&app, archive, move |doc, _| {
+        doc.write_text(&[], &entry, "port=9191\n", Encoding::Utf8)
+    })
+    .await
+    .unwrap();
+    let inner_id = id(&root, INNER);
+    let inner = local_operation(&app, archive, move |doc, _| doc.level(&[inner_id]))
+        .await
+        .unwrap();
+    let entry = id(&inner, "library.properties");
+    local_operation(&app, archive, move |doc, _| {
+        doc.write_text(&inner.chain, &entry, "option=new\n", Encoding::Utf8)
+    })
+    .await
+    .unwrap();
+    let save = |flags| {
+        save_inner(
+            app.archives.clone(),
+            app.sessions.clone(),
+            archive,
+            flags,
+            Uuid::new_v4(),
+            progress(),
+        )
+    };
+    let result = save((false, false)).await.unwrap();
+    let SaveOutcome::Saved {
+        backup_path, view, ..
+    } = result
+    else {
+        panic!("{result:?}")
+    };
+    let updated = std::fs::read(&path).unwrap();
+    assert_eq!(std::fs::read(&backup_path).unwrap(), original);
+    for preserved in [MANIFEST, OTHER, "BOOT-INF/classes/App.class"] {
+        assert_eq!(record(&original, preserved), record(&updated, preserved));
+    }
+    for name in [INNER, OTHER] {
+        let mut reader = ZipArchive::new(Cursor::new(&updated)).unwrap();
+        assert_eq!(
+            reader.by_name(name).unwrap().compression(),
+            zip::CompressionMethod::Stored
+        );
+    }
+    assert_eq!(content(&updated, CONFIG), b"port=9191\n");
+    let updated_inner = content(&updated, INNER);
+    assert_eq!(
+        content(&updated_inner, "library.properties"),
+        b"option=new\n"
+    );
+    assert_eq!(
+        record(&original_inner, "library.keep"),
+        record(&updated_inner, "library.keep")
+    );
+    assert!(view.level.changes.is_empty());
+    for path in [&path, Path::new(&backup_path)] {
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o7777,
+            0o640
+        );
+    }
+    let entry = id(&view.level, CONFIG);
+    local_operation(&app, archive, move |doc, _| {
+        doc.write_text(&[], &entry, "port=9292\n", Encoding::Utf8)
+    })
+    .await
+    .unwrap();
+    let external = jar(&[(CONFIG, b"port=5555\n"), (OTHER, &original_other)]);
+    std::fs::write(&path, &external).unwrap();
+    let result = save((false, false)).await.unwrap();
+    assert!(
+        matches!(
+            result,
+            SaveOutcome::RemoteChanged {
+                can_confirm: true,
+                link_moved: false,
+                ..
+            }
+        ),
+        "{result:?}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), external);
+    let result = save((true, false)).await.unwrap();
+    let SaveOutcome::Saved { backup_path, .. } = result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(std::fs::read(backup_path).unwrap(), external);
+    assert_eq!(
+        content(&std::fs::read(&path).unwrap(), CONFIG),
+        b"port=9292\n"
+    );
+    let names: Vec<_> = std::fs::read_dir(&home)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names.len(), 3, "unexpected temporary files: {names:?}");
+    assert!(names.iter().all(|name| name == "boot.jar"
+        || (name.starts_with("boot.jar.nexterm-") && name.ends_with(".bak"))));
+    app.archives.close_and_wait(archive).await;
+    println!("OpenSSH: archive commands preserve stored libraries and backup bytes and require a conflict confirmation");
 }
 
 fn content(bytes: &[u8], name: &str) -> Vec<u8> {
@@ -532,7 +709,7 @@ async fn save_conflict_metadata_question_cancellation_and_disconnect_preserve_pe
     f.disk.lock().unwrap().files.get_mut(TARGET).unwrap().bytes = external.clone();
     assert_eq!(
         serde_json::to_value(f.save(archive, (false, false)).await).unwrap(),
-        json!({"outcome":"remoteChanged"})
+        json!({"outcome":"remoteChanged","canConfirm":true,"linkMoved":false})
     );
     assert_eq!(f.bytes(), external);
     {
@@ -655,6 +832,273 @@ async fn extracts_without_traversing_links_or_overwriting_by_default() {
     .unwrap();
     assert_eq!(written.written, 1);
     assert_eq!(std::fs::read(root.join("safe.txt")).unwrap(), b"data");
+}
+
+#[test]
+fn ipc_contract_matches_the_fixture_consumed_by_vitest() {
+    use crate::archive::editor::{EntryView, PendingView};
+    use safe_replace::{MetadataChange, Outcome, RecoveryPaths, SavedMetadata};
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../src/features/archive/contract.fixture.json"
+    ))
+    .unwrap();
+    let nil = Uuid::nil();
+    let path = "/srv/app.jar";
+    let view = || ArchiveView {
+        archive_id: nil,
+        name: "app.jar".into(),
+        path: path.into(),
+        size: 42,
+        level: Level {
+            revision: 2,
+            chain: vec!["entry-in-parent".into()],
+            signed: true,
+            entries: vec![EntryView {
+                id: "entry-1".into(),
+                name: "app.properties".into(),
+                directory: false,
+                size: 2,
+                compressed_size: 2,
+                stored: true,
+                modified: None,
+                signature: false,
+                archive: false,
+                ambiguous: false,
+                state: "changed",
+            }],
+            changes: vec![PendingView {
+                id: nil,
+                path: vec!["lib.jar".into(), "old.txt".into()],
+                kind: "deleted",
+                size: None,
+            }],
+        },
+    };
+    assert_eq!(serde_json::to_value(view()).unwrap(), fixture["view"]);
+    assert_eq!(
+        serde_json::to_value(Extracted {
+            written: 1,
+            skipped: vec![Skipped {
+                name: "CON.txt".into(),
+                code: "unsafe_name"
+            }]
+        })
+        .unwrap(),
+        fixture["extract"]
+    );
+    let text = [
+        TextView {
+            text: "hello\n".into(),
+            encoding: Encoding::Utf8,
+            bom: false,
+            line_ending: "lf",
+        },
+        TextView {
+            text: "café\r\n".into(),
+            encoding: Encoding::Latin1,
+            bom: false,
+            line_ending: "crlf",
+        },
+        TextView {
+            text: "a\r\nb\n".into(),
+            encoding: Encoding::Utf8,
+            bom: true,
+            line_ending: "mixed",
+        },
+    ];
+    assert_eq!(serde_json::to_value(text).unwrap(), fixture["text"]);
+    for (variant, string) in [(Encoding::Utf8, "utf-8"), (Encoding::Latin1, "latin-1")] {
+        assert_eq!(
+            serde_json::from_value::<Encoding>(json!(string)).unwrap(),
+            variant
+        );
+    }
+    assert_eq!(
+        serde_json::to_value([
+            Rejection::new("stale"),
+            Rejection::detail("io", "server detail")
+        ])
+        .unwrap(),
+        fixture["rejections"]
+    );
+    let events = [
+        TransferEvent::Started {
+            transfer_id: nil,
+            file_name: "app.jar".into(),
+            total_bytes: 42,
+            direction: TransferDirection::Upload,
+        },
+        TransferEvent::Progress {
+            transfer_id: nil,
+            bytes_transferred: 42,
+            total_bytes: 42,
+        },
+        TransferEvent::Completed { transfer_id: nil },
+        TransferEvent::Failed {
+            transfer_id: nil,
+            error: "cancelled".into(),
+        },
+    ];
+    assert_eq!(serde_json::to_value(events).unwrap(), fixture["events"]);
+    let change = MetadataChange {
+        file: SavedMetadata {
+            uid: Some(100),
+            gid: Some(200),
+            mode: 0o600,
+        },
+        backup: SavedMetadata {
+            uid: Some(100),
+            gid: Some(201),
+            mode: 0o640,
+        },
+    };
+    let hash = Some([42; 32]);
+    for (key, raw, expected_question) in [
+        (
+            "remote",
+            Outcome::RemoteChanged {
+                path: path.into(),
+                sha256: hash,
+                link_moved: false,
+                backup_path: Some("/srv/kept.bak".into()),
+            },
+            (hash, None),
+        ),
+        (
+            "moved",
+            Outcome::RemoteChanged {
+                path: path.into(),
+                sha256: hash,
+                link_moved: true,
+                backup_path: None,
+            },
+            (None, None),
+        ),
+        (
+            "metadata",
+            Outcome::MetadataNotPreserved {
+                path: path.into(),
+                detail: "chown denied".into(),
+                change,
+                can_confirm: true,
+            },
+            (hash, Some(change)),
+        ),
+        (
+            "failed",
+            Outcome::MetadataNotPreserved {
+                path: path.into(),
+                detail: "cannot preserve metadata".into(),
+                change,
+                can_confirm: false,
+            },
+            (None, None),
+        ),
+        (
+            "cancelled",
+            Outcome::Cancelled {
+                path: path.into(),
+                backup_path: Some("/srv/cancelled.bak".into()),
+            },
+            (None, None),
+        ),
+        (
+            "uncertain",
+            Outcome::Uncertain {
+                paths: RecoveryPaths {
+                    destination: path.into(),
+                    current_link_target: Some("/srv/other.jar".into()),
+                    temporary: Some("/srv/stage".into()),
+                    backup: Some("/srv/original.bak".into()),
+                },
+                detail: "rename reply lost".into(),
+            },
+            (None, None),
+        ),
+        (
+            "saved",
+            Outcome::Saved {
+                backup_path: "/srv/original.bak".into(),
+            },
+            (None, None),
+        ),
+    ] {
+        let (result, questions) = save_outcome(raw, path, view(), hash, true);
+        let mut expected = fixture[key].clone();
+        if key == "saved" {
+            expected["view"] = fixture["view"].clone();
+        }
+        assert_eq!(serde_json::to_value(result).unwrap(), expected, "{key}");
+        assert_eq!(
+            (questions.remote, questions.metadata),
+            expected_question,
+            "{key}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn confirmation_is_bound_to_the_seen_bytes_and_both_metadata_results() {
+    let f = Fixture::new(jar(&[("app.properties", b"old")])).await;
+    let opened = f.open().await;
+    let archive = opened.archive_id;
+    let entry = id(&opened.level, "app.properties");
+    local_operation(&f.app, archive, move |doc, _| {
+        doc.write_text(&[], &entry, "edited", Encoding::Utf8)
+    })
+    .await
+    .unwrap();
+    let replace_from_outside = |value: &[u8]| {
+        f.disk.lock().unwrap().files.get_mut(TARGET).unwrap().bytes =
+            jar(&[("app.properties", value)]);
+    };
+    replace_from_outside(b"one");
+    assert!(matches!(
+        f.save(archive, (true, true)).await,
+        SaveOutcome::RemoteChanged { .. }
+    ));
+    local_operation(&f.app, archive, |doc, _| {
+        let level = doc.level(&[])?;
+        doc.write_text(
+            &[],
+            &id(&level, "app.properties"),
+            "edited again",
+            Encoding::Utf8,
+        )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        f.save(archive, (true, false)).await,
+        SaveOutcome::RemoteChanged { .. }
+    ));
+    replace_from_outside(b"two");
+    assert!(matches!(
+        f.save(archive, (true, false)).await,
+        SaveOutcome::RemoteChanged { .. }
+    ));
+    f.disk.lock().unwrap().deny_owner = true;
+    assert!(matches!(
+        f.save(archive, (true, false)).await,
+        SaveOutcome::MetadataChange { .. }
+    ));
+    f.disk.lock().unwrap().deny_owner = false;
+    assert!(matches!(
+        f.save(archive, (true, true)).await,
+        SaveOutcome::MetadataChange { .. }
+    ));
+    let result = f.save(archive, (true, true)).await;
+    let SaveOutcome::Saved { backup_path, .. } = result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(
+        content(
+            &f.disk.lock().unwrap().files[&backup_path].bytes,
+            "app.properties"
+        ),
+        b"two"
+    );
+    assert_eq!(content(&f.bytes(), "app.properties"), b"edited again");
 }
 
 #[tokio::test]

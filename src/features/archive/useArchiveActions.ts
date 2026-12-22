@@ -79,8 +79,8 @@ export function useArchiveActions({ sessionId, record, prompt, onLocation, focus
       const content = normalizeText(source.text);
       return { draft: { source, name: row.name, content, baseline: content } };
     }, (error) => {
-      if (error.code !== "not_utf8" || encoding !== "utf-8") return false;
-      prompt({ title: "archive.encoding", body: "archive.latinPrompt", button: "archive.openText", latin: /\.properties$/i.test(entry.name), confirm: () => read(row, "latin-1") });
+      if (error.code !== "not_utf8" || encoding !== "utf-8" || !/\.properties$/i.test(entry.name)) return false;
+      prompt({ title: "archive.encoding", body: "archive.latinPrompt", button: "archive.openText", latin: true, confirm: () => read(row, "latin-1") });
       return true;
     });
   }

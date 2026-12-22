@@ -26,18 +26,25 @@ export interface Level {
   entries: Entry[];
   changes: { id: string; path: string[]; kind: ChangeKind; size: number | null }[];
 }
-interface ArchiveView { archiveId: string; name: string; path: string; size: number; level: Level }
+export interface ArchiveView { archiveId: string; name: string; path: string; size: number; level: Level }
 export interface ReadText { text: string; encoding: Encoding; bom: boolean; lineEnding: "lf" | "crlf" | "mixed" }
 export interface Draft { name: string; source: ReadText; content: string; baseline: string }
-export interface ExtractResult { written: string[]; skipped: { name: string; code: string }[] }
+export interface ExtractResult { written: number; skipped: { name: string; code: string }[] }
+export interface SavedMetadata { uid: number | null; gid: number | null; mode: number }
+export interface MetadataChange { file: SavedMetadata; backup: SavedMetadata }
 export interface SaveFlags { allowRemoteChange: boolean; allowMetadataChange: boolean }
 export const SAFE_FLAGS: SaveFlags = { allowRemoteChange: false, allowMetadataChange: false };
 export type SaveOutcome =
   | { outcome: "saved"; path: string; backupPath: string; view: ArchiveView; warning?: string }
-  | { outcome: "remoteChanged" | "cancelled"; backupPath?: string }
-  | { outcome: "metadataChange"; detail: string }
+  | { outcome: "remoteChanged"; canConfirm: boolean; linkMoved: boolean; backupPath?: string }
+  | { outcome: "cancelled"; backupPath?: string }
+  | { outcome: "metadataChange"; detail: string; change: MetadataChange }
   | { outcome: "failed"; reason: "permission" | "space" | "io"; detail: string; paths: string[] }
   | { outcome: "uncertain"; detail: string; paths: string[] };
+
+export function isSaveQuestion(result: SaveOutcome | undefined): result is Extract<SaveOutcome, { outcome: "remoteChanged" | "metadataChange" }> {
+  return result?.outcome === "metadataChange" || (result?.outcome === "remoteChanged" && result.canConfirm && !result.linkMoved);
+}
 
 export interface ArchiveError { code: string; detail?: string }
 const errorKeys = {
@@ -208,7 +215,8 @@ export function levelPatch(record: ArchiveRecord, level: Level, trail = record.t
   // Remember that a level was signed even if a staged change removes its signature entry.
   const known = record.signedTrails;
   const seen = known.some(item => item.length === trail.length && item.every((part, i) => part === trail[i]));
-  return { level, trail, folder, signedTrails: level.signed && !seen ? [...known, trail] : known };
+  return { level, trail, folder, signedTrails: level.signed && !seen ? [...known, trail] : known,
+    ...(record.level && record.level.revision !== level.revision ? { save: undefined } : {}) };
 }
 
 export function affectsSignedArchive(record: ArchiveRecord) {

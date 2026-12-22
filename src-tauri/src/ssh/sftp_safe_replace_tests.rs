@@ -14,6 +14,7 @@ use std::{
         Arc, Mutex,
     },
     task::{Context, Poll},
+    time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio_util::sync::CancellationToken;
@@ -63,6 +64,15 @@ struct Options {
     short_read_limit: Option<usize>,
     original_eof_after: Option<usize>,
     reply_latency: Option<std::time::Duration>,
+    write_trace: Option<Arc<Mutex<WriteTrace>>>,
+}
+
+#[derive(Default)]
+struct WriteTrace {
+    pending: std::collections::HashSet<u32>,
+    peak: usize,
+    windows: Vec<usize>,
+    closed_early: bool,
 }
 
 struct Disk {
@@ -217,9 +227,14 @@ impl Fixture {
         new: &[u8],
         confirmations: Confirmations,
     ) -> (Outcome, Vec<u64>) {
-        let latency = self.disk.lock().unwrap().options.reply_latency;
-        let (client, server) =
-            latency.map_or_else(|| tokio::io::duplex(64 * 1024), delayed_responses);
+        let (latency, trace) = {
+            let disk = self.disk.lock().unwrap();
+            (disk.options.reply_latency, disk.options.write_trace.clone())
+        };
+        let (client, server) = latency.map_or_else(
+            || tokio::io::duplex(64 * 1024),
+            |delay| delayed_responses(delay, trace),
+        );
         let handler = Server::for_save(self.clone());
         // Each save gets its own channel. Only the files persist between saves.
         let (disconnected, clock) = {
@@ -414,8 +429,12 @@ impl Fixture {
         }
         let file = disk.files.get_mut(path).unwrap();
         assert_eq!(file.mode & 0o7777, 0o600);
-        assert_eq!(offset as usize, file.data.len());
-        file.data.extend_from_slice(&bytes);
+        let start = offset as usize;
+        let end = start + bytes.len();
+        if end > file.data.len() {
+            file.data.resize(end, 0);
+        }
+        file.data[start..end].copy_from_slice(&bytes);
         disk.written_bytes += bytes.len();
         outcome?;
         Err(StatusCode::Ok)
@@ -750,15 +769,50 @@ async fn unchanged_attributes_do_not_hide_tampering_before_or_after_publish() {
 
 // Queue each framed response independently. Sleeping in the test server's
 // serial handler would model service time instead of round-trip latency.
-fn delayed_responses(delay: std::time::Duration) -> (DuplexStream, DuplexStream) {
+fn delayed_responses(
+    delay: std::time::Duration,
+    trace: Option<Arc<Mutex<WriteTrace>>>,
+) -> (DuplexStream, DuplexStream) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (client, client_relay) = tokio::io::duplex(128 * 1024);
     let (server_relay, server) = tokio::io::duplex(128 * 1024);
     let (mut requests, mut client_out) = tokio::io::split(client_relay);
     let (mut replies, mut server_in) = tokio::io::split(server_relay);
     let (send, mut queue) = tokio::sync::mpsc::channel::<(tokio::time::Instant, Vec<u8>)>(32);
+    let write_trace = trace.clone();
     tokio::spawn(async move {
-        let _ = tokio::io::copy(&mut requests, &mut server_in).await;
+        if let Some(trace) = write_trace {
+            while let Ok(len) = requests.read_u32().await {
+                let mut packet = vec![0; len as usize];
+                if requests.read_exact(&mut packet).await.is_err() {
+                    break;
+                }
+                if packet.len() >= 5 {
+                    let mut trace = trace.lock().unwrap();
+                    match packet[0] {
+                        6 => {
+                            trace
+                                .pending
+                                .insert(u32::from_be_bytes(packet[1..5].try_into().unwrap()));
+                            trace.peak = trace.peak.max(trace.pending.len());
+                        }
+                        4 if trace.peak > 0 => {
+                            trace.closed_early |= !trace.pending.is_empty();
+                            let peak = std::mem::take(&mut trace.peak);
+                            trace.windows.push(peak);
+                        }
+                        _ => {}
+                    }
+                }
+                if server_in.write_u32(len).await.is_err()
+                    || server_in.write_all(&packet).await.is_err()
+                {
+                    break;
+                }
+            }
+        } else {
+            let _ = tokio::io::copy(&mut requests, &mut server_in).await;
+        }
         let _ = server_in.shutdown().await;
     });
     tokio::spawn(async move {
@@ -777,6 +831,15 @@ fn delayed_responses(delay: std::time::Duration) -> (DuplexStream, DuplexStream)
     tokio::spawn(async move {
         while let Some((ready, packet)) = queue.recv().await {
             tokio::time::sleep_until(ready).await;
+            if let Some(trace) = &trace {
+                if packet.len() >= 5 && packet[0] == 101 {
+                    trace
+                        .lock()
+                        .unwrap()
+                        .pending
+                        .remove(&u32::from_be_bytes(packet[1..5].try_into().unwrap()));
+                }
+            }
             if client_out.write_u32(packet.len() as u32).await.is_err()
                 || client_out.write_all(&packet).await.is_err()
             {
@@ -789,7 +852,51 @@ fn delayed_responses(delay: std::time::Duration) -> (DuplexStream, DuplexStream)
 }
 
 #[tokio::test]
-#[ignore = "opt-in 48 MiB latency benchmark; sequential writes take about two minutes"]
+async fn archive_write_windows_are_bounded_and_drained_before_close() {
+    let old = vec![7; 22 * 32 * 1024];
+    let new = vec![9; old.len()];
+    for failure in [None, Some("stage write"), Some("backup write")] {
+        let trace = Arc::new(Mutex::new(WriteTrace::default()));
+        let s = Fixture::new(
+            Node::new(&old, 0o640, 11, 22),
+            Options {
+                posix: true,
+                reply_latency: Some(Duration::from_millis(25)),
+                write_trace: Some(trace.clone()),
+                fail: failure
+                    .map(|step| (step, StatusCode::PermissionDenied))
+                    .into_iter()
+                    .collect(),
+                ..Options::default()
+            },
+        );
+        let (result, _) = s.save(TARGET, &old, &new, Confirmations::default()).await;
+        let trace = trace.lock().unwrap();
+        assert!(!trace.closed_early);
+        assert!(trace.pending.is_empty());
+        assert_eq!(
+            trace.windows.len(),
+            if failure == Some("stage write") { 1 } else { 2 }
+        );
+        for &peak in &trace.windows {
+            assert!((2..=16).contains(&peak), "WRITE window: {peak}");
+        }
+        let disk = s.disk.lock().unwrap();
+        if let Some(step) = failure {
+            assert!(matches!(result, Outcome::Failed { .. }), "{result:?}");
+            assert_eq!(disk.files[TARGET].data, old);
+            assert_eq!(disk.files.len(), 1);
+            assert!(disk.steps.iter().filter(|&&entry| entry == step).count() <= 16);
+        } else {
+            let backup = saved(result);
+            assert_eq!(disk.files[TARGET].data, new);
+            assert_eq!(disk.files[&backup].data, old);
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "opt-in 48 MiB latency benchmark"]
 async fn save_48_mib_with_40_ms_round_trip() {
     let size = 48 * 1024 * 1024;
     let old = vec![7; size];

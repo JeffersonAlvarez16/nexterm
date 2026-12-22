@@ -1,0 +1,35 @@
+{
+  "view": {
+    "archiveId": "00000000-0000-0000-0000-000000000000",
+    "name": "app.jar",
+    "path": "/srv/app.jar",
+    "size": 42,
+    "level": {
+      "revision": 2,
+      "chain": ["entry-in-parent"],
+      "signed": true,
+      "entries": [{ "id": "entry-1", "name": "app.properties", "directory": false, "size": 2, "compressedSize": 2, "stored": true, "modified": null, "signature": false, "archive": false, "ambiguous": false, "state": "changed" }],
+      "changes": [{ "id": "00000000-0000-0000-0000-000000000000", "path": ["lib.jar", "old.txt"], "kind": "deleted", "size": null }]
+    }
+  },
+  "extract": { "written": 1, "skipped": [{ "name": "CON.txt", "code": "unsafe_name" }] },
+  "text": [
+    { "text": "hello\n", "encoding": "utf-8", "bom": false, "lineEnding": "lf" },
+    { "text": "café\r\n", "encoding": "latin-1", "bom": false, "lineEnding": "crlf" },
+    { "text": "a\r\nb\n", "encoding": "utf-8", "bom": true, "lineEnding": "mixed" }
+  ],
+  "rejections": [{ "code": "stale" }, { "code": "io", "detail": "server detail" }],
+  "events": [
+    { "event": "started", "data": { "transferId": "00000000-0000-0000-0000-000000000000", "fileName": "app.jar", "totalBytes": 42, "direction": "upload" } },
+    { "event": "progress", "data": { "transferId": "00000000-0000-0000-0000-000000000000", "bytesTransferred": 42, "totalBytes": 42 } },
+    { "event": "completed", "data": { "transferId": "00000000-0000-0000-0000-000000000000" } },
+    { "event": "failed", "data": { "transferId": "00000000-0000-0000-0000-000000000000", "error": "cancelled" } }
+  ],
+  "remote": { "outcome": "remoteChanged", "canConfirm": true, "linkMoved": false, "backupPath": "/srv/kept.bak" },
+  "moved": { "outcome": "remoteChanged", "canConfirm": false, "linkMoved": true },
+  "metadata": { "outcome": "metadataChange", "detail": "chown denied", "change": { "file": { "uid": 100, "gid": 200, "mode": 384 }, "backup": { "uid": 100, "gid": 201, "mode": 416 } } },
+  "cancelled": { "outcome": "cancelled", "backupPath": "/srv/cancelled.bak" },
+  "failed": { "outcome": "failed", "reason": "permission", "detail": "cannot preserve metadata", "paths": ["/srv/app.jar"] },
+  "uncertain": { "outcome": "uncertain", "detail": "rename reply lost", "paths": ["/srv/app.jar", "/srv/other.jar", "/srv/stage", "/srv/original.bak"] },
+  "saved": { "outcome": "saved", "path": "/srv/app.jar", "backupPath": "/srv/original.bak", "warning": "signature_invalidated" }
+}

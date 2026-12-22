@@ -3,7 +3,7 @@ import { Button } from "../../components/ui/Button";
 import { Dialog } from "../../components/ui/Dialog";
 import { copyText } from "../../lib/clipboard";
 import { useI18n } from "../../lib/i18n";
-import { errorKey, type ArchiveRecord } from "./archiveModel";
+import { errorKey, isSaveQuestion, type ArchiveRecord, type MetadataChange } from "./archiveModel";
 
 export function ArchiveConfirm({ title, children, confirmLabel, danger, disabled, onCancel, onConfirm }: {
   title: string;
@@ -52,11 +52,21 @@ export function ArchiveRecovery({ paths }: { paths: string[] }) {
   return <div className="archive-recovery"><p>{t("archive.recoveryBackup")}</p><ArchivePaths paths={paths} backup copyable /></div>;
 }
 
+export function ArchiveMetadata({ change }: { change: MetadataChange }) {
+  const { t } = useI18n();
+  return <ul>{(["file", "backup"] as const).map(key => {
+    const { uid, gid, mode } = change[key];
+    return <li key={key}>{t(key === "file" ? "archive.metadataFile" : "archive.metadataBackup", {
+      uid: uid ?? "—", gid: gid ?? "—", mode: mode.toString(8).padStart(4, "0"),
+    })}</li>;
+  })}</ul>;
+}
+
 export function ArchiveFeedback({ record, ambiguous, onCancel }: { record: ArchiveRecord; ambiguous: boolean; onCancel: () => void }) {
   const { t, locale } = useI18n();
   const { activity, error, extract } = record;
   const result = record.save?.result;
-  const conflict = record.save?.review && (result?.outcome === "remoteChanged" || result?.outcome === "metadataChange");
+  const conflict = record.save?.review && isSaveQuestion(result);
   const recovering = record.recoveryPaths.length > 0 && !conflict;
   if (!activity && !error && !extract && !result && !recovering && !ambiguous) return null;
   const errorText = error ? t(errorKey(error.code), { code: error.code }) : ambiguous ? t(errorKey("ambiguous")) : null;
@@ -73,16 +83,16 @@ export function ArchiveFeedback({ record, ambiguous, onCancel }: { record: Archi
       <p>{errorText}</p>{error?.detail && <p>{error.detail}</p>}
     </div>}
     {extract && <div role="status" className="archive-notice">
-      <p>{t(extract.written.length === 1 ? "archive.extracted.one" : "archive.extracted", { count: extract.written.length.toLocaleString(locale) })}</p>
+      <p>{t(extract.written === 1 ? "archive.extracted.one" : "archive.extracted", { count: extract.written.toLocaleString(locale) })}</p>
       {!!extract.skipped.length && <ul>{extract.skipped.map(({ name, code }, i) => <li key={`${i}-${name}`}>{t("archive.skipped", { name, reason: t(errorKey(code), { code }) })}</li>)}</ul>}
     </div>}
     {result?.outcome === "saved" && <div className="archive-notice archive-notice-saved">
-      <div role="status"><strong>{t("archive.saved")}</strong><p>{t("archive.restart")}</p>{result.warning && <p>{result.warning}</p>}</div>
+      <div role="status"><strong>{t("archive.saved")}</strong><p>{t("archive.restart")}</p>{result.warning === "signature_invalidated" && <p>{t("archive.signatureInvalidated")}</p>}</div>
       <ArchivePaths paths={[result.backupPath]} backup copyable />
     </div>}
     {result?.outcome === "cancelled" && <p className="archive-notice" role="status">{t("archive.saveCancelled")}</p>}
-    {result?.outcome === "remoteChanged" && !conflict && <div className="archive-notice" role="alert"><strong>{t("archive.remoteTitle")}</strong><p>{t("archive.remoteBody")}</p></div>}
-    {result?.outcome === "metadataChange" && !conflict && <div className="archive-notice" role="alert"><strong>{t("archive.metadataTitle")}</strong><p>{t("archive.metadataBody")}</p><p>{result.detail}</p></div>}
+    {result?.outcome === "remoteChanged" && !conflict && <div className="archive-notice" role="alert"><strong>{t("archive.remoteTitle")}</strong><p>{t(result.linkMoved ? "archive.linkMoved" : result.canConfirm ? "archive.remoteBody" : "archive.remoteUnstable")}</p></div>}
+    {result?.outcome === "metadataChange" && !conflict && <div className="archive-notice" role="alert"><strong>{t("archive.metadataTitle")}</strong><p>{t("archive.metadataBody")}</p><p>{result.detail}</p><ArchiveMetadata change={result.change} /></div>}
     {(result?.outcome === "failed" || result?.outcome === "uncertain") && <div className="archive-notice archive-notice-error" role="alert">
       <strong>{t(result.outcome === "uncertain" ? "archive.uncertain" : result.reason === "permission" ? "archive.savePermission" : result.reason === "space" ? "archive.saveSpace" : "archive.saveIo")}</strong>
       {result.detail && <p>{result.detail}</p>}<ArchivePaths paths={result.paths} />

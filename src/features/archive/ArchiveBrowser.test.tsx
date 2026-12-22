@@ -8,6 +8,7 @@ import { copyText } from "../../lib/clipboard";
 import { useGlobalShortcuts, QUICK_SWITCHER_EVENT } from "../../lib/useGlobalShortcuts";
 import { escapeNativeDialog, installNativeDialog } from "../../test/nativeDialog";
 import { ArchiveBrowser, openRemoteArchive } from "./ArchiveBrowser";
+import contract from "./contract.fixture.json";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), Channel: class { onmessage = () => {}; } }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
@@ -171,21 +172,30 @@ describe("archive browser against mocked IPC", () => {
     expect(row(/app.properties/)).toHaveAttribute("id", screen.getByRole("grid").getAttribute("aria-activedescendant"));
   });
 
-  it.each(["app.properties", "z-root.txt"])("offers explicit Latin-1 after not_utf8 for %s", async (name) => {
+  it("offers explicit Latin-1 after not_utf8 for properties", async () => {
     await ready();
-    if (name.endsWith("properties")) double(/^config/);
+    double(/^config/);
     invoke.mockRejectedValueOnce({ code: "not_utf8" });
-    double(new RegExp(name));
+    double(/app.properties/);
     await screen.findByRole("dialog");
-    const latin = within(dialog()).getByRole("checkbox", { name: "Latin-1" });
-    expect((latin as HTMLInputElement).checked).toBe(name.endsWith("properties"));
+    expect(within(dialog()).getByRole("checkbox", { name: "Latin-1" })).toBeChecked();
     expect(calls("archive_read_text")).toHaveLength(1);
-    if (!(latin as HTMLInputElement).checked) fireEvent.click(latin);
-    invoke.mockResolvedValueOnce({ text:"olá", encoding:"latin-1", bom:false, lineEnding:"lf" });
+    invoke.mockResolvedValueOnce(contract.text[1]);
     confirm("Open as text");
-    expect(await screen.findByRole("textbox", { name: new RegExp(name) })).toHaveValue("olá");
+    expect(await screen.findByRole("textbox", { name: /app.properties/ })).toHaveValue("café\n");
     expect(calls("archive_read_text")[1]).toMatchObject({ encoding: "latin-1" });
     expect(screen.getByText("Latin-1", { selector: ".editor-source-badge" })).toBeVisible();
+  });
+
+  it("does not offer Latin-1 for entries the backend cannot decode as Latin-1", async () => {
+    await ready();
+    const detail = contract.rejections.find(({ code }) => code === "io")?.detail;
+    if (!detail) throw new Error("The IPC fixture must include an error detail");
+    invoke.mockRejectedValueOnce({ code: "not_utf8", detail });
+    double(/z-root.txt/);
+    expect(await screen.findByRole("alert")).toHaveTextContent(detail);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(calls("archive_read_text")).toHaveLength(1);
   });
 
   it.each([["binary", /binary file/i], ["text_limit", /too large to edit/i], ["wire_new_code", /wire_new_code/]])("explains %s and does not open a text editor", async (code, message) => {
@@ -242,10 +252,10 @@ describe("archive browser against mocked IPC", () => {
     fireEvent.click(row(/^config/));
     fireEvent.click(row(/Main.class/), { metaKey:true });
     nativeOpen.mockResolvedValueOnce("/tmp/out");
-    invoke.mockResolvedValueOnce({ written:["app.properties"], skipped:[{ name:"Main.class", code:"duplicate_name" }] });
+    invoke.mockResolvedValueOnce(contract.extract);
     click("Extract");
     expect(await screen.findByText("1 entry extracted.")).toBeVisible();
-    expect(screen.getByText(/Main.class.*already exists/)).toBeVisible();
+    expect(screen.getByText(/CON.txt.*cannot be used safely/)).toBeVisible();
     expect(nativeOpen).toHaveBeenCalledWith(expect.objectContaining({ directory:true, multiple:false }));
     expect(calls("archive_extract")).toEqual([{ archiveId:a, chain:[], entryIds:["class"], folders:["config"], destination:"/tmp/out", overwrite:false }]);
   });
@@ -287,10 +297,15 @@ describe("archive browser against mocked IPC", () => {
     act(() => { saveButton.click(); saveButton.click(); });
     expect(calls("archive_save")).toHaveLength(1);
     const args = calls("archive_save")[0]!;
-    act(() => (args.onProgress as { onmessage: (event: unknown) => void }).onmessage({event:"progress",data:{transferId:args.transferId,bytesTransferred:25,totalBytes:100}}));
-    expect(screen.getByRole("progressbar")).toHaveAttribute("value", "25");
-    await act(async () => { save.resolve({ outcome:"saved", path, backupPath:"/srv/app.jar.bak", view:view({revision:2}) }); });
+    const wire = args.onProgress as { onmessage: (event: unknown) => void };
+    act(() => {
+      for (const event of contract.events.slice(0, 3)) wire.onmessage({ ...event, data: { ...event.data, transferId: args.transferId } });
+    });
+    expect(screen.getByRole("progressbar")).toHaveAttribute("value", "42");
+    expect(screen.queryByText(/Restart the application/)).not.toBeInTheDocument();
+    await act(async () => { save.resolve({ ...contract.saved, backupPath:"/srv/app.jar.bak", view:view({revision:2}) }); });
     expect(screen.getByText("/srv/app.jar.bak")).toBeVisible();
+    expect(screen.getByText("The archive signature is no longer valid.")).toBeVisible();
     expect(screen.getByText(/restart the application to load the change/i)).toBeVisible();
     click("Copy backup path");
     expect(copyText).toHaveBeenCalledWith("/srv/app.jar.bak");
@@ -330,16 +345,18 @@ describe("archive browser against mocked IPC", () => {
   it("requires separate default-safe confirmations for remote and metadata changes and preserves flags on retry", async () => {
     await ready({ changes:staged });
     click("Save to server");
-    invoke.mockResolvedValueOnce({ outcome:"remoteChanged" });
+    invoke.mockResolvedValueOnce(contract.remote);
     confirm("Save to server");
     expect(await screen.findByRole("dialog", { name:"Server file changed" })).toBeVisible();
     expect(within(dialog()).getByText(/replacing it removes the server version from the active file.*backup copy/i)).toBeVisible();
     expect(within(dialog()).queryByText(/check the changes/i)).toBeNull();
     expect(within(dialog()).getByRole("button", { name:"Cancel" })).toHaveFocus();
-    invoke.mockResolvedValueOnce({ outcome:"metadataChange", detail:"chown denied" });
+    invoke.mockResolvedValueOnce(contract.metadata);
     confirm("Replace server version");
     expect(await screen.findByRole("dialog", { name:"File metadata would change" })).toBeVisible();
     expect(within(dialog()).getByText("chown denied")).toBeVisible();
+    expect(within(dialog()).getByText(/100.*200.*0600/)).toBeVisible();
+    expect(within(dialog()).getByText(/100.*201.*0640/)).toBeVisible();
     expect(within(dialog()).getByRole("button", { name:"Cancel" })).toHaveFocus();
     invoke.mockResolvedValueOnce({ outcome:"cancelled" });
     confirm("Save without keeping metadata");
@@ -347,6 +364,16 @@ describe("archive browser against mocked IPC", () => {
     expect(calls("archive_save").map(args => [args?.allowRemoteChange, args?.allowMetadataChange])).toEqual([[false,false],[true,false],[true,true]]);
     expect(screen.queryByText(/Restart the application/)).not.toBeInTheDocument();
     expect(screen.getByText("a.conf", { selector: ".archive-change-name" })).toBeVisible();
+  });
+
+  it("does not offer to confirm a moved archive link", async () => {
+    await ready({ changes:staged });
+    click("Save to server");
+    invoke.mockResolvedValueOnce(contract.moved);
+    confirm("Save to server");
+    expect(await screen.findByRole("alert")).toHaveTextContent(/link now points/i);
+    expect(screen.queryByRole("button", { name:"Replace server version" })).not.toBeInTheDocument();
+    expect(calls("archive_save")).toHaveLength(1);
   });
 
   it.each([["permission", /permission/], ["space", /space/], ["io", /I\/O/]])("keeps pending work when save fails for %s", async (reason, message) => {
@@ -363,18 +390,18 @@ describe("archive browser against mocked IPC", () => {
   it("reconfirms repeat conflicts, retains recovery backup paths, and waits on close during save", async () => {
     await ready({ changes:staged });
     click("Save to server");
-    invoke.mockResolvedValueOnce({ outcome:"remoteChanged", backupPath:"/srv/first.bak" });
+    invoke.mockResolvedValueOnce({ ...contract.remote, backupPath:"/srv/first.bak" });
     confirm("Save to server");
     expect(await within(await screen.findByRole("dialog")).findByText("/srv/first.bak")).toBeVisible();
-    invoke.mockResolvedValueOnce({ outcome:"remoteChanged", backupPath:"/srv/second.bak" });
+    invoke.mockResolvedValueOnce({ ...contract.remote, backupPath:"/srv/second.bak" });
     confirm("Replace server version");
     expect(await within(await screen.findByRole("dialog")).findByText("/srv/second.bak")).toBeVisible();
     expect(calls("archive_save")).toHaveLength(2);
     expect(within(dialog()).getByRole("button", { name:"Cancel" })).toHaveFocus();
-    invoke.mockResolvedValueOnce({ outcome:"metadataChange", detail:"first mode" });
+    invoke.mockResolvedValueOnce({ ...contract.metadata, detail:"first mode" });
     confirm("Replace server version");
     expect(await within(await screen.findByRole("dialog")).findByText("first mode")).toBeVisible();
-    invoke.mockResolvedValueOnce({ outcome:"metadataChange", detail:"second mode" });
+    invoke.mockResolvedValueOnce({ ...contract.metadata, detail:"second mode" });
     confirm("Save without keeping metadata");
     expect(await within(await screen.findByRole("dialog")).findByText("second mode")).toBeVisible();
     expect(calls("archive_save")).toHaveLength(4);
@@ -399,10 +426,9 @@ describe("archive browser against mocked IPC", () => {
     confirm("Save to server");
     click("Cancel transfer");
     expect(calls("sftp_cancel_transfer")).toEqual([{ sessionId:id, transferId: calls("archive_save")[0]?.transferId }]);
-    await act(async () => { save.resolve({ outcome:"uncertain", paths:["/srv/original", "/srv/backup"], detail:"connection dropped" }); });
+    await act(async () => { save.resolve(contract.uncertain); });
     expect(screen.getByText(/could not verify/)).toBeVisible();
-    expect(screen.getByText("/srv/original")).toBeVisible();
-    expect(screen.getByText("/srv/backup")).toBeVisible();
+    for (const path of contract.uncertain.paths) expect(within(screen.getByRole("alert")).getByText(path)).toBeVisible();
     expect(screen.queryByText(/Restart the application/)).not.toBeInTheDocument();
   });
 

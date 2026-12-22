@@ -141,12 +141,9 @@ pub(crate) struct Document {
 /// A confirmation is single-use and describes exactly the prior outcome.
 #[derive(Clone, Default)]
 pub(crate) struct SaveQuestions {
-    pub remote: Option<[u8; 32]>,
-    pub metadata: Option<MetadataResult>,
+    pub remote: Option<crate::ssh::sftp::safe_replace::ContentHash>,
+    pub metadata: Option<crate::ssh::sftp::safe_replace::MetadataChange>,
 }
-
-// Resulting uid, gid and permission bits; not the original metadata.
-pub(crate) type MetadataResult = (Option<u32>, Option<u32>, u32);
 
 #[derive(Clone)]
 struct Item {

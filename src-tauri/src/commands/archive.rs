@@ -4,7 +4,7 @@
 
 mod local;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use super::sftp::{register_transfer_in, session_sftp, unregister_transfer_in, TransferCompletion};
 use crate::{
@@ -65,11 +65,14 @@ pub enum SaveOutcome {
         warning: Option<&'static str>,
     },
     RemoteChanged {
+        can_confirm: bool,
+        link_moved: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         backup_path: Option<String>,
     },
     MetadataChange {
         detail: String,
+        change: safe_replace::MetadataChange,
     },
     Cancelled {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -598,16 +601,13 @@ pub async fn archive_discard(state: State<'_, AppState>, archive_id: Uuid) -> Re
     local_operation(&state, archive_id, |doc, _| doc.discard()).await
 }
 
-// All dependencies on the old safe-replace contract live here. A boolean
-// cannot safely bind confirmation to the remote snapshot or metadata result;
-// keep confirmations disabled until the typed contract is merged. The caller
-// retains the opening's canonical path and never authorizes a new target.
+// Only the exact stored question, never the IPC flag alone, is an approval.
 async fn replace_adapter(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     original: &Document,
     next: &Document,
     view: ArchiveView,
-    _confirmation: SaveQuestions,
+    confirmation: SaveQuestions,
     signed: bool,
     progress: &Progress<impl Fn(TransferEvent) -> bool + Sync>,
 ) -> (SaveOutcome, SaveQuestions) {
@@ -615,10 +615,14 @@ async fn replace_adapter(
     let outcome = safe_replace::replace(
         stream,
         safe_replace::Replacement {
-            path: &original.canonical,
+            path: &original.path,
+            opened_canonical_path: Some(&original.canonical),
             opened: &original.opened,
             new: &next.opened,
-            confirmations: safe_replace::Confirmations::default(),
+            confirmations: safe_replace::Confirmations {
+                allow_remote_change: confirmation.remote,
+                allow_metadata_change: confirmation.metadata,
+            },
         },
         |delta| {
             ack = ack.saturating_add(delta);
@@ -627,24 +631,71 @@ async fn replace_adapter(
         &progress.cancel,
     )
     .await;
+    save_outcome(
+        outcome,
+        &original.canonical,
+        view,
+        confirmation.remote,
+        signed,
+    )
+}
+
+fn save_outcome(
+    outcome: safe_replace::Outcome,
+    canonical: &str,
+    view: ArchiveView,
+    approved_remote: Option<safe_replace::ContentHash>,
+    signed: bool,
+) -> (SaveOutcome, SaveQuestions) {
+    let mut questions = SaveQuestions::default();
     let result = match outcome {
         safe_replace::Outcome::Saved { backup_path } => SaveOutcome::Saved {
-            path: original.canonical.clone(),
+            path: canonical.to_owned(),
             backup_path,
             view,
             warning: signed.then_some("signature_invalidated"),
         },
-        safe_replace::Outcome::RemoteChanged { .. } => {
-            SaveOutcome::RemoteChanged { backup_path: None }
+        safe_replace::Outcome::RemoteChanged {
+            sha256,
+            link_moved,
+            backup_path,
+            ..
+        } => {
+            questions.remote = sha256.filter(|_| !link_moved);
+            SaveOutcome::RemoteChanged {
+                can_confirm: questions.remote.is_some(),
+                link_moved,
+                backup_path,
+            }
         }
-        safe_replace::Outcome::MetadataNotPreserved { detail, .. } => {
-            SaveOutcome::MetadataChange { detail }
+        safe_replace::Outcome::MetadataNotPreserved {
+            detail,
+            change,
+            can_confirm: true,
+            ..
+        } => {
+            // The engine already matched the remote approval against this exact
+            // snapshot. Carry it forward only with the new metadata question;
+            // both still have to be confirmed on the next attempt.
+            questions.remote = approved_remote;
+            questions.metadata = Some(change);
+            SaveOutcome::MetadataChange { detail, change }
         }
-        safe_replace::Outcome::Cancelled { .. } => SaveOutcome::Cancelled { backup_path: None },
+        safe_replace::Outcome::MetadataNotPreserved {
+            path,
+            detail,
+            can_confirm: false,
+            ..
+        } => SaveOutcome::Failed {
+            reason: "permission",
+            detail,
+            paths: vec![path],
+        },
+        safe_replace::Outcome::Cancelled { backup_path, .. } => {
+            SaveOutcome::Cancelled { backup_path }
+        }
         safe_replace::Outcome::Failed { path, kind, detail } => SaveOutcome::Failed {
-            reason: if kind == safe_replace::FailureKind::PermissionOrSpace
-                && detail.to_ascii_lowercase().contains("permission denied")
-            {
+            reason: if kind == safe_replace::FailureKind::PermissionOrSpace {
                 "permission"
             } else {
                 "io"
@@ -653,15 +704,19 @@ async fn replace_adapter(
             paths: vec![path],
         },
         safe_replace::Outcome::Uncertain { paths, detail } => SaveOutcome::Uncertain {
-            paths: [Some(paths.destination), paths.temporary, paths.backup]
-                .into_iter()
-                .flatten()
-                .collect(),
+            paths: [
+                Some(paths.destination),
+                paths.current_link_target,
+                paths.temporary,
+                paths.backup,
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
             detail,
         },
     };
-    // The legacy outcome does not report either bindable decision value.
-    (result, SaveQuestions::default())
+    (result, questions)
 }
 
 async fn save_inner(
@@ -708,18 +763,6 @@ async fn save_inner(
             _ = cancel.cancelled() => return Ok(SaveOutcome::Cancelled { backup_path: None }),
             lock = lock.lock() => lock,
         };
-        // A moved link cannot authorize touching its new target. This is a
-        // check on the original alias; the legacy adapter writes only the pin.
-        let canonical = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Ok(SaveOutcome::Cancelled { backup_path: None }),
-            path = registration.session.canonicalize(&original.path) => match path {
-                Ok(path) => path,
-                Err(e) if sftp::is_no_such_file(&e) => return Ok(SaveOutcome::RemoteChanged { backup_path: None }),
-                Err(e) => return Ok(SaveOutcome::Failed { reason: "io", detail: e.to_string(), paths: vec![original.canonical.clone()] }),
-            },
-        };
-        if canonical != original.canonical { return Ok(SaveOutcome::RemoteChanged { backup_path: None }); }
         let stream = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(SaveOutcome::Cancelled { backup_path: None }),
@@ -727,8 +770,8 @@ async fn save_inner(
                 match stream {
                     Ok(Ok(stream)) => stream,
                     Ok(Err(AppError::TransferCancelled)) => return Ok(SaveOutcome::Cancelled { backup_path: None }),
-                    Ok(Err(e)) => return Ok(SaveOutcome::Failed { reason: "io", detail: e.to_string(), paths: vec![canonical] }),
-                    Err(e) => return Ok(SaveOutcome::Failed { reason: "io", detail: e.to_string(), paths: vec![canonical] }),
+                    Ok(Err(e)) => return Ok(SaveOutcome::Failed { reason: "io", detail: e.to_string(), paths: vec![original.canonical.clone()] }),
+                    Err(e) => return Ok(SaveOutcome::Failed { reason: "io", detail: e.to_string(), paths: vec![original.canonical.clone()] }),
                 }
             },
         };

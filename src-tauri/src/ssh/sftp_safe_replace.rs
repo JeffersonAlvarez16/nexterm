@@ -2,6 +2,7 @@
 use std::time::Duration;
 
 use chrono::Utc;
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use russh_sftp::{
     client::{error::Error, RawSftpSession},
     protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode},
@@ -22,7 +23,7 @@ use super::{
 
 pub type ContentHash = [u8; 32];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct SavedMetadata {
     pub uid: Option<u32>,
     pub gid: Option<u32>,
@@ -30,7 +31,7 @@ pub struct SavedMetadata {
     pub mode: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct MetadataChange {
     pub file: SavedMetadata,
     pub backup: SavedMetadata,
@@ -116,6 +117,7 @@ const PUBLISH_VERIFY_TIME: Duration = Duration::from_secs(10 * 60);
 const BACKUP_NAMES: u32 = 100;
 const MODE_BITS: u32 = 0o7777;
 const PRIVATE_MODE: u32 = 0o600;
+const WRITE_WINDOW: usize = 16;
 
 // Budget for a slow server even if it only processes one negotiated READ
 // block per round trip. The base covers metadata calls, EOF and short reads.
@@ -749,19 +751,8 @@ impl Copies<'_> {
                     "Exclusive file '{path}' was not created private"
                 )));
             }
-            let mut offset = 0;
-            for chunk in bytes.chunks(bulk.write_len(&handle)) {
-                self.budget.check()?;
-                let count = bulk
-                    .write_confirmed(&handle, offset, chunk.to_vec())
-                    .await
-                    .map_err(|error| {
-                        write_unsettled = overwrite::uncertain(&error);
-                        Fault::sftp("Write", &path, error)
-                    })?;
-                offset += count;
-                progress(count);
-            }
+            self.write_copy(&path, &handle, bytes, &mut progress, &mut write_unsettled)
+                .await?;
             let (stamp, size) = snapshot(&self.attrs(&path, &handle).await?)?;
             if size != expected.size {
                 return Err(Fault::other(format!(
@@ -798,6 +789,70 @@ impl Copies<'_> {
         close?;
         self.budget.check()?;
         Ok(true)
+    }
+
+    async fn write_copy(
+        &self,
+        path: &str,
+        handle: &SftpHandle,
+        bytes: &[u8],
+        progress: &mut impl FnMut(u64),
+        unsettled: &mut bool,
+    ) -> Result<(), Fault> {
+        let stop = CancellationToken::new();
+        let stop = &stop;
+        let mut pending = FuturesUnordered::new();
+        let mut chunks = bytes.chunks(self.bulk.write_len(handle));
+        let mut offset = 0_u64;
+        let mut fault = None;
+        loop {
+            if fault.is_none() {
+                fault = self.budget.check().err();
+            }
+            if fault.is_some() {
+                stop.cancel();
+            } else {
+                while pending.len() < WRITE_WINDOW {
+                    let Some(chunk) = chunks.next() else { break };
+                    let at = offset;
+                    offset += chunk.len() as u64;
+                    pending.push(async move {
+                        // An unpolled future has not sent anything yet. Do not
+                        // start it if a different WRITE failed while it waited.
+                        if stop.is_cancelled() || self.budget.check().is_err() {
+                            return None;
+                        }
+                        Some(self.bulk.write_confirmed(handle, at, chunk.to_vec()).await)
+                    });
+                }
+            }
+            if pending.is_empty() {
+                break;
+            }
+            let reply = if fault.is_some() {
+                pending.next().await
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = self.budget.cancel.cancelled() => continue,
+                    _ = tokio::time::sleep_until(self.budget.deadline) => continue,
+                    reply = pending.next() => reply,
+                }
+            };
+            match reply.flatten() {
+                Some(Ok(count)) if fault.is_none() => progress(count),
+                Some(Err(error)) => {
+                    *unsettled |= overwrite::uncertain(&error);
+                    if fault.is_none() {
+                        fault = Some(Fault::sftp("Write", path, error));
+                    }
+                }
+                _ => {}
+            }
+        }
+        // No issued request future was dropped. Only now may the caller stat,
+        // close or clean up this artifact. Lost replies still mark it uncertain.
+        fault.map_or(Ok(()), Err)
     }
 
     async fn attrs(&self, path: &str, handle: &SftpHandle) -> Result<FileAttributes, Fault> {
