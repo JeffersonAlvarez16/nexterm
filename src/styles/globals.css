@@ -9438,6 +9438,7 @@ dialog::backdrop {
   display: grid;
   gap: 6px;
   justify-items: center;
+  text-align: center;
 }
 
 /* ── Critical Update Screen (VaultScreen pattern) ── */

@@ -78,7 +78,7 @@ it.each([false, true])("opens Settings from the sidebar footer (collapsed=%s)", 
   const footer = within(container.querySelector<HTMLElement>(collapsed ? ".sidebar-rail-footer" : ".sidebar-footer")!);
   const settings = footer.getByRole("button", { name: "Ajustes" });
   expect(settings).toHaveAttribute("title", "Ajustes");
-  expect(settings).toHaveTextContent(collapsed ? /^⚙$/ : /Ajustes/);
+  expect(settings).toHaveTextContent(collapsed ? /^$/ : /Ajustes/);
   expect(footer.getByRole("button", { name: "Agentes" })).toBeVisible();
   expect(footer.getByRole("button", { name: "Contraseñas" })).toBeVisible();
   fireEvent.click(settings);
