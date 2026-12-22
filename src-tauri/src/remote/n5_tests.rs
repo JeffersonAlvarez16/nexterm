@@ -46,8 +46,12 @@ impl Handler for Files {
         })
     }
 
-    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, StatusCode> {
-        assert_eq!(handle, "dir");
+    async fn readdir(
+        &mut self,
+        id: u32,
+        handle: russh_sftp::protocol::SftpHandle,
+    ) -> Result<Name, StatusCode> {
+        assert_eq!(handle.as_bytes(), b"dir");
         if std::mem::replace(&mut self.listed, true) {
             return Err(StatusCode::Eof);
         }
@@ -79,19 +83,23 @@ impl Handler for Files {
         })
     }
 
-    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, StatusCode> {
-        assert_eq!(handle, "file");
+    async fn fstat(
+        &mut self,
+        id: u32,
+        handle: russh_sftp::protocol::SftpHandle,
+    ) -> Result<Attrs, StatusCode> {
+        assert_eq!(handle.as_bytes(), b"file");
         Ok(attrs(id))
     }
 
     async fn read(
         &mut self,
         id: u32,
-        handle: String,
+        handle: russh_sftp::protocol::SftpHandle,
         offset: u64,
         len: u32,
     ) -> Result<Data, StatusCode> {
-        assert_eq!(handle, "file");
+        assert_eq!(handle.as_bytes(), b"file");
         assert!(len >= 2);
         let bytes = BYTES
             .get(offset as usize..offset as usize + 2)
@@ -102,8 +110,12 @@ impl Handler for Files {
         })
     }
 
-    async fn close(&mut self, _: u32, handle: String) -> Result<Status, StatusCode> {
-        if handle == "file" {
+    async fn close(
+        &mut self,
+        _: u32,
+        handle: russh_sftp::protocol::SftpHandle,
+    ) -> Result<Status, StatusCode> {
+        if handle.as_bytes() == b"file" {
             let _ = self.events.send("file close");
         }
         Err(StatusCode::Ok)

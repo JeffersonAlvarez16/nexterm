@@ -247,7 +247,7 @@ impl Worker {
         // Snapshot the acknowledged writes by handle before closing; the name
         // may already have been replaced or may change before publication.
         let stamp = sftp
-            .fstat(handle.as_str())
+            .fstat(&handle)
             .await
             .ok()
             .and_then(|reply| overwrite::FileStamp::from_attrs(&reply.attrs));
@@ -276,7 +276,7 @@ impl Worker {
         &mut self,
         sftp: &RawSftpSession,
         version: &Version,
-        handle: &str,
+        handle: &russh_sftp::protocol::SftpHandle,
     ) -> Result<u64, Code> {
         self.active()?;
         let initial = self.params.size.min(MAX_CHUNK as u64) as u32;

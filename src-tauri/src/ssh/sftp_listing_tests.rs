@@ -94,7 +94,7 @@ async fn read(peer: &mut DuplexStream) -> u32 {
     let Packet::ReadDir(read) = request(peer).await else {
         panic!("expected READDIR")
     };
-    assert_eq!(read.handle, "dir");
+    assert_eq!(read.handle.as_bytes(), b"dir");
     read.id
 }
 
@@ -103,7 +103,7 @@ async fn read_eof_and_close(peer: &mut DuplexStream) {
         match request(peer).await {
             Packet::ReadDir(read) => status(peer, read.id, StatusCode::Eof).await,
             Packet::Close(close) => {
-                assert_eq!(close.handle, "dir");
+                assert_eq!(close.handle.as_bytes(), b"dir");
                 status(peer, close.id, StatusCode::Ok).await;
                 break;
             }
@@ -307,13 +307,15 @@ async fn cancelled_channel_open_sends_close_after_late_confirmation() {
         async fn channel_open_session(
             &mut self,
             channel: russh::Channel<server::Msg>,
+            reply: server::ChannelOpenHandle,
             _: &mut server::Session,
-        ) -> Result<bool, Self::Error> {
+        ) -> Result<(), Self::Error> {
             self.opened.send(channel.id()).unwrap();
             if let Some(release) = self.release.take() {
                 release.await.unwrap();
             }
-            Ok(true)
+            reply.accept().await;
+            Ok(())
         }
 
         async fn channel_close(
@@ -331,12 +333,15 @@ async fn cancelled_channel_open_sends_close_after_late_confirmation() {
     impl client::Handler for Client {
         type Error = russh::Error;
 
-        async fn check_server_key(&mut self, key: &keys::PublicKey) -> Result<bool, Self::Error> {
-            Ok(key == &self.0)
+        async fn check_server_key(
+            &mut self,
+            key: &keys::PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            crate::ssh::known_hosts::verify_fixture_key(key, &self.0)
         }
     }
 
-    let key = keys::PrivateKey::random(&mut rand::rngs::OsRng, keys::Algorithm::Ed25519).unwrap();
+    let key = keys::PrivateKey::random(&mut ssh_rand::rng(), keys::Algorithm::Ed25519).unwrap();
     let client = Client(key.public_key().clone());
     let config = Arc::new(server::Config {
         keys: vec![key],

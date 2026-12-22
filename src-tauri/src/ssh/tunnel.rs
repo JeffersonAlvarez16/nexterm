@@ -385,11 +385,10 @@ pub(crate) async fn start_remote_forward<H: russh::client::Handler>(
     );
 
     let result = {
-        let mut ssh = ssh_request(start_cancel, limit, async { Ok(ssh_handle.write().await) })
+        // Preserve serialization of remote forward setup against disconnect.
+        let ssh = ssh_request(start_cancel, limit, async { Ok(ssh_handle.write().await) })
             .await
             .map_err(RemoteStartError::Other)?;
-        // russh 0.50 requires &mut self for this request, so readers can
-        // still wait up to the request deadline for the write lock.
         ssh_request(session_cancel, limit, async {
             ssh.tcpip_forward(&bind_addr, u32::from(bind_port))
                 .await
@@ -1103,9 +1102,11 @@ mod tests {
         async fn channel_open_session(
             &mut self,
             _: russh::Channel<server::Msg>,
+            reply: server::ChannelOpenHandle,
             _: &mut server::Session,
-        ) -> Result<bool, Self::Error> {
-            Ok(true)
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
         }
     }
 
@@ -1114,8 +1115,11 @@ mod tests {
     impl client::Handler for ForwardClient {
         type Error = russh::Error;
 
-        async fn check_server_key(&mut self, key: &keys::PublicKey) -> Result<bool, Self::Error> {
-            Ok(key == &self.0)
+        async fn check_server_key(
+            &mut self,
+            key: &keys::PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            crate::ssh::known_hosts::verify_fixture_key(key, &self.0)
         }
 
         async fn server_channel_open_forwarded_tcpip(
@@ -1125,6 +1129,7 @@ mod tests {
             port: u32,
             origin: &str,
             origin_port: u32,
+            reply: client::ChannelOpenHandle,
             session: &mut client::Session,
         ) -> Result<(), Self::Error> {
             self.1
@@ -1134,6 +1139,7 @@ mod tests {
                     port,
                     origin,
                     origin_port,
+                    reply,
                     session,
                 )
                 .await
@@ -1152,7 +1158,7 @@ mod tests {
     impl ForwardTest {
         async fn new(stalled: Option<ForwardRequest>) -> Self {
             let key =
-                keys::PrivateKey::random(&mut rand::rngs::OsRng, keys::Algorithm::Ed25519).unwrap();
+                keys::PrivateKey::random(&mut ssh_rand::rng(), keys::Algorithm::Ed25519).unwrap();
             let (handler, _, _, registry, _) =
                 crate::ssh::handler::SshClientHandler::new("test.invalid".into(), 22);
             let client = ForwardClient(key.public_key().clone(), handler);

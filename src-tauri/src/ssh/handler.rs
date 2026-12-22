@@ -15,7 +15,7 @@ use std::sync::Arc;
 use russh::client::DisconnectReason;
 use russh::client::Handler;
 use russh::client::Msg;
-use russh::keys::ssh_key::PublicKey;
+use russh::keys::PublicKeyOrCertificate;
 use russh::{Channel, ChannelId};
 use tokio::sync::{mpsc, oneshot, Mutex};
 
@@ -43,6 +43,7 @@ pub struct SshClientHandler {
     /// Host and port for known_hosts lookup
     pub host: String,
     pub port: u16,
+    pub(super) host_verifier: Option<known_hosts::HostVerifier>,
 
     /// Bridge for host key verification dialog with frontend
     pub host_key_bridge: HostKeyVerificationBridge,
@@ -90,6 +91,7 @@ impl SshClientHandler {
         let handler = Self {
             host,
             port,
+            host_verifier: None,
             host_key_bridge: HostKeyVerificationBridge {
                 request_tx: Some(request_tx),
                 response_rx: Some(response_rx),
@@ -129,14 +131,13 @@ impl Handler for SshClientHandler {
     /// bridges to the frontend for user decision.
     async fn check_server_key(
         &mut self,
-        server_public_key: &PublicKey,
+        presented: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        let status = known_hosts::verify_host_key(&self.host, self.port, server_public_key)
-            .map_err(|e| {
-                russh::Error::Keys(russh::keys::Error::from(std::io::Error::other(
-                    e.to_string(),
-                )))
-            })?;
+        let status = self
+            .host_verifier
+            .as_ref()
+            .ok_or_else(|| known_hosts::refusal_error("Host verifier was not configured"))?
+            .verify(presented)?;
 
         match &status {
             HostKeyStatus::Trusted => {
@@ -145,7 +146,9 @@ impl Handler for SshClientHandler {
             }
             HostKeyStatus::Revoked => {
                 self.last_host_key_status = Some(status);
-                Ok(false)
+                Err(known_hosts::refusal_error(
+                    "Host key or its signing CA is revoked",
+                ))
             }
             HostKeyStatus::Unknown { .. } | HostKeyStatus::Changed { .. } => {
                 // Need user confirmation — bridge to frontend
@@ -175,13 +178,14 @@ impl Handler for SshClientHandler {
                             Ok(true)
                         }
                         Ok(HostKeyVerificationResponse::AcceptAndSave) => {
-                            // Save to known_hosts
+                            let server_public_key = presented.public_key();
+                            // Save a plain key pin, never a CA or certificate.
                             match &status {
                                 HostKeyStatus::Unknown { .. } => {
                                     if let Err(e) = known_hosts::add_host_key(
                                         &self.host,
                                         self.port,
-                                        server_public_key,
+                                        &server_public_key,
                                     ) {
                                         tracing::error!("Failed to save host key: {e}");
                                     }
@@ -190,7 +194,7 @@ impl Handler for SshClientHandler {
                                     if let Err(e) = known_hosts::update_host_key(
                                         &self.host,
                                         self.port,
-                                        server_public_key,
+                                        &server_public_key,
                                     ) {
                                         tracing::error!("Failed to update host key: {e}");
                                     }
@@ -225,6 +229,7 @@ impl Handler for SshClientHandler {
         connected_port: u32,
         originator_address: &str,
         originator_port: u32,
+        reply: russh::client::ChannelOpenHandle,
         _session: &mut russh::client::Session,
     ) -> Result<(), Self::Error> {
         tracing::debug!(
@@ -244,6 +249,7 @@ impl Handler for SshClientHandler {
 
         match entry {
             Some(entry) => {
+                reply.accept().await;
                 // Spawn a task to handle the connection
                 let orig_addr = originator_address.to_string();
                 tokio::spawn(async move {
@@ -256,8 +262,9 @@ impl Handler for SshClientHandler {
                 tracing::warn!(
                     "No remote forward registered for {connected_address}:{connected_port}, ignoring"
                 );
-                // Close the channel — we don't know what to do with it
-                let _ = channel.eof().await;
+                reply
+                    .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
                 Ok(())
             }
         }

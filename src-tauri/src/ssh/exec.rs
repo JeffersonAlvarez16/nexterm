@@ -542,10 +542,12 @@ mod tests {
         async fn channel_open_session(
             &mut self,
             channel: russh::Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
             _: &mut russh::server::Session,
-        ) -> Result<bool, Self::Error> {
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
             self.opened.send(channel.id()).await.unwrap();
-            Ok(true)
+            Ok(())
         }
 
         async fn channel_close(
@@ -565,9 +567,9 @@ mod tests {
 
         async fn check_server_key(
             &mut self,
-            key: &russh::keys::PublicKey,
+            key: &russh::keys::PublicKeyOrCertificate,
         ) -> Result<bool, Self::Error> {
-            Ok(key == &self.0)
+            crate::ssh::known_hosts::verify_fixture_key(key, &self.0)
         }
     }
 
@@ -583,7 +585,7 @@ mod tests {
         async fn open() -> Self {
             use russh::{client, keys, server};
             let key =
-                keys::PrivateKey::random(&mut rand::rngs::OsRng, keys::Algorithm::Ed25519).unwrap();
+                keys::PrivateKey::random(&mut ssh_rand::rng(), keys::Algorithm::Ed25519).unwrap();
             let handler = TestClient(key.public_key().clone());
             let config = std::sync::Arc::new(server::Config {
                 keys: vec![key],
@@ -619,7 +621,7 @@ mod tests {
         async fn output_then_eof(&self) {
             let server = self.server.handle();
             server
-                .data(self.id, russh::CryptoVec::from_slice(b"done\n"))
+                .data(self.id, tokio_util::bytes::Bytes::from_static(b"done\n"))
                 .await
                 .unwrap();
             server.eof(self.id).await.unwrap();

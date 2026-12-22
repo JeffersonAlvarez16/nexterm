@@ -193,7 +193,7 @@ pub async fn open_sftp(
     .await?;
 
     // Set a longer timeout for operations (30 seconds)
-    sftp.set_timeout(30).await;
+    sftp.set_timeout(30);
 
     Ok(Arc::new(sftp))
 }
@@ -688,8 +688,8 @@ const UPLOAD_FLAGS: OpenFlags = OpenFlags::CREATE
     .union(OpenFlags::WRITE);
 
 enum TransferFile<'a> {
-    Sequential(SftpFile),
-    Pipeline(&'a BulkSession, String),
+    Sequential(Box<SftpFile>),
+    Pipeline(&'a BulkSession, russh_sftp::protocol::SftpHandle),
 }
 
 fn check_transfer_cancelled(cancel: &CancellationToken) -> Result<(), AppError> {
@@ -730,7 +730,7 @@ impl<'a> TransferFile<'a> {
             None => sftp
                 .open_with_flags_and_attributes(path, flags, attrs)
                 .await
-                .map(Self::Sequential),
+                .map(|file| Self::Sequential(Box::new(file))),
         }
         .map_err(|e| AppError::Sftp(format!("Failed to open remote file '{path}': {e}")))
     }

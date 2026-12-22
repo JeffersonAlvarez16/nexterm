@@ -542,10 +542,12 @@ mod output_tests {
         async fn channel_open_session(
             &mut self,
             channel: russh::Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
             _: &mut russh::server::Session,
-        ) -> Result<bool, Self::Error> {
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
             self.0.send(channel).await.unwrap();
-            Ok(true)
+            Ok(())
         }
     }
 
@@ -556,9 +558,9 @@ mod output_tests {
 
         async fn check_server_key(
             &mut self,
-            key: &russh::keys::PublicKey,
+            key: &russh::keys::PublicKeyOrCertificate,
         ) -> Result<bool, Self::Error> {
-            Ok(key == &self.0)
+            crate::ssh::known_hosts::verify_fixture_key(key, &self.0)
         }
     }
 
@@ -576,7 +578,7 @@ mod output_tests {
             use russh::{client, keys, server};
 
             let key =
-                keys::PrivateKey::random(&mut rand::rngs::OsRng, keys::Algorithm::Ed25519).unwrap();
+                keys::PrivateKey::random(&mut ssh_rand::rng(), keys::Algorithm::Ed25519).unwrap();
             let client = TerminalTestClient(key.public_key().clone());
             let config = Arc::new(server::Config {
                 keys: vec![key],
@@ -712,11 +714,17 @@ mod output_tests {
             // Write directly into the server session so its first SSH message
             // fills the cap. Channel::data would split into 8 KiB copy buffers.
             server
-                .data(terminal.peer.id(), russh::CryptoVec::from_slice(&redraw))
+                .data(
+                    terminal.peer.id(),
+                    tokio_util::bytes::Bytes::copy_from_slice(&redraw),
+                )
                 .await
                 .unwrap();
             server
-                .data(terminal.peer.id(), russh::CryptoVec::from_slice(echo))
+                .data(
+                    terminal.peer.id(),
+                    tokio_util::bytes::Bytes::from_static(echo),
+                )
                 .await
                 .unwrap();
             // Start the deadline check after observing the first full batch, not
@@ -766,7 +774,7 @@ mod output_tests {
     #[tokio::test]
     async fn session_disconnect_flushes_buffered_terminal_output() {
         use crate::state::{SessionHandle, SessionState};
-        use russh::keys::ssh_encoding::Decode;
+        use russh::keys::ssh_encoding::{Decode, Decoder};
 
         let id = uuid::Uuid::new_v4();
         let mut session = SessionHandle {
@@ -805,7 +813,8 @@ mod output_tests {
             id,
             TerminalChannelHandle {
                 id,
-                channel_id: russh::ChannelId::decode(&mut &[0; 4][..]).unwrap(),
+                channel_id: russh::ChannelId::decode(&mut Decoder::new(&[0; 4][..]).unwrap())
+                    .unwrap(),
                 command_tx,
                 reader_task: Some(reader_task),
                 cols: 80,

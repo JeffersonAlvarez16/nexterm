@@ -88,36 +88,56 @@ impl Handler for Server {
         }
         disk.files.insert(path.clone(), Vec::new());
         disk.actions.push("open");
-        Ok(Handle { id, handle: path })
+        Ok(Handle {
+            id,
+            handle: path.into(),
+        })
     }
 
     async fn write(
         &mut self,
         _: u32,
-        path: String,
+        path: russh_sftp::protocol::SftpHandle,
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, StatusCode> {
         let mut disk = self.disk.lock().unwrap();
-        let file = disk.files.get_mut(&path).unwrap();
+        let file = disk
+            .files
+            .get_mut(std::str::from_utf8(path.as_bytes()).unwrap())
+            .unwrap();
         assert_eq!(offset, file.len() as u64);
         file.extend(data);
         disk.actions.push("write");
         Err(StatusCode::Ok)
     }
 
-    async fn close(&mut self, _: u32, path: String) -> Result<Status, StatusCode> {
+    async fn close(
+        &mut self,
+        _: u32,
+        path: russh_sftp::protocol::SftpHandle,
+    ) -> Result<Status, StatusCode> {
         let mut disk = self.disk.lock().unwrap();
         disk.actions.push("close");
         if self.replace_stage {
-            disk.files.insert(path, b"bad".to_vec());
+            disk.files.insert(
+                String::from_utf8(path.into_bytes()).unwrap(),
+                b"bad".to_vec(),
+            );
         }
         Err(StatusCode::Ok)
     }
 
-    async fn fstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+    async fn fstat(
+        &mut self,
+        id: u32,
+        path: russh_sftp::protocol::SftpHandle,
+    ) -> Result<Attrs, StatusCode> {
         let disk = self.disk.lock().unwrap();
-        let file = disk.files.get(&path).ok_or(StatusCode::NoSuchFile)?;
+        let file = disk
+            .files
+            .get(std::str::from_utf8(path.as_bytes()).unwrap())
+            .ok_or(StatusCode::NoSuchFile)?;
         Ok(attrs(id, file.len(), 1, 0o100600))
     }
 

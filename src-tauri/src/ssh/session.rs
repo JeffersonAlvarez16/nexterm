@@ -19,7 +19,7 @@ use crate::profile::{
     AuthMethodConfig, ConnectionProfile, JumpAuthConfig, ProxyJumpConfig, UserCredential,
 };
 use crate::ssh::handler::SshClientHandler;
-use crate::ssh::keys;
+use crate::ssh::{keys, known_hosts::HostVerifier};
 use crate::state::{
     HostKeyStatus, HostKeyVerificationRequest, HostKeyVerificationResponse,
     KeyboardInteractiveChallengeRequest, KeyboardInteractivePrompt, KeyboardInteractiveResponse,
@@ -119,11 +119,28 @@ pub(crate) fn validate_ki_responses(
 /// detected promptly instead of hanging until the next write. Both code paths
 /// MUST share these settings — that is the whole point of this function.
 pub(crate) fn build_client_config() -> russh::client::Config {
+    let mut preferred = russh::Preferred::DEFAULT;
+    // Keep the legacy MACs last for servers that needed them with russh 0.50.
+    preferred
+        .mac
+        .to_mut()
+        .extend([russh::mac::HMAC_SHA1_ETM, russh::mac::HMAC_SHA1]);
     russh::client::Config {
+        preferred,
         keepalive_interval: Some(Duration::from_secs(KEEPALIVE_INTERVAL_SECS)),
         keepalive_max: MAX_KEEPALIVE_FAILURES,
         ..Default::default()
     }
+}
+
+pub(crate) fn configure_host_verification(
+    host: &str,
+    port: u16,
+) -> Result<(russh::client::Config, HostVerifier), AppError> {
+    let verifier = HostVerifier::load(host, port)?;
+    let mut config = build_client_config();
+    verifier.enable_certificates(&mut config.preferred);
+    Ok((config, verifier))
 }
 
 // ─── ProxyJump / Bastion ────────────────────────────────
@@ -157,7 +174,7 @@ pub struct BastionConnection {
 ///
 /// SECURITY (MITM-critical): the bastion is a real SSH server, so its host key
 /// is verified against the SAME `known_hosts` store used for every normal host
-/// via [`crate::ssh::known_hosts::verify_host_key`]. We do NOT blind-accept the
+/// via the shared [`HostVerifier`]. We do NOT blind-accept the
 /// bastion's key. Because the jump-host picker UI is a separate (deferred)
 /// slice, there is no interactive prompt to bridge to yet, so this handler
 /// follows the exact security model of `test_connection`: it only proceeds when
@@ -165,8 +182,7 @@ pub struct BastionConnection {
 /// `Unknown` / `Changed` / `Revoked`. The user trusts a bastion's key by
 /// connecting to it directly once, just like any other host.
 pub struct BastionHandler {
-    host: String,
-    port: u16,
+    verifier: HostVerifier,
     /// Captured verification result so `prepare_bastion_channel` can produce a
     /// precise error message after the handshake (e.g. "key not trusted yet").
     status: Arc<std::sync::Mutex<Option<HostKeyStatus>>>,
@@ -177,22 +193,13 @@ impl russh::client::Handler for BastionHandler {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &russh::keys::ssh_key::PublicKey,
+        presented: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        // Same verification path as normal hosts — never blind-accept.
-        match crate::ssh::known_hosts::verify_host_key(&self.host, self.port, server_public_key) {
-            Ok(status) => {
-                let trusted = matches!(status, HostKeyStatus::Trusted);
-                *self.status.lock().unwrap() = Some(status);
-                // Returning false aborts the handshake → no auth is attempted
-                // against an unverified bastion.
-                Ok(trusted)
-            }
-            Err(_) => {
-                *self.status.lock().unwrap() = None;
-                Ok(false)
-            }
-        }
+        // No prompt or authentication against an unverified bastion.
+        let status = self.verifier.verify(presented)?;
+        let trusted = matches!(status, HostKeyStatus::Trusted);
+        *self.status.lock().unwrap() = Some(status);
+        Ok(trusted)
     }
 }
 
@@ -270,14 +277,13 @@ pub(crate) async fn authenticate_bastion(
     typed: Option<&zeroize::Zeroizing<String>>,
     stored: StoredAuthSecret,
 ) -> Result<(russh::client::Handle<BastionHandler>, bool), AppError> {
-    let config = build_client_config();
+    let (config, verifier) = configure_host_verification(&jump.host, jump.port)?;
     let addr = (jump.host.as_str(), jump.port);
 
     let hk_status: Arc<std::sync::Mutex<Option<HostKeyStatus>>> =
         Arc::new(std::sync::Mutex::new(None));
     let handler = BastionHandler {
-        host: jump.host.clone(),
-        port: jump.port,
+        verifier,
         status: Arc::clone(&hk_status),
     };
 
@@ -448,7 +454,7 @@ pub(crate) fn agent_pin_matches(key: &russh::keys::ssh_key::PublicKey, pin: &str
         return true;
     }
     let comment = key.comment();
-    !comment.is_empty() && comment == pin
+    !comment.is_empty() && comment.as_bytes() == pin.as_bytes()
 }
 
 /// Pure selection: from the agent's reported `identities`, choose which ones to
@@ -623,11 +629,13 @@ pub fn prepare_connection(
 /// calling this. `check_server_key` runs inside `russh::client::connect[_stream]`
 /// and will block the handshake until the user responds via the oneshot channel.
 pub async fn do_handshake(
-    handshake: HandshakeHandle,
+    mut handshake: HandshakeHandle,
     profile: &ConnectionProfile,
     bastion: Option<BastionConnection>,
 ) -> Result<SessionHandle, AppError> {
-    let config = Arc::new(build_client_config());
+    let (config, verifier) = configure_host_verification(&profile.host, profile.port)?;
+    handshake.handler.host_verifier = Some(verifier);
+    let config = Arc::new(config);
 
     // Transport selection is driven by the pure, unit-tested decision helper so
     // production and tests agree on exactly one rule: a bastion ⇒ stream path,
@@ -731,7 +739,7 @@ pub async fn authenticate(
 
     handle.state = SessionState::Authenticating;
 
-    // russh 0.50 auth methods return AuthResult (not bool); .success() converts.
+    // Only complete authentication is success; partial success needs another method.
     let authenticated = match auth {
         AuthMethod::Password(password) => ssh
             .authenticate_password(username, &*password)
@@ -951,6 +959,18 @@ where
         .await
         .map_err(|e| AppError::Agent(format!("failed to list agent identities: {e}")))?;
 
+    // Keep the plain-key auth path. Agent certificates need a different SSH
+    // request; never silently offer a certificate's subject as a plain identity.
+    let identities: Vec<_> = identities
+        .into_iter()
+        .filter_map(|identity| match identity {
+            russh::keys::agent::AgentIdentity::PublicKey { mut key, comment } => {
+                key.set_comment(comment);
+                Some(key)
+            }
+            russh::keys::agent::AgentIdentity::Certificate { .. } => None,
+        })
+        .collect();
     if identities.is_empty() {
         return Err(AppError::Agent(
             "no identities in agent — add a key with `ssh-add` first".to_string(),
@@ -979,9 +999,6 @@ where
     // `authenticate_publickey_with` takes it by value; the PRIVATE key stays in
     // the agent — russh asks the agent to sign via the `Signer` impl on
     // `AgentClient`, so no secret is ever extracted here.
-    //
-    // russh 0.50: authenticate_publickey_with takes an explicit hash_alg and
-    // returns AuthResult instead of bool.
     for key in selected {
         match ssh
             .authenticate_publickey_with(username, key.clone(), hash_alg, &mut agent)
@@ -1309,6 +1326,88 @@ mod tests {
     }
 
     #[test]
+    fn build_client_config_pins_algorithm_order_and_transport_limits() {
+        let config = build_client_config();
+        let preferred = config.preferred;
+        assert_eq!(
+            preferred.kex.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+            [
+                "mlkem768x25519-sha256",
+                "curve25519-sha256",
+                "curve25519-sha256@libssh.org",
+                "diffie-hellman-group-exchange-sha256",
+                "diffie-hellman-group18-sha512",
+                "diffie-hellman-group17-sha512",
+                "diffie-hellman-group16-sha512",
+                "diffie-hellman-group15-sha512",
+                "diffie-hellman-group14-sha256",
+                "ext-info-c",
+                "ext-info-s",
+                "kex-strict-c-v00@openssh.com",
+                "kex-strict-s-v00@openssh.com",
+            ]
+        );
+        assert_eq!(
+            preferred
+                .key
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [
+                "ssh-ed25519",
+                "ecdsa-sha2-nistp256",
+                "ecdsa-sha2-nistp384",
+                "ecdsa-sha2-nistp521",
+                "rsa-sha2-512",
+                "rsa-sha2-256",
+                "ssh-rsa",
+                "ssh-mldsa44-ed25519",
+                "ssh-mldsa87-p384",
+            ]
+        );
+        assert_eq!(
+            preferred
+                .cipher
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>(),
+            [
+                "chacha20-poly1305@openssh.com",
+                "aes256-gcm@openssh.com",
+                "aes256-ctr",
+                "aes192-ctr",
+                "aes128-ctr"
+            ]
+        );
+        assert_eq!(
+            preferred.mac.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+            [
+                "hmac-sha2-512-etm@openssh.com",
+                "hmac-sha2-256-etm@openssh.com",
+                "hmac-sha2-512",
+                "hmac-sha2-256",
+                "hmac-sha1-etm@openssh.com",
+                "hmac-sha1"
+            ]
+        );
+        assert_eq!(
+            preferred
+                .compression
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>(),
+            ["none", "zlib", "zlib@openssh.com"]
+        );
+        assert_eq!(config.window_size, 2 * 1024 * 1024);
+        assert_eq!(config.maximum_packet_size, 32 * 1024);
+        assert_eq!(config.channel_buffer_size, 100);
+        assert_eq!(config.inactivity_timeout, None);
+        assert_eq!(config.limits.rekey_write_limit, 1 << 30);
+        assert_eq!(config.limits.rekey_read_limit, 1 << 30);
+        assert_eq!(config.limits.rekey_time_limit, Duration::from_secs(3600));
+    }
+
+    #[test]
     fn build_client_config_is_idempotent() {
         // Two invocations must produce structurally identical keepalive settings.
         // `russh::client::Config` does not derive `PartialEq`, so we compare the
@@ -1506,7 +1605,7 @@ mod tests {
         // A key with no comment must not be matched by an empty/whitespace pin —
         // that would silently pin "the first key with a blank comment".
         let key = agent_pubkey([5u8; 32]);
-        assert_eq!(key.comment(), "");
+        assert!(key.comment().is_empty());
         assert!(!agent_pin_matches(&key, ""));
         assert!(!agent_pin_matches(&key, "   "));
     }
@@ -1559,12 +1658,12 @@ mod tests {
         typed: Option<&str>,
     ) -> Result<Option<AuthMethod>, AppError> {
         use crate::profile::{AuthMethodConfig, UserCredential};
-        use russh::keys::ssh_key::{rand_core::OsRng, Algorithm, LineEnding};
+        use russh::keys::ssh_key::{Algorithm, LineEnding};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("id_encrypted");
-        let pem = russh::keys::PrivateKey::random(&mut OsRng, Algorithm::Ed25519)
+        let pem = russh::keys::PrivateKey::random(&mut ssh_rand::rng(), Algorithm::Ed25519)
             .unwrap()
-            .encrypt(&mut OsRng, "right")
+            .encrypt(&mut ssh_rand::rng(), "right")
             .unwrap()
             .to_openssh(LineEnding::LF)
             .unwrap();
