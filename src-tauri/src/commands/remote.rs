@@ -142,6 +142,23 @@ pub async fn disable_remote_access(
 }
 
 #[tauri::command]
+pub async fn reset_remote_access(
+    app: AppHandle,
+    window: Window,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    #[cfg(all(desktop, unix))]
+    {
+        state.remote.repair(&local_data_dir(&app, &window)?).await
+    }
+    #[cfg(not(all(desktop, unix)))]
+    {
+        let _ = (app, window, state);
+        Err(unsupported())
+    }
+}
+
+#[tauri::command]
 pub async fn remote_status(window: Window, state: State<'_, AppState>) -> Result<Value, AppError> {
     #[cfg(all(desktop, unix))]
     {

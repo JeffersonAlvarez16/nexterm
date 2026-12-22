@@ -98,8 +98,6 @@ async fn release_settings_invalid_registry_blocks_enable_and_locked_restore() {
     let state = RemoteAccess::with_store(file_store(&data, Arc::default()));
     let vault = tests::test_vault(&data);
     let settings_path = data.join("remote/settings.json");
-    save_setting(path.parent().unwrap(), true).unwrap();
-    let settings = fs::read(&settings_path).unwrap();
     let valid = paired(Uuid::new_v4());
     let mut oversized = valid.clone();
     oversized.resize(1024 * 1024 + 1, b' ');
@@ -108,6 +106,8 @@ async fn release_settings_invalid_registry_blocks_enable_and_locked_restore() {
         (0o600, b"{corrupt"),
         (0o600, &oversized),
     ] {
+        save_setting(path.parent().unwrap(), true).unwrap();
+        let settings = fs::read(&settings_path).unwrap();
         secure_write_durable(&path, bytes).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
         assert!(state
@@ -120,6 +120,7 @@ async fn release_settings_invalid_registry_blocks_enable_and_locked_restore() {
             )
             .await
             .is_err());
+        assert_eq!(fs::read(&settings_path).unwrap(), settings);
         assert!(state
             .enable(&data, vault.clone(), Default::default())
             .await
@@ -129,7 +130,7 @@ async fn release_settings_invalid_registry_blocks_enable_and_locked_restore() {
         assert_eq!(status["devicesUnavailable"], true);
         assert_eq!(status["enabled"], false);
         assert_eq!(fs::read(&path).unwrap(), bytes);
-        assert_eq!(fs::read(&settings_path).unwrap(), settings);
+        assert!(!load_setting(path.parent().unwrap()).unwrap());
     }
 }
 
@@ -287,4 +288,157 @@ async fn n7_keychain_records_are_cleared_only_after_a_durable_file_commit() {
         assert_eq!(status["devices"], json!([]));
         assert_eq!(legacy.reads.load(Relaxed), 1);
     }
+}
+
+#[tokio::test]
+async fn vault_reset_recovers_damaged_files_but_keeps_pairings_if_vault_cannot_be_removed() {
+    use crate::commands::vault::reset_vault_at;
+    for damaged in ["settings.json", "devices.json"] {
+        let (_dir, data) = data();
+        let parent = data.join("remote");
+        let app = AppState {
+            remote: Arc::new(RemoteAccess::with_store(file_store(&data, Arc::default()))),
+            ..AppState::default()
+        };
+        let registry = paired(Uuid::new_v4());
+        app.remote.store().write(&registry).unwrap();
+        let path = parent.join(damaged);
+        secure_write_durable(&path, b"{corrupt").unwrap();
+        let vault = data.join("vault.json");
+        fs::create_dir(&vault).unwrap();
+        assert!(reset_vault_at(&app, &data).await.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{corrupt");
+        assert_eq!(
+            fs::read(registry_path(&data)).unwrap(),
+            if damaged == "devices.json" {
+                b"{corrupt".as_slice()
+            } else {
+                registry.as_slice()
+            }
+        );
+
+        fs::rename(&vault, data.join("blocked-vault")).unwrap();
+        Vault::create(&data, "remote fixture").unwrap();
+        reset_vault_at(&app, &data).await.unwrap();
+        assert!(!vault.exists());
+        assert!(!load_setting(&parent).unwrap());
+        assert_eq!(fs::read(registry_path(&data)).unwrap(), b"null");
+        let backup = fs::read_dir(&parent)
+            .unwrap()
+            .flatten()
+            .find(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{damaged}.rejected-"))
+            })
+            .unwrap()
+            .path();
+        assert_eq!(fs::metadata(&backup).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::read(backup.join(damaged)).unwrap(), b"{corrupt");
+    }
+}
+
+#[test]
+fn registry_concurrent_reads_and_atomic_replaces_report_no_errors() {
+    use std::{sync::Barrier, thread};
+    let (_dir, data) = data();
+    let store = file_store(&data, Arc::default());
+    let first = paired(Uuid::new_v4());
+    let second = paired(Uuid::new_v4());
+    store.write(&first).unwrap();
+    let path = registry_path(&data);
+    let start = Barrier::new(5);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            // Deliberately emulate an independent writer that cannot take the in-process lock.
+            for n in 0..1500 {
+                secure_write_durable(&path, if n % 2 == 0 { &first } else { &second }).unwrap();
+            }
+        });
+        let readers: Vec<_> = (0..4).map(|_| scope.spawn(|| {
+            start.wait();
+            (0..25_000).filter(|_| !matches!(store.read(), Ok(Some(ref data)) if **data == first || **data == second)).count()
+        })).collect();
+        assert_eq!(
+            readers
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .sum::<usize>(),
+            0
+        );
+    });
+}
+
+#[tokio::test]
+async fn phone_recovery_preserves_a_valid_registry_and_does_not_follow_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let (_dir, data) = data();
+    let parent = data.join("remote");
+    let settings = parent.join("settings.json");
+    let sentinel = data.join("untouched");
+    fs::write(&sentinel, b"untouched").unwrap();
+    let remote = RemoteAccess::with_store(file_store(&data, Arc::default()));
+    let mut registry: serde_json::Value = serde_json::from_slice(&paired(Uuid::new_v4())).unwrap();
+    registry["revoked"] = json!([Uuid::new_v4()]);
+    let bytes = serde_json::to_vec(&registry).unwrap();
+    remote.store().write(&bytes).unwrap();
+    symlink(&sentinel, &settings).unwrap();
+
+    remote.repair(&data).await.unwrap();
+    assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
+    assert_eq!(fs::read(registry_path(&data)).unwrap(), bytes);
+    assert!(!load_setting(&parent).unwrap());
+    assert!(!parent.join("control.sock").exists());
+    let backup = fs::read_dir(&parent)
+        .unwrap()
+        .flatten()
+        .find(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("settings.json.rejected-")
+        })
+        .unwrap()
+        .path();
+    assert_eq!(fs::metadata(&backup).unwrap().mode() & 0o777, 0o700);
+    assert_eq!(
+        fs::read_link(backup.join("settings.json")).unwrap(),
+        sentinel
+    );
+
+    secure_write_durable(&registry_path(&data), b"{corrupt").unwrap();
+    remote.repair(&data).await.unwrap();
+    assert_eq!(fs::read(registry_path(&data)).unwrap(), b"null");
+    assert!(!load_setting(&parent).unwrap());
+    assert!(!parent.join("control.sock").exists());
+}
+
+#[tokio::test]
+async fn running_listener_still_closes_on_real_registry_corruption() {
+    let (_dir, data) = data();
+    let remote = RemoteAccess::with_store(file_store(&data, Arc::default()));
+    remote.store().write(&paired(Uuid::new_v4())).unwrap();
+    remote
+        .enable(&data, tests::test_vault(&data), Default::default())
+        .await
+        .unwrap();
+    let socket = data.join("remote/control.sock");
+    let mut phone = UnixStream::connect(&socket).await.unwrap();
+    secure_write_durable(&registry_path(&data), b"{corrupt").unwrap();
+    let closed = tokio::time::timeout(
+        Duration::from_secs(4),
+        tokio::io::AsyncReadExt::read(&mut phone, &mut [0u8]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(closed.unwrap(), 0);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while socket.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(fs::read(registry_path(&data)).unwrap(), b"{corrupt");
 }

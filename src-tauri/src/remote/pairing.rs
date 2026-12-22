@@ -101,6 +101,8 @@ pub(crate) struct RemoteStatus {
         skip_serializing_if = "std::ops::Not::not"
     )]
     settings_unavailable: bool,
+    #[serde(rename = "disablePending", skip_serializing_if = "std::ops::Not::not")]
+    disable_pending: bool,
     #[serde(
         rename = "devicesUnavailable",
         skip_serializing_if = "std::ops::Not::not"
@@ -429,6 +431,7 @@ pub(super) fn status(
     gate: Option<Arc<Gate>>,
     registry: Result<Option<Registry>, AppError>,
     settings_unavailable: bool,
+    disable_pending: bool,
     unlocked: bool,
 ) -> RemoteStatus {
     let state = gate.as_ref().and_then(|g| g.state().ok());
@@ -462,6 +465,7 @@ pub(super) fn status(
     RemoteStatus {
         devices_unavailable,
         settings_unavailable,
+        disable_pending,
         revoked,
         terminals: live.map_or_else(Vec::new, |g| g.terminal_ui.terminals()),
         enabled: state.is_some(),

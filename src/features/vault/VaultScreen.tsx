@@ -26,6 +26,7 @@ function LockedRemoteNotice() {
   const { t } = useI18n();
   const available = useRemoteAvailability();
   const [enabled, setEnabled] = useState(false);
+  const [disablePending, setDisablePending] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
 
@@ -34,9 +35,12 @@ function LockedRemoteNotice() {
     let mounted = true;
     let timer: number;
     async function refresh() {
-      const status = await tauriInvoke<{ enabled: boolean }>("remote_status").catch(() => undefined);
+      const status = await tauriInvoke<{ enabled: boolean; disablePending?: boolean }>("remote_status").catch(() => undefined);
       if (!mounted) return;
-      if (status) setEnabled(status.enabled === true);
+      if (status) {
+        setEnabled(status.enabled === true);
+        setDisablePending(status.disablePending === true);
+      }
       // Startup can restore the listener after the first status read.
       timer = window.setTimeout(refresh, 1000);
     }
@@ -46,10 +50,11 @@ function LockedRemoteNotice() {
 
   async function disable() {
     setBusy(true);
-    setError(false);
     try {
       await tauriInvoke("disable_remote_access");
       setEnabled(false);
+      setDisablePending(false);
+      setError(false);
     } catch {
       setError(true);
     } finally {
@@ -57,16 +62,15 @@ function LockedRemoteNotice() {
     }
   }
 
-  if (!available || (!enabled && !error)) return null;
+  const retry = error || disablePending;
+  if (!available || (!enabled && !retry)) return null;
   return (
     <div className="vault-remote-notice">
-      {enabled && <>
-        <p>{t("remote.lockedNotice")}</p>
-        <Button type="button" size="sm" variant="secondary" disabled={busy} onClick={() => void disable()}>
-          {t("remote.turnOff")}
-        </Button>
-      </>}
-      {error && <p role="alert">{t("remote.disableError")}</p>}
+      {enabled && <p>{t("remote.lockedNotice")}</p>}
+      {retry && <p role="alert">{t("remote.disableError")}</p>}
+      <Button type="button" size="sm" variant="secondary" disabled={busy} onClick={() => void disable()}>
+        {t(retry ? "remote.retryDisable" : "remote.turnOff")}
+      </Button>
     </div>
   );
 }

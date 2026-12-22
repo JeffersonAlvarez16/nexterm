@@ -269,6 +269,7 @@ async fn release_settings_rejects_unsafe_input_without_rewriting_and_leaves_agen
         assert_eq!(fs::metadata(&settings).unwrap().mode() & 0o777, mode);
     }
     fs::write(&settings, br#"{"enabled":false}"#).unwrap();
+    state.disable(&data).await.unwrap();
     state
         .enable(&data, vault, Default::default())
         .await
@@ -306,4 +307,60 @@ async fn release_settings_audits_enable_disable_with_no_user_data() {
             json!({"event":event,"device":null,"session":null,"result":"ok"})
         );
     }
+}
+
+#[tokio::test]
+async fn enable_after_durability_warning_stays_live_and_disable_reports_warning() {
+    let (_scratch, data) = data();
+    let vault = test_vault(&data);
+    let state = RemoteAccess::default();
+    let parent = data.join("remote");
+    crate::fs_secure::fail_next_parent_sync_for_test();
+    let result = state.enable(&data, vault, Default::default()).await;
+    if result.is_err() {
+        assert!(!load_setting(&parent).unwrap());
+    }
+    result.unwrap();
+    assert!(UnixStream::connect(parent.join("control.sock"))
+        .await
+        .is_ok());
+    crate::fs_secure::fail_next_parent_sync_for_test();
+    assert!(state.disable(&data).await.is_err());
+    assert!(!parent.join("control.sock").exists());
+    assert!(!load_setting(&parent).unwrap());
+}
+
+#[tokio::test]
+async fn disable_ignores_an_owned_stale_regular_stage_but_reports_an_unsafe_one() {
+    let (_scratch, data) = data();
+    let vault = test_vault(&data);
+    let state = RemoteAccess::default();
+    let parent = data.join("remote");
+    let stage = parent.join("settings.json.tmp");
+    state
+        .enable(&data, vault.clone(), Default::default())
+        .await
+        .unwrap();
+    fs::write(&stage, b"stale").unwrap();
+    fs::set_permissions(&stage, fs::Permissions::from_mode(0o400)).unwrap();
+    state.disable(&data).await.unwrap();
+    assert!(!load_setting(&parent).unwrap());
+    assert!(!parent.join("control.sock").exists());
+
+    state
+        .enable(&data, vault.clone(), Default::default())
+        .await
+        .unwrap();
+    // This distinct node is not eligible for use as a staging file.
+    fs::rename(&stage, parent.join("saved-stage")).unwrap();
+    symlink("untouched", &stage).unwrap();
+    assert!(state.disable(&data).await.is_err());
+    assert!(load_setting(&parent).unwrap());
+    assert!(!parent.join("control.sock").exists());
+    let status = serde_json::to_value(state.status(&vault).await).unwrap();
+    assert_eq!(status["disablePending"], true);
+    fs::rename(&stage, parent.join("saved-symlink")).unwrap();
+    state.disable(&data).await.unwrap();
+    assert!(!load_setting(&parent).unwrap());
+    assert!(serde_json::to_value(state.status(&vault).await).unwrap()["disablePending"].is_null());
 }

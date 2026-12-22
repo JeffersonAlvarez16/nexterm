@@ -405,21 +405,23 @@ async fn n6_publish_tracks_capabilities_conflicts_and_lost_result() {
             assert_eq!(snapshot.target.as_ref(), Some(&existing));
             assert_eq!(snapshot.actions, actions);
         }
-        desktop.assert_audit(
-            "sftp.upload",
-            device.id,
-            a,
-            &[
-                "ok",
-                "EXISTS",
-                "EXISTS",
-                "EXISTS",
-                "OUTCOME_UNKNOWN",
-                "EXISTS",
-                if extensions { "cleanup_warning" } else { "ok" },
-                "EXISTS",
-            ],
-        );
+        desktop
+            .assert_audit(
+                "sftp.upload",
+                device.id,
+                a,
+                &[
+                    "ok",
+                    "EXISTS",
+                    "EXISTS",
+                    "EXISTS",
+                    "OUTCOME_UNKNOWN",
+                    "EXISTS",
+                    if extensions { "cleanup_warning" } else { "ok" },
+                    "EXISTS",
+                ],
+            )
+            .await;
     }
 }
 

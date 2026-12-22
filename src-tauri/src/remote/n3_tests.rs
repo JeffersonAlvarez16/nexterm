@@ -77,7 +77,8 @@ impl Desktop {
             .unwrap();
     }
 
-    fn assert_audit(&self, event: &str, device: Uuid, session: Value, results: &[&str]) {
+    async fn assert_audit(&self, event: &str, device: Uuid, session: Value, results: &[&str]) {
+        self.app.remote.audit.get().unwrap().drain().await;
         let bytes = fs::read_to_string(self.data.join("remote/phone-audit.jsonl")).unwrap();
         let found: Vec<_> = bytes
             .lines()
@@ -345,7 +346,9 @@ async fn n3_invitation_qr_double_redemption_and_denial() {
     fatal(&mut b, "PAIRING_EXPIRED").await;
     desktop.decide_pairing(invite.id, false).await.unwrap();
     fatal(&mut a, "PAIRING_DENIED").await;
-    desktop.assert_audit("pairing", denied, Value::Null, &["denied"]);
+    desktop
+        .assert_audit("pairing", denied, Value::Null, &["denied"])
+        .await;
     let mut later = desktop.peer().await;
     send(&mut later, json!({"type":"pair.start","desktopId":invite.desktop,"inviteId":invite.id,"deviceId":Uuid::new_v4(),"name":"Phone","clientNonce":B64.encode([0; 32])})).await;
     fatal(&mut later, "PAIRING_EXPIRED").await;
@@ -698,14 +701,20 @@ async fn n3_auth_timeout_and_revocation_terminate_peers_and_persist() {
     let mut later = desktop.peer().await;
     send(&mut later, device.start()).await;
     fatal(&mut later, "DEVICE_REVOKED").await;
-    desktop.assert_audit("pairing", device.id, Value::Null, &["allowed"]);
-    desktop.assert_audit(
-        "authenticate",
-        device.id,
-        Value::Null,
-        &["TIMEOUT", "ok", "DEVICE_REVOKED"],
-    );
-    desktop.assert_audit("revoke", device.id, Value::Null, &["ok"]);
+    desktop
+        .assert_audit("pairing", device.id, Value::Null, &["allowed"])
+        .await;
+    desktop
+        .assert_audit(
+            "authenticate",
+            device.id,
+            Value::Null,
+            &["TIMEOUT", "ok", "DEVICE_REVOKED"],
+        )
+        .await;
+    desktop
+        .assert_audit("revoke", device.id, Value::Null, &["ok"])
+        .await;
 }
 
 #[tokio::test]
@@ -824,6 +833,26 @@ async fn n9_sessions_list_classifies_protected_sessions() {
 }
 
 #[tokio::test]
+async fn first_terminal_credit_does_not_wait_for_audit_disk() {
+    let desktop = Desktop::new().await;
+    let device = desktop.pair().await;
+    let (_, _ssh, _) = fixture(&desktop, None, false).await;
+    let mut phone = authenticate(&desktop, &device).await;
+    let alias = terminal_alias(&mut phone).await;
+    let audit = desktop.app.remote.audit.get().unwrap();
+    audit.delay_ms.store(350, Ordering::Relaxed);
+    let start = tokio::time::Instant::now();
+    send(&mut phone, terminal_open("open", &alias)).await;
+    opened_terminal(&mut phone, "open").await;
+    let elapsed = start.elapsed();
+    audit.delay_ms.store(0, Ordering::Relaxed);
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "PTY credit waited {elapsed:?}"
+    );
+}
+
+#[tokio::test]
 async fn n9_protected_terminals_open_without_desktop_interaction() {
     for env in [Some(crate::profile::Environment::Production), None] {
         let desktop = Desktop::new().await;
@@ -846,8 +875,12 @@ async fn n9_protected_terminals_open_without_desktop_interaction() {
         );
         event(&mut ssh, "close").await;
         assert_eq!(desktop.status().await["terminals"], json!([]));
-        desktop.assert_audit("terminal.open", device.id, alias.clone(), &["ok"]);
-        desktop.assert_audit("terminal.close", device.id, alias, &["ok"]);
+        desktop
+            .assert_audit("terminal.open", device.id, alias.clone(), &["ok"])
+            .await;
+        desktop
+            .assert_audit("terminal.close", device.id, alias, &["ok"])
+            .await;
 
         send(&mut phone, open).await;
         fatal(&mut phone, "PROTOCOL_ERROR").await;

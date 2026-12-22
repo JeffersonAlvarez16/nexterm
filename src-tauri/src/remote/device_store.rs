@@ -3,14 +3,18 @@ use crate::error::AppError;
 use std::io;
 use zeroize::Zeroizing;
 
+pub(super) type ResetPlan<'a> = Box<dyn FnOnce() -> Result<(), AppError> + 'a>;
+
 pub(super) trait DeviceStore: Send + Sync {
-    fn prepare(&self) {}
     fn read(&self) -> Result<Option<Zeroizing<Vec<u8>>>, AppError>;
     fn write(&self, data: &[u8]) -> Result<(), AppError>;
     fn confirm_durable(&self) -> Result<(), AppError> {
         Ok(())
     }
     fn clear(&self) -> Result<(), AppError>;
+    fn prepare_reset(&self, repair_only: bool) -> Result<Option<ResetPlan<'_>>, AppError> {
+        Ok((!repair_only).then(|| Box::new(|| self.clear()) as ResetPlan<'_>))
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -19,13 +23,13 @@ mod file {
     use crate::fs_secure::{secure_write_durable, sync_parent_dir, ReplaceOutcome};
     use std::{
         path::{Path, PathBuf},
-        sync::{Arc, Once},
+        sync::{Arc, Mutex, Once},
     };
 
     use super::super::{
         endpoint::check_parent,
         pairing::Registry,
-        storage::{checked_private_file, read_private_file},
+        storage::{checked_private_file, lock, read_private_file, PreparedWrite},
     };
 
     // A reset must not allow an undeletable legacy Keychain item to be re-imported.
@@ -38,6 +42,7 @@ mod file {
         path: PathBuf,
         legacy: Arc<dyn DeviceStore>,
         migrate_once: Once,
+        io: Mutex<()>,
     }
 
     impl FileStore {
@@ -48,6 +53,7 @@ mod file {
                 parent,
                 legacy,
                 migrate_once: Once::new(),
+                io: Mutex::default(),
             }
         }
 
@@ -95,16 +101,13 @@ mod file {
     }
 
     impl DeviceStore for FileStore {
-        fn prepare(&self) {
+        fn read(&self) -> Result<Option<Zeroizing<Vec<u8>>>, AppError> {
+            let _io = lock(&self.io)?;
             self.migrate_once.call_once(|| {
                 if self.import_legacy().is_err() {
                     tracing::warn!("Could not finish legacy remote device migration");
                 }
             });
-        }
-
-        fn read(&self) -> Result<Option<Zeroizing<Vec<u8>>>, AppError> {
-            self.prepare();
             Ok(self
                 .read_current()
                 .map_err(|err| AppError::Other(err.to_string()))?
@@ -112,6 +115,7 @@ mod file {
         }
 
         fn write(&self, data: &[u8]) -> Result<(), AppError> {
+            let _io = lock(&self.io)?;
             if let ReplaceOutcome::DurabilityUnconfirmed(_) = self.publish(data)? {
                 // The replacement is already visible; do not deny a pairing that committed.
                 tracing::warn!("Remote device registry is visible, but durability is unconfirmed");
@@ -124,10 +128,45 @@ mod file {
         }
 
         fn clear(&self) -> Result<(), AppError> {
-            match self.publish(RESET_MARKER)? {
-                ReplaceOutcome::Published => Ok(()),
-                ReplaceOutcome::DurabilityUnconfirmed(error) => Err(error.into()),
+            if let Some(commit) = self.prepare_reset(false)? {
+                commit()?;
             }
+            Ok(())
+        }
+
+        fn prepare_reset(&self, repair_only: bool) -> Result<Option<ResetPlan<'_>>, AppError> {
+            let io = lock(&self.io)?;
+            match check_parent(&self.parent, false) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound && repair_only => {
+                    return Ok(None)
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                result => result?,
+            }
+            let rejected = match self.read_current() {
+                Ok(Some(data)) if data.as_slice() != RESET_MARKER => {
+                    Registry::decode(&data).is_err()
+                }
+                Ok(_) => false,
+                Err(_) => {
+                    std::fs::symlink_metadata(&self.path)?;
+                    true
+                }
+            };
+            if repair_only && !rejected {
+                return Ok(None);
+            }
+            let staged = PreparedWrite::new(&self.path, RESET_MARKER, rejected)?;
+            Ok(Some(Box::new(move || {
+                let _io = io;
+                let outcome = staged.publish()?;
+                #[cfg(target_os = "macos")]
+                exclude_from_backup(&self.path);
+                match outcome {
+                    ReplaceOutcome::Published => Ok(()),
+                    ReplaceOutcome::DurabilityUnconfirmed(error) => Err(error.into()),
+                }
+            })))
         }
     }
 

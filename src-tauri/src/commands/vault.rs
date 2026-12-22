@@ -199,28 +199,36 @@ pub async fn vault_reset(
 
 pub(crate) async fn reset_vault_at(state: &AppState, data_dir: &Path) -> Result<(), AppError> {
     let mut vault_guard = state.vault.lock().await;
-    #[cfg(all(desktop, unix))]
-    state.remote.reset(data_dir).await?;
-
-    // 1. Delete the vault file from disk (if it exists)
     let vault_path = data_dir.join("vault.json");
-    if vault_path.exists() {
-        std::fs::remove_file(&vault_path)
-            .map_err(|e| AppError::VaultError(format!("Failed to delete vault file: {e}")))?;
+    let vault_exists = match std::fs::symlink_metadata(&vault_path) {
+        Ok(meta) if meta.is_file() => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        _ => {
+            return Err(AppError::VaultError(
+                "Cannot reset an inaccessible or unsafe vault file".into(),
+            ))
+        }
+    };
+    let commit = || {
+        if vault_exists {
+            std::fs::remove_file(&vault_path)
+                .map_err(|e| AppError::VaultError(format!("Failed to delete vault file: {e}")))?;
+        }
+        let _ = std::fs::remove_file(vault_path.with_extension("json.tmp"));
+        // The vault is gone even if a subsequent remote registry commit fails.
+        if let Some(ref mut vault) = *vault_guard {
+            vault.lock();
+        }
+        *vault_guard = None;
+        Ok(())
+    };
+    #[cfg(all(desktop, unix))]
+    return state.remote.reset_for_vault(data_dir, commit).await;
+    #[cfg(not(all(desktop, unix)))]
+    {
+        let mut commit = commit;
+        commit()
     }
-    // Also remove any lingering temp file from atomic writes
-    let tmp_path = vault_path.with_extension("json.tmp");
-    if tmp_path.exists() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-
-    // 2. Clear the vault from AppState (lock + drop)
-    if let Some(ref mut vault) = *vault_guard {
-        vault.lock(); // zeroize derived key from memory
-    }
-    *vault_guard = None;
-
-    Ok(())
 }
 
 // ─── Credential Commands ────────────────────────────────

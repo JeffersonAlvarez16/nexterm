@@ -12,6 +12,7 @@ interface Status {
   devices: { id: string; name: string; connected: boolean }[];
   devicesUnavailable?: boolean;
   settingsUnavailable?: boolean;
+  disablePending?: boolean;
   revoked?: string[];
   terminals?: { id: string; device: string; sessionLabel: string; openedAt: number }[];
 }
@@ -35,6 +36,8 @@ export function RemoteSettings() {
   const [invite, setInvite] = useState<Invitation>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
+  const [disableError, setDisableError] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
   const version = useRef(0);
 
   const refresh = useCallback(async () => {
@@ -58,15 +61,21 @@ export function RemoteSettings() {
     return () => { window.clearInterval(timer); version.current++; };
   }, [refresh]);
 
-  async function act(action: () => Promise<unknown>) {
+  async function act(action: () => Promise<unknown>, turningOff = false) {
     version.current++;
     setBusy(true);
     setError(false);
-    try { await action(); }
-    catch { setError(true); }
-    finally { await refresh(); setBusy(false); }
+    try {
+      await action();
+      if (turningOff) setDisableError(false);
+    } catch {
+      if (turningOff) setDisableError(true);
+      else setError(true);
+    } finally { await refresh(); setBusy(false); }
   }
 
+  const canReset = state?.settingsUnavailable || state?.devicesUnavailable;
+  const retryDisable = state?.disablePending || disableError;
   const inviteId = state?.invite;
   const pending = state?.pending;
 
@@ -77,12 +86,33 @@ export function RemoteSettings() {
       {state && !state.unlocked && <p className="settings-hint">{t("remote.unlockHint")}</p>}
       <label className="checkbox-label">
         <input type="checkbox" checked={state?.enabled ?? false}
-          disabled={busy || (!state?.enabled && (!state?.unlocked || state.devicesUnavailable || state.settingsUnavailable))}
-          onChange={e => void act(() => invoke(e.target.checked ? "enable_remote_access" : "disable_remote_access"))} />
+          disabled={busy || (!state?.enabled && (!state?.unlocked || canReset || retryDisable))}
+          onChange={e => {
+            const enabling = e.target.checked;
+            void act(() => invoke(enabling ? "enable_remote_access" : "disable_remote_access"), !enabling);
+          }} />
         {t("remote.toggle")}
       </label>
       {state?.settingsUnavailable && <p role="alert">{t("remote.settingsUnavailable")}</p>}
       {state?.devicesUnavailable && <p role="alert">{t("remote.devicesUnavailable")}</p>}
+      {canReset && (confirmReset ? (
+        <div role="group" aria-label={t("remote.resetAccess")}>
+          <p>{t(state?.devicesUnavailable ? "remote.resetDevicesConfirm" : "remote.resetSettingsConfirm")}</p>
+          <Button size="sm" variant="secondary" disabled={busy} onClick={() => setConfirmReset(false)}>{t("general.cancel")}</Button>
+          <Button size="sm" variant="danger" disabled={busy} onClick={() => void act(async () => {
+            await invoke("reset_remote_access");
+            setConfirmReset(false);
+            setDisableError(false);
+          })}>{t("remote.resetConfirm")}</Button>
+        </div>
+      ) : (
+        <Button size="sm" variant="secondary" disabled={busy} onClick={() => setConfirmReset(true)}>{t("remote.resetAccess")}</Button>
+      ))}
+      {retryDisable && <>
+        <p role="alert">{t("remote.disableError")}</p>
+        <Button size="sm" variant="secondary" disabled={busy}
+          onClick={() => void act(() => invoke("disable_remote_access"), true)}>{t("remote.retryDisable")}</Button>
+      </>}
       {error && <p role="alert">{t("remote.error")}</p>}
       {state?.enabled && (
         <>

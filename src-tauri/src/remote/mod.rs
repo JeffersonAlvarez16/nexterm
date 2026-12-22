@@ -3,7 +3,10 @@ use std::{
     io,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex as StdMutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc, LazyLock, Mutex as StdMutex, OnceLock,
+    },
     time::Duration,
 };
 use tokio::{
@@ -14,7 +17,13 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{error::AppError, profile::ConnectionProfile, state::SharedSessions, vault::Vault};
+use crate::{
+    error::AppError,
+    fs_secure::{secure_write_durable, ReplaceOutcome},
+    profile::ConnectionProfile,
+    state::SharedSessions,
+    vault::Vault,
+};
 
 #[cfg(any(target_os = "macos", test))]
 pub(crate) mod agent;
@@ -39,7 +48,7 @@ use endpoint::{check_parent, check_peer, owned_socket, socket_path, uid, CONNECT
 use pairing::{Gate, Registry, VaultHandle};
 pub(crate) use pairing::{InvitationView, RemoteStatus};
 use policy::Policy;
-use storage::{checked_private_file, read_private_file};
+use storage::{check_staging_file, lock, read_private_file, PreparedWrite};
 
 const MAX_PEERS: usize = 32;
 pub(crate) const AVAILABLE: bool = cfg!(target_os = "macos");
@@ -49,6 +58,7 @@ pub(crate) struct RemoteAccess {
     active: Mutex<Option<Listener>>,
     store: OnceLock<Arc<dyn DeviceStore>>,
     audit: OnceLock<Arc<Audit>>,
+    disable_pending: AtomicBool,
 }
 
 #[cfg(test)]
@@ -65,6 +75,7 @@ impl RemoteAccess {
             active: Mutex::default(),
             store: OnceLock::from(store),
             audit: OnceLock::new(),
+            disable_pending: false.into(),
         }
     }
 
@@ -102,7 +113,7 @@ impl RemoteAccess {
         let audit = self.audit_at(data);
         let enabled = load_setting(&audit.parent)?;
         Registry::load(self.store().as_ref())?;
-        if enabled {
+        if enabled && !self.disable_pending.load(Relaxed) {
             self.start(
                 &mut active,
                 data,
@@ -141,7 +152,14 @@ impl RemoteAccess {
         let mut active = self.active.lock().await;
         let audit = self.audit_at(data);
         let result = async {
-            unlocked(guard.as_ref())?;
+            if self.disable_pending.load(Relaxed) {
+                return Err(AppError::Other(
+                    "Retry turning off phone access before enabling it".into(),
+                ));
+            }
+            if !active.as_ref().is_some_and(|listener| listener.gate.live()) {
+                unlocked(guard.as_ref())?;
+            }
             self.start(
                 &mut active,
                 data,
@@ -153,6 +171,24 @@ impl RemoteAccess {
             .await
         }
         .await;
+        if result.is_err() && matches!(load_setting(&audit.parent), Ok(true)) {
+            stop_listener(active.take()).await;
+            // A previous consent may still be on disk when this attempt fails
+            // (e.g. after shutdown or when binding encounters a stale node).
+            // Use a fresh stage without touching a potentially unsafe old one.
+            let off = (|| {
+                let _io = lock(&SETTINGS_IO)?;
+                publish_setting(
+                    PreparedWrite::new(&audit.parent.join("settings.json"), OFF_SETTING, false)?
+                        .publish()?,
+                    false,
+                )
+            })();
+            self.disable_pending.store(off.is_err(), Relaxed);
+            if off.is_err() {
+                tracing::warn!("Could not disarm saved phone access after failed enable");
+            }
+        }
         audit.record(Event::Enable, None, None, local_result(&result));
         result
     }
@@ -218,6 +254,7 @@ impl RemoteAccess {
             active.as_ref().map(|l| l.gate.clone()),
             registry,
             setting.is_err(),
+            self.disable_pending.load(Relaxed),
             unlocked(vault.as_ref()).is_ok(),
         )
     }
@@ -280,31 +317,94 @@ impl RemoteAccess {
         let audit = self.audit_at(data);
         let result =
             check_parent(&audit.parent, true).and_then(|()| save_setting(&audit.parent, false));
+        self.disable_pending.store(result.is_err(), Relaxed);
         audit.record(Event::Disable, None, None, local_result(&result));
+        audit.drain().await;
         result
     }
 
-    pub(crate) async fn reset(&self, data: &Path) -> Result<(), AppError> {
+    #[cfg(test)]
+    async fn reset(&self, data: &Path) -> Result<(), AppError> {
+        self.reset_for_vault(data, || Ok(())).await
+    }
+
+    pub(crate) async fn reset_for_vault(
+        &self,
+        data: &Path,
+        commit_vault: impl FnOnce() -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        if !cfg!(any(target_os = "macos", test)) {
+            return commit_vault();
+        }
+        self.reset_storage(data, Some(commit_vault)).await
+    }
+
+    pub(crate) async fn repair(&self, data: &Path) -> Result<(), AppError> {
+        self.reset_storage(data, None::<fn() -> Result<(), AppError>>)
+            .await
+    }
+
+    async fn reset_storage(
+        &self,
+        data: &Path,
+        commit_vault: Option<impl FnOnce() -> Result<(), AppError>>,
+    ) -> Result<(), AppError> {
         let mut active = self.active.lock().await;
         stop_listener(active.take()).await;
-        if !cfg!(any(target_os = "macos", test)) {
-            return Ok(());
-        }
-        let parent = data.join("remote");
-        let settings = match fs::symlink_metadata(&parent) {
-            Ok(_) => check_parent(&parent, false).and_then(|_| save_setting(&parent, false)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        };
-        // Try both even on a settings failure: neither should prevent revoking credentials.
-        let cleared = self.store().clear();
-        settings?;
-        cleared
+        let audit = self.audit_at(data);
+        let result = (|| {
+            let _io = lock(&SETTINGS_IO)?;
+            let has_parent = match fs::symlink_metadata(&audit.parent) {
+                Ok(_) => {
+                    check_parent(&audit.parent, false)?;
+                    true
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error.into()),
+            };
+            let registry = self.store().prepare_reset(commit_vault.is_none())?;
+            let settings = if has_parent {
+                let path = audit.parent.join("settings.json");
+                let rejected = match read_setting(&audit.parent) {
+                    Ok(_) => false,
+                    Err(_) => {
+                        fs::symlink_metadata(&path)?;
+                        true
+                    }
+                };
+                Some(PreparedWrite::new(&path, OFF_SETTING, rejected)?)
+            } else {
+                None
+            };
+            // Both replacements and any private backup locations are prepared.
+            // Durably turn access off before committing the vault reset, and
+            // never erase device records unless the vault commit succeeds.
+            if let Some(settings) = settings {
+                settings
+                    .publish()
+                    .and_then(|outcome| publish_setting(outcome, false))
+                    .inspect_err(|_| self.disable_pending.store(true, Relaxed))?;
+            }
+            self.disable_pending.store(false, Relaxed);
+            if let Some(commit_vault) = commit_vault {
+                commit_vault()?;
+            }
+            if let Some(registry) = registry {
+                registry()?;
+            }
+            Ok(())
+        })();
+        audit.record(Event::Disable, None, None, local_result(&result));
+        audit.drain().await;
+        result
     }
 
     pub(crate) async fn shutdown(&self) {
         let mut active = self.active.lock().await;
         stop_listener(active.take()).await;
+        if let Some(audit) = self.audit.get() {
+            audit.drain().await;
+        }
     }
 }
 
@@ -331,6 +431,8 @@ fn parent_for(path: &Path) -> &Path {
 }
 
 const SETTINGS_LABEL: &str = "remote access settings";
+const OFF_SETTING: &[u8] = br#"{"enabled":false}"#;
+static SETTINGS_IO: StdMutex<()> = StdMutex::new(());
 const CONSENT_VERSION: u32 = 1;
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -398,6 +500,7 @@ fn read_setting(parent: &Path) -> io::Result<Option<Settings>> {
 }
 
 fn load_setting(parent: &Path) -> io::Result<bool> {
+    let _io = lock(&SETTINGS_IO)?;
     let Some(settings) = read_setting(parent)? else {
         return Ok(false);
     };
@@ -410,18 +513,32 @@ fn load_setting(parent: &Path) -> io::Result<bool> {
 }
 
 fn save_setting(parent: &Path, enabled: bool) -> io::Result<()> {
-    // secure_write stages to .tmp; don't let an existing symlink or hard link
-    // redirect that write, even in the private directory.
+    let _io = lock(&SETTINGS_IO)?;
     read_setting(parent)?;
-    checked_private_file(&parent.join("settings.json.tmp"), SETTINGS_LABEL)?;
-    use crate::fs_secure::{secure_write_durable, ReplaceOutcome};
+    let stale = check_staging_file(&parent.join("settings.json.tmp"))?;
     let bytes = serde_json::to_vec(&Settings {
         enabled,
         consent_version: enabled.then_some(CONSENT_VERSION),
         consent_host: enabled.then(consent_host).transpose()?,
     })?;
-    match secure_write_durable(&parent.join("settings.json"), &bytes)? {
+    let path = parent.join("settings.json");
+    // A stale owner-owned stage (even read-only) cannot prevent saving off.
+    // Leave it alone and stage at a fresh, private name.
+    let outcome = if stale {
+        PreparedWrite::new(&path, &bytes, false)?.publish()?
+    } else {
+        secure_write_durable(&path, &bytes)?
+    };
+    publish_setting(outcome, enabled)
+}
+
+fn publish_setting(outcome: ReplaceOutcome, enabled: bool) -> io::Result<()> {
+    match outcome {
         ReplaceOutcome::Published => Ok(()),
+        ReplaceOutcome::DurabilityUnconfirmed(_) if enabled => {
+            tracing::warn!("Phone access is enabled, but settings durability is unconfirmed");
+            Ok(())
+        }
         ReplaceOutcome::DurabilityUnconfirmed(error) => Err(error),
     }
 }

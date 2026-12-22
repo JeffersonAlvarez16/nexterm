@@ -147,8 +147,11 @@ is sent over a previously open connection that bypassed verification.
   independent of macOS code signatures and of the SSH vault lock. Settings and registry
   must be singly linked regular files owned by the desktop user (mode `0600`).
   Settings are limited to 1 KiB and the registry to 1 MiB. Unreadable, oversized, unsafe,
-  or invalid files disable phone access and surface an error in Settings; they are not
-  automatically replaced.
+  or invalid files disable phone access and surface an error in Settings. **Reset phone
+  access** keeps access off and moves rejected files into unique owner-only sibling
+  backup directories without following links. A settings-only repair preserves valid
+  pairings and revocations; a repaired registry requires phones to be linked again.
+  A full SSH vault reset also clears pairings, but only once the vault reset commits.
 - The listener holds up to 32 UID-checked peers. N2 replaces N1's EOF watcher with
   the client-initiated `hello` / `hello.ok` negotiation below; it does not authenticate
   peers or activate channels. Pairing, the vault lock/reset and suspend lifecycle,
@@ -466,7 +469,9 @@ connection slot; the listener retains the 32-peer cap and permits up to 32 enrol
 The panel and listener are unavailable on other platforms. Explicit enablement and
 enrollment require an unlocked SSH vault; restoring consent on launch, disabling access,
 and revoking devices do not. The SSH vault lock screen shows when phone access is on and
-lets you turn it off, but cannot enable it or pair a phone. Each listener start gets a
+lets you turn it off, but cannot enable it or pair a phone. If saving the off setting
+fails, the link closes immediately; Settings and the lock screen warn that it could return
+on restart and offer a retry. Each listener start gets a
 fresh random epoch.
 Restart restores the listener, not old links, terminals, transfers, or session aliases.
 Revocation persists the removed device ID and disconnects its challenged or authenticated
@@ -477,8 +482,10 @@ connection without affecting other devices.
 Records contain a timestamp, fixed event and result, and device ID and session alias
 when known. They cover enable/disable, pairing decisions, authentication, revocation,
 terminal open/close, and file operations, including transfer outcomes. Paths, file and
-device names, contents, session labels, and proofs are never recorded. Audit I/O failures
-emit a generic local warning without crashing the app.
+device names, contents, session labels, and proofs are never recorded. A dedicated writer
+consumes a bounded queue without blocking the phone protocol. On overflow it records a
+`dropped` event with the count; disable and shutdown give queued records a short chance to
+flush. Audit I/O failures emit a generic local warning without crashing the app.
 
 Never forward raw SSH errors.
 v1 does **not** resume PTYs or partial transfers: on loss, clear queues and cancel owned
