@@ -1,7 +1,7 @@
 use super::overwrite_tests::Server;
 use super::safe_replace::{
     replace, Confirmations, ContentHash, FailureKind, MetadataChange, Outcome, Replacement,
-    SavedMetadata, MAX_BYTES,
+    SavedMetadata, MAX_BYTES, TEST_CLOCK,
 };
 use russh_sftp::protocol::*;
 use sha2::{Digest, Sha256};
@@ -10,7 +10,7 @@ use std::{
     io,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     task::{Context, Poll},
@@ -57,6 +57,12 @@ struct Options {
     short_write: bool,
     collide: bool,
     oversize: bool,
+    hide_identity: bool,
+    seconds_per_read: u64,
+    touch_dest_during_post_backup_read: bool,
+    short_read_limit: Option<usize>,
+    original_eof_after: Option<usize>,
+    reply_latency: Option<std::time::Duration>,
 }
 
 struct Disk {
@@ -67,6 +73,12 @@ struct Disk {
     options: Options,
     disconnected: Arc<AtomicBool>,
     link_moved: bool,
+    applied_modes: Vec<(bool, u32)>,
+    clock: Arc<AtomicU64>,
+    destination_mtime: u32,
+    published: bool,
+    read_bytes: usize,
+    written_bytes: usize,
 }
 
 impl Disk {
@@ -176,6 +188,12 @@ impl Fixture {
                 options,
                 disconnected: Arc::default(),
                 link_moved: false,
+                applied_modes: Vec::new(),
+                clock: Arc::default(),
+                destination_mtime: 1,
+                published: false,
+                read_bytes: 0,
+                written_bytes: 0,
             })),
         }
     }
@@ -199,30 +217,37 @@ impl Fixture {
         new: &[u8],
         confirmations: Confirmations,
     ) -> (Outcome, Vec<u64>) {
-        let (client, server) = tokio::io::duplex(64 * 1024);
+        let latency = self.disk.lock().unwrap().options.reply_latency;
+        let (client, server) =
+            latency.map_or_else(|| tokio::io::duplex(64 * 1024), delayed_responses);
         let handler = Server::for_save(self.clone());
         // Each save gets its own channel. Only the files persist between saves.
-        let disconnected = {
+        let (disconnected, clock) = {
             let mut disk = self.disk.lock().unwrap();
             disk.original_opens = 0;
             disk.disconnected = Arc::default();
-            disk.disconnected.clone()
+            disk.clock = Arc::default();
+            (disk.disconnected.clone(), disk.clock.clone())
         };
         russh_sftp::server::run(Disconnect(server, disconnected), handler).await;
         let mut confirmed = Vec::new();
-        let result = replace(
-            client,
-            Replacement {
-                path,
-                opened_canonical_path,
-                opened,
-                new,
-                confirmations,
-            },
-            |n| confirmed.push(n),
-            &self.cancel,
-        )
-        .await;
+        let result = TEST_CLOCK
+            .scope(
+                clock,
+                replace(
+                    client,
+                    Replacement {
+                        path,
+                        opened_canonical_path,
+                        opened,
+                        new,
+                        confirmations,
+                    },
+                    |n| confirmed.push(n),
+                    &self.cancel,
+                ),
+            )
+            .await;
         (result, confirmed)
     }
 
@@ -307,15 +332,19 @@ impl Fixture {
             id,
             attrs: FileAttributes {
                 permissions: Some(file.mode),
-                uid: Some(file.uid),
-                gid: Some(file.gid),
+                uid: (!disk.options.hide_identity).then_some(file.uid),
+                gid: (!disk.options.hide_identity).then_some(file.gid),
                 size: Some(if path == TARGET && disk.options.oversize {
                     MAX_BYTES as u64 + 1
                 } else {
                     file.data.len() as u64
                 }),
                 atime: Some(1),
-                mtime: Some(1),
+                mtime: Some(if path == TARGET {
+                    disk.destination_mtime
+                } else {
+                    1
+                }),
                 ..FileAttributes::empty()
             },
         })
@@ -341,15 +370,30 @@ impl Fixture {
             "stage read"
         };
         disk.step(step, &self.cancel)?;
+        if offset == 0 {
+            disk.clock
+                .fetch_add(disk.options.seconds_per_read, Ordering::Relaxed);
+            if disk.published && backup(path) && disk.options.touch_dest_during_post_backup_read {
+                disk.destination_mtime = 2;
+            }
+        }
         let data = &disk.files.get(path).ok_or(StatusCode::NoSuchFile)?.data;
+        let size = if path == TARGET {
+            disk.options
+                .original_eof_after
+                .unwrap_or(data.len())
+                .min(data.len())
+        } else {
+            data.len()
+        };
         let offset = offset as usize;
-        if offset >= data.len() {
+        if offset >= size {
             return Err(StatusCode::Eof);
         }
-        Ok(Data {
-            id,
-            data: data[offset..(offset + len as usize).min(data.len())].to_vec(),
-        })
+        let len = (len as usize).min(disk.options.short_read_limit.unwrap_or(usize::MAX));
+        let response = data[offset..(offset + len).min(size)].to_vec();
+        disk.read_bytes += response.len();
+        Ok(Data { id, data: response })
     }
 
     pub(super) fn write(
@@ -372,6 +416,7 @@ impl Fixture {
         assert_eq!(file.mode & 0o7777, 0o600);
         assert_eq!(offset as usize, file.data.len());
         file.data.extend_from_slice(&bytes);
+        disk.written_bytes += bytes.len();
         outcome?;
         Err(StatusCode::Ok)
     }
@@ -423,6 +468,7 @@ impl Fixture {
         }
         if let Some(mode) = attrs.permissions {
             file.mode = 0o100000 | mode;
+            disk.applied_modes.push((backup(path), mode));
         }
         Err(StatusCode::Ok)
     }
@@ -447,6 +493,7 @@ impl Fixture {
         };
         disk.files.insert(to.into(), node);
         if step == "publish" {
+            disk.published = true;
             disk.step("after publish", &self.cancel).unwrap();
         }
         disk.lose(step)
@@ -672,8 +719,8 @@ async fn cancellation_keeps_the_only_copy_of_the_confirmed_remote_version() {
 #[tokio::test]
 async fn unchanged_attributes_do_not_hide_tampering_before_or_after_publish() {
     for (when, what) in [
-        ("second open", "stage"),
-        ("second open", "backup"),
+        ("stage close", "stage"),
+        ("backup close", "backup"),
         ("stage mode", "stage"),
         ("backup mode", "backup"),
         ("after publish", "destination"),
@@ -699,6 +746,265 @@ async fn unchanged_attributes_do_not_hide_tampering_before_or_after_publish() {
             }));
         }
     }
+}
+
+// Queue each framed response independently. Sleeping in the test server's
+// serial handler would model service time instead of round-trip latency.
+fn delayed_responses(delay: std::time::Duration) -> (DuplexStream, DuplexStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (client, client_relay) = tokio::io::duplex(128 * 1024);
+    let (server_relay, server) = tokio::io::duplex(128 * 1024);
+    let (mut requests, mut client_out) = tokio::io::split(client_relay);
+    let (mut replies, mut server_in) = tokio::io::split(server_relay);
+    let (send, mut queue) = tokio::sync::mpsc::channel::<(tokio::time::Instant, Vec<u8>)>(32);
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut requests, &mut server_in).await;
+        let _ = server_in.shutdown().await;
+    });
+    tokio::spawn(async move {
+        while let Ok(len) = replies.read_u32().await {
+            let mut packet = vec![0; len as usize];
+            if replies.read_exact(&mut packet).await.is_err()
+                || send
+                    .send((tokio::time::Instant::now() + delay, packet))
+                    .await
+                    .is_err()
+            {
+                break;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Some((ready, packet)) = queue.recv().await {
+            tokio::time::sleep_until(ready).await;
+            if client_out.write_u32(packet.len() as u32).await.is_err()
+                || client_out.write_all(&packet).await.is_err()
+            {
+                break;
+            }
+        }
+        let _ = client_out.shutdown().await;
+    });
+    (client, server)
+}
+
+#[tokio::test]
+#[ignore = "opt-in 48 MiB latency benchmark; sequential writes take about two minutes"]
+async fn save_48_mib_with_40_ms_round_trip() {
+    let size = 48 * 1024 * 1024;
+    let old = vec![7; size];
+    let new = vec![9; size];
+    let s = Fixture::new(
+        Node::new(&old, 0o640, 11, 22),
+        Options {
+            posix: true,
+            reply_latency: Some(std::time::Duration::from_millis(40)),
+            ..Options::default()
+        },
+    );
+    let start = std::time::Instant::now();
+    let backup = saved(s.save(TARGET, &old, &new, Confirmations::default()).await.0);
+    let elapsed = start.elapsed();
+    let disk = s.disk.lock().unwrap();
+    assert_eq!(disk.files[TARGET].data, new);
+    assert_eq!(disk.files[&backup].data, old);
+    assert_eq!(disk.read_bytes, 8 * size);
+    assert_eq!(disk.written_bytes, 2 * size);
+    println!(
+        "48 MiB, 40 ms RTT, 32 KiB chunks: {:?}; {} full reads, {} full writes",
+        elapsed,
+        disk.read_bytes / size,
+        disk.written_bytes / size
+    );
+}
+
+#[tokio::test]
+async fn verification_reassembles_short_replies_and_refuses_early_eof() {
+    let old = vec![7; 3 * 32 * 1024 + 13];
+    let new = vec![9; old.len()];
+    for early in [false, true] {
+        let s = Fixture::new(
+            Node::new(&old, 0o640, 11, 22),
+            Options {
+                posix: true,
+                short_read_limit: Some(17 * 1024),
+                original_eof_after: early.then_some(24 * 1024),
+                ..Options::default()
+            },
+        );
+        let (outcome, _) = s.save(TARGET, &old, &new, Confirmations::default()).await;
+        if early {
+            assert!(matches!(outcome, Outcome::Uncertain { .. }), "{outcome:?}");
+            assert_original_only(&s, &old);
+            assert!(!s.disk.lock().unwrap().steps.contains(&"stage open"));
+        } else {
+            let backup = saved(outcome);
+            let disk = s.disk.lock().unwrap();
+            assert_eq!(disk.files[TARGET].data, new);
+            assert_eq!(disk.files[&backup].data, old);
+        }
+    }
+}
+
+#[tokio::test]
+async fn destination_changed_during_stage_mode_survives() {
+    let s = fixture(true);
+    s.disk.lock().unwrap().options.tamper_at = Some(("stage mode", "destination"));
+    let (outcome, _) = s
+        .save(TARGET, ORIGINAL, NEW, Confirmations::default())
+        .await;
+    assert!(
+        matches!(
+            outcome,
+            Outcome::RemoteChanged { .. } | Outcome::Uncertain { .. }
+        ),
+        "{outcome:?}"
+    );
+    let disk = s.disk.lock().unwrap();
+    assert!(!disk.steps.contains(&"publish"));
+    assert_eq!(
+        disk.files[TARGET].data,
+        [ORIGINAL[0] ^ 1, ORIGINAL[1], ORIGINAL[2]]
+    );
+    assert!(disk
+        .files
+        .iter()
+        .any(|(path, file)| backup(path) && file.data == ORIGINAL));
+}
+
+#[tokio::test]
+async fn permission_preview_never_grants_excluded_users_access() {
+    for (mode, uid, gid, forbidden) in [(0o604, 11, 44, 0o004), (0o044, 33, 22, 0o044)] {
+        let s = Fixture::new(
+            Node::new(ORIGINAL, mode, uid, gid),
+            Options {
+                posix: true,
+                fail: vec![("owner", StatusCode::PermissionDenied)],
+                ..Options::default()
+            },
+        );
+        let (outcome, _) = s
+            .save(TARGET, ORIGINAL, NEW, Confirmations::default())
+            .await;
+        let Outcome::MetadataNotPreserved { change, .. } = outcome else {
+            panic!("{outcome:?}")
+        };
+        let disk = s.disk.lock().unwrap();
+        assert!(
+            disk.applied_modes
+                .iter()
+                .all(|(_, applied)| applied & forbidden == 0),
+            "applied: {:?}",
+            disk.applied_modes
+        );
+        assert_eq!(
+            (change.file.mode & forbidden, change.backup.mode & forbidden),
+            (0, 0)
+        );
+        assert_eq!(
+            (disk.files.len(), disk.files[TARGET].data.as_slice()),
+            (1, ORIGINAL)
+        );
+    }
+}
+
+#[tokio::test]
+async fn missing_identity_cannot_be_confirmed() {
+    let s = fixture(true);
+    s.disk.lock().unwrap().options.hide_identity = true;
+    let (outcome, _) = s
+        .save(TARGET, ORIGINAL, NEW, Confirmations::default())
+        .await;
+    let Outcome::MetadataNotPreserved {
+        change,
+        can_confirm,
+        ..
+    } = outcome
+    else {
+        panic!("{outcome:?}")
+    };
+    let (retry, _) = s
+        .save(
+            TARGET,
+            ORIGINAL,
+            NEW,
+            Confirmations {
+                allow_metadata_change: Some(change),
+                ..Confirmations::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            retry,
+            Outcome::MetadataNotPreserved {
+                can_confirm: false,
+                ..
+            }
+        ),
+        "retry: {retry:?}"
+    );
+    assert!(!can_confirm);
+    assert_original_only(&s, ORIGINAL);
+    assert!(!s.disk.lock().unwrap().steps.contains(&"publish"));
+}
+
+#[tokio::test]
+async fn cleanup_budgets_three_slow_but_valid_reads_for_large_files() {
+    let bytes = vec![7; 48 * 1024 * 1024];
+    let s = Fixture::new(
+        Node::new(&bytes, 0o640, 11, 44),
+        Options {
+            posix: true,
+            seconds_per_read: 50,
+            fail: vec![("owner", StatusCode::PermissionDenied)],
+            ..Options::default()
+        },
+    );
+    let (outcome, _) = s
+        .save(TARGET, &bytes, &bytes, Confirmations::default())
+        .await;
+    assert!(
+        matches!(
+            outcome,
+            Outcome::MetadataNotPreserved {
+                can_confirm: true,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_original_only(&s, &bytes);
+    let disk = s.disk.lock().unwrap();
+    // Metadata refusal occurs before the final prepare read. Cleanup's
+    // destination read is therefore the second open of the destination.
+    assert_eq!(
+        &disk.steps[disk.steps.len() - 2..],
+        ["second read", "remove backup"]
+    );
+    assert_eq!(disk.read_bytes, 7 * bytes.len());
+    assert_eq!(disk.clock.load(Ordering::Relaxed), 7 * 50);
+    assert!(disk.steps.contains(&"remove stage"));
+}
+
+#[tokio::test]
+async fn destination_stamp_is_rechecked_after_reading_published_backup() {
+    let s = fixture(true);
+    s.disk
+        .lock()
+        .unwrap()
+        .options
+        .touch_dest_during_post_backup_read = true;
+    let (outcome, _) = s
+        .save(TARGET, ORIGINAL, NEW, Confirmations::default())
+        .await;
+    let Outcome::Uncertain { paths, .. } = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(paths.destination, TARGET);
+    let disk = s.disk.lock().unwrap();
+    assert_eq!(disk.files[TARGET].data, NEW);
+    assert_eq!(disk.files[paths.backup.as_ref().unwrap()].data, ORIGINAL);
 }
 
 #[tokio::test]

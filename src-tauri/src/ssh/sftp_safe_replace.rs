@@ -14,7 +14,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    bulk::BulkSession,
+    bulk::{BulkSession, ReadError},
     is_no_such_file,
     overwrite::{self, FileStamp},
     EXCLUSIVE_WRITE,
@@ -109,11 +109,24 @@ pub enum Outcome {
 /// D3's archive limit. There is at most one additional full-file buffer.
 pub const MAX_BYTES: usize = 200 * 1024 * 1024;
 const PREPARE_TIME: Duration = Duration::from_secs(20 * 60);
-const RECOVERY_READ_TIME: Duration = Duration::from_secs(2 * 60);
+const RECOVERY_READ_BASE: Duration = Duration::from_secs(2 * 60);
+const RECOVERY_READ_MAX: Duration = Duration::from_secs(20 * 60);
+const RECOVERY_PER_BLOCK: Duration = Duration::from_millis(50);
 const PUBLISH_VERIFY_TIME: Duration = Duration::from_secs(10 * 60);
 const BACKUP_NAMES: u32 = 100;
 const MODE_BITS: u32 = 0o7777;
 const PRIVATE_MODE: u32 = 0o600;
+
+// Budget for a slow server even if it only processes one negotiated READ
+// block per round trip. The base covers metadata calls, EOF and short reads.
+fn recovery_read_time(bulk: &BulkSession, bytes: usize) -> Duration {
+    let blocks = bytes.div_ceil(bulk.read_len() as usize);
+    RECOVERY_READ_BASE
+        .saturating_add(
+            RECOVERY_PER_BLOCK.saturating_mul(u32::try_from(blocks).unwrap_or(u32::MAX)),
+        )
+        .min(RECOVERY_READ_MAX)
+}
 
 /// Save using a dedicated, open SSH SFTP subsystem stream (before SFTP INIT).
 /// The caller verifies the archive before calling; this function verifies the
@@ -156,6 +169,22 @@ pub async fn replace(
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static TEST_CLOCK: std::sync::Arc<std::sync::atomic::AtomicU64>;
+}
+
+fn budget_now() -> Instant {
+    let now = Instant::now();
+    #[cfg(test)]
+    if let Ok(seconds) =
+        TEST_CLOCK.try_with(|clock| clock.load(std::sync::atomic::Ordering::Relaxed))
+    {
+        return now + Duration::from_secs(seconds);
+    }
+    now
+}
+
 struct Budget<'a> {
     cancel: &'a CancellationToken,
     deadline: Instant,
@@ -165,13 +194,13 @@ impl<'a> Budget<'a> {
     fn new(cancel: &'a CancellationToken, time: Duration) -> Self {
         Self {
             cancel,
-            deadline: Instant::now() + time,
+            deadline: budget_now() + time,
         }
     }
 
     fn check(&self) -> Result<(), Fault> {
         super::check_transfer_cancelled(self.cancel).map_err(|_| Fault::Cancelled)?;
-        if Instant::now() >= self.deadline {
+        if budget_now() >= self.deadline {
             return Err(Fault::other(
                 "Timed out preparing or verifying the replacement",
             ));
@@ -358,7 +387,25 @@ impl Attempt {
 
     async fn clean_up(&mut self, bulk: &BulkSession, fault: Fault) -> Fault {
         let cancel = CancellationToken::new();
-        let budget = Budget::new(&cancel, RECOVERY_READ_TIME);
+        let stage_bytes = self
+            .stage
+            .as_ref()
+            .filter(|_| !self.keep_stage)
+            .and_then(|stage| stage.evidence)
+            .map_or(0, |proof| proof.content.size);
+        let backup_bytes = self
+            .backup
+            .as_ref()
+            .filter(|_| !self.keep_backup)
+            .map_or(0, |backup| {
+                backup.evidence.map_or(0, |proof| {
+                    proof.content.size * if backup.complete { 2 } else { 1 }
+                })
+            });
+        let budget = Budget::new(
+            &cancel,
+            recovery_read_time(bulk, stage_bytes + backup_bytes),
+        );
         let mut uncertain = false;
         let raw = bulk.raw();
         if let Some(stage) = self.stage.as_ref().filter(|_| !self.keep_stage) {
@@ -517,31 +564,26 @@ async fn read_content(
     budget: &Budget<'_>,
     mut accept: impl FnMut(usize, &[u8]) -> bool,
 ) -> Result<bool, Fault> {
-    let mut offset = 0;
-    loop {
-        budget.check()?;
-        let remaining = size - offset;
-        let len = remaining.clamp(1, bulk.read_len() as usize) as u32;
-        let reply = bulk.raw().read(handle, offset as u64, len).await;
-        budget.check()?;
-        match reply {
-            Ok(reply)
-                if reply.data.len() <= remaining
-                    && !reply.data.is_empty()
-                    && reply.data.len() <= len as usize =>
-            {
-                if !accept(offset, &reply.data) {
-                    return Ok(false);
-                }
-                offset += reply.data.len();
+    budget.check()?;
+    let deadline = Instant::now() + budget.deadline.saturating_duration_since(budget_now());
+    let read = bulk
+        .verify_read(handle, size, deadline, budget.cancel, |offset, data| {
+            budget.check().is_ok() && accept(offset, data)
+        })
+        .await
+        .map_err(|error| match error {
+            ReadError::Cancelled => Fault::Cancelled,
+            ReadError::Deadline => Fault::other(format!("Timed out reading '{path}'")),
+            ReadError::Drain => {
+                Fault::other(format!("Could not drain verification reads for '{path}'"))
             }
-            Ok(_) => return Ok(false),
-            Err(Error::Status(status)) if status.status_code == StatusCode::Eof => {
-                return Ok(remaining == 0)
-            }
-            Err(error) => return Err(Fault::sftp("Read", path, error)),
-        }
-    }
+            ReadError::OversizedReply => Fault::other(format!(
+                "Server returned more data than requested for '{path}'"
+            )),
+            ReadError::Sftp(error) => Fault::sftp("Read", path, error),
+        })?;
+    budget.check()?;
+    Ok(read)
 }
 
 async fn inspect(
@@ -720,20 +762,29 @@ impl Copies<'_> {
                 offset += count;
                 progress(count);
             }
-            let proof = self.capture(&path, &handle, self.budget).await?;
-            artifact.evidence = Some(proof);
-            artifact.complete = proof.content == expected;
-            if !artifact.complete {
-                return Err(Fault::other(format!("Read-back did not match '{path}'")));
+            let (stamp, size) = snapshot(&self.attrs(&path, &handle).await?)?;
+            if size != expected.size {
+                return Err(Fault::other(format!(
+                    "Write did not produce the expected length for '{path}'"
+                )));
             }
-            Ok(())
+            // Record the expected version after all WRITE statuses, not an
+            // observed hash. Both finalization and cleanup read and compare
+            // it before trusting the copy. This avoids an immediate duplicate
+            // of the full private read just before changing its metadata.
+            artifact.evidence = Some(Evidence {
+                stamp,
+                content: expected,
+            });
+            artifact.complete = true;
+            self.budget.check()
         }
         .await;
         if result.is_err() && !write_unsettled && artifact.evidence.is_none() {
             // A failed write can leave a prefix behind. Fingerprint the known
             // handle, without confusing the partial copy with a recovery copy.
             let cancel = CancellationToken::new();
-            let recovery = Budget::new(&cancel, RECOVERY_READ_TIME);
+            let recovery = Budget::new(&cancel, recovery_read_time(bulk, expected.size));
             if let Ok(proof) = self.capture(&path, &handle, &recovery).await {
                 artifact.complete = proof.content == expected;
                 artifact.evidence = Some(proof);
@@ -891,16 +942,27 @@ impl From<&FileAttributes> for SavedMetadata {
 }
 
 impl SavedMetadata {
+    fn identity_known(self) -> bool {
+        self.uid.is_some() && self.gid.is_some()
+    }
+
     fn same_identity(self, original: Self) -> bool {
-        self.uid.is_some()
-            && self.gid.is_some()
-            && (self.uid, self.gid) == (original.uid, original.gid)
+        self.identity_known() && (self.uid, self.gid) == (original.uid, original.gid)
     }
 
     fn safe_mode(self, original: Self) -> u32 {
         let mut mode = original.mode;
         if self.gid.is_none() || self.gid != original.gid {
+            // Members of the old group may now fall into 'other'. They
+            // must not inherit permissions previously denied to their class.
             mode &= !0o070;
+            mode &= 0o7770 | ((original.mode >> 3) & 0o007);
+        }
+        if self.uid.is_none() || self.uid != original.uid {
+            // The old owner may fall into either lower class. POSIX selects
+            // a single class, so a lower class could originally allow more.
+            let owner_bits = (original.mode >> 6) & 0o007;
+            mode &= 0o7700 | (owner_bits << 3) | owner_bits;
         }
         if !self.same_identity(original) {
             mode &= !0o6000;
@@ -936,16 +998,20 @@ fn check_metadata(
             file: original,
             backup: original,
         })
-        && original.uid.is_some()
-        && original.gid.is_some();
-    let can_confirm = stage.safe && backup.safe;
+        && original.identity_known();
+    let identity_known = [original, change.file, change.backup]
+        .into_iter()
+        .all(SavedMetadata::identity_known);
+    let can_confirm = identity_known && stage.safe && backup.safe;
     if can_confirm && confirmed.map_or(preserved, |approval| approval == change) {
         return Ok(());
     }
     let owner_access_reduced = [change.file, change.backup]
         .iter()
         .any(|attrs| original.mode & !attrs.mode & 0o700 != 0);
-    let detail = if !can_confirm {
+    let detail = if !identity_known {
+        "The server did not report an owner or group needed to confirm these metadata changes"
+    } else if !can_confirm {
         "The file or backup would keep the temporary seal or unsafe permissions; this cannot be confirmed"
     } else if owner_access_reduced {
         "The resulting permissions give the owner less access than the original"
@@ -1024,17 +1090,6 @@ async fn save(
         ));
     }
     let backup = prepare_backup(&copies, attempt, &path, &current, original.content).await?;
-    let second = observe(bulk, &path, budget, |_, _| {}).await?;
-    check_link(bulk, input.path, &path, budget).await?;
-    if !second.as_ref().is_some_and(|file| {
-        file.proof.stamp == original.stamp && file.proof.content == original.content
-    }) {
-        return Err(Fault::changed(
-            second.map(|file| file.proof.content.sha256),
-            false,
-        ));
-    }
-
     let backup_metadata = match attempt.backup.as_mut() {
         Some(backup) => {
             let result = copies.finalize(backup).await?;
@@ -1062,6 +1117,32 @@ async fn save(
     )?;
 
     verify_copy(stage, bulk, budget).await?;
+
+    // This is the last full read before publication. A writer could have
+    // changed the destination without changing the stamp during either copy's
+    // metadata checks and read-back.
+    let second = observe(bulk, &path, budget, |_, _| {}).await?;
+    check_link(bulk, input.path, &path, budget).await?;
+    if !second.as_ref().is_some_and(|file| {
+        file.proof.stamp == original.stamp && file.proof.content == original.content
+    }) {
+        return Err(Fault::changed(
+            second.map(|file| file.proof.content.sha256),
+            false,
+        ));
+    }
+    if !stage
+        .evidence
+        .expect("stage verified")
+        .stamp
+        .matches(raw, &stage.path)
+        .await
+    {
+        return Err(Fault::Uncertain(format!(
+            "Temporary file '{}' changed before publication",
+            stage.path
+        )));
+    }
     if let Some(artifact) = &attempt.backup {
         let proof = artifact.evidence.expect("backup verified");
         if !lstat_matches(raw, &artifact.path, proof.stamp).await? {
@@ -1079,9 +1160,7 @@ async fn save(
     // Resolve again after the final artifact checks, before sending a rename.
     check_link(bulk, input.path, &path, budget).await?;
     if !unchanged {
-        let latest = current_hash(bulk, &path, budget).await;
-        budget.check()?;
-        return Err(Fault::changed(latest, false));
+        return Err(Fault::changed(None, false));
     }
     budget.check()?;
     publish(bulk, input.path, attempt, original, backup).await
@@ -1265,7 +1344,7 @@ async fn publish(
         }
         _ => {}
     }
-    if new_matches && backup_matches && stage_absent {
+    if new_matches && backup_matches && stage_absent && staged.stamp.matches(raw, path).await {
         Ok(backup)
     } else {
         Err(Fault::Uncertain(format!(
