@@ -4,7 +4,7 @@
 // file rows with icons, loading state, empty state, error state.
 // Supports keyboard navigation: Arrow Up/Down, Home/End, Enter, Backspace.
 
-import { useState, useMemo, useCallback, useRef, useEffect } from "react";
+import { useState, useMemo, useCallback, useRef, useEffect, useLayoutEffect } from "react";
 import { defaultRangeExtractor, observeElementOffset, observeElementRect, useVirtualizer } from "@tanstack/react-virtual";
 import { Spinner } from "../../components/ui/Spinner";
 import { PathBar } from "./PathBar";
@@ -140,6 +140,7 @@ export function FilePane({
     const searchInputRef = useRef<HTMLInputElement>(null);
     const tableBodyRef = useRef<HTMLDivElement>(null);
     const [focus, setFocus] = useState<{ path: string; indexHint?: number }>();
+    const lastFocusPosition = useRef<{ path: string; directory: string; filter?: string; index: number; visible: boolean }>(undefined);
     const [segmentStart, setSegmentStart] = useState(0);
     const [measuredHeight, setMeasuredHeight] = useState(INITIAL_RECT.height);
     const [sortedLarge, setSortedLarge] = useState<{ input: ListingEntry[]; order: SortConfig; rows: ListingEntry[] }>();
@@ -279,6 +280,41 @@ export function FilePane({
         };
     }, []);
 
+    const revealEntry = useCallback((index: number) => {
+        const el = tableBodyRef.current;
+        if (!el) return;
+        const top = index * rowHeight;
+        const bottom = top + rowHeight;
+        const viewport = Math.min(el.clientHeight || measuredHeight, MAX_VIEWPORT_HEIGHT);
+        if (top < el.scrollTop || bottom > el.scrollTop + viewport) {
+            virtualizer.scrollToOffset(top < el.scrollTop ? top : bottom - viewport);
+        }
+    }, [virtualizer, rowHeight, measuredHeight]);
+
+    const filter = searchMode === "filter" ? searchQuery : undefined;
+    const recordFocusPosition = useCallback((el: HTMLDivElement) => {
+        // A loading/sorting preview can replace the list and clamp its scroll
+        // position. Remember the last complete listing instead.
+        if (!rowActionsAvailable) return;
+        const top = focusedIndex * rowHeight;
+        const viewport = Math.min(el.clientHeight, MAX_VIEWPORT_HEIGHT);
+        lastFocusPosition.current = focus && focusedIndex >= 0 ? {
+            path: focus.path, directory: shownPath, filter, index: focusedIndex,
+            visible: viewport > 0 && top + rowHeight > el.scrollTop && top < el.scrollTop + viewport,
+        } : undefined;
+    }, [focus, focusedIndex, rowHeight, rowActionsAvailable, shownPath, filter]);
+
+    useLayoutEffect(() => {
+        const el = tableBodyRef.current;
+        if (!el || !rowActionsAvailable) return;
+        const previous = lastFocusPosition.current;
+        if (previous?.visible && previous.path === focus?.path && previous.directory === shownPath
+            && previous.filter === filter && focusedIndex >= 0 && previous.index !== focusedIndex) {
+            revealEntry(focusedIndex);
+        }
+        recordFocusPosition(el);
+    }, [focus, focusedIndex, rowActionsAvailable, shownPath, filter, revealEntry, recordFocusPosition]);
+
     /** Move the keyboard cursor to an index: select the entry and scroll it into view. */
     const focusEntryAt = useCallback(
         (index: number, items: ListingEntry[]) => {
@@ -287,17 +323,9 @@ export function FilePane({
             const path = listingPath(entry, shownPath);
             setFocus({ path, indexHint: index });
             onSelectionChange?.(new Set([path]));
-            const el = tableBodyRef.current;
-            if (!visibleSearchResults && el) {
-                const top = index * rowHeight;
-                const bottom = top + rowHeight;
-                const viewport = Math.min(el.clientHeight || measuredHeight, MAX_VIEWPORT_HEIGHT);
-                if (top < el.scrollTop || bottom > el.scrollTop + viewport) {
-                    virtualizer.scrollToOffset(top < el.scrollTop ? top : bottom - viewport);
-                }
-            }
+            revealEntry(index);
         },
-        [onSelectionChange, shownPath, virtualizer, visibleSearchResults, rowHeight, measuredHeight],
+        [onSelectionChange, shownPath, revealEntry],
     );
 
     /** Open an entry: navigate into directories, delegate files to onFileAction. */
@@ -821,7 +849,8 @@ export function FilePane({
                             <span>{searchLoading ? t("sftp.searching") : t("general.loading")}</span>
                         </div>
                     )}
-                    <div className="sftp-table-body" ref={tableBodyRef} tabIndex={-1}>
+                    <div className="sftp-table-body" ref={tableBodyRef} tabIndex={-1}
+                        onScroll={(event) => recordFocusPosition(event.currentTarget)}>
 
                         {error && !loading && (
                             <div className="sftp-state-message sftp-state-error">

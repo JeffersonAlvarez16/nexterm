@@ -266,6 +266,39 @@ describe("archive browser against mocked IPC", () => {
     expect(calls("archive_save")).toHaveLength(0);
   });
 
+  it("extends and contracts a keyboard range from the same anchor across repeated Shift+Arrow", async () => {
+    await ready({ entries: [entry("a", "a.txt"), entry("b", "b.txt"), entry("c", "c.txt")] });
+    const grid = screen.getByRole("grid");
+    const selected = () => within(grid).getAllByRole("row", { selected: true }).map(item => item.querySelector(".archive-name")?.textContent);
+    fireEvent.click(row(/a.txt/));
+    fireEvent.keyDown(grid, { key:"ArrowDown", shiftKey:true });
+    expect(selected()).toEqual(["a.txt", "b.txt"]);
+    fireEvent.keyDown(grid, { key:"ArrowDown", shiftKey:true });
+    expect.soft(selected()).toEqual(["a.txt", "b.txt", "c.txt"]);
+    expect.soft(screen.queryByText("3 selected")).toBeVisible();
+    expect(row(/c.txt/)).toHaveAttribute("id", grid.getAttribute("aria-activedescendant"));
+    fireEvent.keyDown(grid, { key:"ArrowUp", shiftKey:true });
+    expect(selected()).toEqual(["a.txt", "b.txt"]);
+  });
+
+  it("limits Delete and the counter to the visible archive selection after filtering", async () => {
+    await ready({ entries: [entry("a", "a.jar"), entry("b", "b.txt"), entry("c", "c.txt"), entry("d", "d.txt")] });
+    const grid = screen.getByRole("grid");
+    fireEvent.click(row(/b.txt/));
+    fireEvent.click(row(/a.jar/), { ctrlKey:true });
+    expect(screen.getByText("2 selected")).toBeVisible();
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value:".txt" } });
+    fireEvent.keyDown(grid, { key:"Delete" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(calls("archive_delete")).toEqual([]);
+    fireEvent.click(row(/d.txt/), { shiftKey:true });
+    expect(screen.getByText("1 selected")).toBeVisible();
+    fireEvent.keyDown(grid, { key:"Delete" });
+    invoke.mockResolvedValueOnce(level({ revision:2, entries: [] }));
+    confirm("Delete selected");
+    await waitFor(() => expect(calls("archive_delete")).toEqual([{ archiveId:a, chain:[], entryIds:["d"], folders:[] }]));
+  });
+
   it("blocks ambiguous entries and confirms keyboard deletion of selected folders and files", async () => {
     await ready();
     double(/shared.bin/);

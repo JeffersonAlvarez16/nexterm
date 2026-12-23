@@ -33,6 +33,7 @@ function ArchiveWorkspace({ sessionId, record }: { sessionId: SessionId; record:
   const [filter, setFilter] = useState("");
   const [active, setActive] = useState<string>();
   const [selected, setSelected] = useState(new Set<string>());
+  const rangeAnchor = useRef<string>(undefined);
   const [menu, setMenu] = useState<{ x: number; y: number }>();
   const [prompt, setPrompt] = useState<ArchivePrompt>();
   const [summary, setSummary] = useState<Level>();
@@ -73,6 +74,7 @@ function ArchiveWorkspace({ sessionId, record }: { sessionId: SessionId; record:
     // A confirmed save refreshes ids and returns the outer view, even when the
     // prior location was an inner library. Do not carry transient selection.
     if (previousRecord.current !== level && record.save?.result.outcome === "saved") {
+      rangeAnchor.current = undefined;
       setActive(undefined); setSelected(new Set()); setFilter("");
       grid.current?.focus({ preventScroll: true });
     }
@@ -87,6 +89,7 @@ function ArchiveWorkspace({ sessionId, record }: { sessionId: SessionId; record:
   const ops = useArchiveActions({ sessionId, record, prompt: openPrompt, focusGrid, onLocation(name, directory) {
     setFilter("");
     const key = name ? rowKey(name, !!directory) : undefined;
+    rangeAnchor.current = key;
     setActive(key);
     setSelected(key ? new Set([key]) : new Set());
     focusGrid();
@@ -94,15 +97,18 @@ function ArchiveWorkspace({ sessionId, record }: { sessionId: SessionId; record:
 
   function select(row: ArchiveRow, modifiers?: SelectModifiers) {
     grid.current?.focus({ preventScroll: true });
-    const start = modifiers?.shiftKey && active ? rows.findIndex(item => item.key === active) : -1;
+    const start = modifiers?.shiftKey ? rows.findIndex(item => item.key === rangeAnchor.current) : -1;
     if (start >= 0) {
       const end = rows.indexOf(row);
       setSelected(new Set(rows.slice(Math.min(start, end), Math.max(start, end) + 1).map(item => item.key)));
-    } else if (modifiers?.ctrlKey || modifiers?.metaKey) {
-      const next = new Set(selected);
-      if (next.has(row.key)) next.delete(row.key); else next.add(row.key);
-      setSelected(next);
-    } else setSelected(new Set([row.key]));
+    } else {
+      rangeAnchor.current = row.key;
+      if (modifiers?.ctrlKey || modifiers?.metaKey) {
+        const next = new Set(selected);
+        if (next.has(row.key)) next.delete(row.key); else next.add(row.key);
+        setSelected(next);
+      } else setSelected(new Set([row.key]));
+    }
     setActive(row.key);
   }
 
@@ -175,7 +181,11 @@ function ArchiveWorkspace({ sessionId, record }: { sessionId: SessionId; record:
           </div>
           <ArchiveEntryGrid rows={rows} activeKey={active} selected={selected} grid={grid} busy={busy} filtered={!!term}
             onSelect={select} onOpen={openRow} onUp={ops.up} onDelete={() => ops.remove(targets)}
-            onContext={(row, x, y) => { if (!selected.has(row.key)) select(row); else setActive(row.key); setMenu({ x, y }); }} />
+            onContext={(row, x, y) => {
+              if (!selected.has(row.key)) select(row);
+              else { rangeAnchor.current = row.key; setActive(row.key); }
+              setMenu({ x, y });
+            }} />
           <div className="archive-list-footer">
             <span>{t(rows.length === 1 ? "archive.entries.one" : "archive.entries", { count: rows.length.toLocaleString(locale) })}</span>
             {!!targets.length && <span>{t(targets.length === 1 ? "archive.selection.one" : "archive.selection", { count: targets.length.toLocaleString(locale) })}</span>}

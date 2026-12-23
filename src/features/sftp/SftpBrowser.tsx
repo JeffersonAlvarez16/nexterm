@@ -3,10 +3,12 @@
 // Left pane: local filesystem. Right pane: remote SFTP.
 // Per-pane action buttons in each FilePane header. Wires up useSftp hook.
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArchiveBrowser } from "../archive/ArchiveBrowser";
 import { useArchiveState } from "../archive/archiveModel";
 import { FilePane } from "./FilePane";
+import { filterEntries } from "./filePaneLogic";
+import { selectedRemoteEntries } from "./listingEntries";
 import { TransferOverlay } from "./TransferOverlay";
 import { FileContextMenu } from "./FileContextMenu";
 import { ConflictDialog } from "./ConflictDialog";
@@ -36,6 +38,7 @@ import {
 const DEFAULT_SPLIT_POSITION = 50;
 const MIN_SPLIT_POSITION = 20;
 const MAX_SPLIT_POSITION = 80;
+const NO_SELECTION = new Set<string>();
 
 interface SftpBrowserProps {
 	sessionId: SessionId;
@@ -104,19 +107,38 @@ export function SftpBrowser({
 	const download = useExternalDownload();
 	const conflicts = useSftpConflicts(sessionId);
 	const dialogs = useSftpDialogs(sftp);
-	const transfers = useSftpTransfers({
-		sftp,
-		sessionId,
-		conflicts,
-		localSelected,
-		remoteSelected,
-	});
 	const search = useSftpSearch({
 		sftp,
 		workspaceKey,
 		initialSearchMode: workspaceSnapshot?.sftp.searchMode,
 		initialSearchQuery: workspaceSnapshot?.sftp.searchQuery,
 	});
+	const { localPane, remotePane } = sftp;
+	const { searchLoading, searchMode, searchQuery, searchResults } = search;
+	// Keep the click anchor in the raw selection, but only act on entries in
+	// the currently displayed listing. Use the same set for the action count.
+	const visibleLocalSelected = useMemo(() => {
+		if (localPane.loading || localPane.error || !localSelected.size) return NO_SELECTION;
+		const visible = new Set(localPane.entries.filter(entry => localSelected.has(entry.path)).map(entry => entry.path));
+		return new Set([...localSelected].filter(path => visible.has(path)));
+	}, [localPane.loading, localPane.error, localPane.entries, localSelected]);
+	const visibleRemoteSelected = useMemo(() => {
+		if (remotePane.loading || remotePane.error || searchLoading || (searchMode === "search" && searchResults.length)) return NO_SELECTION;
+		const selected = selectedRemoteEntries(remotePane.entries, remotePane.path, remoteSelected);
+		return new Set(filterEntries(selected, searchQuery, searchMode).map(entry => entry.path));
+	}, [remotePane.loading, remotePane.error, remotePane.entries, remotePane.path, remoteSelected, searchLoading, searchResults, searchMode, searchQuery]);
+	const transfers = useSftpTransfers({
+		sftp,
+		sessionId,
+		conflicts,
+		localSelected: visibleLocalSelected,
+		remoteSelected: visibleRemoteSelected,
+	});
+	const menuTarget = contextMenu?.entry;
+	const menuVisible = !menuTarget || (contextMenu.source === "local" ? visibleLocalSelected : visibleRemoteSelected).has(menuTarget.path);
+	useLayoutEffect(() => {
+		if (!menuVisible) setContextMenu(null);
+	}, [menuVisible]);
 
 	const closeContextMenu = useCallback(() => {
 		setContextMenu(null);
@@ -286,7 +308,7 @@ export function SftpBrowser({
 						onPaneFocus={() => setActivePane("local")}
 						onTransfer={sftp.canUploadRemote ? transfers.uploadSelected : undefined}
 						transferDisabledReason={!sftp.canUploadRemote && sftp.remotePane.loading ? t("general.loading") : undefined}
-						selectedCount={localSelected.size}
+						selectedCount={visibleLocalSelected.size}
 					/>
 				</div>
 
@@ -336,7 +358,7 @@ export function SftpBrowser({
 						isFocused={activePane === "remote"}
 						onPaneFocus={() => setActivePane("remote")}
 						onTransfer={transfers.downloadSelected}
-						selectedCount={remoteSelected.size}
+						selectedCount={visibleRemoteSelected.size}
 						onNewFolder={() => dialogs.openNewFolderDialog("remote")}
 					/>
 				</div>
@@ -346,7 +368,7 @@ export function SftpBrowser({
 			<TransferOverlay sessionId={sessionId} />
 
 			{/* Context Menu */}
-			{contextMenu && (
+			{contextMenu && menuVisible && (
 				<FileContextMenu
 					x={contextMenu.x}
 					y={contextMenu.y}
