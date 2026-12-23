@@ -721,6 +721,259 @@ async fn session_open_reuses_the_desktop_winner_without_adopting_the_phone_trans
     assert_eq!(desktop.app.sessions.lock().await.len(), 1);
 }
 
+struct KeyboardOnly(Arc<std::sync::atomic::AtomicUsize>);
+
+impl server::Handler for KeyboardOnly {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, _: &str, _: &str) -> Result<server::Auth, Self::Error> {
+        Ok(server::Auth::Reject {
+            proceed_with_methods: Some(russh::MethodSet::from(
+                &[russh::MethodKind::KeyboardInteractive][..],
+            )),
+            partial_success: false,
+        })
+    }
+
+    async fn auth_keyboard_interactive(
+        &mut self,
+        _: &str,
+        _: &str,
+        response: Option<server::Response<'_>>,
+    ) -> Result<server::Auth, Self::Error> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(if response.is_some() {
+            server::Auth::Accept
+        } else {
+            server::Auth::Partial {
+                name: Cow::Borrowed(""),
+                instructions: Cow::Borrowed(""),
+                prompts: Cow::Borrowed(&[]),
+            }
+        })
+    }
+}
+
+async fn assert_keyboard_interactive_refused(hop: &str) {
+    let desktop = Desktop::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server_key = key();
+    std::fs::write(
+        desktop.data.join("test-known-hosts"),
+        format!(
+            "[{ip}]:{port} {key}\n",
+            ip = address.ip(),
+            port = address.port(),
+            key = server_key.public_key().to_openssh().unwrap()
+        ),
+    )
+    .unwrap();
+    let mut saved = profile();
+    if hop == "target" {
+        saved.host = address.ip().to_string();
+        saved.port = address.port();
+        saved.users[0].auth_method = AuthMethodConfig::KeyboardInteractive;
+    } else {
+        let jump = crate::profile::ProxyJumpConfig {
+            id: Uuid::new_v4(),
+            host: address.ip().to_string(),
+            port: address.port(),
+            user: "deploy".into(),
+            auth_method: crate::profile::JumpAuthConfig::Password,
+        };
+        let vault_key = crate::commands::vault::vault_key(&jump.id, None, "password");
+        desktop
+            .app
+            .vault
+            .lock()
+            .await
+            .as_mut()
+            .unwrap()
+            .store(&vault_key, "synthetic login")
+            .unwrap();
+        saved.jump_host = Some(jump);
+    }
+    set_profiles(&desktop, vec![saved]).await;
+    let exchanges = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let server = KeyboardOnly(exchanges.clone());
+    let worker = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let config = Arc::new(server::Config {
+            keys: vec![server_key],
+            auth_rejection_time: Duration::ZERO,
+            ..Default::default()
+        });
+        if let Ok(running) = server::run_stream(config, socket, server).await {
+            let _ = running.await;
+        }
+    });
+    let device = desktop.pair().await;
+    let mut phone = authenticate(&desktop, &device).await;
+    let listed = list(&mut phone, "p1").await;
+    let id = &listed["result"]["profiles"][0]["id"];
+    let reply = request(&mut phone, open("o1", id)).await;
+    assert_eq!(
+        reply,
+        json!({"type":"response","rid":"o1","error":{"code":"NEEDS_DESKTOP","reason":"mfa"}}),
+        "{hop}"
+    );
+    assert_eq!(exchanges.load(Ordering::Relaxed), 0, "{hop}");
+    assert_eq!(list(&mut phone, "after").await["result"], listed["result"]);
+    assert!(desktop.app.sessions.lock().await.is_empty());
+    worker.abort();
+}
+
+#[tokio::test]
+async fn session_open_refuses_keyboard_interactive_before_any_target_exchange() {
+    assert_keyboard_interactive_refused("target").await;
+}
+
+#[tokio::test]
+async fn session_open_refuses_keyboard_interactive_before_any_bastion_exchange() {
+    assert_keyboard_interactive_refused("bastion").await;
+}
+
+#[tokio::test]
+async fn profiles_list_and_open_match_the_effective_host_port_and_username() {
+    let (ssh, _events, _release) = make_test_ssh(false, false).await;
+    for change in ["host", "port", "username"] {
+        let desktop = Desktop::new().await;
+        // Port zero is legal to list; attempts to dial it do not contact a real target.
+        let saved = ConnectionProfile {
+            host: "127.0.0.1".into(),
+            port: if change == "port" { 22 } else { 0 },
+            ..profile()
+        };
+        set_profiles(&desktop, vec![saved.clone()]).await;
+        let device = desktop.pair().await;
+        let mut phone = authenticate(&desktop, &device).await;
+        let local = Uuid::new_v4();
+        let mut session = crate::state::test_connected_session(local);
+        session.profile = saved.clone();
+        session.user_id = saved.users[0].id;
+        session.username = saved.users[0].username.clone();
+        let gate = desktop.app.remote.gate().await.unwrap();
+        gate.policy
+            .fixture
+            .lock()
+            .unwrap()
+            .insert(local, ssh.clone());
+        desktop.app.sessions.lock().await.insert(local, session);
+        let legacy_before = request(
+            &mut phone,
+            json!({"type":"request","rid":"legacy","op":"sessions.list"}),
+        )
+        .await;
+        let prior = list(&mut phone, "prior").await;
+        let aliases = json!([legacy_before["result"]["sessions"][0]["id"]]);
+        assert_eq!(prior["result"]["profiles"][0]["connected"], true);
+        assert_eq!(prior["result"]["profiles"][0]["sessions"], aliases);
+
+        let mut edited = saved;
+        match change {
+            "host" => edited.host = "127.0.0.2".into(),
+            "port" => edited.port = 0,
+            "username" => edited.users[0].username = "operator".into(),
+            _ => unreachable!(),
+        }
+        set_profiles(&desktop, vec![edited.clone()]).await;
+        let listed = list(&mut phone, "edited").await;
+        let row = &listed["result"]["profiles"][0];
+        assert_eq!(
+            listed,
+            json!({"type":"response","rid":"edited","result":{"locked":false,"next":null,"profiles":[{
+                "id":row["id"],"profileLabel":"Build box","host":edited.host,"port":edited.port,"user":edited.users[0].username,
+                "connected":false,"sessions":[],"production":false,"protected":true
+            }]}}),
+            "{change}"
+        );
+        assert_eq!(
+            request(&mut phone, open("new", &row["id"])).await,
+            error("new", "CONNECT_FAILED"),
+            "{change}"
+        );
+        let legacy = request(
+            &mut phone,
+            json!({"type":"request","rid":"legacy-after","op":"sessions.list"}),
+        )
+        .await;
+        assert_eq!(legacy["result"], legacy_before["result"]);
+        assert_eq!(desktop.app.sessions.lock().await.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn contended_open_can_be_cancelled_while_a_profile_list_waits() {
+    let desktop = Desktop::new().await;
+    set_profiles(&desktop, vec![profile()]).await;
+    let device = desktop.pair().await;
+    let mut phone = authenticate(&desktop, &device).await;
+    let listed = list(&mut phone, "p1").await;
+    let id = &listed["result"]["profiles"][0]["id"];
+    let gate = desktop.app.remote.gate().await.unwrap();
+    let sessions = desktop.app.sessions.lock().await;
+    let (notify, waiting) = oneshot::channel();
+    *gate.policy.open_session_wait.lock().unwrap() = Some(notify);
+    send(&mut phone, open("o1", id)).await;
+    tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("open reached contended sessions lock")
+        .unwrap();
+    let vault_available = desktop.app.vault.try_lock().is_ok();
+    assert!(desktop.app.work.review(|_| true).1);
+    send(
+        &mut phone,
+        json!({"type":"request","rid":"p2","op":"profiles.list"}),
+    )
+    .await;
+    send(&mut phone, json!({"type":"cancel","rid":"o1"})).await;
+    send(&mut phone, json!({"type":"ping"})).await;
+    let replies = [
+        read_control(&mut phone).await,
+        read_control(&mut phone).await,
+    ];
+    assert!(replies.contains(&error("o1", "CANCELED")));
+    assert!(replies.contains(&json!({"type":"pong"})));
+    assert!(
+        vault_available,
+        "the open must not hold the vault while waiting for sessions"
+    );
+    assert!(!desktop.app.work.review(|_| true).1);
+    drop(sessions);
+    assert_eq!(
+        read_control(&mut phone).await,
+        json!({"type":"response","rid":"p2","result":listed["result"]})
+    );
+
+    let sessions = desktop.app.sessions.lock().await;
+    let (notify, waiting) = oneshot::channel();
+    *gate.policy.open_session_wait.lock().unwrap() = Some(notify);
+    send(&mut phone, open("unknown", &json!(Uuid::new_v4()))).await;
+    tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    send(
+        &mut phone,
+        json!({"type":"request","rid":"p3","op":"profiles.list"}),
+    )
+    .await;
+    assert_eq!(
+        request(&mut phone, json!({"type":"ping"})).await,
+        json!({"type":"pong"})
+    );
+    drop(sessions);
+    let replies = [
+        read_control(&mut phone).await,
+        read_control(&mut phone).await,
+    ];
+    assert!(replies.contains(&error("unknown", "FORBIDDEN")));
+    assert!(replies.contains(&json!({"type":"response","rid":"p3","result":listed["result"]})));
+    assert!(!desktop.app.work.review(|_| true).1);
+    assert!(desktop.app.sessions.lock().await.is_empty());
+}
+
 #[tokio::test]
 async fn session_open_times_out_at_sixty_seconds_without_timing_out_the_phone() {
     let desktop = Desktop::new().await;
@@ -744,6 +997,12 @@ async fn session_open_times_out_at_sixty_seconds_without_timing_out_the_phone() 
         .await
         .unwrap()
         .unwrap();
+    let sessions = desktop.app.sessions.lock().await;
+    send(
+        &mut phone,
+        json!({"type":"request","rid":"p2","op":"profiles.list"}),
+    )
+    .await;
     for second in [15, 30, 45, 55] {
         tokio::time::sleep_until(start + Duration::from_secs(second)).await;
         assert_eq!(
@@ -764,6 +1023,12 @@ async fn session_open_times_out_at_sixty_seconds_without_timing_out_the_phone() 
     let mut frame = std::io::Cursor::new(header).chain(&mut phone);
     assert_eq!(read_control(&mut frame).await, error("o1", "TIMEOUT"));
     assert!(start.elapsed() >= Duration::from_secs(60));
+    assert!(!desktop.app.work.review(|_| true).1);
+    drop(sessions);
+    assert_eq!(
+        read_control(&mut phone).await,
+        json!({"type":"response","rid":"p2","result":listing["result"]})
+    );
     let _ = resume.send(());
     tokio::time::timeout(Duration::from_secs(5), worker)
         .await

@@ -613,16 +613,18 @@ The connected-session operation and its rows are unchanged.
 - The profile `id` is an opaque UUID scoped to the device and enablement epoch. It stays
   stable while the profile, user, host, port and environment identities stay the same.
   It is not a session alias; session-scoped operations reject it with `FORBIDDEN`.
-- `connected` means that profile and user have a live session. `sessions` is empty if
-  disconnected, otherwise it contains up to eight of the same device session aliases
-  as `sessions.list`, allowing the phone to match connections without guessing by name.
+- `connected` means a live session matches the saved profile ID, user ID, host, port,
+  and SSH username. `sessions` is empty if there is no match; otherwise it contains up
+  to eight of the same device session aliases as `sessions.list`. If the saved destination
+  changes, the old connection remains visible in `sessions.list`, not under the edited row.
 
 ```json
 {"type":"request","rid":"o1","op":"session.open","params":{"profile":"70533dda-8e87-40ab-a78c-356d9875f08a"}}
 {"type":"response","rid":"o1","result":{"session":{"id":"b3484dcb-42b9-4bde-bab7-5af5afa48fb0","profileLabel":"Build box","host":"build.example","production":false,"protected":true,"sftpRead":true,"sftpWrite":true}}}
 ```
 
-An existing live session for the profile and user is reused. Otherwise the desktop opens
+An existing live session is reused only if it matches the profile row as described above.
+Otherwise the desktop opens
 and registers a standard SSH session using its saved configuration. The window discovers
 it without selecting a tab, taking focus or running or previewing startup commands.
 Production and unclassified profiles use the same backend flow as other profiles.
@@ -632,15 +634,17 @@ Errors have the standard response envelope. `VAULT_LOCKED` means unlock on the d
 `FORBIDDEN` means an unknown alias; `INVALID_PARAMS` means malformed parameters;
 `CONNECT_FAILED` covers network, rejected login or bastion failures. `NEEDS_DESKTOP` has a
 `reason` beside `code`: `host_key` (unknown or changed key), `credentials` (missing
-password or passphrase), `mfa` (keyboard-interactive challenge requiring an answer), or
-`known_hosts` (read permission denied). The phone does not supply answers or connection
-configuration. No desktop prompt is queued, no trust or credential is saved, and no
+password or passphrase), `mfa` (keyboard-interactive or an additional authentication factor),
+or `known_hosts` (read permission denied). A phone-opened connection never starts a
+keyboard-interactive exchange, even if the target or bastion would ask no questions.
+The phone does not supply answers or connection configuration. No desktop prompt is queued, no trust or credential is saved, and no
 server text or internal details are returned.
 
 `BACKPRESSURE` means this device already has an open pending. The desktop ends a pending
 open after 60 seconds with `TIMEOUT`; the phone waits up to 75 seconds and continues sending
-pings while it waits. Other requests remain usable. `{"type":"cancel","rid":"o1"}` cancels
-that pending open and returns `{"type":"response","rid":"o1","error":{"code":"CANCELED"}}`.
+pings while it waits. A list request waiting for a snapshot does not block pings,
+cancellation, or the open deadline. `{"type":"cancel","rid":"o1"}` cancels a pending
+open and returns `{"type":"response","rid":"o1","error":{"code":"CANCELED"}}`.
 The attempt is also canceled on link loss, device revocation, disable, vault lock or reset,
 or profile edit or deletion. A late connection is closed, not registered.
 

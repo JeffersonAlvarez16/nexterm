@@ -1,7 +1,11 @@
 //! Epoch-local aliases for authenticated devices. No local session IDs cross the socket.
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Mutex,
+};
 
 use serde::Serialize;
+use tokio::sync::MutexGuard;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -10,6 +14,7 @@ use crate::{
     error::{AppError, DesktopReason},
     profile::{ConnectionProfile, Environment, UserCredential},
     state::{SessionHandle, SessionState, SharedSessions},
+    vault::Vault,
 };
 
 use super::{pairing::Gate, profile_catalog::Catalog, terminal::Target, wire::Code};
@@ -87,6 +92,8 @@ pub(super) struct Policy {
     pub(super) connector: Option<RemoteConnector>,
     state: Mutex<State>,
     #[cfg(test)]
+    pub(super) open_session_wait: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    #[cfg(test)]
     pub(super) fixture: Mutex<BTreeMap<Uuid, super::n3_tests::TestSsh>>,
     #[cfg(test)]
     pub(super) upload_fixture: Mutex<
@@ -104,6 +111,8 @@ impl Policy {
             work: Default::default(),
             connector: None,
             state: Mutex::default(),
+            #[cfg(test)]
+            open_session_wait: Mutex::default(),
             #[cfg(test)]
             fixture: Mutex::default(),
             #[cfg(test)]
@@ -219,13 +228,16 @@ impl Policy {
 
     fn matching<'a>(
         &'a self,
-        sessions: &'a std::collections::HashMap<Uuid, SessionHandle>,
+        sessions: &'a HashMap<Uuid, SessionHandle>,
         profile: &'a ConnectionProfile,
         user: &'a UserCredential,
     ) -> impl Iterator<Item = &'a SessionHandle> {
         sessions.values().filter(move |session| {
             session.profile.id == profile.id
                 && session.user_id == user.id
+                && session.profile.host == profile.host
+                && session.profile.port == profile.port
+                && session.username == user.username
                 && self.target(session).is_some()
         })
     }
@@ -238,8 +250,14 @@ impl Policy {
         rid: &str,
         cursor: Option<Uuid>,
     ) -> Result<(Vec<u8>, Vec<Share>), Code> {
-        let vault = gate.vault.lock().await;
-        let locked = !vault.as_ref().is_some_and(crate::vault::Vault::is_unlocked);
+        // Read the vault flag without retaining the vault while the live
+        // sessions snapshot waits for its lock.
+        let locked = !gate
+            .vault
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(Vault::is_unlocked);
         let sessions = self.sessions.lock().await;
         let _authorized = gate.state()?;
         if stop.is_cancelled() {
@@ -288,16 +306,25 @@ impl Policy {
             .write(Some(exit_stop.clone()))
             .map_err(|_| Code::Canceled)?;
         let (saved, user, epoch, secrets, connector) = {
-            let _profiles = match &policy.connector {
-                Some(connector) => Some(connector.profiles.lock().await),
-                None => None,
+            // Keep the saved profile fixed until capture, without making
+            // contention on one inventory strand the other.
+            let locks = async {
+                let profiles = match &policy.connector {
+                    Some(connector) => Some(connector.profiles.lock().await),
+                    None => None,
+                };
+                let (sessions, vault) = policy.open_inventory(gate).await;
+                (profiles, sessions, vault)
             };
-            let vault = gate.vault.lock().await;
+            let (_profiles, sessions, vault) = tokio::select! {
+                biased;
+                _ = exit_stop.cancelled() => return Err(Code::Canceled.into()),
+                locks = locks => locks,
+            };
             let vault = vault
                 .as_ref()
                 .filter(|v| v.is_unlocked())
                 .ok_or(Code::VaultLocked)?;
-            let sessions = policy.sessions.lock().await;
             let _authorized = gate.state()?;
             if stop.is_cancelled() {
                 return Err(Code::Canceled.into());
@@ -331,8 +358,7 @@ impl Policy {
                     // These locks serialize publication with vault lock, profile
                     // sync, link revocation, desktop registration and native exit.
                     let profiles = connector.profiles.lock().await;
-                    let vault = gate.vault.lock().await;
-                    let mut sessions = policy.sessions.lock().await;
+                    let (mut sessions, vault) = policy.open_inventory(gate).await;
                     let _authorized = gate.state()?;
                     if stop.is_cancelled() {
                         return Err(Code::Canceled.into());
@@ -340,9 +366,7 @@ impl Policy {
                     if tokio::time::Instant::now() >= deadline {
                         return Err(Code::Timeout.into());
                     }
-                    if epoch.is_cancelled()
-                        || !vault.as_ref().is_some_and(crate::vault::Vault::is_unlocked)
-                    {
+                    if epoch.is_cancelled() || !vault.as_ref().is_some_and(Vault::is_unlocked) {
                         return Err(Code::VaultLocked.into());
                     }
                     let mut state = policy.state.lock().unwrap();
@@ -389,6 +413,43 @@ impl Policy {
             _ = saved.stop.cancelled() => Err(Code::ProfileGone.into()),
             result = establish => result,
         }
+    }
+
+    async fn open_inventory<'a>(
+        &'a self,
+        gate: &'a Gate,
+    ) -> (
+        MutexGuard<'a, HashMap<Uuid, SessionHandle>>,
+        MutexGuard<'a, Option<Vault>>,
+    ) {
+        loop {
+            let sessions = self.sessions.lock();
+            #[cfg(test)]
+            let sessions = self.observe_open_session_wait(sessions);
+            let sessions = sessions.await;
+            if let Ok(vault) = gate.vault.try_lock() {
+                return (sessions, vault);
+            }
+            // Capture and publication need both guards, but never park on one
+            // while holding the other. Join the vault's wait queue before retrying.
+            drop(sessions);
+            drop(gate.vault.lock().await);
+        }
+    }
+
+    #[cfg(test)]
+    async fn observe_open_session_wait<F: std::future::Future>(&self, lock: F) -> F::Output {
+        tokio::pin!(lock);
+        std::future::poll_fn(|cx| {
+            let result = lock.as_mut().poll(cx);
+            if result.is_pending() {
+                if let Some(notify) = self.open_session_wait.lock().unwrap().take() {
+                    let _ = notify.send(());
+                }
+            }
+            result
+        })
+        .await
     }
 
     pub(super) async fn resolve(

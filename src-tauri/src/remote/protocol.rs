@@ -52,6 +52,40 @@ struct OpenProfile {
     profile: Uuid,
 }
 
+enum ListProjection {
+    Sessions,
+    Profiles(ListProfiles),
+}
+
+impl ListProjection {
+    async fn reply(
+        self,
+        gate: &super::pairing::Gate,
+        device: Uuid,
+        stop: &CancellationToken,
+        rid: String,
+    ) -> Packet {
+        let result = match self {
+            Self::Sessions => {
+                let (sessions, shares) = gate.policy.list(device, stop).await;
+                wire::bounded_control(
+                    json!({"type":"response","rid":rid,"result":{"sessions":sessions}}),
+                )
+                .map(|bytes| (bytes, shares))
+            }
+            Self::Profiles(params) => {
+                gate.policy
+                    .profiles(gate, device, stop, &rid, params.cursor)
+                    .await
+            }
+        };
+        match result {
+            Ok((bytes, shares)) => Packet(bytes, Effect::Projection(shares)),
+            Err(code) => Packet::response(rid, Err(code)),
+        }
+    }
+}
+
 // True means this chunk's capacity can be re-granted now; false means the
 // downstream sink has accepted the chunk but still occupies that capacity.
 type Sink<'a> = dyn FnMut(u32, Vec<u8>) -> Result<bool, Code> + Send + 'a;
@@ -350,12 +384,23 @@ async fn drive(
                 }
                 result = async {
                     match app.open.as_mut() {
-                        Some(open) => open.future.as_mut().await,
+                        Some(open) => (&mut open.task).await.unwrap_or_else(|_| Err(Code::ConnectFailed.into())),
                         None => pending().await,
                     }
                 } => {
                     let open = app.open.take().expect("completed pending open");
                     if let Err(code) = writer.respond(open.finish(result)) {
+                        break 'connection code;
+                    }
+                }
+                reply = async {
+                    match app.projections.front_mut() {
+                        Some(list) => list.as_mut().await,
+                        None => pending().await,
+                    }
+                } => {
+                    app.projections.pop_front();
+                    if let Err(code) = writer.respond(reply) {
                         break 'connection code;
                     }
                 }
@@ -471,6 +516,7 @@ async fn drive(
     app.ptys.clear();
     app.uploads.clear();
     app.open.take();
+    app.projections.clear();
     let _ = while_live(&live, writer.fatal(&mut tx, error)).await;
 }
 
@@ -541,47 +587,40 @@ async fn dispatch(
             };
             let params = Value::Object(params);
             let result = match op.as_str() {
-                "sessions.list" => {
-                    let (sessions, shares) = gate.policy.list(device, &peer.stop()).await;
-                    let reply = wire::bounded_control(json!({
-                        "type":"response","rid":rid,"result":{"sessions":sessions}
-                    }));
-                    return Ok(Some(match reply {
-                        Ok(bytes) => Packet(bytes, Effect::Projection(shares)),
-                        Err(code) => Packet::response(rid, Err(code)),
-                    }));
-                }
-                "profiles.list" => match serde_json::from_value::<ListProfiles>(params) {
-                    Ok(params) => {
-                        let result = gate
-                            .policy
-                            .profiles(&gate, device, &peer.stop(), &rid, params.cursor)
-                            .await;
-                        return Ok(Some(match result {
-                            Ok((bytes, shares)) => Packet(bytes, Effect::Projection(shares)),
-                            Err(code) => Packet::response(rid, Err(code)),
+                "sessions.list" | "profiles.list" => {
+                    let list = if op == "sessions.list" {
+                        ListProjection::Sessions
+                    } else {
+                        match serde_json::from_value(params) {
+                            Ok(params) => ListProjection::Profiles(params),
+                            Err(_) => {
+                                return Ok(Some(Packet::response(rid, Err(Code::InvalidParams))))
+                            }
+                        }
+                    };
+                    if app.projections.len() == MAX_CONTROLS {
+                        Err(Code::Backpressure)
+                    } else {
+                        let stop = peer.stop();
+                        // A contended snapshot must not keep the reader from
+                        // processing cancel, ping or EOF. Preserve list order.
+                        app.projections.push_back(Box::pin(async move {
+                            list.reply(&gate, device, &stop, rid).await
                         }));
+                        return Ok(None);
                     }
-                    Err(_) => Err(Code::InvalidParams),
-                },
+                }
                 "session.open" if app.open.is_some() => Err(Code::Backpressure),
                 "session.open" => match serde_json::from_value::<OpenProfile>(params) {
                     Ok(params) => {
-                        let deadline = Instant::now() + OPEN_DEADLINE;
-                        let stop = peer.stop();
-                        app.open = Some(PendingOpen {
-                            rid: Some(rid),
+                        app.open = Some(PendingOpen::start(
+                            gate,
+                            rid,
                             audit,
                             device,
-                            future: Box::pin(async move {
-                                timeout_at(
-                                    deadline,
-                                    Policy::open(&gate, device, &stop, params.profile, deadline),
-                                )
-                                .await
-                                .unwrap_or_else(|_| Err(Code::Timeout.into()))
-                            }),
-                        });
+                            peer.stop().child_token(),
+                            params.profile,
+                        ));
                         return Ok(None);
                     }
                     Err(_) => Err(Code::InvalidParams),
@@ -708,10 +747,16 @@ async fn dispatch(
             if rid.is_empty() || rid.len() > 64 {
                 return Err(Code::ProtocolError);
             }
-            return Ok(app
+            if let Some(open) = app
                 .open
-                .take_if(|open| open.rid.as_ref() == Some(&rid))
-                .map(|open| open.finish(Err(Code::Canceled.into()))));
+                .as_ref()
+                .filter(|open| open.rid.as_ref() == Some(&rid))
+            {
+                // The worker reports the outcome. If publication already won,
+                // a cancel must not claim the desktop session was not opened.
+                open.stop.cancel();
+            }
+            return Ok(None);
         }
         Frame::Control(
             control @ (Control::Cancel {
@@ -799,10 +844,41 @@ struct PendingOpen {
     rid: Option<String>,
     audit: Arc<Audit>,
     device: Uuid,
-    future: Pin<Box<dyn Future<Output = OpenResult> + Send>>,
+    stop: CancellationToken,
+    task: tokio::task::JoinHandle<OpenResult>,
 }
 
 impl PendingOpen {
+    fn start(
+        gate: Arc<super::pairing::Gate>,
+        rid: String,
+        audit: Arc<Audit>,
+        device: Uuid,
+        stop: CancellationToken,
+        profile: Uuid,
+    ) -> Self {
+        let deadline = Instant::now() + OPEN_DEADLINE;
+        let worker_stop = stop.clone();
+        // Even an unrelated dispatch awaiting application state must not park
+        // this deadline or the cleanup of a canceled connection.
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = worker_stop.cancelled() => Err(Code::Canceled.into()),
+                result = timeout_at(deadline, Policy::open(&gate, device, &worker_stop, profile, deadline)) => {
+                    result.unwrap_or_else(|_| Err(Code::Timeout.into()))
+                }
+            }
+        });
+        Self {
+            rid: Some(rid),
+            audit,
+            device,
+            stop,
+            task,
+        }
+    }
+
     fn finish(mut self, result: OpenResult) -> Packet {
         let code = result.as_ref().err().map(|error| error.0);
         let local = result.as_ref().ok().map(|(_, share)| share.local);
@@ -818,6 +894,10 @@ impl PendingOpen {
 
 impl Drop for PendingOpen {
     fn drop(&mut self) {
+        // Dropping a JoinHandle alone would detach it. The link owns this job
+        // until publication, including on transport EOF and listener shutdown.
+        self.stop.cancel();
+        self.task.abort();
         if self.rid.is_some() {
             self.audit.record(
                 AuditEvent::SessionOpen,
@@ -831,6 +911,7 @@ impl Drop for PendingOpen {
 
 struct Application {
     open: Option<PendingOpen>,
+    projections: VecDeque<Pin<Box<dyn Future<Output = Packet> + Send>>>,
     ptys: BTreeMap<u32, Pty>,
     downloads: BTreeMap<u32, Download>,
     uploads: BTreeMap<u32, Upload>,
@@ -850,6 +931,7 @@ impl Default for Application {
         let (upload_sender, upload_events) = mpsc::channel(8);
         Self {
             open: None,
+            projections: VecDeque::new(),
             uploads: BTreeMap::new(),
             upload_sender,
             upload_events,

@@ -463,6 +463,10 @@ pub(crate) async fn authenticate_bastion_on(
         // an MFA dialog yet (the jump-host picker is a deferred slice). Refuse
         // explicitly rather than panic.
         AuthMethod::KeyboardInteractive(_) => {
+            #[cfg(all(desktop, unix))]
+            if transport.headless() {
+                return Err(AppError::NeedsDesktop(DesktopReason::Mfa));
+            }
             return Err(AppError::KeyboardInteractive(
                 "keyboard-interactive auth is not supported for the bastion hop".to_string(),
             ));
@@ -844,14 +848,13 @@ pub(crate) async fn resolve_rsa_hash_alg<H: russh::client::Handler>(
 
 fn completed_auth(result: russh::client::AuthResult, _headless: bool) -> Result<bool, AppError> {
     #[cfg(all(desktop, unix))]
+    // Failed methods can disappear even after an ordinary rejection. Only
+    // classify a non-partial failure as MFA when the server requires KI by
+    // advertising it as the sole remaining method.
     if _headless
-        && matches!(
-            result,
-            russh::client::AuthResult::Failure {
-                partial_success: true,
-                ..
-            }
-        )
+        && matches!(&result, russh::client::AuthResult::Failure { partial_success, remaining_methods }
+        if *partial_success || (remaining_methods.len() == 1
+            && remaining_methods.contains(&russh::MethodKind::KeyboardInteractive)))
     {
         return Err(AppError::NeedsDesktop(DesktopReason::Mfa));
     }
@@ -901,11 +904,21 @@ pub async fn authenticate(
             )?
         }
         AuthMethod::KeyboardInteractive(ki_username) => {
-            #[cfg(not(all(desktop, unix)))]
-            if ki_bridge.is_none() {
-                return Err(no_challenge_bridge());
-            }
-            authenticate_keyboard_interactive(&mut ssh, &ki_username, ki_bridge).await?
+            // A challenge bridge is required before initiating the exchange.
+            // Even a zero-prompt exchange must not be answered headlessly.
+            let bridge = ki_bridge.ok_or_else(|| {
+                #[cfg(all(desktop, unix))]
+                {
+                    AppError::NeedsDesktop(DesktopReason::Mfa)
+                }
+                #[cfg(not(all(desktop, unix)))]
+                {
+                    AppError::KeyboardInteractive(
+                        "no challenge bridge supplied for keyboard-interactive auth".into(),
+                    )
+                }
+            })?;
+            authenticate_keyboard_interactive(&mut ssh, &ki_username, bridge).await?
         }
         AuthMethod::Agent { key_id } => {
             authenticate_agent(&mut ssh, username, key_id.as_deref()).await?
@@ -923,13 +936,6 @@ pub async fn authenticate(
             "Server rejected authentication for user '{username}'"
         )))
     }
-}
-
-#[cfg(not(all(desktop, unix)))]
-fn no_challenge_bridge() -> AppError {
-    AppError::KeyboardInteractive(
-        "no challenge bridge supplied for keyboard-interactive auth".into(),
-    )
 }
 
 /// Run the keyboard-interactive (MFA) challenge/response loop against `ssh`.
@@ -956,7 +962,7 @@ fn no_challenge_bridge() -> AppError {
 async fn authenticate_keyboard_interactive(
     ssh: &mut russh::client::Handle<SshClientHandler>,
     username: &str,
-    mut bridge: Option<KeyboardInteractiveBridge>,
+    mut bridge: KeyboardInteractiveBridge,
 ) -> Result<bool, AppError> {
     use russh::client::KeyboardInteractiveAuthResponse as KiResponse;
 
@@ -991,19 +997,8 @@ async fn authenticate_keyboard_interactive(
                 }
 
                 let prompt_count = prompts.len();
-                let mut answers = match bridge.as_mut() {
-                    Some(bridge) => {
-                        let request =
-                            extract_challenge_request(name, instructions, &prompts, round);
-                        bridge.challenge(request).await?
-                    }
-                    #[cfg(all(desktop, unix))]
-                    None if prompts.is_empty() => zeroize::Zeroizing::new(Vec::new()),
-                    #[cfg(all(desktop, unix))]
-                    None => return Err(AppError::NeedsDesktop(DesktopReason::Mfa)),
-                    #[cfg(not(all(desktop, unix)))]
-                    None => return Err(no_challenge_bridge()),
-                };
+                let request = extract_challenge_request(name, instructions, &prompts, round);
+                let mut answers = bridge.challenge(request).await?;
 
                 // Validate count BEFORE submitting (never send a malformed reply).
                 validate_ki_responses(prompt_count, answers.len())?;
