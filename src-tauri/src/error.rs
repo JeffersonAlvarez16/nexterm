@@ -37,6 +37,9 @@ pub enum AppError {
     #[error("Host key verification failed")]
     HostKeyRejected,
 
+    #[error("Your user cannot read the OpenSSH known hosts file: {}", .0.display())]
+    KnownHostsPermissionDenied(std::path::PathBuf),
+
     #[error("Terminal not found: {0}")]
     TerminalNotFound(TerminalId),
 

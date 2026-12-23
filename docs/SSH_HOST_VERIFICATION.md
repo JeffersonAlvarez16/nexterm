@@ -1,6 +1,10 @@
 # SSH host certificates and `known_hosts`
 
-NexTerm uses the same OpenSSH `known_hosts` policy for direct targets, targets reached through a bastion, the bastion itself, and **Test Connection**. The file remains `~/.ssh/known_hosts`.
+NexTerm uses the same OpenSSH `known_hosts` policy for direct targets, reconnects, targets reached through a bastion, the bastion itself, and **Test Connection**. By default it reads and saves keys in `~/.ssh/known_hosts`.
+
+If the operating system denies read access to that file, NexTerm shows its full path. Choose **Use NexTerm's own list** from the desktop window to create a separate `known_hosts` file in the app data folder; no administrator rights are required. NexTerm never copies or changes the blocked file. You will be asked to verify known servers again, and saved identities and revocations from the blocked file will not apply. Other read errors do not offer this action. Linked phones and agents can only use existing verified SSH sessions and cannot enable the separate list.
+
+The app file starts empty and persists across restarts. While access is denied, NexTerm reads and saves keys only there. Unknown hosts still require fingerprint verification, changed keys still warn, and revoked keys are refused. **Test Connection** and bastion authentication still require a known, trusted host key: connect to the server directly to verify and save its key first. If the app file cannot be read or saved, NexTerm stops rather than proceeding. If the OpenSSH file becomes readable again or goes missing, NexTerm automatically goes back to using the normal OpenSSH path.
 
 To trust a host certificate, use a public CA key from a trusted administrator in an `@cert-authority` entry. The fields are the marker, the host pattern, and the CA's OpenSSH public key, in that order. For example:
 

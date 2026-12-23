@@ -273,6 +273,18 @@ async fn remember_bastion(
     Ok(())
 }
 
+// Desktop IPC only. The phone and agent protocols do not dispatch Tauri commands.
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) fn use_nexterm_known_hosts(window: tauri::WebviewWindow) -> Result<(), AppError> {
+    if window.label() != "main" {
+        return Err(AppError::Other(
+            "NexTerm's known hosts list can only be enabled from the main window".into(),
+        ));
+    }
+    crate::ssh::known_hosts::use_own_known_hosts()
+}
+
 #[tauri::command]
 pub async fn connect(
     state: State<'_, AppState>,
@@ -427,7 +439,10 @@ async fn connect_profile(
                 profile.host,
                 profile.port
             );
-            AppError::AuthFailed(format!("Bastion connection failed: {err}"))
+            match err {
+                AppError::KnownHostsPermissionDenied(_) => err,
+                _ => AppError::AuthFailed(format!("Bastion connection failed: {err}")),
+            }
         };
         let phase = async {
             let (handle, used_typed) = session::authenticate_bastion(

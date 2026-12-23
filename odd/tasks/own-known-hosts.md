@@ -14,8 +14,8 @@ A Windows user cannot read their OpenSSH known hosts file (access denied on read
 - S7: with a readable or missing user's file, behavior is unchanged on macOS, Linux and Windows.
 
 ## Tasks
-- T1 — S1-S7 — backend, interface (es/en), tests, docs/SSH_HOST_VERIFICATION.md — in progress
-- T2 — independent review, CI on Linux and Windows, new Windows installer — pending
+- T1 — S1-S7 — backend, interface (es/en), tests, docs/SSH_HOST_VERIFICATION.md — done
+- T2 — independent review, CI on Linux and Windows, new Windows installer — in progress
 
 ## Log
 - L1 (user, verbatim): "Certificacion: AppError: Could not read known_hosts: Acceso denegado. (os error 5)" and later "pero no tiene que pedir administrador". `takeown` without elevation, `icacls` and `Rename-Item` were all denied.

@@ -1,6 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { I18nProvider } from "../../lib/i18n";
+import { tauriInvoke } from "../../lib/tauri";
+
+vi.mock("../../lib/tauri", () => ({ tauriInvoke: vi.fn() }));
 import { ConnectionErrorMessage, connectionErrorLabel } from "./ConnectionErrorMessage";
 
 // Wire forms from commands/connection.rs, ssh/keys.rs, ssh/session.rs and
@@ -18,6 +22,9 @@ const classified = [
 ] as const;
 
 const unchanged = [
+  "AppError: Could not read known_hosts: Access is denied. (os error 5)",
+  "AppError: Could not read known_hosts: stream did not contain valid UTF-8",
+  "AppError: Could not read NexTerm's known_hosts at /app-data/known_hosts: permission denied",
   "Authentication failed: Connection attempt cancelled",
   "Authentication failed: Password or passphrase required — please provide credentials",
   "Authentication failed: Password or passphrase required",
@@ -71,5 +78,39 @@ describe("connection error wire inventory", () => {
     render(<ConnectionErrorMessage message={message} />, { wrapper: I18nProvider });
     expect(screen.getByText(message)).toBeVisible();
     expect(document.querySelector("details")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Use NexTerm's own list" })).toBeNull();
   });
+});
+
+const deniedMessage = "AppError: Your user cannot read the OpenSSH known hosts file: C:\\Example\\known_hosts";
+
+it("offers the own list only on the distinct error and invokes consent before retry", async () => {
+  const user = userEvent.setup();
+  const retry = vi.fn();
+  vi.mocked(tauriInvoke).mockReset().mockResolvedValue(undefined);
+  render(<ConnectionErrorMessage message={deniedMessage} onRetry={retry} />, { wrapper: I18nProvider });
+
+  expect(screen.getByText("C:\\Example\\known_hosts")).toBeVisible();
+  expect(screen.getByText(/asked to verify known servers again/i)).toBeVisible();
+  expect(screen.getByText(/saved identities and revocations.+will not apply/i)).toBeVisible();
+  expect(tauriInvoke).not.toHaveBeenCalled();
+  expect(retry).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "Use NexTerm's own list" }));
+  expect(tauriInvoke).toHaveBeenCalledExactlyOnceWith("use_nexterm_known_hosts");
+  expect(retry).not.toHaveBeenCalled();
+  await user.click(await screen.findByRole("button", { name: "Retry" }));
+  expect(retry).toHaveBeenCalledOnce();
+});
+
+it("keeps the consent offer and does not allow retry when creation fails", async () => {
+  const user = userEvent.setup();
+  const retry = vi.fn();
+  vi.mocked(tauriInvoke).mockReset().mockRejectedValue(new Error("Could not create NexTerm's list"));
+  render(<ConnectionErrorMessage message={deniedMessage} onRetry={retry} />, { wrapper: I18nProvider });
+
+  await user.click(screen.getByRole("button", { name: "Use NexTerm's own list" }));
+  expect(await screen.findByText(/Could not create NexTerm's list/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Use NexTerm's own list" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  expect(retry).not.toHaveBeenCalled();
 });

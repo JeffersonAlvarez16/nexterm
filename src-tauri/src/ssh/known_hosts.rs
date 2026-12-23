@@ -4,11 +4,11 @@
 // Supports OpenSSH host pattern lists, CA trust anchors and revocations.
 // Hashed hostnames are recognized but not generated (we add plain entries).
 
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex, OnceLock,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -60,6 +60,139 @@ pub struct KnownHostsDb {
 pub fn known_hosts_path() -> PathBuf {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     home.join(".ssh").join("known_hosts")
+}
+
+static OWN_KNOWN_HOSTS: OnceLock<PathBuf> = OnceLock::new();
+static OWN_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(desktop)]
+pub(crate) fn configure_own_known_hosts(data_dir: &Path) {
+    let _ = OWN_KNOWN_HOSTS.set(data_dir.join("known_hosts"));
+}
+
+#[cfg(desktop)]
+pub(crate) fn use_own_known_hosts() -> Result<(), AppError> {
+    KnownHosts::system().accept()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    User,
+    Own,
+}
+
+#[derive(Debug, Clone)]
+struct KnownHosts {
+    user: PathBuf,
+    own: Option<PathBuf>,
+    read: fn(&Path) -> io::Result<String>,
+}
+
+impl KnownHosts {
+    fn system() -> Self {
+        Self {
+            user: known_hosts_path(),
+            own: OWN_KNOWN_HOSTS.get().cloned(),
+            read: |path| std::fs::read_to_string(path),
+        }
+    }
+
+    fn resolve(&self) -> Result<(Source, String), AppError> {
+        match (self.read)(&self.user) {
+            Ok(contents) => Ok((Source::User, contents)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok((Source::User, String::new())),
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+                let denied = || {
+                    AppError::KnownHostsPermissionDenied(
+                        std::path::absolute(&self.user).unwrap_or_else(|_| self.user.clone()),
+                    )
+                };
+                let path = self.own.as_deref().ok_or_else(denied)?;
+                match self.read_own(path) {
+                    Ok(Some(contents)) => Ok((Source::Own, contents)),
+                    Ok(None) => Err(denied()),
+                    Err(error) => Err(AppError::Other(format!(
+                        "Could not read NexTerm's known_hosts at {}: {error}",
+                        path.display()
+                    ))),
+                }
+            }
+            Err(error) => Err(read_error(error)),
+        }
+    }
+
+    fn read_own(&self, path: &Path) -> io::Result<Option<String>> {
+        match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+            Ok(metadata) if metadata.is_file() => (self.read)(path).map(Some),
+            Ok(_) => Err(io::Error::other("Expected a regular file")),
+        }
+    }
+
+    #[cfg(any(desktop, test))]
+    fn accept(&self) -> Result<(), AppError> {
+        let _guard = OWN_WRITE_LOCK
+            .lock()
+            .map_err(|_| AppError::Other("NexTerm's known_hosts list is busy".into()))?;
+        match (self.read)(&self.user) {
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => {}
+            Ok(_) => {
+                return Err(AppError::Other(
+                    "The OpenSSH known hosts file is readable again".into(),
+                ))
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(AppError::Other(
+                    "The OpenSSH known hosts file no longer exists".into(),
+                ));
+            }
+            Err(error) => return Err(read_error(error)),
+        }
+        let path = self
+            .own
+            .as_deref()
+            .ok_or_else(|| AppError::Other("Cannot determine app data directory".into()))?;
+        let create = || -> io::Result<()> {
+            if self.read_own(path)?.is_some() {
+                return Ok(());
+            }
+            std::fs::create_dir_all(parent_directory(path)?)?;
+            let staged = stage_own(path, b"")?;
+            match staged.persist_noclobber(path) {
+                Ok(_) => Ok(()),
+                // Another creator won the race. Do not replace its list.
+                Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
+                    self.read_own(path)?.ok_or(error.error).map(|_| ())
+                }
+                Err(error) => Err(error.error),
+            }
+        };
+        create().map_err(|error| {
+            AppError::Other(format!(
+                "Could not enable NexTerm's known_hosts at {}: {error}",
+                path.display()
+            ))
+        })
+    }
+}
+
+fn read_error(error: io::Error) -> AppError {
+    AppError::Other(format!("Could not read known_hosts: {error}"))
+}
+
+fn parent_directory(path: &Path) -> io::Result<&Path> {
+    path.parent()
+        .ok_or_else(|| io::Error::other("Cannot determine parent directory for known_hosts"))
+}
+
+fn stage_own(path: &Path, contents: &[u8]) -> io::Result<tempfile::NamedTempFile> {
+    let mut staged = tempfile::Builder::new()
+        .prefix(".known_hosts")
+        .tempfile_in(parent_directory(path)?)?;
+    crate::fs_secure::harden_existing(staged.path())?;
+    staged.write_all(contents)?;
+    Ok(staged)
 }
 
 // ─── Fingerprint Computation ────────────────────────────
@@ -342,7 +475,8 @@ pub fn classify_host_key(
 /// Hold one snapshot across algorithm negotiation and host verification.
 #[derive(Debug)]
 pub(crate) struct HostVerifier {
-    path: PathBuf,
+    files: KnownHosts,
+    source: Source,
     db: KnownHostsDb,
     host: String,
     port: u16,
@@ -374,15 +508,28 @@ impl InitialHostCheck {
 
 impl HostVerifier {
     pub(crate) fn load(host: &str, port: u16) -> Result<Self, AppError> {
-        Self::load_at(&known_hosts_path(), host, port)
+        Self::load_with(KnownHosts::system(), host, port)
     }
 
+    #[cfg(test)]
     pub(super) fn load_at(path: &Path, host: &str, port: u16) -> Result<Self, AppError> {
-        let contents = read_known_hosts(path)
-            .map_err(|error| AppError::Other(format!("Could not read known_hosts: {error}")))?;
+        Self::load_with(
+            KnownHosts {
+                user: path.to_owned(),
+                own: None,
+                read: |path| std::fs::read_to_string(path),
+            },
+            host,
+            port,
+        )
+    }
+
+    fn load_with(files: KnownHosts, host: &str, port: u16) -> Result<Self, AppError> {
+        let (source, contents) = files.resolve()?;
         let db = parse_known_hosts_str(&contents);
         Ok(Self {
-            path: path.to_owned(),
+            files,
+            source,
             db,
             host: host.to_owned(),
             port,
@@ -447,10 +594,89 @@ impl HostVerifier {
         // On rekey, check only whether the identity that was authenticated then
         // has been revoked since. Its certificate may have expired or its CA may
         // have been replaced meanwhile; neither ends an authenticated session.
-        let contents = read_known_hosts(&self.path).map_err(refusal_error)?;
+        let (_, contents) = self.files.resolve().map_err(refusal_error)?;
         let db = parse_known_hosts_str(&contents);
         if is_revoked(&db, &self.host, self.port, identity).map_err(refusal_error)? {
             return Err(refusal_error("Host key or its signing CA is revoked"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn save_pin(
+        &self,
+        key: &PublicKey,
+        status: &HostKeyStatus,
+    ) -> Result<(), russh::Error> {
+        let replace = match status {
+            HostKeyStatus::Unknown { .. } => false,
+            HostKeyStatus::Changed { .. } => true,
+            _ => {
+                return Err(refusal_error(
+                    "Only unknown or changed host keys may be saved",
+                ))
+            }
+        };
+        let _guard = if self.source == Source::Own {
+            Some(OWN_WRITE_LOCK.lock().map_err(refusal_error)?)
+        } else {
+            None
+        };
+        let (source, mut contents) = self.files.resolve().map_err(refusal_error)?;
+        if source != self.source {
+            return Err(refusal_error(
+                "The active known_hosts list changed; reconnect to verify the host again",
+            ));
+        }
+        let entry = host_key_entry(&self.host, self.port, key);
+        if source == Source::Own {
+            let path = self
+                .files
+                .own
+                .as_deref()
+                .expect("resolved own list has a path");
+            // Recheck that the existing file is writable. An atomic rename alone
+            // could replace a read-only file in a writable directory on Unix.
+            let mut write = || -> io::Result<()> {
+                if std::fs::metadata(path)?.permissions().readonly() {
+                    return Err(io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "File is read-only",
+                    ));
+                }
+                std::fs::OpenOptions::new().write(true).open(path)?;
+                if replace {
+                    contents =
+                        rewrite_known_hosts_contents(&contents, &self.host, self.port, &entry);
+                } else {
+                    if !contents.is_empty() && !contents.ends_with('\n') {
+                        contents.push('\n');
+                    }
+                    contents.push_str(&entry);
+                    contents.push('\n');
+                }
+                stage_own(path, contents.as_bytes())?
+                    .persist(path)
+                    .map_err(|error| error.error)?;
+                Ok(())
+            };
+            write().map_err(|error| {
+                refusal_error(format!(
+                    "Could not write NexTerm's known_hosts at {}: {error}",
+                    path.display()
+                ))
+            })?;
+        } else {
+            // Keep OpenSSH's existing best-effort save behavior after trust
+            // was explicitly granted; the app-owned list must fail closed.
+            let path = &self.files.user;
+            let result = if replace {
+                update_host_key(path, &self.host, self.port, &entry)
+            } else {
+                add_host_key_at(path, &entry)
+            };
+            if let Err(error) = result {
+                tracing::error!("Failed to save host key: {error}");
+            }
         }
         Ok(())
     }
@@ -607,15 +833,19 @@ mod cert_tests;
 
 // ─── Add Host Key ───────────────────────────────────────
 
-/// Add a host key entry to the known_hosts file
-pub fn add_host_key(host: &str, port: u16, key: &PublicKey) -> Result<(), AppError> {
-    let path = known_hosts_path();
+#[cfg(test)]
+/// Add a key to the OpenSSH fixture used by the isolated loopback tests.
+pub(crate) fn add_host_key(host: &str, port: u16, key: &PublicKey) -> Result<(), AppError> {
+    add_host_key_at(&known_hosts_path(), &host_key_entry(host, port, key))
+}
 
-    // Ensure ~/.ssh/ directory exists
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+fn add_host_key_at(path: &Path, entry: &str) -> Result<(), AppError> {
+    std::fs::create_dir_all(parent_directory(path)?)?;
+    append_known_host(path, &format!("{entry}\n"))?;
+    Ok(())
+}
 
+fn host_key_entry(host: &str, port: u16, key: &PublicKey) -> String {
     let host_pattern = format_host_pattern(host, port);
     let key_type = key_type_str(key);
 
@@ -625,10 +855,7 @@ pub fn add_host_key(host: &str, port: u16, key: &PublicKey) -> Result<(), AppErr
         base64::engine::general_purpose::STANDARD.encode(&key_bytes)
     };
 
-    let entry_line = format!("{host_pattern} {key_type} {key_b64}\n");
-
-    append_known_host(&path, &entry_line)?;
-    Ok(())
+    format!("{host_pattern} {key_type} {key_b64}")
 }
 
 fn append_known_host(path: &Path, entry_line: &str) -> std::io::Result<()> {
@@ -718,29 +945,14 @@ pub fn rewrite_known_hosts_contents(
 /// (rename). Uniqueness is what prevents the concurrent ProxyJump race: two
 /// simultaneous handshakes each get their own temp file, so neither clobbers
 /// the other before the atomic rename.
-pub fn update_host_key(host: &str, port: u16, key: &PublicKey) -> Result<(), AppError> {
-    let path = known_hosts_path();
-
-    // Ensure ~/.ssh/ directory exists
-    let parent = path.parent().ok_or_else(|| {
-        AppError::Other("Cannot determine parent directory for known_hosts".to_string())
-    })?;
+fn update_host_key(path: &Path, host: &str, port: u16, entry: &str) -> Result<(), AppError> {
+    let parent = parent_directory(path)?;
     std::fs::create_dir_all(parent)?;
-
-    // Build the new key entry line
-    let host_pattern = format_host_pattern(host, port);
-    let key_type = key_type_str(key);
-    let key_b64 = {
-        use base64::Engine;
-        let key_bytes = key.to_bytes().unwrap_or_default();
-        base64::engine::general_purpose::STANDARD.encode(&key_bytes)
-    };
-    let new_entry_line = format!("{host_pattern} {key_type} {key_b64}");
 
     // Read existing content (if any), filter out old entries for this host,
     // then append the new key.
-    let existing = read_known_hosts(&path)?;
-    let new_contents = rewrite_known_hosts_contents(&existing, host, port, &new_entry_line);
+    let existing = read_known_hosts(path)?;
+    let new_contents = rewrite_known_hosts_contents(&existing, host, port, entry);
 
     // Atomic write: unique temp file in the same directory, then rename.
     // NamedTempFile::Drop cleans up on failure — no manual remove_file needed.
@@ -756,14 +968,16 @@ pub fn update_host_key(host: &str, port: u16, key: &PublicKey) -> Result<(), App
         let _ = std::fs::set_permissions(temp_file.path(), perms);
     }
 
-    temp_file
-        .persist(&path)
-        .map_err(|e| AppError::Io(e.error))?;
+    temp_file.persist(path).map_err(|e| AppError::Io(e.error))?;
 
     Ok(())
 }
 
 // ─── Tests ──────────────────────────────────────────────
+
+#[cfg(test)]
+#[path = "known_hosts_store_tests.rs"]
+mod store_tests;
 
 #[cfg(test)]
 mod tests {

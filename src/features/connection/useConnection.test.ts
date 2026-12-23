@@ -791,6 +791,26 @@ describe("useConnection — attempt lifecycle", () => {
 		expect(toaster.getByText(/Unknown fixture failure/)).toBeVisible();
 	});
 
+	it("offers desktop consent on a connection failure and retries without the typed password", async () => {
+		vi.mocked(tauriInvoke)
+			.mockRejectedValueOnce(new AppError("connect", "Your user cannot read the OpenSSH known hosts file: /fixture/known_hosts"))
+			.mockResolvedValueOnce(undefined)
+			.mockResolvedValueOnce("verified");
+		const { result } = renderConnection();
+		const toaster = render(createElement(I18nProvider, null, createElement(Toaster)));
+		await act(async () => { await result.current.connect("profile-a", "typed", "user-1"); });
+		expect(useSessionStore.getState().sessions.size).toBe(0);
+		await act(async () => {
+			fireEvent.click(toaster.getByRole("button", { name: "Use NexTerm's own list" }));
+		});
+		expect(vi.mocked(tauriInvoke).mock.calls.map(([command]) => command)).toEqual(["connect", "use_nexterm_known_hosts"]);
+		await act(async () => { fireEvent.click(toaster.getByRole("button", { name: "Retry" })); });
+		expect(tauriInvoke).toHaveBeenLastCalledWith("connect", expect.objectContaining({
+			profileId: "profile-a", userId: "user-1", password: null,
+		}));
+		expect(useSessionStore.getState().sessions.get("verified")?.state).toBe("connected");
+	});
+
 	function addDead(id: string, displayName?: string) {
 		useSessionStore.getState().addSession({
 			...makeSession(id), profileId: "profile-b", state: "disconnected", displayName,

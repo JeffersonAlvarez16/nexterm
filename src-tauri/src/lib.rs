@@ -327,6 +327,13 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
+            #[cfg(desktop)]
+            {
+                use tauri::Manager;
+                if let Ok(data_dir) = app.path().app_data_dir() {
+                    ssh::known_hosts::configure_own_known_hosts(&data_dir);
+                }
+            }
             #[cfg(target_os = "macos")]
             lifecycle::macos::install(app.handle());
             #[cfg(desktop)]
@@ -460,6 +467,8 @@ pub fn run() {
             commands::passwords::pw_export_to_file,
             commands::passwords::pw_import_from_file,
             // Connection
+            #[cfg(desktop)]
+            commands::connection::use_nexterm_known_hosts,
             commands::connection::connect,
             commands::connection::disconnect,
             commands::connection::list_sessions,

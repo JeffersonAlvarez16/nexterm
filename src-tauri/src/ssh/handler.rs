@@ -144,11 +144,11 @@ impl Handler for SshClientHandler {
         &mut self,
         presented: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        let status = self
+        let verifier = self
             .host_verifier
             .as_mut()
-            .ok_or_else(|| known_hosts::refusal_error("Host verifier was not configured"))?
-            .verify(presented)?;
+            .ok_or_else(|| known_hosts::refusal_error("Host verifier was not configured"))?;
+        let status = verifier.verify(presented)?;
 
         match &status {
             HostKeyStatus::Trusted => {
@@ -189,29 +189,8 @@ impl Handler for SshClientHandler {
                             Ok(true)
                         }
                         Ok(HostKeyVerificationResponse::AcceptAndSave) => {
-                            let server_public_key = presented.public_key();
                             // Save a plain key pin, never a CA or certificate.
-                            match &status {
-                                HostKeyStatus::Unknown { .. } => {
-                                    if let Err(e) = known_hosts::add_host_key(
-                                        &self.host,
-                                        self.port,
-                                        &server_public_key,
-                                    ) {
-                                        tracing::error!("Failed to save host key: {e}");
-                                    }
-                                }
-                                HostKeyStatus::Changed { .. } => {
-                                    if let Err(e) = known_hosts::update_host_key(
-                                        &self.host,
-                                        self.port,
-                                        &server_public_key,
-                                    ) {
-                                        tracing::error!("Failed to update host key: {e}");
-                                    }
-                                }
-                                _ => {}
-                            }
+                            verifier.save_pin(&presented.public_key(), &status)?;
                             Ok(true)
                         }
                         Ok(HostKeyVerificationResponse::Reject) => Ok(false),
