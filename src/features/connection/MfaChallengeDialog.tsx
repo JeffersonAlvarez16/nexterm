@@ -56,12 +56,11 @@ export function MfaChallengeDialog({
   const titleId = "mfa-dialog-title";
 
   return (
-    <div className="hk-overlay" onClick={handleCancel}>
+    <div className="hk-overlay">
       <div
         className="hk-modal"
         role="dialog"
         aria-labelledby={titleId}
-        onClick={(e) => e.stopPropagation()}
       >
         <div className="hk-header">
           <div className="hk-header-text">

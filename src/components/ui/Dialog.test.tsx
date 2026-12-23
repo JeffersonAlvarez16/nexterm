@@ -30,16 +30,34 @@ describe("Dialog dismissal", () => {
     const onClose = vi.fn();
     function ControlledDialog() {
       const [open, setOpen] = useState(true);
-      return <Dialog open={open} title="Example" onClose={() => { onClose(); setOpen(false); }}>Content</Dialog>;
+      return <Dialog open={open} closeOnBackdrop title="Example" onClose={() => { onClose(); setOpen(false); }}>Content</Dialog>;
     }
     const { container } = render(<ControlledDialog />);
     const dialog = container.querySelector("dialog")!;
     if (action === "Escape") act(() => escapeNativeDialog(dialog));
-    else if (action === "backdrop") fireEvent.click(dialog);
+    else if (action === "backdrop") { fireEvent.mouseDown(dialog); fireEvent.click(dialog); }
     else fireEvent.click(screen.getByRole("button", { name: "×" }));
     await act(flushNativeDialogEvents);
     expect(dialog.open).toBe(false);
     expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the dialog open when clicking outside by default", () => {
+    const onClose = vi.fn();
+    const { container } = render(<Dialog open onClose={onClose} title="Example">Content</Dialog>);
+    const dialog = container.querySelector("dialog")!;
+    fireEvent.mouseDown(dialog);
+    fireEvent.click(dialog);
+    expect(dialog.open).toBe(true);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("does not take a text selection released outside for a backdrop click", () => {
+    const onClose = vi.fn();
+    const { container } = render(<Dialog open closeOnBackdrop onClose={onClose} title="Example"><input /></Dialog>);
+    fireEvent.mouseDown(container.querySelector("input")!);
+    fireEvent.click(container.querySelector("dialog")!);
+    expect(onClose).not.toHaveBeenCalled();
   });
 
   it("ignores a delayed close event after reopening", async () => {
@@ -77,10 +95,11 @@ describe("Dialog dismissal", () => {
   it("keeps blocking Escape and backdrop clicks for a non-dismissable dialog", async () => {
     const onClose = vi.fn();
     const { container } = render(
-      <Dialog open dismissable={false} onClose={onClose} title="Example">Content</Dialog>,
+      <Dialog open dismissable={false} closeOnBackdrop onClose={onClose} title="Example">Content</Dialog>,
     );
     const dialog = container.querySelector("dialog")!;
     act(() => escapeNativeDialog(dialog));
+    fireEvent.mouseDown(dialog);
     fireEvent.click(dialog);
     await act(flushNativeDialogEvents);
     expect(dialog.open).toBe(true);

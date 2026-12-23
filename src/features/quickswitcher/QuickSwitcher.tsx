@@ -138,6 +138,7 @@ export function QuickSwitcher({
 		<Dialog
 			open={open}
 			onClose={onClose}
+			closeOnBackdrop
 			title=""
 			width="520px"
 			className="quick-switcher"
