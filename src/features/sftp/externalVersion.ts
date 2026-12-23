@@ -14,14 +14,18 @@ function normalizeMtime(value: unknown): number | null {
   return null;
 }
 
-export async function readLocalVersion(path: string) {
+async function readMetadata(path: string) {
   const { mtime, size, birthtime, dev, ino } = await stat(path);
+  return [normalizeMtime(mtime), size, normalizeMtime(birthtime), dev, ino] as const;
+}
+
+export async function readLocalVersion(path: string) {
+  const metadata = await readMetadata(path);
   const hash = await tauriInvoke<string>("edit_temp_file_sha256", { path });
-  const modified = normalizeMtime(mtime);
   // Compare contents as well as metadata: editors can preserve either one.
   return {
-    mtime: modified,
-    key: JSON.stringify([modified, size, normalizeMtime(birthtime), dev, ino, hash]),
+    mtime: metadata[0],
+    key: JSON.stringify([...metadata, hash]),
   };
 }
 
@@ -32,11 +36,21 @@ export async function externalEditsUnchanged(timeout = 1500): Promise<boolean> {
   const sessions = Object.values(useRemoteEditStore.getState().sessions);
   if (!sessions.length) return true;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const checks = Promise.all(sessions.map(async ({ dirty, syncing, knownVersion, localPath }) =>
-    !dirty && !syncing && knownVersion !== undefined && (await readLocalVersion(localPath)).key === knownVersion));
+  const check = async () => {
+    const unchanged = await Promise.all(sessions.map(async ({ dirty, syncing, knownVersion, localPath }) =>
+      !dirty && !syncing && knownVersion !== undefined && (await readLocalVersion(localPath)).key === knownVersion));
+    if (!unchanged.every(Boolean)) return false;
+    // Hashing takes time: a file can be replaced behind the read that approved
+    // it, or while another one is still being read. Look at all of them again.
+    const metadata = await Promise.all(sessions.map(session => readMetadata(session.localPath)));
+    const current = useRemoteEditStore.getState().sessions;
+    return Object.keys(current).length === sessions.length && sessions.every((session, i) =>
+      current[session.id] === session
+      && JSON.stringify(metadata[i]) === JSON.stringify(JSON.parse(session.knownVersion!).slice(0, -1)));
+  };
   try {
     return await Promise.race([
-      checks.then(results => results.every(Boolean)),
+      check(),
       new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), timeout); }),
     ]);
   } catch {
