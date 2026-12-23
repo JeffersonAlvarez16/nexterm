@@ -87,9 +87,12 @@ jobs:
           $image.Save((Join-Path $PWD "shot/nexterm.png"))
           Stop-Process -Id $app.Id -Force
           Start-Sleep 3
-          Start-Process (Join-Path $dir "uninstall.exe") -ArgumentList "/S" -Wait
+          $u = Start-Process (Join-Path $dir "uninstall.exe") -ArgumentList "/S" -Wait -PassThru
+          if ($u.ExitCode -ne 0) { throw "uninstaller exit code $($u.ExitCode)" }
           Start-Sleep 5
-          if (Test-Path (Join-Path $dir "nexterm.exe")) { throw "uninstall left the app behind" }
+          $left = Get-ChildItem $dir -Filter *.exe -ErrorAction SilentlyContinue
+          if ($left) { throw "uninstall left behind: $($left.Name -join ', ')" }
+          "Uninstalled"
 
       - name: Upload screenshot
         if: always()
