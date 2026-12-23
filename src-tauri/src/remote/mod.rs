@@ -59,6 +59,7 @@ pub(crate) struct RemoteAccess {
     store: OnceLock<Arc<dyn DeviceStore>>,
     audit: OnceLock<Arc<Audit>>,
     disable_pending: AtomicBool,
+    work: crate::lifecycle::work::Work,
 }
 
 #[cfg(test)]
@@ -69,6 +70,13 @@ impl Default for RemoteAccess {
 }
 
 impl RemoteAccess {
+    pub(crate) fn with_exit_work(work: crate::lifecycle::work::Work) -> Self {
+        Self {
+            work,
+            ..Self::default()
+        }
+    }
+
     #[cfg(test)]
     fn with_store(store: Arc<dyn DeviceStore>) -> Self {
         Self {
@@ -76,6 +84,7 @@ impl RemoteAccess {
             store: OnceLock::from(store),
             audit: OnceLock::new(),
             disable_pending: false.into(),
+            work: Default::default(),
         }
     }
 
@@ -196,10 +205,11 @@ impl RemoteAccess {
         active: &mut Option<Listener>,
         data: &Path,
         vault: VaultHandle,
-        policy: Policy,
+        mut policy: Policy,
         pairing_changed: impl Fn() + Send + Sync + 'static,
         persist: bool,
     ) -> Result<(), AppError> {
+        policy.work = self.work.clone();
         let path = socket_path(data)?;
         let audit = self.audit_at(data);
         if persist {

@@ -55,6 +55,7 @@ struct State {
 
 pub(super) struct Policy {
     pub(super) sessions: SharedSessions,
+    pub(super) work: crate::lifecycle::work::Work,
     state: Mutex<State>,
     #[cfg(test)]
     pub(super) fixture: Mutex<BTreeMap<Uuid, super::n3_tests::TestSsh>>,
@@ -71,6 +72,7 @@ impl Policy {
     pub(super) fn new(sessions: SharedSessions, profiles: &[ConnectionProfile]) -> Self {
         let policy = Self {
             sessions,
+            work: Default::default(),
             state: Mutex::default(),
             #[cfg(test)]
             fixture: Mutex::default(),

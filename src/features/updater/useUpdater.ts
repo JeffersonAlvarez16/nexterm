@@ -64,11 +64,18 @@ export function useUpdater(): UseUpdater {
   }, [setStatus, setUpdateInfo]);
 
   const downloadAndInstall = useCallback(async () => {
-    const update = pendingUpdate;
-    if (!update) return;
+    if (!pendingUpdate && useUpdateStore.getState().status !== "error") return;
 
     try {
       setStatus("downloading");
+      // A retained backend error survives a page reload, but its updater
+      // resource does not. Resolve a fresh signed-update resource on retry.
+      const update = pendingUpdate ?? await check();
+      if (!update) {
+        setStatus("idle");
+        return;
+      }
+      pendingUpdate = update;
       let totalBytes = 0;
       let downloadedBytes = 0;
 

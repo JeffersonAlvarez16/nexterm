@@ -21,7 +21,7 @@ it("can review and cancel a quit with the vault locked and a live SSH session wi
   useRemoteEditStore.setState({ sessions: { edit: { id: "edit", sessionId: "session", remotePath: "/private-path", localPath: "/private-local", fileName: "private-file", dirty: true, syncing: false, lastKnownMtime: null } } });
   try {
     await act(async () => { render(<App />, { wrapper: I18nProvider }); });
-    act(() => mocks.receive.get("app-exit-state")?.({ payload: { sequence: 1, backendWork: true, liveSessions: true, snapshot: { request, phase: "review", reports: [], native: false }, restartFailure: null } }));
+    act(() => mocks.receive.get("app-exit-state")?.({ payload: { sequence: 1, unknownWork: false, writing: false, snapshot: { request, phase: "review", reports: [], native: false }, restartFailure: null } }));
     const dialog = screen.getByRole("dialog", { name: "Close NexTerm?" });
     expect(dialog).not.toHaveTextContent(/private-/);
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));

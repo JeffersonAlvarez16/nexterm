@@ -586,6 +586,60 @@ fn id(level: &Level, name: &str) -> String {
 }
 
 #[tokio::test]
+async fn automatic_exit_checks_each_live_session_and_archive_revision() {
+    use crate::{
+        commands::app::seal_automatic,
+        lifecycle::work::{ArchiveWork, PageWork},
+        state::test_connected_session,
+    };
+    let fixture = Fixture::new(jar(&[("config.properties", b"old")])).await;
+    let view = fixture.open().await;
+    let mut page = PageWork {
+        instance: Uuid::new_v4(),
+        sequence: 1,
+        sessions: [fixture.id].into_iter().collect(),
+        archives: vec![ArchiveWork {
+            id: view.archive_id,
+            revision: view.level.revision,
+            pending: false,
+        }],
+        archive_drafts: vec![],
+        external: vec![],
+        documents: vec![],
+    };
+    let unknown_session = Uuid::new_v4();
+    fixture
+        .app
+        .sessions
+        .lock()
+        .await
+        .insert(unknown_session, test_connected_session(unknown_session));
+    assert!(!seal_automatic(&fixture.app, page.clone()));
+    fixture.app.sessions.lock().await.remove(&unknown_session);
+    let other = fixture.open().await;
+    assert!(!seal_automatic(&fixture.app, page.clone()));
+    fixture.app.archives.close_and_wait(other.archive_id).await;
+    let edited = local_edit(&fixture.app, view.archive_id, move |doc, _| {
+        doc.delete(&[], &[id(&view.level, "config.properties")], &[])
+    })
+    .await
+    .unwrap();
+    assert!(!seal_automatic(&fixture.app, page.clone()));
+    page.sequence += 1;
+    page.archives[0].revision = edited.revision;
+    // A matching revision alone cannot certify an archive that is pending.
+    assert!(!seal_automatic(&fixture.app, page.clone()));
+    let reverted = local_edit(&fixture.app, view.archive_id, |doc, _| doc.discard())
+        .await
+        .unwrap();
+    page.sequence += 1;
+    page.archives[0].revision = reverted.revision;
+    let slot = fixture.app.archives.get(view.archive_id).unwrap();
+    assert!(seal_automatic(&fixture.app, page));
+    assert!(slot.operation().is_err());
+}
+
+#[tokio::test]
 async fn opens_edits_reverts_nested_and_saves_a_verified_archive() {
     let inner = jar(&[
         ("inner.properties", b"hello"),

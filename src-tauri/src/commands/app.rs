@@ -3,8 +3,8 @@
 #[cfg(desktop)]
 use crate::lifecycle::Request;
 use crate::{
-    lifecycle::{ExitKind, ExitState, Phase, Snapshot, Timeout, FRONTEND_GRACE},
-    state::AppState,
+    lifecycle::{work::PageWork, ExitKind, ExitState, Phase, Snapshot, Timeout, FRONTEND_GRACE},
+    state::{AppState, SessionState},
 };
 use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -17,11 +17,12 @@ const EXIT_STATE: &str = "app-exit-state";
 
 fn current_state(state: &AppState) -> ExitState {
     let mut exit = state.exit.state();
-    exit.live_sessions = state
-        .sessions
-        .try_lock()
-        .map_or(true, |sessions| !sessions.is_empty());
-    exit.backend_work = !state.archives.is_idle() || state.exit.has_external_editor();
+    (exit.unknown_work, exit.writing) = state.work.review(|page| {
+        sessions_accounted(state, page)
+            && state
+                .archives
+                .accounts_for(page.map_or(&[], |page| &page.archives))
+    });
     if let (Some(snapshot), Some(start)) = (&mut exit.snapshot, exit.started) {
         if snapshot.phase == Phase::Review {
             snapshot.reports = state.archives.save_reports_since(start);
@@ -59,7 +60,7 @@ pub(crate) fn guard_invokes(
                 "app_exit_state"
                     | "app_exit_seen"
                     | "app_exit_failure_seen"
-                    | "app_external_editor"
+                    | "app_exit_work"
                     | "app_finish_exit"
                     | "archive_close"
                     | "sftp_cancel_transfer"
@@ -78,11 +79,31 @@ pub(crate) fn guard_invokes(
     }
 }
 
-/// Called with the gate held. Never block AppKit (or the async watchdog) on
-/// the sessions mutex. Live sessions may have edits the webview has not polled.
-pub(crate) fn seal_clean(state: &AppState) -> bool {
+fn sessions_accounted(state: &AppState, page: Option<&PageWork>) -> bool {
     state.sessions.try_lock().is_ok_and(|sessions| {
-        sessions.is_empty() && !state.exit.has_external_editor() && state.archives.seal_if_idle()
+        sessions.iter().all(|(id, session)| {
+            matches!(
+                session.state,
+                SessionState::Disconnected | SessionState::Error { .. }
+            ) || page.is_some_and(|page| page.sessions.contains(id))
+        })
+    })
+}
+
+/// No page can certify clean on AppKit's native route. In particular, live
+/// sessions may have external changes the webview has not reported yet.
+pub(crate) fn seal_clean(state: &AppState) -> bool {
+    state.work.seal_auto(None, |_| {
+        sessions_accounted(state, None) && state.archives.seal_if_idle()
+    })
+}
+
+pub(super) fn seal_automatic(state: &AppState, proof: PageWork) -> bool {
+    state.work.seal_auto(Some(proof), |page| {
+        sessions_accounted(state, page)
+            && state
+                .archives
+                .seal_if_accounted_and_clean(page.map_or(&[], |page| &page.archives))
     })
 }
 
@@ -149,10 +170,10 @@ fn native_review(app: &AppHandle, snapshot: Snapshot) {
         ExitKind::Restart => "Update and restart NexTerm",
     };
     let app = app.clone();
-    native_dialog(&app, format!("{action}? NexTerm cannot check the editor right now. Continuing discards unsaved changes, but waits for any running archive save. Cancel keeps your work."))
+    native_dialog(&app, format!("{action}? NexTerm cannot check the editor right now. Continuing discards unsaved text and other pending changes, but waits for remote writes and recovery. Cancel keeps your work."))
         .kind(MessageDialogKind::Warning)
         .buttons(MessageDialogButtons::OkCancelCustom("Continue".into(), "Cancel".into()))
-        .show(move |allow| { let _ = answer_exit(&app, id, true, allow); });
+        .show(move |allow| { let _ = answer_exit(&app, id, true, allow, true, None); });
 }
 
 fn native_ready(app: &AppHandle, snapshot: Snapshot) {
@@ -204,16 +225,54 @@ pub(crate) fn app_exit_failure_seen(state: State<'_, AppState>, request_id: Uuid
 }
 
 #[tauri::command]
-pub(crate) fn app_external_editor(state: State<'_, AppState>, present: bool) {
-    state.exit.set_external_editor(present);
+pub(crate) fn app_exit_work(app: AppHandle, work: PageWork) {
+    let state = app.state::<AppState>();
+    state.work.report(work);
+    if state
+        .exit
+        .state()
+        .snapshot
+        .is_some_and(|snapshot| snapshot.phase == Phase::Review && !snapshot.native)
+    {
+        announce(&app);
+    }
 }
 
-fn answer_exit(app: &AppHandle, id: Uuid, native: bool, allow: bool) -> Result<(), String> {
+pub(crate) async fn settle_exit(state: &AppState) {
+    state.work.seal();
+    tokio::join!(state.work.drain(), state.archives.shutdown());
+}
+
+fn answer_exit(
+    app: &AppHandle,
+    id: Uuid,
+    native: bool,
+    allow: bool,
+    confirmed: bool,
+    proof: Option<PageWork>,
+) -> Result<(), String> {
     let state = app.state::<AppState>();
-    let start = state
-        .exit
-        .answer(id, native, allow)
-        .ok_or("stale_exit_request")?;
+    let mut unverified = false;
+    let start = state.exit.answer_if(id, native, allow, || {
+        if confirmed {
+            state.work.seal();
+            return true;
+        }
+        let sealed = proof.is_some_and(|page| seal_automatic(&state, page));
+        unverified = !sealed;
+        sealed
+    });
+    let Some(start) = start else {
+        if unverified {
+            announce(app);
+        }
+        return Err(if unverified {
+            "unverified_exit_work"
+        } else {
+            "stale_exit_request"
+        }
+        .into());
+    };
     if !allow {
         announce(app);
         return Ok(());
@@ -223,7 +282,7 @@ fn answer_exit(app: &AppHandle, id: Uuid, native: bool, allow: bool) -> Result<(
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
-        state.archives.shutdown().await;
+        settle_exit(&state).await;
         if state
             .exit
             .ready(id, state.archives.save_reports_since(start), invalidated)
@@ -246,8 +305,17 @@ pub(crate) async fn app_answer_exit(
     app: AppHandle,
     request_id: Uuid,
     allow: bool,
+    confirmed: Option<bool>,
+    proof: Option<PageWork>,
 ) -> Result<(), String> {
-    answer_exit(&app, request_id, false, allow)
+    answer_exit(
+        &app,
+        request_id,
+        false,
+        allow,
+        confirmed.unwrap_or(false),
+        proof,
+    )
 }
 
 #[tauri::command]
@@ -281,7 +349,8 @@ async fn finish_exit(app: AppHandle, id: Uuid, native: bool) -> Result<(), Strin
             let result: Result<(), String> = Err("restart_unavailable".into());
             if let Err(error) = result {
                 if state.exit.fail_restart(id, error.clone(), || {
-                    state.archives.reopen_after_failed_update()
+                    state.archives.reopen_after_failed_update();
+                    state.work.reopen();
                 }) {
                     announce(&app);
                     tauri::async_runtime::spawn(async move {

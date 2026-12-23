@@ -21,8 +21,9 @@ export interface ExitState {
   sequence: number;
   snapshot: ExitSnapshot | null;
   restartFailure: { id: string; message: string; archiveIds: string[] } | null;
-  backendWork: boolean;
-  liveSessions: boolean;
+  unknownWork: boolean;
+  writing: boolean;
 }
 
-export const useAppExit = create<{ snapshot: ExitSnapshot | null }>(() => ({ snapshot: null }));
+type ExitView = Pick<ExitState, "snapshot" | "unknownWork" | "writing">;
+export const useAppExit = create<ExitView>(() => ({ snapshot: null, unknownWork: true, writing: false }));

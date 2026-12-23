@@ -195,12 +195,30 @@ async fn local_operation<T: Send + 'static>(
     id: Uuid,
     work: impl FnOnce(&mut Document, &CancellationToken) -> Result<T> + Send + 'static,
 ) -> Result<T> {
+    document_operation(state, id, work, |_, _| {}).await
+}
+
+async fn local_edit(
+    state: &AppState,
+    id: Uuid,
+    work: impl FnOnce(&mut Document, &CancellationToken) -> Result<Level> + Send + 'static,
+) -> Result<Level> {
+    document_operation(state, id, work, Slot::record_exit_view).await
+}
+
+async fn document_operation<T: Send + 'static>(
+    state: &AppState,
+    id: Uuid,
+    work: impl FnOnce(&mut Document, &CancellationToken) -> Result<T> + Send + 'static,
+    record: impl FnOnce(&Slot, &T) + Send + 'static,
+) -> Result<T> {
     let slot = state.archives.get(id)?;
     let mut guard = slot.operation()?;
     blocking(move || {
         check(&slot.cancel, "session_closed")?;
         let doc = guard.as_mut().ok_or_else(|| Rejection::new("not_found"))?;
         let result = work(doc, &slot.cancel)?;
+        record(&slot, &result);
         check(&slot.cancel, "session_closed")?;
         Ok(result)
     })
@@ -389,6 +407,7 @@ async fn open_inner(
             .await?;
             check(&cancel, "cancelled")?;
             *guard = Some(doc);
+            slot.record_exit_view(&view.level);
             Ok(view)
         }
         .await;
@@ -459,7 +478,7 @@ pub async fn archive_write_text(
     text: String,
     encoding: Encoding,
 ) -> Result<Level> {
-    local_operation(&state, archive_id, move |doc, _| {
+    local_edit(&state, archive_id, move |doc, _| {
         doc.write_text(&chain, &entry_id, &text, encoding)
     })
     .await
@@ -473,7 +492,7 @@ pub async fn archive_replace(
     entry_id: String,
     local_path: String,
 ) -> Result<Level> {
-    local_operation(&state, archive_id, move |doc, _| {
+    local_edit(&state, archive_id, move |doc, _| {
         doc.replace(&chain, &entry_id, || local::read(Path::new(&local_path)))
     })
     .await
@@ -488,7 +507,7 @@ pub async fn archive_add(
     local_paths: Vec<String>,
     replace_existing: bool,
 ) -> Result<Level> {
-    local_operation(&state, archive_id, move |doc, _| {
+    local_edit(&state, archive_id, move |doc, _| {
         let paths = local_paths
             .into_iter()
             .map(|path| {
@@ -509,7 +528,7 @@ pub async fn archive_delete(
     entry_ids: Vec<String>,
     folders: Vec<String>,
 ) -> Result<Level> {
-    local_operation(&state, archive_id, move |doc, _| {
+    local_edit(&state, archive_id, move |doc, _| {
         doc.delete(&chain, &entry_ids, &folders)
     })
     .await
@@ -594,12 +613,12 @@ pub async fn archive_revert(
     archive_id: Uuid,
     change_id: Uuid,
 ) -> Result<Level> {
-    local_operation(&state, archive_id, move |doc, _| doc.revert(change_id)).await
+    local_edit(&state, archive_id, move |doc, _| doc.revert(change_id)).await
 }
 
 #[tauri::command]
 pub async fn archive_discard(state: State<'_, AppState>, archive_id: Uuid) -> Result<Level> {
-    local_operation(&state, archive_id, |doc, _| doc.discard()).await
+    local_edit(&state, archive_id, |doc, _| doc.discard()).await
 }
 
 // Only the exact stored question, never the IPC flag alone, is an approval.
@@ -780,7 +799,8 @@ async fn save_inner(
         // even closing the window must let the server save/cleanup settle.
         let (result, questions) = replace_adapter(stream, &original, &next, view, confirmation, signed, &progress).await;
         if !slot.cancel.is_cancelled() {
-            if matches!(result, SaveOutcome::Saved { .. }) {
+            if let SaveOutcome::Saved { view, .. } = &result {
+                slot.record_exit_view(&view.level);
                 *guard = Some(next);
             } else if let Some(doc) = guard.as_mut() {
                 doc.remember_questions(questions);

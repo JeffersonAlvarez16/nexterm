@@ -12,6 +12,7 @@ import { useAppExit, type ExitSnapshot, type ExitState } from "../lifecycle/exit
 import { UpdateDialog } from "../updater/UpdateDialog";
 import { useRemoteEditStore } from "../../stores/remoteEditStore";
 import { useUpdateStore } from "../../stores/updateStore";
+import { buildDocKey, useEditorStore } from "../../stores/editorStore";
 import { currentArchive, updateArchive, type ArchiveView, type Entry, type SaveOutcome } from "./archiveModel";
 
 const { listenExit } = vi.hoisted(() => ({ listenExit: vi.fn() }));
@@ -41,7 +42,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   invoke.mockImplementation(async command => {
     if (command === "archive_open") throw new Error("mock the archive view in setup");
-    if (["archive_close", "app_external_editor", "app_exit_seen", "app_exit_failure_seen", "app_answer_exit"].includes(command)) return;
+    if (["archive_close", "app_exit_work", "app_exit_seen", "app_exit_failure_seen", "app_answer_exit"].includes(command)) return;
     if (command === "app_exit_state") return null;
     throw new Error(`Unexpected IPC command: ${command}`);
   });
@@ -57,6 +58,7 @@ afterEach(() => {
   useAppExit.setState({ snapshot: null });
   useRemoteEditStore.setState({ sessions: {}, promptSessionId: null });
   useSessionStore.setState({ sessions: new Map() });
+  useEditorStore.setState({ docs:new Map(), activeDocs:new Map() });
 });
 
 it("protects session closure even when only the inner text editor has unapplied changes", async () => {
@@ -79,9 +81,47 @@ it("protects session closure even when only the inner text editor has unapplied 
 });
 
 function exitEvent(snapshot: (Omit<ExitSnapshot, "native"> & { native?: boolean }) | null, restartFailure: ExitState["restartFailure"] = null) {
-  const payload: ExitState = { sequence: ++sequence, backendWork: false, liveSessions: false, snapshot: snapshot ? { native:false, ...snapshot } : null, restartFailure };
+  const payload: ExitState = { sequence: ++sequence, unknownWork: false, writing: false, snapshot: snapshot ? { native:false, ...snapshot } : null, restartFailure };
   act(() => listenExit.mock.calls[0]![1]({ payload }));
 }
+
+it("does not authorize unknown backend work merely because another session was restored", async () => {
+  await setup(false);
+  act(() => listenExit.mock.calls[0]![1]({ payload:{
+    sequence:++sequence, backendWork:true, liveSessions:true,
+    snapshot:{ request:{ id:"unknown", kind:"quit" }, phase:"review", native:false, reports:[] }, restartFailure:null,
+  } }));
+  expect(invoke).not.toHaveBeenCalledWith("app_answer_exit", expect.objectContaining({ allow:true }));
+  expect(screen.getByRole("dialog", { name:"Close NexTerm?" })).toHaveTextContent(/cannot verify/i);
+});
+
+it("automatically approves only the accounted clean archive and idle SSH session", async () => {
+  await setup(false);
+  exitEvent({ request:{ id:"known-clean", kind:"quit" }, phase:"review", reports:[] });
+  expect(invoke).toHaveBeenCalledWith("app_answer_exit", {
+    requestId:"known-clean", allow:true,
+    proof:expect.objectContaining({ sessions:[sessionId], archives:[{ id:archiveId, revision:1, pending:false }] }),
+  });
+  expect(screen.queryByRole("button", { name:"Continue to quit" })).not.toBeInTheDocument();
+  exitEvent(null);
+});
+
+it.each(["local", "remote"] as const)("reviews an unsaved ordinary %s document and preserves it when cancelled", async source => {
+  await setup(false);
+  const key = buildDocKey(sessionId, source, "/file.txt");
+  act(() => {
+    const editor = useEditorStore.getState();
+    editor.openDoc({ sessionId, source, path:"/file.txt", name:"file.txt" });
+    editor.setContent(key, "unsaved text");
+  });
+  exitEvent({ request:{ id:"ordinary-editor", kind:"quit" }, phase:"review", reports:[] });
+  expect(invoke).not.toHaveBeenCalledWith("app_answer_exit", expect.objectContaining({ allow:true }));
+  const dialog = within(screen.getByRole("dialog", { name:"Close NexTerm?" }));
+  expect(dialog.getByText(/unsaved text in the file editor/i)).toBeVisible();
+  fireEvent.click(dialog.getByRole("button", { name:"Cancel" }));
+  expect(invoke).toHaveBeenCalledWith("app_answer_exit", { requestId:"ordinary-editor", allow:false });
+  expect(useEditorStore.getState().docs.get(key)?.content).toBe("unsaved text");
+});
 
 it("reviews one exit ID and cancelling leaves archive drafts and IDs intact", async () => {
   await setup(true);
@@ -111,7 +151,7 @@ it("hides Review when native takes ownership and ignores an out-of-order old sna
   expect(screen.getByRole("dialog", { name:"Close NexTerm?" })).toBeVisible();
   const oldSequence = sequence;
   exitEvent({ ...old, native:true, request:{ ...old.request, id:"native" } });
-  act(() => listenExit.mock.calls[0]![1]({ payload:{ sequence:oldSequence, backendWork:false, liveSessions:false, snapshot:old, restartFailure:null } }));
+  act(() => listenExit.mock.calls[0]![1]({ payload:{ sequence:oldSequence, unknownWork:false, writing:false, snapshot:old, restartFailure:null } }));
   expect(screen.queryByRole("dialog", { name:"Close NexTerm?" })).not.toBeInTheDocument();
   expect(invoke).not.toHaveBeenCalledWith("app_answer_exit", expect.anything());
   exitEvent(null);
@@ -130,7 +170,7 @@ it("waits for an external editor sync, then reviews the finished archive save be
   act(() => useRemoteEditStore.getState().markSyncing("ext", false));
   invoke.mockResolvedValueOnce(undefined);
   fireEvent.click(review.getByRole("button", { name:"Continue to update and restart" }));
-  expect(invoke).toHaveBeenCalledWith("app_answer_exit", { requestId:"update-1", allow:true });
+  expect(invoke).toHaveBeenCalledWith("app_answer_exit", { requestId:"update-1", allow:true, confirmed:true });
   exitEvent({ request, phase:"draining", reports:[] });
   expect(screen.getByRole("dialog")).toHaveTextContent(/waiting for archive saves/i);
   expect(invoke).not.toHaveBeenCalledWith("app_finish_exit", expect.anything());
@@ -160,7 +200,7 @@ it("reconciles a native restart failure on reconnect and can open another archiv
   await act(async () => openRemoteArchive(sessionId, path));
   expect(currentArchive(sessionId)?.view?.archiveId).toBe("new-archive");
   exitEvent({ request:{ id:"next-quit", kind:"quit" }, phase:"review", reports:[] });
-  expect(invoke).toHaveBeenCalledWith("app_answer_exit", { requestId:"next-quit", allow:true });
+  expect(invoke).toHaveBeenCalledWith("app_answer_exit", expect.objectContaining({ requestId:"next-quit", allow:true, proof:expect.anything() }));
   useUpdateStore.getState().reset();
 });
 

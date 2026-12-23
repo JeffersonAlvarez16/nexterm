@@ -252,13 +252,14 @@ pub(crate) async fn session_sftp(
 
 // The active transfer record supplies the stop signal; this one-shot outcome
 // lets cancel IPC wait for cleanup without retaining the sessions lock.
-type TransferOutcome = Option<Result<(), String>>;
+pub(crate) type TransferOutcome = Option<Result<(), String>>;
 static TRANSFER_OUTCOMES: Mutex<BTreeMap<TransferId, watch::Receiver<TransferOutcome>>> =
     Mutex::new(BTreeMap::new());
 
 pub(crate) struct TransferCompletion {
     id: TransferId,
     sender: watch::Sender<TransferOutcome>,
+    registered: bool,
 }
 
 impl TransferCompletion {
@@ -269,7 +270,23 @@ impl TransferCompletion {
         }
         let (sender, receiver) = watch::channel(None);
         outcomes.insert(id, receiver);
-        Ok(Self { id, sender })
+        Ok(Self {
+            id,
+            sender,
+            registered: true,
+        })
+    }
+
+    pub(crate) fn for_exit(id: TransferId) -> (Self, watch::Receiver<TransferOutcome>) {
+        let (sender, receiver) = watch::channel(None);
+        (
+            Self {
+                id,
+                sender,
+                registered: false,
+            },
+            receiver,
+        )
     }
 
     fn mark_finished(&self, result: &Result<TransferId, AppError>) {
@@ -284,7 +301,9 @@ impl TransferCompletion {
 
 impl Drop for TransferCompletion {
     fn drop(&mut self) {
-        TRANSFER_OUTCOMES.lock().unwrap().remove(&self.id);
+        if self.registered {
+            TRANSFER_OUTCOMES.lock().unwrap().remove(&self.id);
+        }
     }
 }
 
@@ -721,6 +740,8 @@ pub(crate) async fn sftp_write_file_inner(
     content: String,
 ) -> Result<(), AppError> {
     let sftp_session = ensure_sftp(state, session_id).await?;
+    let write = state.work.write(None)?;
+    let _publish = write.publish()?;
     sftp::write_file(&sftp_session, &remote_path, &content).await
 }
 
@@ -805,8 +826,9 @@ pub async fn sftp_upload(
         .unwrap_or("unknown")
         .to_string();
 
-    // Create cancellation token for this transfer
+    // Hold admission through publication, restore and transfer cleanup.
     let cancel_token = CancellationToken::new();
+    let write = state.work.write(Some(cancel_token.clone()))?;
     let transfer_id = Uuid::new_v4();
 
     let sftp_session = ensure_sftp(&state, session_id).await?;
@@ -835,6 +857,7 @@ pub async fn sftp_upload(
         transfer_id,
         on_progress,
         cancel_token,
+        &write,
     )
     .await;
 
@@ -1022,6 +1045,7 @@ pub async fn sftp_upload_folder(
         .to_string();
 
     let cancel_token = CancellationToken::new();
+    let write = state.work.write(Some(cancel_token.clone()))?;
     let transfer_id = Uuid::new_v4();
 
     let sftp_session = ensure_sftp(&state, session_id).await?;
@@ -1051,6 +1075,7 @@ pub async fn sftp_upload_folder(
         on_progress,
         cancel_token,
         policy,
+        &write,
     )
     .await;
 

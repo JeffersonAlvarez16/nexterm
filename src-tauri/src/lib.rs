@@ -392,7 +392,7 @@ pub fn run() {
             commands::app::app_exit_state,
             commands::app::app_exit_seen,
             commands::app::app_exit_failure_seen,
-            commands::app::app_external_editor,
+            commands::app::app_exit_work,
             commands::app::app_answer_exit,
             commands::app::app_finish_exit,
             #[cfg(desktop)]
@@ -561,7 +561,7 @@ pub fn run() {
                 }
                 tauri::RunEvent::Exit => {
                     let state = app.state::<AppState>();
-                    tauri::async_runtime::block_on(state.archives.shutdown());
+                    tauri::async_runtime::block_on(commands::app::settle_exit(&state));
                     #[cfg(all(desktop, unix))]
                     tauri::async_runtime::block_on(state.remote.shutdown());
                     #[cfg(all(desktop, target_os = "macos"))]

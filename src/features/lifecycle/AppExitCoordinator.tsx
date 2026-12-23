@@ -5,30 +5,28 @@ import { Button } from "../../components/ui/Button";
 import { useI18n } from "../../lib/i18n";
 import { tauriInvoke } from "../../lib/tauri";
 import { useRemoteEditStore } from "../../stores/remoteEditStore";
-import { useSessionStore } from "../../stores/sessionStore";
+import { isDocDirty, useEditorStore } from "../../stores/editorStore";
 import { useUpdateStore } from "../../stores/updateStore";
 import { archiveCloseResults, CloseSaveResults } from "../archive/ArchiveCloseCoordinator";
 import { hasPendingArchiveWork, loseArchive, useArchiveState } from "../archive/archiveModel";
 import { useAppExit, type ExitSnapshot, type ExitState } from "./exitModel";
+import { exitWork, reportExitWork } from "./exitWork";
 
 /** The backend owns the request ID and waits for all teardown. The webview
  * decides only whether that current request can discard frontend work. */
 export function AppExitCoordinator() {
   const { t } = useI18n();
-  const snapshot = useAppExit(state => state.snapshot);
+  const { snapshot, unknownWork, writing } = useAppExit();
   const archives = useArchiveState(state => state.archives);
   const remote = useRemoteEditStore(state => state.sessions);
-  const externalEditor = Object.keys(remote).length > 0;
   const syncing = Object.values(remote).some(session => session.syncing);
-  // A locked or backgrounded webview may not have polled an armed editor yet.
-  const externalPending = externalEditor;
-  const knownSessions = useSessionStore(state => state.sessions.size);
+  const externalPending = syncing || Object.values(remote).some(session => session.dirty);
+  const documents = useEditorStore(state => state.docs);
+  const editorDirty = [...documents.values()].some(isDocDirty);
+  const editorSaving = [...documents.values()].some(doc => doc.saving);
   const targets = Object.values(archives);
   const recovery = targets.flatMap(record => record.recoveryPaths);
   const archiveWork = targets.some(record => hasPendingArchiveWork(record) || record.activity);
-  const [backend, setBackend] = useState({ backendWork: false, liveSessions: false });
-  // A reloaded webview might no longer know about open backend documents.
-  const unknownWork = (backend.backendWork && !targets.length && !externalEditor) || (backend.liveSessions && knownSessions === 0);
   const reviewSaves = useRef<{ id?: string; ids: Set<string> }>({ ids: new Set() });
   const id = snapshot?.request.id;
   const phase = snapshot?.phase;
@@ -39,7 +37,7 @@ export function AppExitCoordinator() {
   const localOutcomes = targets.flatMap(archiveCloseResults).filter(result => result.outcome === "uncertain" || reviewSaves.current.ids.has(result.transferId));
   const existingOutcomes = [...new Map([...localOutcomes, ...(snapshot?.phase === "review" ? snapshot.reports : [])]
     .map(result => [result.transferId, result])).values()];
-  const needsReview = externalPending || archiveWork || unknownWork || recovery.length > 0 || existingOutcomes.length > 0;
+  const needsReview = externalPending || archiveWork || editorDirty || editorSaving || unknownWork || writing || recovery.length > 0 || existingOutcomes.length > 0;
   const reviewId = useRef<string | undefined>(undefined);
   const sent = useRef<string | undefined>(undefined);
   const [error, setError] = useState<string>();
@@ -71,8 +69,7 @@ export function AppExitCoordinator() {
         updater.setError(failure.message);
         void tauriInvoke("app_exit_failure_seen", { requestId: failure.id }).catch(() => {});
       }
-      setBackend({ backendWork: state.backendWork, liveSessions: state.liveSessions });
-      useAppExit.setState({ snapshot: next });
+      useAppExit.setState({ snapshot: next, unknownWork: state.unknownWork !== false, writing: !!state.writing });
     };
     void listen<ExitState>("app-exit-state", event => receive(event.payload)).then(async (stop) => {
       if (!live) { stop(); return; }
@@ -82,31 +79,36 @@ export function AppExitCoordinator() {
     return () => { live = false; unlisten?.(); };
   }, []);
 
-  useEffect(() => {
-    void tauriInvoke("app_external_editor", { present: externalEditor }).catch(() => {});
-  }, [externalEditor]);
+  useEffect(reportExitWork, []);
 
   if (id && phase === "review" && needsReview) reviewId.current = id;
   const review = !!id && reviewId.current === id;
 
   // Events can be replayed when the window is focused or reloaded. Only act
   // on the currently displayed ID, and never submit the same phase twice.
-  function submit(active: ExitSnapshot, action: "approve" | "cancel" | "finish") {
+  function submit(active: ExitSnapshot, action: "approve" | "auto" | "cancel" | "finish") {
     const requestId = active.request.id;
     const current = useAppExit.getState().snapshot;
     const key = `${requestId}:${active.phase}`;
     if (current?.request.id !== requestId || current.phase !== active.phase || current.native || sent.current === key) return;
-    if (action === "approve" && Object.values(useRemoteEditStore.getState().sessions).some(session => session.syncing)) return;
+    if ((action === "approve" || action === "auto") && Object.values(useRemoteEditStore.getState().sessions).some(session => session.syncing)) return;
     sent.current = key;
     setError(undefined);
     const invocation = action === "finish" ? tauriInvoke("app_finish_exit", { requestId })
-      : tauriInvoke("app_answer_exit", { requestId, allow: action === "approve" });
+      : tauriInvoke("app_answer_exit", action === "cancel" ? { requestId, allow: false }
+        : action === "approve" ? { requestId, allow: true, confirmed: true }
+        : { requestId, allow: true, proof: exitWork() });
     void invocation.catch(cause => {
       const latest = useAppExit.getState().snapshot;
       if (latest?.request.id !== requestId || latest.phase !== active.phase) return;
       sent.current = undefined;
       const message = cause instanceof Error ? cause.message : String(cause);
-      setError(message);
+      if (message === "unverified_exit_work") {
+        reviewId.current = requestId;
+        useAppExit.setState({ unknownWork: true });
+      } else {
+        setError(message);
+      }
     });
   }
 
@@ -122,7 +124,7 @@ export function AppExitCoordinator() {
 
   useEffect(() => {
     if (!snapshot || snapshot.native || error) return;
-    if (snapshot.phase === "review" && !review) submit(snapshot, "approve");
+    if (snapshot.phase === "review" && !review) submit(snapshot, "auto");
     if (snapshot.phase === "ready" && !snapshot.reports.length) submit(snapshot, "finish");
   }, [snapshot, review, error]);
 
@@ -135,6 +137,8 @@ export function AppExitCoordinator() {
     <div className="cd-stack archive-dialog">
       {reviewing ? <>
         {archiveWork && <p>{t("appExit.archiveWork")}</p>}
+        {editorDirty && <p>{t("appExit.editorWork")}</p>}
+        {(editorSaving || writing) && <p>{t("appExit.remoteWrites")}</p>}
         {unknownWork && <p>{t("appExit.unknownWork")}</p>}
         {externalPending && <p>{t("appExit.externalWork")}</p>}
         {syncing && <p role="status">{t("appExit.waitExternal")}</p>}

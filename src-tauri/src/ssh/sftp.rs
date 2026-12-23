@@ -21,12 +21,12 @@ use tauri::ipc::Channel;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
-use crate::error::AppError;
 use crate::ssh::session::{ssh_request, with_ssh_read, SSH_REQUEST_TIMEOUT};
 use crate::state::{
     FileContent, FileEntry, FileType, SearchResult, SharedSshHandle, TransferDirection,
     TransferEvent, TransferId,
 };
+use crate::{error::AppError, lifecycle::work::Write};
 
 #[path = "sftp_bulk.rs"]
 mod bulk;
@@ -592,8 +592,8 @@ pub async fn read_file(
 
 /// Write `content` to a remote file, creating or truncating it.
 ///
-/// Opens the file with WRITE | CREATE | TRUNCATE flags so existing content
-/// is replaced atomically from the server's perspective. Writes the entire
+/// Opens the file with WRITE | CREATE | TRUNCATE flags, as before. Wait for
+/// CLOSE so shutdown cannot abandon the server's handle. Writes the entire
 /// content in one go — the editor enforces the 15 MB cap on load, so
 /// round-tripped content is always within that bound.
 pub async fn write_file(
@@ -609,15 +609,19 @@ pub async fn write_file(
         .await
         .map_err(|e| AppError::Sftp(format!("Failed to open '{remote_path}' for writing: {e}")))?;
 
-    file.write_all(content.as_bytes())
-        .await
-        .map_err(|e| AppError::Sftp(format!("Failed to write '{remote_path}': {e}")))?;
-
-    file.flush()
-        .await
-        .map_err(|e| AppError::Sftp(format!("Failed to flush '{remote_path}': {e}")))?;
-
-    Ok(())
+    let result = async {
+        file.write_all(content.as_bytes())
+            .await
+            .map_err(|e| AppError::Sftp(format!("Failed to write '{remote_path}': {e}")))?;
+        file.flush()
+            .await
+            .map_err(|e| AppError::Sftp(format!("Failed to flush '{remote_path}': {e}")))
+    }
+    .await;
+    // Keep the editor's result based on WRITE/flush, but do not merely queue
+    // a best-effort CLOSE in Drop while the application is leaving.
+    let _ = file.shutdown().await;
+    result
 }
 
 // ─── Recursive File Search (BFS) ────────────────────────
@@ -934,6 +938,7 @@ pub(crate) struct UploadChannelCache(tokio::sync::OnceCell<Option<BulkSession>>)
 struct UploadBackend<'a, Open> {
     cache: &'a UploadChannelCache,
     open: Open,
+    exit_write: Option<&'a Write>,
 }
 
 impl<Open, Opened> UploadBackend<'_, Open>
@@ -981,7 +986,17 @@ where
         } else {
             self.bulk(cancel).await?
         };
-        upload_to_destination(sftp, bulk, path, local, progress, cancel, absent).await
+        upload_to_destination(
+            sftp,
+            bulk,
+            path,
+            local,
+            progress,
+            cancel,
+            absent,
+            self.exit_write,
+        )
+        .await
     }
 }
 
@@ -1020,6 +1035,7 @@ async fn upload_destination(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn upload_to_destination(
     sftp: &SftpSession,
     bulk: Option<&BulkSession>,
@@ -1028,6 +1044,7 @@ async fn upload_to_destination(
     progress: &Progress<'_>,
     cancel: &CancellationToken,
     known_absent_on_shared: bool,
+    exit_write: Option<&Write>,
 ) -> Result<UploadOutcome, AppError> {
     // Inspect and mutate names on the same subsystem that opened the stage.
     let paths = bulk.map_or(UploadPaths::Shared(sftp), |bulk| {
@@ -1081,6 +1098,7 @@ async fn upload_to_destination(
                 )));
             }
             check_transfer_cancelled(cancel)?;
+            let _publish = exit_write.map(Write::publish).transpose()?;
             if let Some(bulk) = bulk.filter(|_| atomic && original.is_some()) {
                 return overwrite::posix_rename(bulk.raw(), &stage, remote_path)
                     .await
@@ -1110,6 +1128,7 @@ async fn upload_to_destination(
                 ))
             })?;
         let rename = rename.expect("existing destination requires known rename capabilities");
+        let _publish = exit_write.map(Write::publish).transpose()?;
         match overwrite::replace(&paths, &stage, stamp, remote_path, original, rename, || {
             check_transfer_cancelled(cancel)
         })
@@ -1176,7 +1195,8 @@ async fn download_open_file(
 }
 
 /// Upload a local file with bounded buffering, progress, and cancellation.
-pub async fn upload(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn upload(
     sftp: &SftpSession,
     ssh: &SharedSshHandle,
     local_path: &Path,
@@ -1184,6 +1204,7 @@ pub async fn upload(
     transfer_id: TransferId,
     on_progress: Channel<TransferEvent>,
     cancel_token: CancellationToken,
+    exit_write: &Write,
 ) -> Result<TransferId, AppError> {
     let local = tokio::fs::File::open(local_path)
         .await
@@ -1205,6 +1226,7 @@ pub async fn upload(
         let opening = ssh.sftp_opening(sftp).ok_or(AppError::NotConnected)?;
         let backend = UploadBackend {
             cache: &opening.upload,
+            exit_write: Some(exit_write),
             open: |cancel| async move { BulkSession::try_open(ssh, &cancel).await },
         };
         backend
@@ -1955,7 +1977,7 @@ async fn walk_local_dir(
 /// - `Skip` — leave the existing remote file; advance the progress counter
 ///   synthetically so the overall progress still reaches 100 %.
 #[allow(clippy::too_many_arguments)]
-pub async fn upload_dir(
+pub(crate) async fn upload_dir(
     sftp: &SftpSession,
     ssh: &SharedSshHandle,
     local_path: &Path,
@@ -1964,12 +1986,14 @@ pub async fn upload_dir(
     on_progress: Channel<TransferEvent>,
     cancel_token: CancellationToken,
     conflict_policy: ConflictPolicy,
+    exit_write: &Write,
 ) -> Result<TransferId, AppError> {
     let Some(opening) = ssh.sftp_opening(sftp) else {
         return finish_transfer(Err(AppError::NotConnected), transfer_id, &on_progress);
     };
     let backend = UploadBackend {
         cache: &opening.upload,
+        exit_write: Some(exit_write),
         open: |cancel| async move { BulkSession::try_open(ssh, &cancel).await },
     };
     upload_dir_using(
@@ -2021,6 +2045,7 @@ where
             let new_root = cancellable(&cancel_token, async {
                 let mut new_root = false;
                 for (index, directory) in dirs.iter().enumerate() {
+                    let _publish = backend.exit_write.map(Write::publish).transpose()?;
                     let created = ensure_remote_dir(sftp, directory).await?;
                     if index == 0 {
                         new_root = created;
@@ -2047,6 +2072,9 @@ where
                 concurrency,
                 &cancel_token,
                 move |(local_path, remote_path, size), stop| async move {
+                    if backend.exit_write.is_some_and(Write::sealed) {
+                        return Ok(());
+                    }
                     if conflict_policy == ConflictPolicy::Skip
                         && should_skip_existing(
                             conflict_policy,
@@ -2060,18 +2088,29 @@ where
                         .await
                         .map_err(AppError::Io)?;
                     if conflict_policy == ConflictPolicy::Overwrite {
-                        if backend
+                        match backend
                             .upload(sftp, &remote_path, local, size, progress, &stop)
-                            .await?
-                            == UploadOutcome::RenameUnavailable
+                            .await
                         {
-                            refused.lock().unwrap().push(remote_path);
+                            Ok(UploadOutcome::RenameUnavailable) => {
+                                refused.lock().unwrap().push(remote_path)
+                            }
+                            Ok(UploadOutcome::Uploaded) => {}
+                            // Exit already stops admitting files. Do not let a
+                            // refused sibling cancel one inside its rename pair.
+                            Err(AppError::TransferCancelled)
+                                if backend.exit_write.is_some_and(Write::sealed) => {}
+                            Err(error) => return Err(error),
                         }
                         Ok(())
                     } else {
                         let _slot = match bulk {
                             Some(bulk) => Some(bulk.reserve_upload(&stop).await?),
                             None => None,
+                        };
+                        let Ok(_publish) = backend.exit_write.map(Write::publish).transpose()
+                        else {
+                            return Ok(());
                         };
                         let remote =
                             TransferFile::open(sftp, bulk, &remote_path, UPLOAD_FLAGS, &stop)

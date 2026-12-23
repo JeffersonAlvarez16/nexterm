@@ -2,16 +2,15 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex,
-    },
+    sync::Mutex,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
 
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
+
+pub(crate) mod work;
 
 pub(crate) const FRONTEND_GRACE: Duration = Duration::from_secs(2);
 
@@ -70,8 +69,8 @@ pub(crate) struct ExitState {
     pub snapshot: Option<Snapshot>,
     pub restart_failure: Option<RestartFailure>,
     pub sequence: u64,
-    pub backend_work: bool,
-    pub live_sessions: bool,
+    pub unknown_work: bool,
+    pub writing: bool,
     #[serde(skip)]
     pub started: Option<Instant>,
 }
@@ -109,7 +108,6 @@ pub(crate) struct PreparedUpdate {
 #[derive(Default)]
 pub(crate) struct Gate {
     inner: Mutex<Inner>,
-    external_editor: AtomicBool,
     pub(crate) retry: tokio::sync::Notify,
 }
 
@@ -164,8 +162,8 @@ impl Gate {
             snapshot: inner.active.as_ref().map(|a| a.snapshot.clone()),
             restart_failure: inner.failure.as_ref().map(|(failure, _)| failure.clone()),
             sequence: inner.sequence,
-            backend_work: false,
-            live_sessions: false,
+            unknown_work: false,
+            writing: false,
             started: inner.active.as_ref().map(|a| a.start),
         }
     }
@@ -217,7 +215,18 @@ impl Gate {
         Timeout::Native(active.snapshot.clone())
     }
 
+    #[cfg(test)]
     pub(crate) fn answer(&self, id: Uuid, native: bool, allow: bool) -> Option<Instant> {
+        self.answer_if(id, native, allow, || true)
+    }
+
+    pub(crate) fn answer_if(
+        &self,
+        id: Uuid,
+        native: bool,
+        allow: bool,
+        seal: impl FnOnce() -> bool,
+    ) -> Option<Instant> {
         let mut inner = self.inner.lock().unwrap();
         let active = inner.active.as_mut().filter(|active| {
             active.snapshot.request.id == id
@@ -226,6 +235,9 @@ impl Gate {
         })?;
         let start = active.start;
         if allow {
+            if !seal() {
+                return None;
+            }
             active.snapshot.phase = Phase::Draining;
         } else {
             inner.active = None;
@@ -288,13 +300,6 @@ impl Gate {
             .active
             .as_ref()
             .is_some_and(|active| active.snapshot.phase != Phase::Review)
-    }
-
-    pub(crate) fn set_external_editor(&self, present: bool) {
-        self.external_editor.store(present, Ordering::Release);
-    }
-    pub(crate) fn has_external_editor(&self) -> bool {
-        self.external_editor.load(Ordering::Acquire)
     }
 
     #[cfg(desktop)]

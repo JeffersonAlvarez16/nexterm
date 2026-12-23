@@ -2,14 +2,17 @@
 //! from the catalog. This bounds memory throughout close and disconnect. A
 //! command uses `try_lock` on its slot (`busy` instead of a queued edit).
 
-use super::editor::{Document, Rejection, Result};
+use super::editor::{Document, Level, Rejection, Result};
 use crate::{
-    lifecycle::SaveReport,
+    lifecycle::{work::ArchiveWork, SaveReport},
     state::{SessionId, SharedSshHandle},
 };
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, Weak,
+    },
     time::Instant,
 };
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
@@ -40,6 +43,8 @@ pub(crate) struct Slot {
     pub ssh: SharedSshHandle,
     pub cancel: CancellationToken,
     doc: Arc<AsyncMutex<Option<Document>>>,
+    exit_view: Mutex<Option<ArchiveWork>>,
+    sealed: AtomicBool,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -48,10 +53,24 @@ impl Slot {
         if self.cancel.is_cancelled() {
             return Err(Rejection::new("session_closed"));
         }
-        self.doc
+        let guard = self
+            .doc
             .clone()
             .try_lock_owned()
-            .map_err(|_| Rejection::new("busy"))
+            .map_err(|_| Rejection::new("busy"))?;
+        if self.sealed.load(Ordering::Acquire) {
+            return Err(Rejection::new("session_closed"));
+        }
+        Ok(guard)
+    }
+
+    /// Updated while the same document lease that produced this Level is held.
+    pub(crate) fn record_exit_view(&self, level: &Level) {
+        *self.exit_view.lock().unwrap() = Some(ArchiveWork {
+            id: self.id,
+            revision: level.revision,
+            pending: !level.changes.is_empty(),
+        });
     }
 }
 
@@ -91,6 +110,8 @@ impl Store {
             ssh,
             cancel: cancel.clone(),
             doc: Arc::default(),
+            exit_view: Mutex::default(),
+            sealed: AtomicBool::new(false),
             _permit: permit,
         });
         catalog.slots.insert(id, slot.clone());
@@ -195,6 +216,45 @@ impl Store {
     // A lease also covers open/save work whose slot has already been removed.
     pub(crate) fn is_idle(&self) -> bool {
         self.0.permits.available_permits() == MAX_OPEN as usize
+    }
+
+    pub(crate) fn accounts_for(&self, known: &[ArchiveWork]) -> bool {
+        let catalog = self.0.catalog.lock().unwrap();
+        catalog.slots.values().all(|slot| {
+            slot.exit_view
+                .lock()
+                .unwrap()
+                .is_some_and(|entry| known.contains(&entry))
+        })
+    }
+
+    pub(crate) fn seal_if_accounted_and_clean(&self, known: &[ArchiveWork]) -> bool {
+        let mut catalog = self.0.catalog.lock().unwrap();
+        if self.0.permits.available_permits() + catalog.slots.len() != MAX_OPEN as usize {
+            return false; // A removed archive still owns an operation.
+        }
+        let mut guards = Vec::new();
+        for slot in catalog.slots.values() {
+            let Ok(guard) = slot.doc.clone().try_lock_owned() else {
+                return false;
+            };
+            if !slot
+                .exit_view
+                .lock()
+                .unwrap()
+                .is_some_and(|entry| !entry.pending && known.contains(&entry))
+            {
+                return false;
+            }
+            guards.push(guard);
+        }
+        // No operation can be admitted after comparing its revision, even
+        // one that had acquired a slot reference before locking its document.
+        for slot in catalog.slots.values() {
+            slot.sealed.store(true, Ordering::Release);
+        }
+        catalog.closing = true;
+        true
     }
 
     pub(crate) fn seal_if_idle(&self) -> bool {

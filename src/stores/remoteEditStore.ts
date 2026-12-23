@@ -4,6 +4,8 @@ import { create } from "zustand";
 
 export interface RemoteEditSession {
   id: string;
+  /** Identity of this temp-file lease, not of the remote path. */
+  exitId?: string;
   sessionId: string;
   remotePath: string;
   localPath: string;
@@ -38,12 +40,11 @@ export const useRemoteEditStore = create<RemoteEditStoreState>((set) => ({
   closingRequested: false,
 
   upsertSession: (session) =>
-    set((state) => ({
-      sessions: {
-        ...state.sessions,
-        [session.id]: session,
-      },
-    })),
+    set((state) => {
+      const previous = state.sessions[session.id];
+      const exitId = session.exitId ?? (previous?.localPath === session.localPath ? previous.exitId : undefined) ?? crypto.randomUUID();
+      return { sessions: { ...state.sessions, [session.id]: { ...session, exitId } } };
+    }),
 
   removeSession: (id) =>
     set((state) => {

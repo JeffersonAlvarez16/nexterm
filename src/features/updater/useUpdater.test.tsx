@@ -9,12 +9,25 @@ vi.mock("@tauri-apps/plugin-updater", () => ({ check: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ Channel: class {} }));
 vi.mock("../../lib/tauri", () => ({ tauriInvoke: vi.fn() }));
 
+it("rechecks and prepares the update when retrying a retained error in a fresh webview", async () => {
+  vi.resetModules();
+  const { useUpdater: freshUpdater } = await import("./useUpdater");
+  const { useUpdateStore: freshStore } = await import("../../stores/updateStore");
+  freshStore.getState().setError("installer refused");
+  vi.mocked(check).mockClear().mockResolvedValue({ rid: 41, version: "2.0.0" } as NonNullable<Awaited<ReturnType<typeof check>>>);
+  const invoke = vi.mocked(tauriInvoke).mockClear().mockResolvedValue({ id: "retry", kind: "restart" });
+  const { result } = renderHook(freshUpdater);
+  await act(async () => result.current.downloadAndInstall());
+  expect(check).toHaveBeenCalledOnce();
+  expect(invoke).toHaveBeenCalledWith("app_prepare_update", expect.objectContaining({ rid: 41 }));
+});
+
 it("only downloads into a guarded restart request and never installs from the webview", async () => {
   useUpdateStore.getState().reset();
   const install = vi.fn();
   const downloadAndInstall = vi.fn();
   vi.mocked(check).mockResolvedValue({ rid: 31, version: "2.0.0", install, downloadAndInstall } as unknown as NonNullable<Awaited<ReturnType<typeof check>>>);
-  const invoke = vi.mocked(tauriInvoke);
+  const invoke = vi.mocked(tauriInvoke).mockClear();
   invoke.mockImplementation(async (command, args) => {
     expect(command).toBe("app_prepare_update");
     expect(args?.rid).toBe(31);
