@@ -1,8 +1,8 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 
 const LINE_HEIGHT = 19;
+const LINE_METRICS = { "--editor-line-height": `${LINE_HEIGHT}px` } as CSSProperties;
 const OVERSCAN = 4;
-const GUTTER_TOP_PADDING = 8;
 
 /** Shared plain-text editing surface; each caller owns its loading and save policy. */
 export function TextEditorSurface({ value, label, onChange, autoFocus, readOnly }: {
@@ -32,23 +32,20 @@ export function TextEditorSurface({ value, label, onChange, autoFocus, readOnly 
     return () => resize.disconnect();
   }, []);
 
-  // Match the old gutter's scroll clamp when the textarea has wrapped lines.
-  const gutterTop = Math.min(scrollTop, Math.max(0, lineCount * LINE_HEIGHT + GUTTER_TOP_PADDING - viewportHeight));
-  const first = Math.max(0, Math.floor(gutterTop / LINE_HEIGHT) - OVERSCAN);
+  const first = Math.max(0, Math.floor(scrollTop / LINE_HEIGHT) - OVERSCAN);
   const end = Math.min(lineCount, first + Math.ceil(viewportHeight / LINE_HEIGHT) + 2 * OVERSCAN);
   const lines = useMemo(() => Array.from({ length: end - first }, (_, i) => first + i + 1).join("\n"), [first, end]);
   return (
-    <div className="editor-content-area">
+    <div className="editor-content-area" style={LINE_METRICS}>
       <div className="editor-gutter" aria-hidden="true">
-        <div className="editor-gutter-line" style={{
-          whiteSpace: "pre", lineHeight: `${LINE_HEIGHT}px`, transform: `translateY(${first * LINE_HEIGHT - gutterTop}px)`,
-        }}>{lines}</div>
+        <div className="editor-gutter-line" style={{ transform: `translateY(${first * LINE_HEIGHT - scrollTop}px)` }}>{lines}</div>
       </div>
       <textarea
         ref={textarea}
         className="editor-textarea"
         aria-label={label}
         value={value}
+        wrap="off"
         autoFocus={autoFocus}
         readOnly={readOnly}
         onChange={(event) => onChange(event.target.value)}

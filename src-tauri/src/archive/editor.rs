@@ -1188,6 +1188,7 @@ fn rebuild_endings(original: &str, supplied: &str) -> String {
         .find(|(_, e)| !e.is_empty())
         .map_or("\n", |(_, e)| e);
     let mut rebuilt = String::with_capacity(supplied.len());
+    let mut previous_unchanged = false;
     for (i, &(line, ending)) in new.iter().enumerate() {
         let keep = if i < prefix {
             old.get(i)
@@ -1198,26 +1199,27 @@ fn rebuild_endings(original: &str, supplied: &str) -> String {
                 i < old.len() - suffix && (old.len() == new.len() || *prev == line)
             })
         };
-        let ending = if ending.is_empty() {
+        let unchanged =
+            keep.is_some_and(|&(old_line, old_ending)| old_line == line && !old_ending.is_empty());
+        let mut ending = if ending.is_empty() {
             ""
         } else {
             keep.map(|item| item.1)
                 .filter(|e| !e.is_empty())
                 .unwrap_or(default)
         };
-        rebuilt.push_str(line);
-        rebuilt.push_str(ending);
-    }
-    // Across an empty line a bare CR followed by LF would parse as one
-    // separator. Preserve the edited lines over the original spelling.
-    if !same_lines(&rebuilt, supplied) {
-        rebuilt.clear();
-        for (line, ending) in new {
-            rebuilt.push_str(line);
-            if !ending.is_empty() {
-                rebuilt.push_str(default);
+        // A bare CR followed by an empty line ending in LF would merge the
+        // two separators. Promote just one to CRLF, preferring the edited line.
+        if line.is_empty() && ending == "\n" && rebuilt.ends_with('\r') {
+            if unchanged && !previous_unchanged {
+                rebuilt.push('\n');
+            } else {
+                ending = "\r\n";
             }
         }
+        rebuilt.push_str(line);
+        rebuilt.push_str(ending);
+        previous_unchanged = unchanged;
     }
     rebuilt
 }

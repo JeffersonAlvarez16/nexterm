@@ -20,6 +20,16 @@ it("keeps the line-number gutter bounded and follows the textarea scroll", () =>
   expect(gutter.textContent?.split("\n").length).toBeLessThan(100);
 });
 
+it("keeps long logical lines unwrapped and shares the gutter row height with the textarea", () => {
+  const { container } = render(<TextEditorSurface value={`${"long ".repeat(2_000)}\nsecond`} label="Wide editor" onChange={() => {}} />);
+  const area = container.querySelector<HTMLElement>(".editor-content-area")!;
+  const gutter = area.querySelector(".editor-gutter-line");
+  const editor = screen.getByRole("textbox", { name: "Wide editor" });
+  expect.soft(editor).toHaveAttribute("wrap", "off");
+  expect.soft(area.style.getPropertyValue("--editor-line-height")).toMatch(/^\d+(\.\d+)?px$/);
+  expect(gutter).toHaveTextContent(/^1\s+2$/);
+});
+
 vi.mock("../../lib/tauri", () => ({ tauriInvoke: vi.fn() }));
 afterEach(cleanup);
 
