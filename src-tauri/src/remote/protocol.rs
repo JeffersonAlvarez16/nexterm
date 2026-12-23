@@ -1,19 +1,22 @@
 //! Transport-independent v1 desktop peer. Negotiation is not authentication.
 use super::{
-    audit::Event as AuditEvent,
+    audit::{Audit, Event as AuditEvent, Outcome},
     auth_peer::Peer,
     flow::WINDOW,
-    policy::Share,
+    policy::{OpenError, Policy, SessionView, Share},
     sftp::{self, Download},
     terminal::{self, Input, Output, Pty},
     upload::{self, Upload},
     wire::{self, Control, Frame, ReadError, DATA_OFFSET, VERSION},
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     future::{pending, poll_fn, Future},
     io,
+    pin::Pin,
+    sync::Arc,
     task::Poll,
     time::Duration,
 };
@@ -30,6 +33,24 @@ pub(super) use super::{flow::Channels, wire::Code};
 const MAX_CONTROLS: usize = 16;
 const IO_DEADLINE: Duration = Duration::from_secs(5);
 const FRAME_DEADLINE: Duration = Duration::from_secs(30);
+const OPEN_DEADLINE: Duration = Duration::from_secs(60);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListProfiles {
+    #[serde(default, deserialize_with = "list_cursor")]
+    cursor: Option<Uuid>,
+}
+
+fn list_cursor<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Uuid>, D::Error> {
+    Uuid::deserialize(input).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenProfile {
+    profile: Uuid,
+}
 
 // True means this chunk's capacity can be re-granted now; false means the
 // downstream sink has accepted the chunk but still occupies that capacity.
@@ -61,6 +82,19 @@ impl Packet {
             Ok(value) => json!({"type":"response","rid":rid,"result":value}),
             Err(code) => json!({"type":"response","rid":rid,"error":{"code":code}}),
         })
+    }
+
+    fn opened(rid: String, result: OpenResult) -> Self {
+        match result {
+            Ok((session, share)) => Self(
+                wire::control(json!({"type":"response","rid":rid,"result":{"session":session}})),
+                Effect::Projection(vec![share]),
+            ),
+            Err(OpenError(code, Some(reason))) => Self::json(
+                json!({"type":"response","rid":rid,"error":{"code":code,"reason":reason}}),
+            ),
+            Err(OpenError(code, None)) => Self::response(rid, Err(code)),
+        }
     }
 
     fn credit(id: u32, bytes: u32) -> Self {
@@ -314,6 +348,17 @@ async fn drive(
                         Err(code) => break 'connection code,
                     }
                 }
+                result = async {
+                    match app.open.as_mut() {
+                        Some(open) => open.future.as_mut().await,
+                        None => pending().await,
+                    }
+                } => {
+                    let open = app.open.take().expect("completed pending open");
+                    if let Err(code) = writer.respond(open.finish(result)) {
+                        break 'connection code;
+                    }
+                }
                 Some((id, event)) = app.events.recv() => {
                     if let Err(code) = app.output(id, event, &mut channels, &mut writer) {
                         break 'connection code;
@@ -425,6 +470,7 @@ async fn drive(
     // on every poll, including a fatal writer finishing a partial frame.
     app.ptys.clear();
     app.uploads.clear();
+    app.open.take();
     let _ = while_live(&live, writer.fatal(&mut tx, error)).await;
 }
 
@@ -467,7 +513,9 @@ async fn dispatch(
                 return Err(Code::ProtocolError);
             }
             let event = AuditEvent::operation(&op);
-            let session = event.and_then(|_| params.get("session")?.as_str()?.parse::<Uuid>().ok());
+            let session = event
+                .filter(|_| op != "session.open")
+                .and_then(|_| params.get("session")?.as_str()?.parse::<Uuid>().ok());
             let Some((peer, device)) = security.as_ref().and_then(|p| p.device().map(|id| (p, id)))
             else {
                 if let (Some(peer), Some(event)) = (security, event) {
@@ -503,6 +551,41 @@ async fn dispatch(
                         Err(code) => Packet::response(rid, Err(code)),
                     }));
                 }
+                "profiles.list" => match serde_json::from_value::<ListProfiles>(params) {
+                    Ok(params) => {
+                        let result = gate
+                            .policy
+                            .profiles(&gate, device, &peer.stop(), &rid, params.cursor)
+                            .await;
+                        return Ok(Some(match result {
+                            Ok((bytes, shares)) => Packet(bytes, Effect::Projection(shares)),
+                            Err(code) => Packet::response(rid, Err(code)),
+                        }));
+                    }
+                    Err(_) => Err(Code::InvalidParams),
+                },
+                "session.open" if app.open.is_some() => Err(Code::Backpressure),
+                "session.open" => match serde_json::from_value::<OpenProfile>(params) {
+                    Ok(params) => {
+                        let deadline = Instant::now() + OPEN_DEADLINE;
+                        let stop = peer.stop();
+                        app.open = Some(PendingOpen {
+                            rid: Some(rid),
+                            audit,
+                            device,
+                            future: Box::pin(async move {
+                                timeout_at(
+                                    deadline,
+                                    Policy::open(&gate, device, &stop, params.profile, deadline),
+                                )
+                                .await
+                                .unwrap_or_else(|_| Err(Code::Timeout.into()))
+                            }),
+                        });
+                        return Ok(None);
+                    }
+                    Err(_) => Err(Code::InvalidParams),
+                },
                 "terminal.open" => match serde_json::from_value(params) {
                     Ok(params) => match channels.open() {
                         Ok(id) => {
@@ -615,7 +698,28 @@ async fn dispatch(
             }
             Packet::error(Code::Unauthenticated)
         }
-        Frame::Control(control @ (Control::Cancel { channel } | Control::Close { channel })) => {
+        Frame::Control(Control::Cancel {
+            channel: None,
+            rid: Some(rid),
+        }) => {
+            if security.as_ref().is_none_or(|p| p.device().is_none()) {
+                return Ok(Some(Packet::error(Code::Unauthenticated)));
+            }
+            if rid.is_empty() || rid.len() > 64 {
+                return Err(Code::ProtocolError);
+            }
+            return Ok(app
+                .open
+                .take_if(|open| open.rid.as_ref() == Some(&rid))
+                .map(|open| open.finish(Err(Code::Canceled.into()))));
+        }
+        Frame::Control(
+            control @ (Control::Cancel {
+                channel: Some(channel),
+                rid: None,
+            }
+            | Control::Close { channel }),
+        ) => {
             if channels.provisioned() || security.as_ref().is_some_and(|p| p.device().is_some()) {
                 let id = channel.get();
                 let code = matches!(control, Control::Cancel { .. }).then_some(Code::Canceled);
@@ -647,6 +751,7 @@ async fn dispatch(
                 Packet::error(Code::Unauthenticated)
             }
         }
+        Frame::Control(Control::Cancel { .. }) => return Err(Code::ProtocolError),
         Frame::Data(id, sequence, data) => {
             let len = data.len() as u32;
             if security.is_some() {
@@ -688,7 +793,44 @@ async fn dispatch(
     Ok(Some(reply))
 }
 
+type OpenResult = Result<(SessionView, Share), OpenError>;
+
+struct PendingOpen {
+    rid: Option<String>,
+    audit: Arc<Audit>,
+    device: Uuid,
+    future: Pin<Box<dyn Future<Output = OpenResult> + Send>>,
+}
+
+impl PendingOpen {
+    fn finish(mut self, result: OpenResult) -> Packet {
+        let code = result.as_ref().err().map(|error| error.0);
+        let local = result.as_ref().ok().map(|(_, share)| share.local);
+        self.audit.record(
+            AuditEvent::SessionOpen,
+            Some(self.device),
+            local,
+            Outcome::from_error(code),
+        );
+        Packet::opened(self.rid.take().expect("pending request id"), result)
+    }
+}
+
+impl Drop for PendingOpen {
+    fn drop(&mut self) {
+        if self.rid.is_some() {
+            self.audit.record(
+                AuditEvent::SessionOpen,
+                Some(self.device),
+                None,
+                Code::Canceled,
+            );
+        }
+    }
+}
+
 struct Application {
+    open: Option<PendingOpen>,
     ptys: BTreeMap<u32, Pty>,
     downloads: BTreeMap<u32, Download>,
     uploads: BTreeMap<u32, Upload>,
@@ -707,6 +849,7 @@ impl Default for Application {
         let (file_sender, file_events) = mpsc::channel(8);
         let (upload_sender, upload_events) = mpsc::channel(8);
         Self {
+            open: None,
             uploads: BTreeMap::new(),
             upload_sender,
             upload_events,

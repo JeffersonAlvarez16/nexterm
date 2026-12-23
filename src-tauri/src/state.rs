@@ -99,6 +99,8 @@ pub struct AppState {
     pub(crate) archives: crate::archive::store::Store,
     pub(crate) exit: crate::lifecycle::Gate,
     pub(crate) work: crate::lifecycle::work::Work,
+    #[cfg(all(desktop, unix))]
+    pub(crate) desktop_attempts: crate::commands::connection::DesktopAttempts,
     pub profiles: Arc<Mutex<Vec<ConnectionProfile>>>,
     #[cfg(all(desktop, target_os = "macos"))]
     pub(crate) agents: tokio::sync::OnceCell<Arc<crate::remote::agent::Service>>,
@@ -155,6 +157,8 @@ impl Default for AppState {
             archives: Default::default(),
             exit: Default::default(),
             profiles: Arc::default(),
+            #[cfg(all(desktop, unix))]
+            desktop_attempts: Default::default(),
             #[cfg(all(desktop, target_os = "macos"))]
             agents: Default::default(),
             #[cfg(all(desktop, unix))]
@@ -190,6 +194,8 @@ impl Default for AppState {
 pub struct AutoLockState {
     last_activity: StdMutex<Instant>,
     idle_timeout_secs: AtomicU64,
+    #[cfg(all(desktop, unix))]
+    connection_epoch: StdMutex<tokio_util::sync::CancellationToken>,
 }
 
 impl Default for AutoLockState {
@@ -208,7 +214,20 @@ impl AutoLockState {
         Self {
             last_activity: StdMutex::new(Instant::now()),
             idle_timeout_secs: AtomicU64::new(secs),
+            #[cfg(all(desktop, unix))]
+            connection_epoch: StdMutex::default(),
         }
+    }
+
+    /// Call while holding the SSH vault mutex, so capture and invalidation are ordered.
+    #[cfg(all(desktop, unix))]
+    pub(crate) fn connection_epoch(&self) -> tokio_util::sync::CancellationToken {
+        self.connection_epoch.lock().unwrap().clone()
+    }
+
+    #[cfg(all(desktop, unix))]
+    pub(crate) fn cancel_connections(&self) {
+        std::mem::take(&mut *self.connection_epoch.lock().unwrap()).cancel();
     }
 
     /// Reset the idle timer — call this on every vault operation that counts as
@@ -337,8 +356,10 @@ pub enum SessionState {
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
     pub id: SessionId,
+    pub profile_id: Uuid,
     pub profile_name: String,
     pub host: String,
+    pub port: u16,
     /// The user ID of the UserCredential that initiated this session.
     pub user_id: Uuid,
     /// The username that authenticated this session.
@@ -450,7 +471,7 @@ pub struct TunnelHandle {
 
 // ─── Tunnel Config ──────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TunnelConfig {
     #[serde(default)]

@@ -43,11 +43,16 @@ const SUSPEND_SLACK: Duration = Duration::from_secs(20);
 
 /// Lock the vault in `AppState` if it is currently unlocked, zeroizing the
 /// derived key. Idempotent: safe to call when already locked or absent.
-async fn lock_vault(vault: &Mutex<Option<Vault>>) {
+async fn lock_vault(
+    vault: &Mutex<Option<Vault>>,
+    #[cfg(all(desktop, unix))] auto_lock: &AutoLockState,
+) {
     let mut guard = vault.lock().await;
     if let Some(v) = guard.as_mut() {
         if v.is_unlocked() {
             v.lock(); // drops the Zeroizing<[u8;32]>, wiping key material
+            #[cfg(all(desktop, unix))]
+            auto_lock.cancel_connections();
             tracing::info!("Vault auto-locked");
         }
     }
@@ -136,7 +141,12 @@ fn spawn_auto_lock_task(
             // Idle policy, evaluated INDEPENDENTLY per store on its own clock.
             // `should_lock_now` already honors timeout==0 (disabled).
             if auto_lock.should_lock_now(now) {
-                lock_vault(&vault).await;
+                lock_vault(
+                    &vault,
+                    #[cfg(all(desktop, unix))]
+                    &auto_lock,
+                )
+                .await;
             }
             if passwords_auto_lock.should_lock_now(now) {
                 lock_passwords(&passwords, &pw_reveal_grant).await;
@@ -332,6 +342,17 @@ pub fn run() {
                 use tauri::Manager;
                 if let Ok(data_dir) = app.path().app_data_dir() {
                     ssh::known_hosts::configure_own_known_hosts(&data_dir);
+                    // Profiles are independent of the vault and the webview. Fill
+                    // the shared inventory before restoring phone access or IPC.
+                    let state = app.state::<AppState>();
+                    if tauri::async_runtime::block_on(commands::profile::load_profiles_at(
+                        &state,
+                        Some(&data_dir),
+                    ))
+                    .is_err()
+                    {
+                        tracing::warn!("Could not load saved profiles during setup");
+                    }
                 }
             }
             #[cfg(target_os = "macos")]

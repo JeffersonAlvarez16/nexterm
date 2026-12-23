@@ -6,6 +6,8 @@
 pub mod docker;
 pub mod exec;
 pub mod handler;
+#[cfg(all(desktop, unix))]
+mod headless_io;
 pub mod keygen;
 pub mod keys;
 pub mod known_hosts;

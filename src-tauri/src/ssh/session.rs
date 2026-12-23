@@ -15,6 +15,8 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::AppError;
+#[cfg(all(desktop, unix))]
+use crate::error::DesktopReason;
 use crate::profile::{
     AuthMethodConfig, ConnectionProfile, JumpAuthConfig, ProxyJumpConfig, UserCredential,
 };
@@ -137,17 +139,105 @@ pub(crate) fn configure_host_verification(
     host: &str,
     port: u16,
 ) -> Result<(russh::client::Config, HostVerifier), AppError> {
-    let verifier = HostVerifier::load(host, port)?;
-    let mut config = build_client_config();
-    verifier.enable_certificates(&mut config.preferred);
-    Ok((config, verifier))
+    Transport::Desktop.configure(host, port)
+}
+
+pub(crate) enum Transport {
+    Desktop,
+    #[cfg(all(desktop, unix))]
+    Headless {
+        stop: CancellationToken,
+        #[cfg(test)]
+        known_hosts: std::path::PathBuf,
+    },
+}
+
+impl Transport {
+    fn configure(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<(russh::client::Config, HostVerifier), AppError> {
+        let verifier = match self {
+            #[cfg(all(desktop, unix, test))]
+            Self::Headless { known_hosts, .. } => {
+                HostVerifier::load_remote_fixture(known_hosts, host, port)
+            }
+            _ => HostVerifier::load(host, port),
+        }?;
+        let mut config = build_client_config();
+        verifier.enable_certificates(&mut config.preferred);
+        Ok((config, verifier))
+    }
+
+    fn headless(&self) -> bool {
+        match self {
+            Self::Desktop => false,
+            #[cfg(all(desktop, unix))]
+            Self::Headless { .. } => true,
+        }
+    }
+
+    async fn connect<H: russh::client::Handler + 'static>(
+        &self,
+        config: Arc<russh::client::Config>,
+        addr: (&str, u16),
+        stream: Option<russh::ChannelStream<russh::client::Msg>>,
+        handler: H,
+    ) -> Result<russh::client::Handle<H>, H::Error> {
+        match self {
+            Self::Desktop => match stream {
+                Some(stream) => russh::client::connect_stream(config, stream, handler).await,
+                None => russh::client::connect(config, addr, handler).await,
+            },
+            #[cfg(all(desktop, unix))]
+            Self::Headless { stop, .. } => {
+                use super::headless_io::HeadlessIo;
+                match stream {
+                    Some(stream) => {
+                        russh::client::connect_stream(
+                            config,
+                            HeadlessIo::new(stream, stop.clone()),
+                            handler,
+                        )
+                        .await
+                    }
+                    None => {
+                        let tcp = tokio::net::TcpStream::connect(addr)
+                            .await
+                            .map_err(russh::Error::from)?;
+                        russh::client::connect_stream(
+                            config,
+                            HeadlessIo::new(tcp, stop.clone()),
+                            handler,
+                        )
+                        .await
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handshake<H: russh::client::Handler<Error = russh::Error> + 'static>(
+        &self,
+        config: russh::client::Config,
+        addr: (&str, u16),
+        stream: Option<russh::ChannelStream<russh::client::Msg>>,
+        handler: H,
+    ) -> Result<Result<russh::client::Handle<H>, russh::Error>, AppError> {
+        let connect = self.connect(Arc::new(config), addr, stream, handler);
+        if self.headless() {
+            // The request owns the 60 s budget including bastion, target and auth.
+            Ok(connect.await)
+        } else {
+            tokio::time::timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS), connect)
+                .await
+                .map_err(|_| AppError::ConnectionTimeout)
+        }
+    }
 }
 
 // ─── ProxyJump / Bastion ────────────────────────────────
-
-/// Default connection timeout for the bastion hop (seconds). Matches the main
-/// path's `DEFAULT_TIMEOUT_SECS` so a hung bastion does not stall forever.
-const BASTION_TIMEOUT_SECS: u64 = DEFAULT_TIMEOUT_SECS;
 
 /// Originator address/port advertised when opening the direct-tcpip channel on
 /// the bastion. OpenSSH's `ssh -J` uses loopback as the originator; we mirror
@@ -286,7 +376,16 @@ pub(crate) async fn authenticate_bastion(
     typed: Option<&zeroize::Zeroizing<String>>,
     stored: StoredAuthSecret,
 ) -> Result<(russh::client::Handle<BastionHandler>, bool), AppError> {
-    let (config, verifier) = configure_host_verification(&jump.host, jump.port)?;
+    authenticate_bastion_on(jump, typed, stored, &Transport::Desktop).await
+}
+
+pub(crate) async fn authenticate_bastion_on(
+    jump: &ProxyJumpConfig,
+    typed: Option<&zeroize::Zeroizing<String>>,
+    stored: StoredAuthSecret,
+    transport: &Transport,
+) -> Result<(russh::client::Handle<BastionHandler>, bool), AppError> {
+    let (config, verifier) = transport.configure(&jump.host, jump.port)?;
     let host_check = verifier.initial_check();
     let addr = (jump.host.as_str(), jump.port);
 
@@ -298,12 +397,7 @@ pub(crate) async fn authenticate_bastion(
     };
 
     // ── Step 1+2: TCP + SSH handshake with bastion host-key verification ──
-    let connect_result = tokio::time::timeout(
-        Duration::from_secs(BASTION_TIMEOUT_SECS),
-        russh::client::connect(Arc::new(config), addr, handler),
-    )
-    .await
-    .map_err(|_| AppError::ConnectionTimeout)?;
+    let connect_result = transport.handshake(config, addr, None, handler).await?;
 
     // When check_server_key returns Ok(false) (Unknown/Changed/Revoked),
     // `connect` returns Err — so branch on the captured status FIRST; only a
@@ -312,6 +406,12 @@ pub(crate) async fn authenticate_bastion(
 
     let mut bastion = match captured_status {
         Some(HostKeyStatus::Trusted) => connect_result.map_err(AppError::Ssh)?,
+        #[cfg(all(desktop, unix))]
+        Some(HostKeyStatus::Unknown { .. } | HostKeyStatus::Changed { .. })
+            if transport.headless() =>
+        {
+            return Err(AppError::NeedsDesktop(DesktopReason::HostKey));
+        }
         Some(ref status) => {
             // Bastion key is Unknown / Changed / Revoked — refuse with an
             // actionable message (MITM-critical: never proceed to auth).
@@ -325,30 +425,37 @@ pub(crate) async fn authenticate_bastion(
     // ── Step 3: Authenticate to the bastion (credentials zeroized) ──
     let (auth, used_typed) = resolve_jump_auth(jump, typed, stored)?;
     let auth = auth.ok_or_else(|| {
+        #[cfg(all(desktop, unix))]
+        if transport.headless() {
+            return AppError::NeedsDesktop(DesktopReason::Credentials);
+        }
         AppError::AuthFailed(format!(
             "Bastion {}:{} requires a stored password or key passphrase — none found in vault",
             jump.host, jump.port
         ))
     })?;
 
-    // russh 0.50 auth methods return AuthResult; .success() converts to bool.
     let authenticated = match auth {
-        AuthMethod::Password(password) => bastion
-            .authenticate_password(&jump.user, &*password)
-            .await
-            .map_err(AppError::Ssh)?
-            .success(),
+        AuthMethod::Password(password) => completed_auth(
+            bastion
+                .authenticate_password(&jump.user, &*password)
+                .await
+                .map_err(AppError::Ssh)?,
+            transport.headless(),
+        )?,
         AuthMethod::PublicKey { key } => {
             let arc_key = Arc::new(*key);
             // Negotiate the best RSA hash the bastion accepts (see
             // `resolve_rsa_hash_alg`). Ignored for Ed25519/ECDSA keys.
             let hash_alg = resolve_rsa_hash_alg(&bastion).await?;
             let key_with_alg = russh::keys::PrivateKeyWithHashAlg::new(arc_key, hash_alg);
-            bastion
-                .authenticate_publickey(&jump.user, key_with_alg)
-                .await
-                .map_err(AppError::Ssh)?
-                .success()
+            completed_auth(
+                bastion
+                    .authenticate_publickey(&jump.user, key_with_alg)
+                    .await
+                    .map_err(AppError::Ssh)?,
+                transport.headless(),
+            )?
         }
         // `resolve_jump_auth` only ever yields Password / PublicKey
         // (`JumpAuthConfig` has no keyboard-interactive variant), so this arm is
@@ -639,42 +746,47 @@ pub fn prepare_connection(
 /// calling this. `check_server_key` runs inside `russh::client::connect[_stream]`
 /// and will block the handshake until the user responds via the oneshot channel.
 pub async fn do_handshake(
-    mut handshake: HandshakeHandle,
+    handshake: HandshakeHandle,
     profile: &ConnectionProfile,
     bastion: Option<BastionConnection>,
 ) -> Result<SessionHandle, AppError> {
-    let (config, verifier) = configure_host_verification(&profile.host, profile.port)?;
+    do_handshake_on(handshake, profile, bastion, &Transport::Desktop).await
+}
+
+pub(crate) async fn do_handshake_on(
+    mut handshake: HandshakeHandle,
+    profile: &ConnectionProfile,
+    bastion: Option<BastionConnection>,
+    transport: &Transport,
+) -> Result<SessionHandle, AppError> {
+    let (config, verifier) = transport.configure(&profile.host, profile.port)?;
     let host_check = verifier.initial_check();
     handshake.handler.host_verifier = Some(verifier);
-    let config = Arc::new(config);
-
-    // Transport selection is driven by the pure, unit-tested decision helper so
-    // production and tests agree on exactly one rule: a bastion ⇒ stream path,
-    // otherwise plain TCP.
-    let (ssh_handle, bastion_handle) = if handshake_uses_stream(&bastion) {
-        // SAFETY: `handshake_uses_stream` returned true ⇒ `bastion` is `Some`.
-        let BastionConnection { handle, stream } =
-            bastion.expect("handshake_uses_stream guarantees a bastion connection");
-        let ssh_handle = tokio::time::timeout(
-            Duration::from_secs(DEFAULT_TIMEOUT_SECS),
-            russh::client::connect_stream(config, stream, handshake.handler),
-        )
-        .await
-        .map_err(|_| AppError::ConnectionTimeout)?
-        .map_err(|error| host_check.connection_error(error))?;
-        (ssh_handle, Some(handle))
+    if transport.headless() {
+        handshake.handler.disable_desktop_prompts();
+    }
+    let (bastion_handle, stream) = if handshake_uses_stream(&bastion) {
+        let BastionConnection { handle, stream } = bastion.expect("bastion stream required");
+        (Some(handle), Some(stream))
     } else {
-        // Direct path — byte-for-byte equivalent to the original implementation.
-        let addr = (profile.host.as_str(), profile.port);
-        let ssh_handle = tokio::time::timeout(
-            Duration::from_secs(DEFAULT_TIMEOUT_SECS),
-            russh::client::connect(config, addr, handshake.handler),
-        )
-        .await
-        .map_err(|_| AppError::ConnectionTimeout)?
-        .map_err(|error| host_check.connection_error(error))?;
-        (ssh_handle, None)
+        (None, None)
     };
+    let ssh_handle = transport
+        .handshake(
+            config,
+            (&profile.host, profile.port),
+            stream,
+            handshake.handler,
+        )
+        .await?
+        .map_err(|error| {
+            let error = host_check.connection_error(error);
+            #[cfg(all(desktop, unix))]
+            if transport.headless() && matches!(&error, AppError::Ssh(russh::Error::UnknownKey)) {
+                return AppError::NeedsDesktop(DesktopReason::HostKey);
+            }
+            error
+        })?;
 
     let handle = SessionHandle {
         id: handshake.session_id,
@@ -730,6 +842,22 @@ pub(crate) async fn resolve_rsa_hash_alg<H: russh::client::Handler>(
     )
 }
 
+fn completed_auth(result: russh::client::AuthResult, _headless: bool) -> Result<bool, AppError> {
+    #[cfg(all(desktop, unix))]
+    if _headless
+        && matches!(
+            result,
+            russh::client::AuthResult::Failure {
+                partial_success: true,
+                ..
+            }
+        )
+    {
+        return Err(AppError::NeedsDesktop(DesktopReason::Mfa));
+    }
+    Ok(result.success())
+}
+
 /// Authenticate an established SSH session.
 /// The session must be in Connecting or Authenticating state.
 ///
@@ -752,11 +880,12 @@ pub async fn authenticate(
 
     // Only complete authentication is success; partial success needs another method.
     let authenticated = match auth {
-        AuthMethod::Password(password) => ssh
-            .authenticate_password(username, &*password)
-            .await
-            .map_err(AppError::Ssh)?
-            .success(),
+        AuthMethod::Password(password) => completed_auth(
+            ssh.authenticate_password(username, &*password)
+                .await
+                .map_err(AppError::Ssh)?,
+            ki_bridge.is_none(),
+        )?,
         AuthMethod::PublicKey { key } => {
             let arc_key = Arc::new(*key);
             // Negotiate the best RSA hash the server accepts (see
@@ -764,18 +893,19 @@ pub async fn authenticate(
             // ignored by PrivateKeyWithHashAlg.
             let hash_alg = resolve_rsa_hash_alg(&ssh).await?;
             let key_with_alg = russh::keys::PrivateKeyWithHashAlg::new(arc_key, hash_alg);
-            ssh.authenticate_publickey(username, key_with_alg)
-                .await
-                .map_err(AppError::Ssh)?
-                .success()
+            completed_auth(
+                ssh.authenticate_publickey(username, key_with_alg)
+                    .await
+                    .map_err(AppError::Ssh)?,
+                ki_bridge.is_none(),
+            )?
         }
         AuthMethod::KeyboardInteractive(ki_username) => {
-            let bridge = ki_bridge.ok_or_else(|| {
-                AppError::KeyboardInteractive(
-                    "no challenge bridge supplied for keyboard-interactive auth".to_string(),
-                )
-            })?;
-            authenticate_keyboard_interactive(&mut ssh, &ki_username, bridge).await?
+            #[cfg(not(all(desktop, unix)))]
+            if ki_bridge.is_none() {
+                return Err(no_challenge_bridge());
+            }
+            authenticate_keyboard_interactive(&mut ssh, &ki_username, ki_bridge).await?
         }
         AuthMethod::Agent { key_id } => {
             authenticate_agent(&mut ssh, username, key_id.as_deref()).await?
@@ -793,6 +923,13 @@ pub async fn authenticate(
             "Server rejected authentication for user '{username}'"
         )))
     }
+}
+
+#[cfg(not(all(desktop, unix)))]
+fn no_challenge_bridge() -> AppError {
+    AppError::KeyboardInteractive(
+        "no challenge bridge supplied for keyboard-interactive auth".into(),
+    )
 }
 
 /// Run the keyboard-interactive (MFA) challenge/response loop against `ssh`.
@@ -819,7 +956,7 @@ pub async fn authenticate(
 async fn authenticate_keyboard_interactive(
     ssh: &mut russh::client::Handle<SshClientHandler>,
     username: &str,
-    mut bridge: KeyboardInteractiveBridge,
+    mut bridge: Option<KeyboardInteractiveBridge>,
 ) -> Result<bool, AppError> {
     use russh::client::KeyboardInteractiveAuthResponse as KiResponse;
 
@@ -854,10 +991,19 @@ async fn authenticate_keyboard_interactive(
                 }
 
                 let prompt_count = prompts.len();
-                let request = extract_challenge_request(name, instructions, &prompts, round);
-
-                // Ask the frontend; answers come back zeroized.
-                let mut answers = bridge.challenge(request).await?;
+                let mut answers = match bridge.as_mut() {
+                    Some(bridge) => {
+                        let request =
+                            extract_challenge_request(name, instructions, &prompts, round);
+                        bridge.challenge(request).await?
+                    }
+                    #[cfg(all(desktop, unix))]
+                    None if prompts.is_empty() => zeroize::Zeroizing::new(Vec::new()),
+                    #[cfg(all(desktop, unix))]
+                    None => return Err(AppError::NeedsDesktop(DesktopReason::Mfa)),
+                    #[cfg(not(all(desktop, unix)))]
+                    None => return Err(no_challenge_bridge()),
+                };
 
                 // Validate count BEFORE submitting (never send a malformed reply).
                 validate_ki_responses(prompt_count, answers.len())?;

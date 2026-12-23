@@ -6,11 +6,41 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    profile::{ConnectionProfile, Environment},
+    commands::connection::RemoteConnector,
+    error::{AppError, DesktopReason},
+    profile::{ConnectionProfile, Environment, UserCredential},
     state::{SessionHandle, SessionState, SharedSessions},
 };
 
-use super::{terminal::Target, wire::Code};
+use super::{pairing::Gate, profile_catalog::Catalog, terminal::Target, wire::Code};
+
+pub(super) fn protected(environment: Option<Environment>) -> bool {
+    !matches!(
+        environment,
+        Some(Environment::Development | Environment::Staging)
+    )
+}
+
+pub(super) struct OpenError(pub(super) Code, pub(super) Option<DesktopReason>);
+
+impl From<Code> for OpenError {
+    fn from(code: Code) -> Self {
+        Self(code, None)
+    }
+}
+
+impl From<AppError> for OpenError {
+    fn from(error: AppError) -> Self {
+        match error {
+            AppError::NeedsDesktop(reason) => Self(Code::NeedsDesktop, Some(reason)),
+            AppError::KnownHostsPermissionDenied(_) => {
+                Self(Code::NeedsDesktop, Some(DesktopReason::KnownHosts))
+            }
+            AppError::VaultLocked => Code::VaultLocked.into(),
+            _ => Code::ConnectFailed.into(),
+        }
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,10 +66,7 @@ pub(super) struct Share {
 
 impl Share {
     pub(super) fn protected(&self) -> bool {
-        !matches!(
-            self.environment,
-            Some(Environment::Development | Environment::Staging)
-        )
+        protected(self.environment)
     }
 
     pub(super) fn live(&self) -> bool {
@@ -50,12 +77,14 @@ impl Share {
 #[derive(Default)]
 struct State {
     environments: BTreeMap<Uuid, Environment>,
+    catalog: Catalog,
     shares: BTreeMap<(Uuid, Uuid), Share>, // (device, local session)
 }
 
 pub(super) struct Policy {
     pub(super) sessions: SharedSessions,
     pub(super) work: crate::lifecycle::work::Work,
+    pub(super) connector: Option<RemoteConnector>,
     state: Mutex<State>,
     #[cfg(test)]
     pub(super) fixture: Mutex<BTreeMap<Uuid, super::n3_tests::TestSsh>>,
@@ -73,6 +102,7 @@ impl Policy {
         let policy = Self {
             sessions,
             work: Default::default(),
+            connector: None,
             state: Mutex::default(),
             #[cfg(test)]
             fixture: Mutex::default(),
@@ -106,12 +136,13 @@ impl Policy {
             environments.get(&share.profile).copied() == share.environment
         });
         state.environments = environments;
+        state.catalog.sync(profiles);
     }
 
     pub(super) fn revoke_device(&self, device: Uuid) {
-        Self::retain(&mut self.state.lock().unwrap().shares, |(id, _), _| {
-            id != device
-        });
+        let mut state = self.state.lock().unwrap();
+        Self::retain(&mut state.shares, |(id, _), _| id != device);
+        state.catalog.revoke(device);
     }
 
     fn retain(
@@ -146,35 +177,218 @@ impl Policy {
         sessions
             .values()
             .filter(|s| self.target(s).is_some())
-            .map(|session| {
-                let local = session.id;
-                let profile = session.profile.id;
-                let environment = state.environments.get(&profile).copied();
-                let share = state
-                    .shares
-                    .entry((device, local))
-                    .or_insert_with(|| Share {
-                        stop: CancellationToken::new(),
-                        session_stop: session.cancel_token.clone(),
-                        local,
-                        id: Uuid::new_v4(),
-                        profile,
-                        environment,
-                    });
-                (
-                    SessionView {
-                        id: share.id,
-                        profile_label: session_label(session),
-                        host: session.profile.host.chars().take(128).collect(),
-                        production: share.environment == Some(Environment::Production),
-                        protected: share.protected(),
-                        sftp_read: true,
-                        sftp_write: true,
-                    },
-                    share.clone(),
-                )
-            })
+            .map(|session| Self::project(&mut state, device, session))
             .unzip()
+    }
+
+    fn share(
+        shares: &mut BTreeMap<(Uuid, Uuid), Share>,
+        device: Uuid,
+        session: &SessionHandle,
+        environment: Option<Environment>,
+    ) -> Share {
+        shares
+            .entry((device, session.id))
+            .or_insert_with(|| Share {
+                stop: CancellationToken::new(),
+                session_stop: session.cancel_token.clone(),
+                local: session.id,
+                id: Uuid::new_v4(),
+                profile: session.profile.id,
+                environment,
+            })
+            .clone()
+    }
+
+    fn project(state: &mut State, device: Uuid, session: &SessionHandle) -> (SessionView, Share) {
+        let environment = state.environments.get(&session.profile.id).copied();
+        let share = Self::share(&mut state.shares, device, session, environment);
+        (
+            SessionView {
+                id: share.id,
+                profile_label: session_label(session),
+                host: session.profile.host.chars().take(128).collect(),
+                production: share.environment == Some(Environment::Production),
+                protected: share.protected(),
+                sftp_read: true,
+                sftp_write: true,
+            },
+            share,
+        )
+    }
+
+    fn matching<'a>(
+        &'a self,
+        sessions: &'a std::collections::HashMap<Uuid, SessionHandle>,
+        profile: &'a ConnectionProfile,
+        user: &'a UserCredential,
+    ) -> impl Iterator<Item = &'a SessionHandle> {
+        sessions.values().filter(move |session| {
+            session.profile.id == profile.id
+                && session.user_id == user.id
+                && self.target(session).is_some()
+        })
+    }
+
+    pub(super) async fn profiles(
+        &self,
+        gate: &Gate,
+        device: Uuid,
+        stop: &CancellationToken,
+        rid: &str,
+        cursor: Option<Uuid>,
+    ) -> Result<(Vec<u8>, Vec<Share>), Code> {
+        let vault = gate.vault.lock().await;
+        let locked = !vault.as_ref().is_some_and(crate::vault::Vault::is_unlocked);
+        let sessions = self.sessions.lock().await;
+        let _authorized = gate.state()?;
+        if stop.is_cancelled() {
+            return Err(Code::Canceled);
+        }
+        let mut state = self.state.lock().unwrap();
+        let State {
+            catalog,
+            shares,
+            environments,
+        } = &mut *state;
+        Self::retain(shares, |(_, id), _| {
+            sessions.get(&id).is_some_and(|s| self.target(s).is_some())
+        });
+        let mut fences = Vec::new();
+        let bytes = catalog.page(device, rid, cursor, locked, |p, u| {
+            let mut matching: Vec<_> = self.matching(&sessions, p, u).collect();
+            matching.sort_unstable_by_key(|s| s.id);
+            matching
+                .into_iter()
+                .take(8)
+                .map(|s| {
+                    let share = Self::share(shares, device, s, environments.get(&p.id).copied());
+                    let id = share.id;
+                    fences.push(share);
+                    id
+                })
+                .collect()
+        })?;
+        Ok((bytes, fences))
+    }
+
+    pub(super) async fn open(
+        gate: &Gate,
+        device: Uuid,
+        stop: &CancellationToken,
+        alias: Uuid,
+        deadline: tokio::time::Instant,
+    ) -> Result<(SessionView, Share), OpenError> {
+        let policy = &gate.policy;
+        let conn_stop = CancellationToken::new();
+        let cleanup = conn_stop.clone().drop_guard();
+        let exit_stop = CancellationToken::new();
+        let work = policy
+            .work
+            .write(Some(exit_stop.clone()))
+            .map_err(|_| Code::Canceled)?;
+        let (saved, user, epoch, secrets, connector) = {
+            let _profiles = match &policy.connector {
+                Some(connector) => Some(connector.profiles.lock().await),
+                None => None,
+            };
+            let vault = gate.vault.lock().await;
+            let vault = vault
+                .as_ref()
+                .filter(|v| v.is_unlocked())
+                .ok_or(Code::VaultLocked)?;
+            let sessions = policy.sessions.lock().await;
+            let _authorized = gate.state()?;
+            if stop.is_cancelled() {
+                return Err(Code::Canceled.into());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Code::Timeout.into());
+            }
+            let mut state = policy.state.lock().unwrap();
+            let (saved, user) = state.catalog.resolve(device, alias)?;
+            if let Some(existing) = policy
+                .matching(&sessions, &saved.profile, &user)
+                .min_by_key(|s| s.id)
+            {
+                return Ok(Self::project(&mut state, device, existing));
+            }
+            let connector = policy.connector.as_ref().ok_or(Code::ConnectFailed)?;
+            let epoch = connector.auto_lock.connection_epoch();
+            let secrets = RemoteConnector::capture(vault, &saved.profile, &user);
+            (saved, user, epoch, secrets, connector)
+        };
+        let key = (saved.profile.id, user.id);
+        let mut desktop = connector.desktop_attempts.subscribe();
+        let establish = async {
+            let mut prepared = Some(
+                connector
+                    .prepare(&saved.profile, &user, secrets, conn_stop.clone())
+                    .await?,
+            );
+            loop {
+                {
+                    // These locks serialize publication with vault lock, profile
+                    // sync, link revocation, desktop registration and native exit.
+                    let profiles = connector.profiles.lock().await;
+                    let vault = gate.vault.lock().await;
+                    let mut sessions = policy.sessions.lock().await;
+                    let _authorized = gate.state()?;
+                    if stop.is_cancelled() {
+                        return Err(Code::Canceled.into());
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(Code::Timeout.into());
+                    }
+                    if epoch.is_cancelled()
+                        || !vault.as_ref().is_some_and(crate::vault::Vault::is_unlocked)
+                    {
+                        return Err(Code::VaultLocked.into());
+                    }
+                    let mut state = policy.state.lock().unwrap();
+                    if saved.stop.is_cancelled() {
+                        return Err(Code::ProfileGone.into());
+                    }
+                    if let Some(existing) = policy
+                        .matching(&sessions, &saved.profile, &user)
+                        .min_by_key(|s| s.id)
+                    {
+                        return Ok(Self::project(&mut state, device, existing));
+                    }
+                    let desktop_active = desktop.borrow_and_update();
+                    if !desktop_active.contains_key(&key) {
+                        let _publication = work.publish().map_err(|_| Code::Canceled)?;
+                        let mut ready = prepared.take().expect("authenticated attempt");
+                        if !ready.live() {
+                            return Err(Code::ConnectFailed.into());
+                        }
+                        let id = ready.handle.id;
+                        let reply = Self::project(&mut state, device, &ready.handle);
+                        connector.publish(&mut sessions, ready);
+                        cleanup.disarm();
+                        drop(desktop_active);
+                        drop(state);
+                        drop(_authorized);
+                        drop(sessions);
+                        drop(vault);
+                        drop(profiles);
+                        (connector.notify)(id, true);
+                        return Ok(reply);
+                    }
+                }
+                // A desktop attempt can prompt; don't take over its SSH handle,
+                // delay the desktop, or register a duplicate while it is running.
+                let _ = desktop.changed().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => Err(Code::Canceled.into()),
+            _ = exit_stop.cancelled() => Err(Code::Canceled.into()),
+            _ = epoch.cancelled() => Err(Code::VaultLocked.into()),
+            _ = saved.stop.cancelled() => Err(Code::ProfileGone.into()),
+            result = establish => result,
+        }
     }
 
     pub(super) async fn resolve(

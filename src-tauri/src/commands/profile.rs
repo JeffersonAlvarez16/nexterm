@@ -112,10 +112,16 @@ pub async fn load_profiles(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<ConnectionProfile>, AppError> {
-    let app_data_dir = get_app_data_dir(&app);
+    load_profiles_at(&state, get_app_data_dir(&app).as_ref()).await
+}
+
+pub(crate) async fn load_profiles_at(
+    state: &AppState,
+    app_data_dir: Option<&PathBuf>,
+) -> Result<Vec<ConnectionProfile>, AppError> {
     // Keep disk load and publication ordered with save_profile_at.
     let mut profiles = state.profiles.lock().await;
-    let loaded = profile::load_profiles_from_disk(app_data_dir.as_ref())?;
+    let loaded = profile::load_profiles_from_disk(app_data_dir)?;
     #[cfg(all(desktop, unix))]
     state.remote.sync_profiles(&loaded).await;
     *profiles = loaded.clone();
@@ -137,7 +143,8 @@ async fn delete_profile_at(
     app_data_dir: Option<&PathBuf>,
     profile_id: Uuid,
 ) -> Result<(), AppError> {
-    // Check for active sessions using this profile before deleting
+    let mut profiles = state.profiles.lock().await;
+    // Serialize this check with publication of a pending phone connection.
     {
         let sessions = state.sessions.lock().await;
         for session in sessions.values() {
@@ -150,9 +157,7 @@ async fn delete_profile_at(
                 )));
             }
         }
-    } // sessions lock dropped here before acquiring profiles lock
-
-    let mut profiles = state.profiles.lock().await;
+    }
 
     let mut updated = profiles.clone();
     let mut credential_ids = vec![profile_id];
@@ -178,6 +183,8 @@ async fn delete_profile_at(
     }
 
     profile::save_profiles_to_disk(&updated, app_data_dir)?;
+    #[cfg(all(desktop, unix))]
+    state.remote.sync_profiles(&updated).await;
     *profiles = updated;
 
     // Do not remove credentials if the profile save failed. If the separate
@@ -251,6 +258,8 @@ async fn reorder_profiles_at(
 
     updated.sort_by_key(|p| p.display_order);
     profile::save_profiles_to_disk(&updated, app_data_dir)?;
+    #[cfg(all(desktop, unix))]
+    state.remote.sync_profiles(&updated).await;
     *profiles = updated;
 
     Ok(())
@@ -691,6 +700,8 @@ async fn import_profiles_at(
 
     if imported > 0 {
         profile::save_profiles_to_disk(&updated, app_data_dir)?;
+        #[cfg(all(desktop, unix))]
+        state.remote.sync_profiles(&updated).await;
         *profiles = updated;
     }
 

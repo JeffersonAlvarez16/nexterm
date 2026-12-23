@@ -8,6 +8,16 @@ use uuid::Uuid;
 use crate::state::{SessionId, TerminalId};
 use thiserror::Error;
 
+#[cfg(all(desktop, unix))]
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopReason {
+    HostKey,
+    Credentials,
+    Mfa,
+    KnownHosts,
+}
+
 #[derive(Error, Debug)]
 pub enum AppError {
     #[error("SSH error: {0}")]
@@ -36,6 +46,10 @@ pub enum AppError {
 
     #[error("Host key verification failed")]
     HostKeyRejected,
+
+    #[cfg(all(desktop, unix))]
+    #[error("Connection needs desktop interaction")]
+    NeedsDesktop(DesktopReason),
 
     #[error("Your user cannot read the OpenSSH known hosts file: {}", .0.display())]
     KnownHostsPermissionDenied(std::path::PathBuf),

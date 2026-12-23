@@ -285,6 +285,56 @@ pub(crate) fn use_nexterm_known_hosts(window: tauri::WebviewWindow) -> Result<()
     crate::ssh::known_hosts::use_own_known_hosts()
 }
 
+#[cfg(all(desktop, unix))]
+#[path = "remote_connection.rs"]
+mod remote_connection;
+#[cfg(all(desktop, unix))]
+pub(crate) use remote_connection::{DesktopAttempts, RemoteConnector};
+
+type CredentialKinds<'a> = (Option<&'static str>, Option<(&'a Uuid, &'static str)>);
+
+fn credential_kinds<'a>(
+    profile: &'a ConnectionProfile,
+    resolved_user: &UserCredential,
+    typed: bool,
+    typed_bastion: bool,
+) -> CredentialKinds<'a> {
+    let user_credential_type = match (&resolved_user.auth_method, typed) {
+        (AuthMethodConfig::Password, false) => Some("password"),
+        (AuthMethodConfig::PublicKey { .. }, false) => Some("passphrase"),
+        _ => None,
+    };
+    let jump_credential = profile
+        .jump_host
+        .as_ref()
+        .filter(|_| !typed_bastion)
+        .and_then(|jump| {
+            let credential_type = match jump.auth_method {
+                JumpAuthConfig::Password => "password",
+                JumpAuthConfig::PublicKey {
+                    passphrase_in_keychain: true,
+                    ..
+                } => "passphrase",
+                JumpAuthConfig::PublicKey { .. } => return None,
+            };
+            Some((&jump.id, credential_type))
+        });
+    (user_credential_type, jump_credential)
+}
+
+fn capture_credentials(
+    kinds: CredentialKinds<'_>,
+    profile: Uuid,
+    user: Uuid,
+    capture: impl Fn(&Uuid, Option<&Uuid>, &str) -> session::StoredAuthSecret,
+) -> (session::StoredAuthSecret, session::StoredAuthSecret) {
+    let (user_kind, jump_kind) = kinds;
+    (
+        user_kind.map_or(Ok(None), |kind| capture(&profile, Some(&user), kind)),
+        jump_kind.map_or(Ok(None), |(id, kind)| capture(id, None, kind)),
+    )
+}
+
 #[tauri::command]
 pub async fn connect(
     state: State<'_, AppState>,
@@ -390,40 +440,27 @@ async fn connect_profile(
         }
     }
 
-    let user_credential_type = match (&resolved_user.auth_method, &password) {
-        (AuthMethodConfig::Password, None) => Some("password"),
-        (AuthMethodConfig::PublicKey { .. }, None) => Some("passphrase"),
-        _ => None,
-    };
-    let jump_credential = profile
-        .jump_host
-        .as_ref()
-        .filter(|_| bastion_override.is_none())
-        .and_then(|jump| {
-            let credential_type = match jump.auth_method {
-                JumpAuthConfig::Password => "password",
-                JumpAuthConfig::PublicKey {
-                    passphrase_in_keychain: true,
-                    ..
-                } => "passphrase",
-                JumpAuthConfig::PublicKey { .. } => return None,
-            };
-            Some((&jump.id, credential_type))
-        });
-    let (user_secret, jump_secret) = if user_credential_type.is_some() || jump_credential.is_some()
-    {
+    #[cfg(all(desktop, unix))]
+    let _desktop_attempt = state.desktop_attempts.begin((profile.id, resolved_user.id));
+    let kinds = credential_kinds(
+        &profile,
+        &resolved_user,
+        password.is_some(),
+        bastion_override.is_some(),
+    );
+    let (user_secret, jump_secret) = if kinds.0.is_some() || kinds.1.is_some() {
         let vault = state.vault.lock().await;
-        let capture = |id: &Uuid, user: Option<&Uuid>, kind: &str| match vault.as_ref() {
-            Some(vault) => {
-                super::vault::get_credential_for_auth(vault, &state.auto_lock, id, user, kind)
-            }
-            None => Ok(None),
-        };
-        let user = user_credential_type.map_or(Ok(None), |kind| {
-            capture(&profile.id, Some(&resolved_user.id), kind)
-        });
-        let jump = jump_credential.map_or(Ok(None), |(id, kind)| capture(id, None, kind));
-        (user, jump)
+        capture_credentials(
+            kinds,
+            profile.id,
+            resolved_user.id,
+            |id, user, kind| match vault.as_ref() {
+                Some(vault) => {
+                    super::vault::get_credential_for_auth(vault, &state.auto_lock, id, user, kind)
+                }
+                None => Ok(None),
+            },
+        )
     } else {
         (Ok(None), Ok(None))
     };
@@ -675,50 +712,23 @@ async fn connect_profile(
         state: SessionState::Connected,
     });
 
-    // Store session in AppState
     {
         let mut sessions = state.sessions.lock().await;
-        sessions.insert(session_id, handle);
-    }
-
-    // Spawn a watcher for server-initiated disconnects.
-    // When the SSH handler's `disconnected()` fires, we update session state
-    // and notify the frontend so the UI doesn't stay stuck in "connected".
-    let sessions_arc = Arc::clone(&state.sessions);
-    let archives = state.archives.clone();
-    let on_event_disconnect = on_event.clone();
-    tokio::spawn(async move {
-        match channels.disconnect_rx.await {
-            Ok(reason) => {
-                tracing::warn!(
-                    "Session {session_id}: server-initiated disconnect detected: {reason}"
-                );
-
-                // Update session state to Disconnected
-                let mut sessions = sessions_arc.lock().await;
-                if let Some(session) = sessions.get_mut(&session_id) {
-                    // Cancel all session tasks (tunnels, keepalive, etc.)
-                    session.cancel_token.cancel();
-                    session.state = SessionState::Disconnected;
-                    session.ssh_handle.take(); // Drop the dead SSH handle
-                }
-
-                drop(sessions);
-                archives.close_session(session_id).await;
-
-                // Notify frontend
-                let _ = on_event_disconnect.send(SessionStateEvent::StateChanged {
+        publish_session(
+            &mut sessions,
+            state.sessions.clone(),
+            state.archives.clone(),
+            handle,
+            channels.disconnect_rx,
+            move |session_id| {
+                let _ = on_event.send(SessionStateEvent::StateChanged {
                     session_id,
                     state: SessionState::Disconnected,
                 });
-            }
-            Err(_) => {
-                // Sender dropped without sending — this happens during normal
-                // client-initiated disconnect (session::disconnect drops the handle
-                // which drops the handler which drops the sender). Not an error.
-            }
-        }
-    });
+            },
+            true,
+        );
+    }
 
     tracing::info!(
         "Session {session_id} connected to {}:{}",
@@ -727,6 +737,44 @@ async fn connect_profile(
     );
 
     Ok(session_id)
+}
+
+fn publish_session(
+    sessions: &mut HashMap<SessionId, crate::state::SessionHandle>,
+    sessions_arc: crate::state::SharedSessions,
+    archives: crate::archive::store::Store,
+    handle: crate::state::SessionHandle,
+    disconnect_rx: oneshot::Receiver<String>,
+    disconnected: impl FnOnce(SessionId) + Send + 'static,
+    log_detail: bool,
+) {
+    let session_id = handle.id;
+    sessions.insert(session_id, handle);
+    tokio::spawn(async move {
+        if let Ok(reason) = disconnect_rx.await {
+            if log_detail {
+                tracing::warn!(
+                    "Session {session_id}: server-initiated disconnect detected: {reason}"
+                );
+            } else {
+                tracing::info!("Phone-opened session disconnected");
+            }
+
+            let mut sessions = sessions_arc.lock().await;
+            if let Some(session) = sessions.get_mut(&session_id) {
+                session.cancel_token.cancel();
+                session.state = SessionState::Disconnected;
+                session.ssh_handle.take();
+                if !log_detail {
+                    // A phone-opened target can disconnect independently of its bastion.
+                    session.bastion_handle.take();
+                }
+            }
+            drop(sessions);
+            archives.close_session(session_id).await;
+            disconnected(session_id);
+        }
+    });
 }
 
 #[tauri::command]
@@ -762,8 +810,10 @@ pub async fn list_sessions(state: State<'_, AppState>) -> Result<Vec<SessionInfo
         .values()
         .map(|h| SessionInfo {
             id: h.id,
+            profile_id: h.profile.id,
             profile_name: h.profile.name.clone(),
             host: format!("{}:{}", h.profile.host, h.profile.port),
+            port: h.profile.port,
             user_id: h.user_id,
             username: h.username.clone(),
             state: h.state.clone(),

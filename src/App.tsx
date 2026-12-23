@@ -48,6 +48,7 @@ import { useWorkspaceStore, buildWorkspaceKey } from "./stores/workspaceStore";
 import { SftpBrowser } from "./features/sftp/SftpBrowser";
 import type { SessionEntry, StartupPreview } from "./stores/sessionStore";
 import { useConnection } from "./features/connection/useConnection";
+import { useBackendSessions } from "./features/connection/useBackendSessions";
 import type { ExpectedConnectionTarget } from "./features/connection/connectionTarget";
 import { useUpdater } from "./features/updater/useUpdater";
 import { useI18n } from "./lib/i18n";
@@ -397,6 +398,7 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 		void checkVaultStatus();
 	}, [checkVaultStatus]);
 
+	const backendSessionsReady = useBackendSessions();
 	// ── Session restore ───────────────────────────
 	// After the vault is unlocked, reconnect every session that was open when
 	// the app last closed (including crashes — the list is persisted on every
@@ -404,7 +406,7 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 	// never stack.
 	const sessionRestoreDone = useRef(false);
 	useEffect(() => {
-		if (!vaultReady || sessionRestoreDone.current) return;
+		if (!vaultReady || !backendSessionsReady || sessionRestoreDone.current) return;
 		sessionRestoreDone.current = true;
 
 		const savedKeys = [...useWorkspaceStore.getState().openSessions];
@@ -423,6 +425,7 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 				if (separator <= 0) continue;
 				const profileId = key.slice(0, separator);
 				const userId = key.slice(separator + 1);
+				if (hasLiveSession(profileId, userId)) continue;
 				const profile = currentProfiles.find((p) => p.id === profileId);
 				if (!profile || !profile.users.some((u) => u.id === userId)) {
 					// Profile or user was deleted since last run — drop the stale entry.
@@ -444,7 +447,7 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 				showToast("error", t("restore.partial", { failed, total: attempted }));
 			}
 		})();
-	}, [vaultReady, connect, waitForPendingPassword, t]);
+	}, [vaultReady, backendSessionsReady, connect, waitForPendingPassword, t]);
 
 	// ── Auto-update check ────────────────────────────────
 	const { checkForUpdate } = useUpdater();

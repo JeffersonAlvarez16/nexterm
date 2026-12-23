@@ -524,6 +524,30 @@ impl HostVerifier {
         )
     }
 
+    #[cfg(all(test, desktop, unix))]
+    pub(crate) fn load_remote_fixture(
+        path: &Path,
+        host: &str,
+        port: u16,
+    ) -> Result<Self, AppError> {
+        use std::os::unix::fs::PermissionsExt;
+        // Make the untrusted-file fixture behave identically on a root runner.
+        Self::load_with(
+            KnownHosts {
+                user: path.to_owned(),
+                own: None,
+                read: |path| {
+                    if std::fs::metadata(path)?.permissions().mode() & 0o444 == 0 {
+                        return Err(ErrorKind::PermissionDenied.into());
+                    }
+                    std::fs::read_to_string(path)
+                },
+            },
+            host,
+            port,
+        )
+    }
+
     fn load_with(files: KnownHosts, host: &str, port: u16) -> Result<Self, AppError> {
         let (source, contents) = files.resolve()?;
         let db = parse_known_hosts_str(&contents);

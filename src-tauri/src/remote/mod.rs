@@ -36,6 +36,7 @@ mod flow;
 mod pair_crypto;
 mod pairing;
 mod policy;
+mod profile_catalog;
 mod protocol;
 mod sftp;
 mod storage;
@@ -60,6 +61,7 @@ pub(crate) struct RemoteAccess {
     audit: OnceLock<Arc<Audit>>,
     disable_pending: AtomicBool,
     work: crate::lifecycle::work::Work,
+    connector: OnceLock<crate::commands::connection::RemoteConnector>,
 }
 
 #[cfg(test)]
@@ -85,7 +87,15 @@ impl RemoteAccess {
             audit: OnceLock::new(),
             disable_pending: false.into(),
             work: Default::default(),
+            connector: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn configure_connector(
+        &self,
+        connector: crate::commands::connection::RemoteConnector,
+    ) {
+        let _ = self.connector.set(connector);
     }
 
     #[cfg(all(target_os = "macos", not(test)))]
@@ -210,6 +220,7 @@ impl RemoteAccess {
         persist: bool,
     ) -> Result<(), AppError> {
         policy.work = self.work.clone();
+        policy.connector = self.connector.get().cloned();
         let path = socket_path(data)?;
         let audit = self.audit_at(data);
         if persist {

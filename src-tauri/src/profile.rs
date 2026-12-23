@@ -17,7 +17,7 @@ use crate::state::TunnelConfig;
 
 /// A single user identity + auth config within a connection profile.
 /// Each profile has one or more users that can connect to the server.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct UserCredential {
     pub id: Uuid,
@@ -108,7 +108,7 @@ impl ProxyJumpConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub enum Environment {
     Development,
@@ -118,7 +118,7 @@ pub enum Environment {
 
 // ─── Connection Profile ─────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionProfile {
     pub id: Uuid,

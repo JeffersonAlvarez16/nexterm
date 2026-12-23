@@ -57,6 +57,24 @@ fn pairing_notifier(app: AppHandle) -> impl Fn() + Send + Sync + 'static {
 }
 
 #[cfg(all(desktop, unix))]
+fn configure_connector(app: &AppHandle, state: &AppState) {
+    use tauri::{Emitter, EventTarget};
+    let app = app.clone();
+    state
+        .remote
+        .configure_connector(crate::commands::connection::RemoteConnector::new(
+            state,
+            move |id, connected| {
+                let _ = app.emit_to(
+                    EventTarget::webview_window("main"),
+                    "remote-session-changed",
+                    (id, connected),
+                );
+            },
+        ));
+}
+
+#[cfg(all(desktop, unix))]
 pub(crate) fn restore_at_startup(app: AppHandle) {
     use tauri::Manager;
     if !crate::remote::AVAILABLE {
@@ -68,6 +86,7 @@ pub(crate) fn restore_at_startup(app: AppHandle) {
     };
     let state = app.state::<AppState>();
     let remote = state.remote.clone();
+    configure_connector(&app, &state);
     // Set up the registry before IPC can unlock or reset the vault.
     #[cfg(all(target_os = "macos", not(test)))]
     remote.configure_store(&data);
@@ -104,6 +123,7 @@ pub async fn enable_remote_access(
         // Reject before consulting profiles. The backend checks again while
         // holding the vault for the full enable transaction (profiles -> vault).
         crate::remote::require_unlocked(&state.vault).await?;
+        configure_connector(&app, &state);
         let data = local_data_dir(&app, &window)?;
         let profiles = state.profiles.lock().await;
         state
