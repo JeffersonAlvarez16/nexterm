@@ -502,6 +502,7 @@ export const es: Record<TranslationKey, string> = {
   "archive.closeWindowTitle": "¿Cerrar NexTerm?",
   "appExit.restartTitle": "¿Reiniciar NexTerm para actualizar?",
   "appExit.archiveWork": "Al continuar se cancelarán los guardados de archivos que todavía puedan cancelarse y se esperará su resultado. Se descartarán el texto sin aplicar y los cambios sin guardar.",
+  "appExit.unknownWork": "NexTerm no puede comprobar si un editor abierto tiene cambios sin guardar. Si continúas, podrían descartarse.",
   "appExit.externalWork": "Hay ediciones remotas en un editor externo. Solo los cambios ya subidos estarán en el servidor.",
   "appExit.waitExternal": "Esperando a que termine la carga del editor externo. Puedes cancelar esta solicitud sin interrumpir la carga.",
   "appExit.draining": "Esperando los guardados y la limpieza antes de salir…",

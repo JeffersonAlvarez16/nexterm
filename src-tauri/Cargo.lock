@@ -3079,6 +3079,8 @@ dependencies = [
  "futures-util",
  "hmac 0.12.1",
  "libc",
+ "objc2",
+ "objc2-app-kit",
  "open",
  "pkcs8",
  "qrcode",

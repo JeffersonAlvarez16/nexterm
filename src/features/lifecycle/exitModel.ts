@@ -12,8 +12,17 @@ export interface SaveReport {
 
 export interface ExitSnapshot {
   request: ExitRequest;
-  phase: "review" | "draining" | "ready" | "leaving";
+  phase: "review" | "draining" | "ready" | "installing" | "leaving";
+  native: boolean;
   reports: SaveReport[];
+}
+
+export interface ExitState {
+  sequence: number;
+  snapshot: ExitSnapshot | null;
+  restartFailure: { id: string; message: string; archiveIds: string[] } | null;
+  backendWork: boolean;
+  liveSessions: boolean;
 }
 
 export const useAppExit = create<{ snapshot: ExitSnapshot | null }>(() => ({ snapshot: null }));

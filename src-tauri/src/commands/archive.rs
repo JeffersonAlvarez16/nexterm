@@ -33,7 +33,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tauri::{ipc::Channel, State};
+use tauri::{ipc::Channel, AppHandle, State};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -854,6 +854,7 @@ fn exit_report(id: TransferId, path: &str, result: &Result<SaveOutcome>) -> Save
 
 #[tauri::command]
 pub async fn archive_save(
+    app: AppHandle,
     state: State<'_, AppState>,
     archive_id: Uuid,
     allow_remote_change: bool,
@@ -861,7 +862,7 @@ pub async fn archive_save(
     transfer_id: TransferId,
     on_progress: Channel<TransferEvent>,
 ) -> Result<SaveOutcome> {
-    owned(save_inner(
+    let result = owned(save_inner(
         state.archives.clone(),
         state.sessions.clone(),
         archive_id,
@@ -869,7 +870,9 @@ pub async fn archive_save(
         transfer_id,
         on_progress,
     ))
-    .await
+    .await;
+    super::app::archive_save_completed(&app);
+    result
 }
 
 #[tauri::command]

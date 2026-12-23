@@ -32,7 +32,7 @@ export function UpdateDialog() {
       status === "installing" ||
       status === "error");
 
-  const canDismiss = status === "available";
+  const canDismiss = status === "available" || status === "error";
 
   const handleClose = () => {
     if (canDismiss) {

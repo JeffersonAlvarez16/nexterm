@@ -491,6 +491,7 @@ export const en = {
   "archive.closeWindowTitle": "Close NexTerm?",
   "appExit.restartTitle": "Restart NexTerm to update?",
   "appExit.archiveWork": "Continuing cancels any archive saves that can still be cancelled and waits for their results. Unapplied text and unsaved changes will be discarded.",
+  "appExit.unknownWork": "NexTerm cannot verify whether an open editor has unsaved changes. Continuing may discard them.",
   "appExit.externalWork": "There are remote edits in an external editor. Only changes already uploaded will be on the server.",
   "appExit.waitExternal": "Waiting for the external editor upload to finish. You can cancel this request without interrupting the upload.",
   "appExit.draining": "Waiting for archive saves and cleanup before leaving…",

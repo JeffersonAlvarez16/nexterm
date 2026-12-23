@@ -90,7 +90,8 @@ export function useUpdater(): UseUpdater {
         }
       };
       await tauriInvoke<ExitRequest>("app_prepare_update", { rid: update.rid, onProgress });
-      setStatus("installing");
+      // The exit state owns the installing transition and restart result.
+      // This IPC reply can arrive after a fast cancel or installer failure.
     } catch (err) {
       // REQ-3: Download failure shows error with retry option
       setError(err instanceof Error ? err.message : String(err));

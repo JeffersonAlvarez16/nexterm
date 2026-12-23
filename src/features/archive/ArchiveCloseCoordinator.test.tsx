@@ -8,8 +8,10 @@ import { ArchiveBrowser, openRemoteArchive } from "./ArchiveBrowser";
 import { ArchiveCloseCoordinator, protectArchiveClose } from "./ArchiveCloseCoordinator";
 import { RemoteEditCoordinator } from "../sftp/RemoteEditCoordinator";
 import { AppExitCoordinator } from "../lifecycle/AppExitCoordinator";
-import { useAppExit, type ExitSnapshot } from "../lifecycle/exitModel";
+import { useAppExit, type ExitSnapshot, type ExitState } from "../lifecycle/exitModel";
+import { UpdateDialog } from "../updater/UpdateDialog";
 import { useRemoteEditStore } from "../../stores/remoteEditStore";
+import { useUpdateStore } from "../../stores/updateStore";
 import { currentArchive, updateArchive, type ArchiveView, type Entry, type SaveOutcome } from "./archiveModel";
 
 const { listenExit } = vi.hoisted(() => ({ listenExit: vi.fn() }));
@@ -23,21 +25,23 @@ const path = "/mock/app.jar";
 const entry: Entry = { id:"doc", name:"config", size:512, compressedSize:512, stored:true, signature:false, directory:false, archive:false, ambiguous:false, state:"same", modified:null };
 const view = (dirty: boolean): ArchiveView => ({ archiveId, path, name:"app.jar", size:1024, level:{ revision:1, chain:[], signed:false, entries:[entry], changes:dirty ? [{ id:"p", path:["Main.class"], kind:"deleted", size:null }] : [] } });
 
-async function setup(pending: boolean) {
+async function setup(pending: boolean, showUpdater = false) {
   useSessionStore.setState({ sessions: new Map([[sessionId, { id:sessionId, profileId:"p", profileName:"Mock", host:"mock.test", userId:"u", username:"mock", port:22, connectedAt:0, state:"connected", terminals:[], activeTerminalId:null } satisfies SessionEntry]]) });
-  render(<I18nProvider><ArchiveCloseCoordinator /><RemoteEditCoordinator /><ArchiveBrowser sessionId={sessionId} /><AppExitCoordinator /></I18nProvider>);
+  render(<I18nProvider><ArchiveCloseCoordinator /><RemoteEditCoordinator /><ArchiveBrowser sessionId={sessionId} />{showUpdater && <UpdateDialog />}<AppExitCoordinator /></I18nProvider>);
   invoke.mockResolvedValueOnce(view(pending));
   await act(async () => openRemoteArchive(sessionId, path));
   expect(screen.getByRole("grid")).toBeVisible();
 }
 const accept = () => fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name:"Discard and close" }));
 
+let sequence = 0;
 beforeEach(() => {
+  sequence = 0;
   installNativeDialog();
   vi.resetAllMocks();
   invoke.mockImplementation(async command => {
     if (command === "archive_open") throw new Error("mock the archive view in setup");
-    if (command === "archive_close" || command === "app_external_editor" || command === "app_exit_seen") return;
+    if (["archive_close", "app_external_editor", "app_exit_seen", "app_exit_failure_seen", "app_answer_exit"].includes(command)) return;
     if (command === "app_exit_state") return null;
     throw new Error(`Unexpected IPC command: ${command}`);
   });
@@ -74,8 +78,9 @@ it("protects session closure even when only the inner text editor has unapplied 
   expect(invoke).toHaveBeenCalledWith("archive_close", { archiveId });
 });
 
-function exitEvent(snapshot: ExitSnapshot | null) {
-  act(() => listenExit.mock.calls[0]![1]({ payload: snapshot }));
+function exitEvent(snapshot: (Omit<ExitSnapshot, "native"> & { native?: boolean }) | null, restartFailure: ExitState["restartFailure"] = null) {
+  const payload: ExitState = { sequence: ++sequence, backendWork: false, liveSessions: false, snapshot: snapshot ? { native:false, ...snapshot } : null, restartFailure };
+  act(() => listenExit.mock.calls[0]![1]({ payload }));
 }
 
 it("reviews one exit ID and cancelling leaves archive drafts and IDs intact", async () => {
@@ -97,6 +102,19 @@ it("reviews one exit ID and cancelling leaves archive drafts and IDs intact", as
   exitEvent(null);
   expect(currentArchive(sessionId)).toBe(old);
   expect(screen.getByRole("textbox", { name:/config/ })).toHaveValue("unsaved");
+});
+
+it("hides Review when native takes ownership and ignores an out-of-order old snapshot", async () => {
+  await setup(true);
+  const old = { request:{ id:"old", kind:"quit" as const }, phase:"review" as const, native:false, reports:[] };
+  exitEvent(old);
+  expect(screen.getByRole("dialog", { name:"Close NexTerm?" })).toBeVisible();
+  const oldSequence = sequence;
+  exitEvent({ ...old, native:true, request:{ ...old.request, id:"native" } });
+  act(() => listenExit.mock.calls[0]![1]({ payload:{ sequence:oldSequence, backendWork:false, liveSessions:false, snapshot:old, restartFailure:null } }));
+  expect(screen.queryByRole("dialog", { name:"Close NexTerm?" })).not.toBeInTheDocument();
+  expect(invoke).not.toHaveBeenCalledWith("app_answer_exit", expect.anything());
+  exitEvent(null);
 });
 
 it("waits for an external editor sync, then reviews the finished archive save before an update can install", async () => {
@@ -126,6 +144,39 @@ it("waits for an external editor sync, then reviews the finished archive save be
   fireEvent.click(ready.getByRole("button", { name:"Continue to update and restart" }));
   expect(invoke).toHaveBeenCalledWith("app_finish_exit", { requestId:"update-1" });
   exitEvent(null);
+});
+
+it("reconciles a native restart failure on reconnect and can open another archive and quit", async () => {
+  await setup(true, true);
+  const request = { id:"native-restart", kind:"restart" } as const;
+  act(() => useUpdateStore.getState().setStatus("installing"));
+  exitEvent({ request, phase:"draining", reports:[] });
+  exitEvent(null, { id:request.id, message:"installer refused", archiveIds:[archiveId] });
+  expect(useUpdateStore.getState().status).toBe("error");
+  expect(screen.getByText("installer refused")).toBeVisible();
+  expect(currentArchive(sessionId)?.lost).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name:"Later" }));
+  invoke.mockResolvedValueOnce({ ...view(false), archiveId:"new-archive" });
+  await act(async () => openRemoteArchive(sessionId, path));
+  expect(currentArchive(sessionId)?.view?.archiveId).toBe("new-archive");
+  exitEvent({ request:{ id:"next-quit", kind:"quit" }, phase:"review", reports:[] });
+  expect(invoke).toHaveBeenCalledWith("app_answer_exit", { requestId:"next-quit", allow:true });
+  useUpdateStore.getState().reset();
+});
+
+it("shows a completed save in exit Review without warning that saved changes will be lost", async () => {
+  await setup(true);
+  const record = currentArchive(sessionId)!;
+  act(() => updateArchive(sessionId, record.token, { activity:{ id:"save", kind:"save" } }));
+  exitEvent({ request:{ id:"quit-save", kind:"quit" }, phase:"review", reports:[] });
+  act(() => updateArchive(sessionId, record.token, {
+    activity:undefined, level:view(false).level,
+    save:{ attempt:"save", result:{ outcome:"saved", path, backupPath:"/srv/review.bak", view:view(false) }, flags:{ allowMetadataChange:false, allowRemoteChange:false }, review:false },
+  }));
+  const dialog = screen.getByRole("dialog");
+  expect(within(dialog).getByText("/srv/review.bak")).toBeVisible();
+  expect(dialog).toHaveTextContent(/restart the application/i);
+  expect(dialog).not.toHaveTextContent(/will be lost/i);
 });
 
 const closeResults: SaveOutcome[] = [

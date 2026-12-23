@@ -5,10 +5,11 @@ import { Button } from "../../components/ui/Button";
 import { useI18n } from "../../lib/i18n";
 import { tauriInvoke } from "../../lib/tauri";
 import { useRemoteEditStore } from "../../stores/remoteEditStore";
+import { useSessionStore } from "../../stores/sessionStore";
 import { useUpdateStore } from "../../stores/updateStore";
 import { archiveCloseResults, CloseSaveResults } from "../archive/ArchiveCloseCoordinator";
 import { hasPendingArchiveWork, loseArchive, useArchiveState } from "../archive/archiveModel";
-import { useAppExit, type ExitSnapshot } from "./exitModel";
+import { useAppExit, type ExitSnapshot, type ExitState } from "./exitModel";
 
 /** The backend owns the request ID and waits for all teardown. The webview
  * decides only whether that current request can discard frontend work. */
@@ -19,12 +20,26 @@ export function AppExitCoordinator() {
   const remote = useRemoteEditStore(state => state.sessions);
   const externalEditor = Object.keys(remote).length > 0;
   const syncing = Object.values(remote).some(session => session.syncing);
-  const externalPending = syncing || Object.values(remote).some(session => session.dirty);
+  // A locked or backgrounded webview may not have polled an armed editor yet.
+  const externalPending = externalEditor;
+  const knownSessions = useSessionStore(state => state.sessions.size);
   const targets = Object.values(archives);
   const recovery = targets.flatMap(record => record.recoveryPaths);
   const archiveWork = targets.some(record => hasPendingArchiveWork(record) || record.activity);
-  const existingOutcomes = targets.flatMap(archiveCloseResults).filter(result => result.outcome === "uncertain");
-  const needsReview = externalPending || archiveWork || recovery.length > 0 || existingOutcomes.length > 0;
+  const [backend, setBackend] = useState({ backendWork: false, liveSessions: false });
+  // A reloaded webview might no longer know about open backend documents.
+  const unknownWork = (backend.backendWork && !targets.length && !externalEditor) || (backend.liveSessions && knownSessions === 0);
+  const reviewSaves = useRef<{ id?: string; ids: Set<string> }>({ ids: new Set() });
+  const id = snapshot?.request.id;
+  const phase = snapshot?.phase;
+  const restart = snapshot?.request.kind === "restart";
+  if (id !== reviewSaves.current.id) {
+    reviewSaves.current = { id, ids: new Set(targets.flatMap(record => record.activity?.kind === "save" ? [record.activity.id] : [])) };
+  }
+  const localOutcomes = targets.flatMap(archiveCloseResults).filter(result => result.outcome === "uncertain" || reviewSaves.current.ids.has(result.transferId));
+  const existingOutcomes = [...new Map([...localOutcomes, ...(snapshot?.phase === "review" ? snapshot.reports : [])]
+    .map(result => [result.transferId, result])).values()];
+  const needsReview = externalPending || archiveWork || unknownWork || recovery.length > 0 || existingOutcomes.length > 0;
   const reviewId = useRef<string | undefined>(undefined);
   const sent = useRef<string | undefined>(undefined);
   const [error, setError] = useState<string>();
@@ -32,17 +47,37 @@ export function AppExitCoordinator() {
   useEffect(() => {
     let live = true;
     let unlisten: (() => void) | undefined;
-    let eventCount = 0;
-    const receive = (next: ExitSnapshot | null) => { if (live) useAppExit.setState({ snapshot: next }); };
-    void listen<ExitSnapshot | null>("app-exit-state", event => {
-      eventCount++;
-      receive(event.payload);
-    }).then(async (stop) => {
+    let sequence = 0;
+    let restartInProgress = false;
+    let handledFailure: string | undefined;
+    const receive = (state: ExitState | null) => {
+      if (!live || !state || state.sequence <= sequence) return;
+      sequence = state.sequence;
+      const { snapshot: next, restartFailure: failure } = state;
+      const updater = useUpdateStore.getState();
+      if (next?.request.kind === "restart") {
+        restartInProgress = true;
+        if (updater.status !== "installing") updater.setStatus("installing");
+      } else if (restartInProgress) {
+        restartInProgress = false;
+        if (!failure && updater.status === "installing") updater.setStatus(updater.updateInfo ? "available" : "idle");
+      }
+      if (failure && failure.id !== handledFailure) {
+        handledFailure = failure.id;
+        const invalidated = new Set(failure.archiveIds);
+        for (const [sessionId, record] of Object.entries(useArchiveState.getState().archives)) {
+          if (record.view && invalidated.has(record.view.archiveId)) loseArchive(sessionId);
+        }
+        updater.setError(failure.message);
+        void tauriInvoke("app_exit_failure_seen", { requestId: failure.id }).catch(() => {});
+      }
+      setBackend({ backendWork: state.backendWork, liveSessions: state.liveSessions });
+      useAppExit.setState({ snapshot: next });
+    };
+    void listen<ExitState>("app-exit-state", event => receive(event.payload)).then(async (stop) => {
       if (!live) { stop(); return; }
       unlisten = stop;
-      const observed = eventCount;
-      const latest = await tauriInvoke<ExitSnapshot | null>("app_exit_state");
-      if (eventCount === observed) receive(latest ?? null);
+      receive(await tauriInvoke<ExitState>("app_exit_state"));
     }).catch(() => {}); // The backend owns the bounded fallback for a failed webview.
     return () => { live = false; unlisten?.(); };
   }, []);
@@ -51,9 +86,6 @@ export function AppExitCoordinator() {
     void tauriInvoke("app_external_editor", { present: externalEditor }).catch(() => {});
   }, [externalEditor]);
 
-  const id = snapshot?.request.id;
-  const phase = snapshot?.phase;
-  const restart = snapshot?.request.kind === "restart";
   if (id && phase === "review" && needsReview) reviewId.current = id;
   const review = !!id && reviewId.current === id;
 
@@ -63,40 +95,38 @@ export function AppExitCoordinator() {
     const requestId = active.request.id;
     const current = useAppExit.getState().snapshot;
     const key = `${requestId}:${active.phase}`;
-    if (current?.request.id !== requestId || current.phase !== active.phase || sent.current === key) return;
+    if (current?.request.id !== requestId || current.phase !== active.phase || current.native || sent.current === key) return;
     if (action === "approve" && Object.values(useRemoteEditStore.getState().sessions).some(session => session.syncing)) return;
     sent.current = key;
     setError(undefined);
     const invocation = action === "finish" ? tauriInvoke("app_finish_exit", { requestId })
       : tauriInvoke("app_answer_exit", { requestId, allow: action === "approve" });
-    void invocation.then(() => {
-      if (action === "cancel" && active.request.kind === "restart") useUpdateStore.getState().setStatus("available");
-    }, cause => {
+    void invocation.catch(cause => {
+      const latest = useAppExit.getState().snapshot;
+      if (latest?.request.id !== requestId || latest.phase !== active.phase) return;
       sent.current = undefined;
       const message = cause instanceof Error ? cause.message : String(cause);
-      if (action === "finish" && active.request.kind === "restart") {
-        for (const sessionId of Object.keys(useArchiveState.getState().archives)) loseArchive(sessionId);
-        useUpdateStore.getState().setError(message);
-      } else {
-        setError(message);
-      }
+      setError(message);
     });
   }
 
   useEffect(() => {
-    if (!snapshot) { sent.current = undefined; setError(undefined); return; }
-    if (snapshot.phase === "review" || snapshot.phase === "ready") {
-      void tauriInvoke("app_exit_seen", { requestId: snapshot.request.id }).catch(() => {});
-    }
-  }, [id, phase]); // Acknowledging a snapshot is separate from consenting to exit.
+    setError(undefined);
+    if (!id) { sent.current = undefined; return; }
+    if (snapshot?.native || (phase !== "review" && phase !== "ready")) return;
+    const heartbeat = () => { void tauriInvoke("app_exit_seen", { requestId: id, phase }).catch(() => {}); };
+    heartbeat();
+    const timer = setInterval(heartbeat, 500);
+    return () => clearInterval(timer);
+  }, [id, phase, snapshot?.native]); // Acknowledging liveness is separate from consent.
 
   useEffect(() => {
-    if (!snapshot || error) return;
+    if (!snapshot || snapshot.native || error) return;
     if (snapshot.phase === "review" && !review) submit(snapshot, "approve");
     if (snapshot.phase === "ready" && !snapshot.reports.length) submit(snapshot, "finish");
   }, [snapshot, review, error]);
 
-  if (!snapshot) return null;
+  if (!snapshot || (snapshot.native && (phase === "review" || phase === "ready"))) return null;
   const reviewing = phase === "review" && (review || !!error);
   const ready = phase === "ready" && (snapshot.reports.length > 0 || !!error);
   const title = t(restart ? "appExit.restartTitle" : "archive.closeWindowTitle");
@@ -105,11 +135,12 @@ export function AppExitCoordinator() {
     <div className="cd-stack archive-dialog">
       {reviewing ? <>
         {archiveWork && <p>{t("appExit.archiveWork")}</p>}
+        {unknownWork && <p>{t("appExit.unknownWork")}</p>}
         {externalPending && <p>{t("appExit.externalWork")}</p>}
         {syncing && <p role="status">{t("appExit.waitExternal")}</p>}
         <CloseSaveResults results={existingOutcomes} recovery={recovery} />
       </> : ready ? <CloseSaveResults results={snapshot.reports} recovery={recovery} />
-        : <p role="status">{t(phase === "leaving" && restart ? "update.installing" : "appExit.draining")}</p>}
+        : <p role="status">{t(phase === "installing" || (phase === "leaving" && restart) ? "update.installing" : "appExit.draining")}</p>}
       {error && <p role="alert">{error}</p>}
       {(reviewing || ready) && <div className="cd-actions">
         {reviewing && <Button data-autofocus="true" variant="secondary" onClick={() => submit(snapshot, "cancel")}>{t("general.cancel")}</Button>}

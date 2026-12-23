@@ -316,6 +316,9 @@ function App() {
 		<>
 			<AppContent agentApprovalOpen={agentApprovalOpen} />
 			<AgentApprovalDialog onPendingChange={setAgentApprovalOpen} />
+			<UpdateDialog />
+			<CriticalUpdateScreen />
+			<AppExitCoordinator />
 		</>
 	);
 }
@@ -795,12 +798,8 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 				onCancel={cancelConnect}
 			/>
 
-			{/* Update modals */}
-			<UpdateDialog />
-			<CriticalUpdateScreen />
 			<RemoteEditCoordinator />
 			<ArchiveCloseCoordinator />
-			<AppExitCoordinator />
 
 			<StartupCommandsDialog
 				open={startupPreview !== null}

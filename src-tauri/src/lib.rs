@@ -327,6 +327,8 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            lifecycle::macos::install(app.handle());
             #[cfg(desktop)]
             app.handle()
                 .plugin(tauri_plugin_updater::Builder::new().build())?;
@@ -389,6 +391,7 @@ pub fn run() {
         .invoke_handler(commands::app::guard_invokes(tauri::generate_handler![
             commands::app::app_exit_state,
             commands::app::app_exit_seen,
+            commands::app::app_exit_failure_seen,
             commands::app::app_external_editor,
             commands::app::app_answer_exit,
             commands::app::app_finish_exit,

@@ -1,15 +1,19 @@
-//! Exit authorization, independent of Tauri callbacks. A request is reviewed
-//! once, consumed before cleanup, and cannot exit until cleanup has settled.
+//! Request-scoped exit authorization, independent of the Tauri callbacks.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         Mutex,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
+
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
+
+pub(crate) const FRONTEND_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,12 +28,13 @@ pub(crate) struct Request {
     pub kind: ExitKind,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-enum Phase {
+pub(crate) enum Phase {
     Review,
     Draining,
     Ready,
+    Installing,
     Leaving,
 }
 
@@ -46,21 +51,53 @@ pub(crate) struct SaveReport {
 #[derive(Clone, Serialize)]
 pub(crate) struct Snapshot {
     pub request: Request,
-    phase: Phase,
+    pub phase: Phase,
+    pub native: bool,
     pub reports: Vec<SaveReport>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RestartFailure {
+    pub id: Uuid,
+    pub message: String,
+    pub archive_ids: Vec<Uuid>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExitState {
+    pub snapshot: Option<Snapshot>,
+    pub restart_failure: Option<RestartFailure>,
+    pub sequence: u64,
+    pub backend_work: bool,
+    pub live_sessions: bool,
+    #[serde(skip)]
+    pub started: Option<Instant>,
 }
 
 struct Active {
     snapshot: Snapshot,
-    seen: bool,
+    /// Acknowledging Review or Ready renews that phase's lease, not consent.
+    lease_since: Instant,
     start: Instant,
+    invalidated_archives: Vec<Uuid>,
+    #[cfg(desktop)]
+    update: Option<PreparedUpdate>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Fallback {
-    None,
+#[derive(Default)]
+struct Inner {
+    active: Option<Active>,
+    failure: Option<(RestartFailure, bool)>,
+    sequence: u64,
+}
+
+pub(crate) enum Timeout {
+    Obsolete,
+    Wait,
     Clean,
-    Notify,
+    Native(Snapshot),
 }
 
 #[cfg(desktop)]
@@ -71,172 +108,186 @@ pub(crate) struct PreparedUpdate {
 
 #[derive(Default)]
 pub(crate) struct Gate {
-    active: Mutex<Option<Active>>,
+    inner: Mutex<Inner>,
     external_editor: AtomicBool,
-    native_notice: AtomicBool,
-    #[cfg(desktop)]
-    update: Mutex<Option<(Uuid, PreparedUpdate)>>,
+    pub(crate) retry: tokio::sync::Notify,
 }
 
 impl Gate {
-    pub(crate) fn request(&self, kind: ExitKind) -> Option<Request> {
-        let mut active = self.active.lock().unwrap();
-        if active.is_some() {
-            return None;
-        }
-        let request = Request {
-            id: Uuid::new_v4(),
-            kind,
-        };
-        *active = Some(Active {
+    fn start(inner: &mut Inner, kind: ExitKind, now: Instant) -> &mut Active {
+        inner.active.insert(Active {
             snapshot: Snapshot {
-                request,
+                request: Request {
+                    id: Uuid::new_v4(),
+                    kind,
+                },
                 phase: Phase::Review,
+                native: false,
                 reports: Vec::new(),
             },
-            seen: false,
-            start: Instant::now(),
-        });
-        Some(request)
+            lease_since: now,
+            start: now,
+            invalidated_archives: Vec::new(),
+            #[cfg(desktop)]
+            update: None,
+        })
     }
 
-    pub(crate) fn snapshot(&self) -> Option<Snapshot> {
-        self.active
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|active| active.snapshot.clone())
-    }
-
-    pub(crate) fn started(&self, id: Uuid) -> Option<Instant> {
-        self.active
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|a| a.snapshot.request.id == id)
-            .map(|a| a.start)
-    }
-
-    pub(crate) fn seen(&self, id: Uuid) -> bool {
-        let mut active = self.active.lock().unwrap();
-        let Some(active) = active.as_mut().filter(|a| a.snapshot.request.id == id) else {
-            return false;
-        };
-        active.seen = true;
-        true
-    }
-
-    pub(crate) fn answer(&self, id: Uuid, allow: bool) -> bool {
-        let mut active = self.active.lock().unwrap();
-        let Some(review) = active
-            .as_mut()
-            .filter(|a| a.snapshot.request.id == id && a.snapshot.phase == Phase::Review)
-        else {
-            return false;
-        };
-        if allow {
-            review.snapshot.phase = Phase::Draining;
-        } else {
-            *active = None;
+    pub(crate) fn request_quit(&self) -> Option<Request> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.active.is_some() {
+            return None;
         }
-        true
+        Some(
+            Self::start(&mut inner, ExitKind::Quit, Instant::now())
+                .snapshot
+                .request,
+        )
     }
 
-    #[cfg(test)]
-    fn drained(&self, id: Uuid) -> bool {
-        self.ready(id, Vec::new())
+    #[cfg(desktop)]
+    pub(crate) fn request_restart(&self, update: PreparedUpdate) -> Option<Request> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.active.is_some() {
+            return None;
+        }
+        inner.failure = None;
+        let active = Self::start(&mut inner, ExitKind::Restart, Instant::now());
+        active.update = Some(update);
+        Some(active.snapshot.request)
     }
 
-    pub(crate) fn ready(&self, id: Uuid, reports: Vec<SaveReport>) -> bool {
-        let mut active = self.active.lock().unwrap();
-        let Some(draining) = active
-            .as_mut()
-            .filter(|a| a.snapshot.request.id == id && a.snapshot.phase == Phase::Draining)
-        else {
+    pub(crate) fn state(&self) -> ExitState {
+        let mut inner = self.inner.lock().unwrap();
+        inner.sequence += 1;
+        ExitState {
+            snapshot: inner.active.as_ref().map(|a| a.snapshot.clone()),
+            restart_failure: inner.failure.as_ref().map(|(failure, _)| failure.clone()),
+            sequence: inner.sequence,
+            backend_work: false,
+            live_sessions: false,
+            started: inner.active.as_ref().map(|a| a.start),
+        }
+    }
+
+    // Only the dimensions the receiving webview actually observed can renew
+    // a lease. A delayed Review heartbeat cannot claim Ready or a native ID.
+    pub(crate) fn heartbeat(&self, id: Uuid, phase: Phase, now: Instant) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(active) = inner.active.as_mut().filter(|active| {
+            !active.snapshot.native
+                && active.snapshot.request.id == id
+                && active.snapshot.phase == phase
+                && matches!(phase, Phase::Review | Phase::Ready)
+        }) else {
             return false;
         };
-        draining.snapshot.phase = Phase::Ready;
-        draining.snapshot.reports = reports;
-        draining.seen = false;
+        active.lease_since = now.max(active.lease_since);
         true
     }
 
-    pub(crate) fn finish(&self, id: Uuid) -> Option<ExitKind> {
-        let mut active = self.active.lock().unwrap();
-        let ready = active
-            .as_mut()
-            .filter(|a| a.snapshot.request.id == id && a.snapshot.phase == Phase::Ready)?;
-        ready.snapshot.phase = Phase::Leaving;
-        Some(ready.snapshot.request.kind)
+    pub(crate) fn timeout(
+        &self,
+        id: Uuid,
+        phase: Phase,
+        now: Instant,
+        seal_clean: impl FnOnce() -> bool,
+    ) -> Timeout {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(active) = inner.active.as_mut().filter(|active| {
+            !active.snapshot.native
+                && active.snapshot.request.id == id
+                && active.snapshot.phase == phase
+                && matches!(phase, Phase::Review | Phase::Ready)
+        }) else {
+            return Timeout::Obsolete;
+        };
+        if now.duration_since(active.lease_since) < FRONTEND_GRACE {
+            return Timeout::Wait;
+        }
+        if phase == Phase::Review && active.snapshot.request.kind == ExitKind::Quit && seal_clean()
+        {
+            active.snapshot.phase = Phase::Leaving;
+            return Timeout::Clean;
+        }
+        // A native dialog is now the only owner. Rotate the ID atomically,
+        // retaining the original start time, prepared update and save reports.
+        active.snapshot.native = true;
+        active.snapshot.request.id = Uuid::new_v4();
+        Timeout::Native(active.snapshot.clone())
     }
 
-    #[cfg(test)]
-    fn permits_exit(&self) -> bool {
-        self.permits_exit_kind(ExitKind::Quit)
+    pub(crate) fn answer(&self, id: Uuid, native: bool, allow: bool) -> Option<Instant> {
+        let mut inner = self.inner.lock().unwrap();
+        let active = inner.active.as_mut().filter(|active| {
+            active.snapshot.request.id == id
+                && active.snapshot.phase == Phase::Review
+                && active.snapshot.native == native
+        })?;
+        let start = active.start;
+        if allow {
+            active.snapshot.phase = Phase::Draining;
+        } else {
+            inner.active = None;
+        }
+        Some(start)
+    }
+
+    pub(crate) fn ready(
+        &self,
+        id: Uuid,
+        reports: Vec<SaveReport>,
+        invalidated_archives: Vec<Uuid>,
+    ) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(active) = inner.active.as_mut().filter(|active| {
+            active.snapshot.request.id == id && active.snapshot.phase == Phase::Draining
+        }) else {
+            return false;
+        };
+        active.snapshot.phase = Phase::Ready;
+        active.snapshot.reports = reports;
+        active.invalidated_archives = invalidated_archives;
+        active.lease_since = Instant::now();
+        // The native owner keeps control through Ready; a reloaded frontend
+        // must not pop a second dialog once the native review was accepted.
+        true
+    }
+
+    pub(crate) fn finish(&self, id: Uuid, native: bool) -> Option<ExitKind> {
+        let mut inner = self.inner.lock().unwrap();
+        let active = inner.active.as_mut().filter(|active| {
+            active.snapshot.request.id == id
+                && active.snapshot.native == native
+                && active.snapshot.phase == Phase::Ready
+        })?;
+        let kind = active.snapshot.request.kind;
+        active.snapshot.phase = if kind == ExitKind::Restart {
+            Phase::Installing
+        } else {
+            Phase::Leaving
+        };
+        Some(kind)
     }
 
     pub(crate) fn permits_exit_kind(&self, kind: ExitKind) -> bool {
-        self.active
+        self.inner
             .lock()
             .unwrap()
+            .active
             .as_ref()
-            .is_some_and(|a| a.snapshot.phase == Phase::Leaving && a.snapshot.request.kind == kind)
+            .is_some_and(|active| {
+                active.snapshot.phase == Phase::Leaving && active.snapshot.request.kind == kind
+            })
     }
 
     pub(crate) fn rejects_new_work(&self) -> bool {
-        self.active
+        self.inner
             .lock()
             .unwrap()
+            .active
             .as_ref()
-            .is_some_and(|a| a.snapshot.phase != Phase::Review)
-    }
-
-    pub(crate) fn take_unseen_ready(&self, id: Uuid) -> Option<Snapshot> {
-        let mut active = self.active.lock().unwrap();
-        let ready = active.as_mut().filter(|a| {
-            a.snapshot.request.id == id && a.snapshot.phase == Phase::Ready && !a.seen
-        })?;
-        ready.seen = true;
-        Some(ready.snapshot.clone())
-    }
-
-    pub(crate) fn begin_notice(&self) -> bool {
-        !self.native_notice.swap(true, Ordering::AcqRel)
-    }
-    pub(crate) fn end_notice(&self) {
-        self.native_notice.store(false, Ordering::Release);
-    }
-
-    /// For a broken webview, only an ordinary quit with provably no work can
-    /// proceed. Restart is never inferred from an unanswered request.
-    pub(crate) fn fallback(&self, id: Uuid, clean: bool) -> Fallback {
-        let mut active = self.active.lock().unwrap();
-        let Some(review) = active.as_mut().filter(|a| {
-            a.snapshot.request
-                == (Request {
-                    id,
-                    kind: ExitKind::Quit,
-                })
-                && a.snapshot.phase == Phase::Review
-        }) else {
-            return Fallback::None;
-        };
-        if clean {
-            review.snapshot.phase = Phase::Draining;
-            Fallback::Clean
-        } else if !review.seen {
-            *active = None;
-            Fallback::Notify
-        } else {
-            Fallback::None
-        }
-    }
-
-    pub(crate) fn reset(&self, id: Uuid) {
-        let mut active = self.active.lock().unwrap();
-        if active.as_ref().is_some_and(|a| a.snapshot.request.id == id) {
-            *active = None;
-        }
+            .is_some_and(|active| active.snapshot.phase != Phase::Review)
     }
 
     pub(crate) fn set_external_editor(&self, present: bool) {
@@ -247,18 +298,105 @@ impl Gate {
     }
 
     #[cfg(desktop)]
-    pub(crate) fn set_update(&self, id: Uuid, update: PreparedUpdate) {
-        *self.update.lock().unwrap() = Some((id, update));
+    pub(crate) fn take_update(&self, id: Uuid) -> Option<PreparedUpdate> {
+        self.inner
+            .lock()
+            .unwrap()
+            .active
+            .as_mut()
+            .filter(|active| {
+                active.snapshot.request.id == id && active.snapshot.phase == Phase::Installing
+            })?
+            .update
+            .take()
     }
 
     #[cfg(desktop)]
-    pub(crate) fn take_update(&self, id: Uuid) -> Option<PreparedUpdate> {
-        let mut update = self.update.lock().unwrap();
-        if update.as_ref().is_some_and(|(owner, _)| *owner == id) {
-            update.take().map(|(_, value)| value)
-        } else {
-            None
+    pub(crate) fn installed(&self, id: Uuid) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(active) = inner.active.as_mut().filter(|active| {
+            active.snapshot.request.id == id && active.snapshot.phase == Phase::Installing
+        }) else {
+            return false;
+        };
+        active.snapshot.phase = Phase::Leaving;
+        true
+    }
+
+    pub(crate) fn fail_restart(&self, id: Uuid, message: String, reopen: impl FnOnce()) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.active.as_ref().is_some_and(|active| {
+            active.snapshot.request.id == id && active.snapshot.phase == Phase::Installing
+        }) {
+            return false;
         }
+        reopen();
+        let active = inner.active.take().unwrap();
+        inner.failure = Some((
+            RestartFailure {
+                id,
+                message,
+                archive_ids: active.invalidated_archives,
+            },
+            false,
+        ));
+        true
+    }
+
+    pub(crate) fn failure_seen(&self, id: Uuid) {
+        if let Some((_, seen)) = self
+            .inner
+            .lock()
+            .unwrap()
+            .failure
+            .as_mut()
+            .filter(|(failure, _)| failure.id == id)
+        {
+            *seen = true;
+        }
+    }
+
+    pub(crate) fn take_unseen_failure(&self, id: Uuid) -> Option<RestartFailure> {
+        let mut inner = self.inner.lock().unwrap();
+        let (failure, seen) = inner
+            .failure
+            .as_mut()
+            .filter(|(failure, seen)| failure.id == id && !seen)?;
+        *seen = true;
+        Some(failure.clone())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn terminate(&self, seal_clean: impl FnOnce() -> bool) -> Termination {
+        let mut inner = self.inner.lock().unwrap();
+        let authorized = inner
+            .active
+            .as_ref()
+            .is_some_and(|active| active.snapshot.phase == Phase::Leaving);
+        let clean = inner.active.is_none() && seal_clean();
+        let decision = termination(authorized, clean);
+        if clean {
+            Self::start(&mut inner, ExitKind::Quit, Instant::now())
+                .snapshot
+                .phase = Phase::Leaving;
+        }
+        decision
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Termination {
+    Now,
+    Review,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn termination(authorized: bool, clean: bool) -> Termination {
+    if authorized || clean {
+        Termination::Now
+    } else {
+        Termination::Review
     }
 }
 

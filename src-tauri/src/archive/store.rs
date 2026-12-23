@@ -206,17 +206,21 @@ impl Store {
         true
     }
 
-    #[cfg(desktop)]
     pub(crate) fn reopen_after_failed_update(&self) {
         self.0.catalog.lock().unwrap().closing = false;
     }
 
-    pub(crate) fn begin_shutdown(&self) {
+    pub(crate) fn begin_shutdown(&self) -> Vec<Uuid> {
         let mut catalog = self.0.catalog.lock().unwrap();
         catalog.closing = true;
-        for (_, slot) in catalog.slots.drain() {
-            slot.cancel.cancel();
-        }
+        catalog
+            .slots
+            .drain()
+            .map(|(id, slot)| {
+                slot.cancel.cancel();
+                id
+            })
+            .collect()
     }
 
     /// Cancel first, then await leases from all operations (also those whose

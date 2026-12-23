@@ -1,19 +1,48 @@
-//! All in-app quit/restart requests use the same authorization gate. In
-//! particular the updater never invokes an unguarded restart or installer.
+//! All quit and restart routes share one request-scoped authorization gate.
 
+#[cfg(desktop)]
+use crate::lifecycle::Request;
 use crate::{
-    lifecycle::{ExitKind, Fallback, Request, Snapshot},
+    lifecycle::{ExitKind, ExitState, Phase, Snapshot, Timeout, FRONTEND_GRACE},
     state::AppState,
 };
-use std::time::Duration;
+use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_dialog::{
+    DialogExt, MessageDialogBuilder, MessageDialogButtons, MessageDialogKind,
+};
 use uuid::Uuid;
 
 const EXIT_STATE: &str = "app-exit-state";
-const FRONTEND_GRACE: Duration = Duration::from_secs(2);
+
+fn current_state(state: &AppState) -> ExitState {
+    let mut exit = state.exit.state();
+    exit.live_sessions = state
+        .sessions
+        .try_lock()
+        .map_or(true, |sessions| !sessions.is_empty());
+    exit.backend_work = !state.archives.is_idle() || state.exit.has_external_editor();
+    if let (Some(snapshot), Some(start)) = (&mut exit.snapshot, exit.started) {
+        if snapshot.phase == Phase::Review {
+            snapshot.reports = state.archives.save_reports_since(start);
+        }
+    }
+    exit
+}
 
 fn announce(app: &AppHandle) {
-    let _ = app.emit_to("main", EXIT_STATE, app.state::<AppState>().exit.snapshot());
+    let _ = app.emit_to("main", EXIT_STATE, current_state(&app.state::<AppState>()));
+}
+
+pub(super) fn archive_save_completed(app: &AppHandle) {
+    let exit = current_state(&app.state::<AppState>());
+    if exit
+        .snapshot
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.phase == Phase::Review)
+    {
+        let _ = app.emit_to("main", EXIT_STATE, exit);
+    }
 }
 
 /// Freeze new command work after consent, without blocking exit acknowledgments
@@ -29,6 +58,7 @@ pub(crate) fn guard_invokes(
                 command,
                 "app_exit_state"
                     | "app_exit_seen"
+                    | "app_exit_failure_seen"
                     | "app_external_editor"
                     | "app_finish_exit"
                     | "archive_close"
@@ -48,71 +78,104 @@ pub(crate) fn guard_invokes(
     }
 }
 
+/// Called with the gate held. Never block AppKit (or the async watchdog) on
+/// the sessions mutex. Live sessions may have edits the webview has not polled.
+pub(crate) fn seal_clean(state: &AppState) -> bool {
+    state.sessions.try_lock().is_ok_and(|sessions| {
+        sessions.is_empty() && !state.exit.has_external_editor() && state.archives.seal_if_idle()
+    })
+}
+
 pub(crate) fn request_quit(app: &AppHandle) {
-    let request = app.state::<AppState>().exit.request(ExitKind::Quit);
+    let state = app.state::<AppState>();
+    let request = state.exit.request_quit();
     announce(app);
-    let Some(request) = request else {
-        return;
-    };
-    let app = app.clone();
+    if let Some(request) = request {
+        watch_webview(app.clone(), request.id, Phase::Review);
+    } else {
+        // Replay to any reloaded coordinator and wake the current watchdog so
+        // it rechecks liveness immediately. Only one owner can take over.
+        state.exit.retry.notify_one();
+    }
+}
+
+fn watch_webview(app: AppHandle, id: Uuid, phase: Phase) {
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(FRONTEND_GRACE).await;
         let state = app.state::<AppState>();
-        let sessions = state.sessions.lock().await;
-        // With a live session but no webview response, an external editor may
-        // have work not yet polled. An archive lease can also stand for a draft
-        // only the webview knows about. Never infer consent from either case.
-        let clean =
-            sessions.is_empty() && !state.exit.has_external_editor() && state.archives.is_idle();
-        let fallback = state.exit.fallback(request.id, clean);
-        if fallback == Fallback::Clean && state.archives.seal_if_idle() {
-            drop(sessions);
-            if state.exit.ready(request.id, Vec::new()) {
-                let _ = app_finish_exit(app, request.id).await;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(FRONTEND_GRACE) => {},
+                _ = state.exit.retry.notified() => {},
             }
-            return;
-        }
-        drop(sessions);
-        if fallback == Fallback::Clean {
-            state.exit.reset(request.id);
-        }
-        if matches!(fallback, Fallback::Notify | Fallback::Clean) {
-            announce(&app);
-            notice_unresponsive(&app);
+            match state
+                .exit
+                .timeout(id, phase, Instant::now(), || seal_clean(&state))
+            {
+                Timeout::Obsolete => break,
+                Timeout::Wait => continue,
+                Timeout::Clean => {
+                    app.exit(0);
+                    break;
+                }
+                Timeout::Native(snapshot) => {
+                    announce(&app);
+                    if phase == Phase::Review {
+                        native_review(&app, snapshot);
+                    } else {
+                        native_ready(&app, snapshot);
+                    }
+                    break;
+                }
+            }
         }
     });
 }
 
-fn notice_unresponsive(app: &AppHandle) {
-    use tauri_plugin_dialog::DialogExt;
-    if !app.state::<AppState>().exit.begin_notice() {
-        return;
-    }
-    let builder = app.dialog().message("NexTerm could not check for pending work. Nothing was discarded. Return to NexTerm and try quitting again.").title("NexTerm");
+fn native_dialog(app: &AppHandle, body: String) -> MessageDialogBuilder<tauri::Wry> {
+    let builder = app.dialog().message(body).title("NexTerm");
     #[cfg(desktop)]
     let builder = if let Some(window) = app.get_webview_window("main") {
         builder.parent(&window)
     } else {
         builder
     };
-    let app = app.clone();
-    builder.show(move |_| app.state::<AppState>().exit.end_notice());
+    builder
 }
 
-async fn report_without_webview(app: AppHandle, id: Uuid) {
-    use tauri_plugin_dialog::DialogExt;
-    tokio::time::sleep(FRONTEND_GRACE).await;
-    let Some(snapshot) = app.state::<AppState>().exit.take_unseen_ready(id) else {
-        return;
+fn native_review(app: &AppHandle, snapshot: Snapshot) {
+    let id = snapshot.request.id;
+    let action = match snapshot.request.kind {
+        ExitKind::Quit => "Quit NexTerm",
+        ExitKind::Restart => "Update and restart NexTerm",
+    };
+    let app = app.clone();
+    native_dialog(&app, format!("{action}? NexTerm cannot check the editor right now. Continuing discards unsaved changes, but waits for any running archive save. Cancel keeps your work."))
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom("Continue".into(), "Cancel".into()))
+        .show(move |allow| { let _ = answer_exit(&app, id, true, allow); });
+}
+
+fn native_ready(app: &AppHandle, snapshot: Snapshot) {
+    let id = snapshot.request.id;
+    let handle = app.clone();
+    let finish = move || {
+        tauri::async_runtime::spawn(async move {
+            if finish_exit(handle, id, true).await.is_err() {
+                tracing::warn!(%id, "Native exit could not finish");
+            }
+        });
     };
     if snapshot.reports.is_empty() {
-        let _ = app_finish_exit(app, id).await;
+        finish();
         return;
     }
-    let mut body = String::from("The requested shutdown has finished waiting for archive saves. Review these results and paths before leaving.\n");
+    let mut body = String::from("NexTerm finished waiting for archive saves. Review these results and paths before leaving.\n");
     for report in snapshot.reports {
         use std::fmt::Write;
         let _ = writeln!(body, "\n{}", report.outcome);
+        if report.outcome == "saved" {
+            body.push_str("Restart the application that uses this archive to load the changes.\n");
+        }
         if let Some(detail) = report.detail {
             let _ = writeln!(body, "{detail}");
         }
@@ -120,29 +183,62 @@ async fn report_without_webview(app: AppHandle, id: Uuid) {
             let _ = writeln!(body, "{path}");
         }
     }
-    let dialog = app.dialog().message(body).title("NexTerm");
-    dialog.show(move |acknowledged| {
-        if acknowledged {
-            tauri::async_runtime::spawn(async move {
-                let _ = app_finish_exit(app, id).await;
-            });
-        }
-    });
+    // Approval already happened. Closing this informational dialog is also
+    // acknowledgment; it cannot strand the request in native Ready.
+    native_dialog(app, body).show(move |_| finish());
 }
 
 #[tauri::command]
-pub(crate) fn app_exit_state(state: State<'_, AppState>) -> Option<Snapshot> {
-    state.exit.snapshot()
+pub(crate) fn app_exit_state(state: State<'_, AppState>) -> ExitState {
+    current_state(&state)
 }
 
 #[tauri::command]
-pub(crate) fn app_exit_seen(state: State<'_, AppState>, request_id: Uuid) {
-    state.exit.seen(request_id);
+pub(crate) fn app_exit_seen(state: State<'_, AppState>, request_id: Uuid, phase: Phase) -> bool {
+    state.exit.heartbeat(request_id, phase, Instant::now())
+}
+
+#[tauri::command]
+pub(crate) fn app_exit_failure_seen(state: State<'_, AppState>, request_id: Uuid) {
+    state.exit.failure_seen(request_id);
 }
 
 #[tauri::command]
 pub(crate) fn app_external_editor(state: State<'_, AppState>, present: bool) {
     state.exit.set_external_editor(present);
+}
+
+fn answer_exit(app: &AppHandle, id: Uuid, native: bool, allow: bool) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let start = state
+        .exit
+        .answer(id, native, allow)
+        .ok_or("stale_exit_request")?;
+    if !allow {
+        announce(app);
+        return Ok(());
+    }
+    let invalidated = state.archives.begin_shutdown();
+    announce(app);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        state.archives.shutdown().await;
+        if state
+            .exit
+            .ready(id, state.archives.save_reports_since(start), invalidated)
+        {
+            announce(&app);
+            if native {
+                if let Some(snapshot) = current_state(&state).snapshot {
+                    native_ready(&app, snapshot);
+                }
+            } else {
+                watch_webview(app, id, Phase::Ready);
+            }
+        }
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -151,68 +247,66 @@ pub(crate) async fn app_answer_exit(
     request_id: Uuid,
     allow: bool,
 ) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    let start = state.exit.started(request_id).ok_or("stale_exit_request")?;
-    if !state.exit.answer(request_id, allow) {
-        return Err("stale_exit_request".into());
-    }
-    if !allow {
-        #[cfg(desktop)]
-        state.exit.take_update(request_id);
-        announce(&app);
-        return Ok(());
-    }
-    state.archives.begin_shutdown();
-    announce(&app);
-    // This task outlives the webview and always waits for publishing/cleanup.
-    tauri::async_runtime::spawn(async move {
-        let state = app.state::<AppState>();
-        state.archives.shutdown().await;
-        if state
-            .exit
-            .ready(request_id, state.archives.save_reports_since(start))
-        {
-            announce(&app);
-            report_without_webview(app.clone(), request_id).await;
-        }
-    });
-    Ok(())
+    answer_exit(&app, request_id, false, allow)
 }
 
 #[tauri::command]
 pub(crate) async fn app_finish_exit(app: AppHandle, request_id: Uuid) -> Result<(), String> {
+    finish_exit(app, request_id, false).await
+}
+
+async fn finish_exit(app: AppHandle, id: Uuid, native: bool) -> Result<(), String> {
     let state = app.state::<AppState>();
-    match state.exit.finish(request_id).ok_or("stale_exit_request")? {
+    match state.exit.finish(id, native).ok_or("stale_exit_request")? {
         ExitKind::Quit => app.exit(0),
         ExitKind::Restart => {
+            announce(&app);
             #[cfg(desktop)]
-            {
-                let result = if let Some(prepared) = state.exit.take_update(request_id) {
-                    // Windows runs the installer and exits from this call. The
-                    // archives have already finished, and paths were reviewed.
-                    tauri::async_runtime::spawn_blocking(move || {
-                        prepared
-                            .update
-                            .install(&prepared.bytes)
-                            .map_err(|e| e.to_string())
-                    })
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|value| value)
-                } else {
-                    Err("missing_prepared_update".into())
-                };
-                if let Err(error) = result {
-                    state.exit.reset(request_id);
-                    state.archives.reopen_after_failed_update();
+            let result = if let Some(prepared) = state.exit.take_update(id) {
+                // Windows runs the installer and exits from this call. The
+                // archives have already drained and their paths were shown.
+                tauri::async_runtime::spawn_blocking(move || {
+                    prepared
+                        .update
+                        .install(&prepared.bytes)
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|value| value)
+            } else {
+                Err("missing_prepared_update".into())
+            };
+            #[cfg(not(desktop))]
+            let result: Result<(), String> = Err("restart_unavailable".into());
+            if let Err(error) = result {
+                if state.exit.fail_restart(id, error.clone(), || {
+                    state.archives.reopen_after_failed_update()
+                }) {
                     announce(&app);
-                    return Err(error);
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(FRONTEND_GRACE).await;
+                        if let Some(failure) = app.state::<AppState>().exit.take_unseen_failure(id)
+                        {
+                            native_dialog(
+                                &app,
+                                format!(
+                                    "NexTerm could not install the update.\n\n{}",
+                                    failure.message
+                                ),
+                            )
+                            .kind(MessageDialogKind::Error)
+                            .show(|_| {});
+                        }
+                    });
                 }
+                return Err(error);
+            }
+            #[cfg(desktop)]
+            if state.exit.installed(id) {
                 // Unlike restart() on the main thread, this delivers RunEvent::Exit.
                 app.request_restart();
             }
-            #[cfg(not(desktop))]
-            return Err("restart_unavailable".into());
         }
     }
     Ok(())
@@ -235,12 +329,11 @@ pub(crate) async fn app_prepare_update(
     on_progress: tauri::ipc::Channel<UpdateProgress>,
 ) -> Result<Request, String> {
     let app = webview.app_handle();
-    if app.state::<AppState>().exit.snapshot().is_some() {
+    if current_state(&app.state::<AppState>()).snapshot.is_some() {
         return Err("exit_in_progress".into());
     }
-    // This resource came from the updater's signed-update check. Download and
-    // signature verification are harmless to the running process; install is
-    // only callable by finish after approval and drain.
+    // Download the signed update now; install is only callable after consent
+    // and drain, and the prepared resource belongs to that request alone.
     let update = webview
         .resources_table()
         .get::<tauri_plugin_updater::Update>(rid)
@@ -261,15 +354,12 @@ pub(crate) async fn app_prepare_update(
         )
         .await
         .map_err(|e| e.to_string())?;
-    let state = app.state::<AppState>();
-    let request = state
+    let request = app
+        .state::<AppState>()
         .exit
-        .request(ExitKind::Restart)
+        .request_restart(crate::lifecycle::PreparedUpdate { update, bytes })
         .ok_or("exit_in_progress")?;
-    state.exit.set_update(
-        request.id,
-        crate::lifecycle::PreparedUpdate { update, bytes },
-    );
     announce(app);
+    watch_webview(app.clone(), request.id, Phase::Review);
     Ok(request)
 }
