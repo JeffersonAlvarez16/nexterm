@@ -190,7 +190,7 @@ impl Handler for SshClientHandler {
                         }
                         Ok(HostKeyVerificationResponse::AcceptAndSave) => {
                             // Save a plain key pin, never a CA or certificate.
-                            verifier.save_pin(&presented.public_key(), &status)?;
+                            verifier.save_pin(presented, &status)?;
                             Ok(true)
                         }
                         Ok(HostKeyVerificationResponse::Reject) => Ok(false),

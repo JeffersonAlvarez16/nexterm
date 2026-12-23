@@ -90,7 +90,7 @@ fn explicit_consent_persists_and_only_the_own_list_is_used_until_access_returns(
     let mut verifier = load(&restarted).unwrap();
     let unknown = verifier.verify(&first).unwrap();
     assert!(matches!(unknown, HostKeyStatus::Unknown { .. }));
-    verifier.save_pin(&first.public_key(), &unknown).unwrap();
+    verifier.save_pin(&first, &unknown).unwrap();
     let saved = std::fs::read_to_string(own).unwrap();
     restarted.accept().unwrap();
     assert_eq!(std::fs::read_to_string(own).unwrap(), saved);
@@ -102,7 +102,7 @@ fn explicit_consent_persists_and_only_the_own_list_is_used_until_access_returns(
     ));
     let changed = verifier.verify(&second).unwrap();
     assert!(matches!(changed, HostKeyStatus::Changed { .. }));
-    verifier.save_pin(&second.public_key(), &changed).unwrap();
+    verifier.save_pin(&second, &changed).unwrap();
     assert!(!std::fs::read_to_string(own)
         .unwrap()
         .contains(&first.public_key().to_openssh().unwrap()));
@@ -173,7 +173,7 @@ fn readable_or_missing_user_file_wins_over_an_existing_own_list() {
     let mut verifier = load(&files).unwrap();
     let unknown = verifier.verify(&second).unwrap();
     assert!(matches!(unknown, HostKeyStatus::Unknown { .. }));
-    verifier.save_pin(&second.public_key(), &unknown).unwrap();
+    verifier.save_pin(&second, &unknown).unwrap();
     assert_eq!(std::fs::read_to_string(&files.user).unwrap(), own_pin);
     assert_eq!(std::fs::read_to_string(own).unwrap(), own_pin);
 }
@@ -199,14 +199,14 @@ fn unreadable_or_unwritable_own_list_fails_closed() {
         )
     );
     assert!(files.accept().is_err());
-    assert!(verifier.save_pin(&first.public_key(), &unknown).is_err());
+    assert!(verifier.save_pin(&first, &unknown).is_err());
     std::fs::remove_file(own.with_extension("denied")).unwrap();
 
     let permissions = std::fs::metadata(own).unwrap().permissions();
     let mut readonly = permissions.clone();
     readonly.set_readonly(true);
     std::fs::set_permissions(own, readonly).unwrap();
-    let result = verifier.save_pin(&first.public_key(), &unknown);
+    let result = verifier.save_pin(&first, &unknown);
     std::fs::set_permissions(own, permissions).unwrap();
     assert!(result.unwrap_err().to_string().contains("read-only"));
     assert_eq!(std::fs::read_to_string(own).unwrap(), "");
@@ -214,4 +214,23 @@ fn unreadable_or_unwritable_own_list_fails_closed() {
         std::fs::read_to_string(&files.user).unwrap(),
         "# blocked list\n"
     );
+}
+
+#[test]
+fn revocation_added_during_confirmation_prevents_saving() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = store(dir.path());
+    std::fs::write(files.user.with_extension("denied"), "").unwrap();
+    files.accept().unwrap();
+    let own = files.own.clone().unwrap();
+    let presented = key();
+    let mut verifier = load(&files).unwrap();
+    let status = verifier.verify(&presented).unwrap();
+    let revoked = format!(
+        "@revoked server {}\n",
+        presented.public_key().to_openssh().unwrap()
+    );
+    std::fs::write(&own, &revoked).unwrap();
+    assert!(verifier.save_pin(&presented, &status).is_err());
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), revoked);
 }

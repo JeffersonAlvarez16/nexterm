@@ -399,6 +399,18 @@ describe("ConnectionDialog — key passphrase", () => {
     expect(queuedCredentials()).toEqual([[{ userId: expect.any(String), value: "s3cret", type: "passphrase" }]]);
   });
 
+  it("offers no retry while another user is being tested", async () => {
+    mockTauriInvoke.mockRejectedValueOnce(new Error("Your user cannot read the OpenSSH known hosts file: fixture"));
+    await act(async () => { fireEvent.click(screen.getByTitle("connection.testUser")); });
+    await act(async () => { fireEvent.click(screen.getByText("connection.useOwnKnownHosts")); });
+    expect(screen.getByText("connection.retryKnownHosts")).toBeVisible();
+    fireEvent.click(screen.getByText("connection.addUser"));
+    fireEvent.change(screen.getAllByLabelText("connection.username")[1]!, { target: { value: "dev2" } });
+    mockTauriInvoke.mockImplementation(() => new Promise(() => {}));
+    fireEvent.click(screen.getByTitle("connection.testUser"));
+    expect(screen.queryByText("connection.retryKnownHosts")).toBeNull();
+  });
+
   it("does not reuse a typed password as the key passphrase", async () => {
     fireEvent.change(screen.getByPlaceholderText("connection.passwordPlaceholder"), {
       target: { value: "server-password" },

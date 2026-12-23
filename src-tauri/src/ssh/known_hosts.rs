@@ -604,7 +604,7 @@ impl HostVerifier {
 
     pub(super) fn save_pin(
         &self,
-        key: &PublicKey,
+        presented: &PublicKeyOrCertificate,
         status: &HostKeyStatus,
     ) -> Result<(), russh::Error> {
         let replace = match status {
@@ -627,7 +627,19 @@ impl HostVerifier {
                 "The active known_hosts list changed; reconnect to verify the host again",
             ));
         }
-        let entry = host_key_entry(&self.host, self.port, key);
+        // The own list may have gained a revocation while the user was deciding.
+        if source == Source::Own
+            && is_revoked(
+                &parse_known_hosts_str(&contents),
+                &self.host,
+                self.port,
+                presented,
+            )
+            .map_err(refusal_error)?
+        {
+            return Err(refusal_error("Host key or its signing CA is revoked"));
+        }
+        let entry = host_key_entry(&self.host, self.port, &presented.public_key());
         if source == Source::Own {
             let path = self
                 .files

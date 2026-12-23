@@ -19,3 +19,4 @@ A Windows user cannot read their OpenSSH known hosts file (access denied on read
 
 ## Log
 - L1 (user, verbatim): "Certificacion: AppError: Could not read known_hosts: Acceso denegado. (os error 5)" and later "pero no tiene que pedir administrador". `takeown` without elevation, `icacls` and `Rename-Item` were all denied.
+- L2 (review of 3553c06): fixed the concurrent retry in the connection dialog and a revocation added to the own list while the fingerprint is being confirmed. Not changed, by decision: the dialog's retry uses the current form, like its Test button; the presence of the own list is the stored consent, because whoever can write in the app data folder could also forge a separate mark.
