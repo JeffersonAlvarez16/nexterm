@@ -566,6 +566,7 @@ mr0wgcTcPXfyIfsFi3SUAq3beD6lLzcj5sAYNM2HBXirQN9XhBDitw==
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "Windows reports this case as NotFound")]
     fn reports_read_error_when_a_parent_component_is_not_a_directory() {
         let (_dir, parent) = write_key("file", "not a directory");
         let path = parent.join("key");

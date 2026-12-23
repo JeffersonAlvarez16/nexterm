@@ -1127,29 +1127,34 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "HOME cannot redirect known_hosts on Windows")]
     fn stored_auth_uses_the_vault_snapshot_taken_before_network_io() {
         run_isolated_loopback("snapshot");
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "HOME cannot redirect known_hosts on Windows")]
     fn typed_bastion_secret_is_stored_before_the_target_tunnel() {
         run_isolated_loopback("accepted");
         run_isolated_loopback("accepted-passphrase");
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "HOME cannot redirect known_hosts on Windows")]
     fn rejected_or_unreachable_bastion_preserves_the_stored_secret() {
         run_isolated_loopback("rejected");
         run_isolated_loopback("unreachable");
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "HOME cannot redirect known_hosts on Windows")]
     fn accepted_bastion_cannot_overwrite_a_newer_secret_or_changed_profile() {
         run_isolated_loopback("newer");
         run_isolated_loopback("changed");
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "HOME cannot redirect known_hosts on Windows")]
     fn cancellation_during_bastion_auth_keeps_the_stored_secret() {
         run_isolated_loopback("cancelled");
     }
