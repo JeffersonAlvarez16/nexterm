@@ -2,7 +2,7 @@
 // TDD test for the host-key-type-changed security vulnerability fix.
 
 import { describe, it, expect, vi, beforeAll } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { HostKeyDialog } from "./HostKeyDialog";
 import type { HostKeyVerificationRequest } from "../../lib/types";
 
@@ -134,4 +134,11 @@ describe("HostKeyDialog — security button hierarchy", () => {
       ).toBeNull();
     },
   );
+});
+
+it.each([changedWithOldKeyType, changedSameKeyType, unknownRequest])("does not answer when clicking outside", (request) => {
+  const onRespond = vi.fn();
+  const { container } = render(<HostKeyDialog open request={request} onRespond={onRespond} />);
+  fireEvent.click(container.querySelector(".hk-overlay")!);
+  expect(onRespond).not.toHaveBeenCalled();
 });

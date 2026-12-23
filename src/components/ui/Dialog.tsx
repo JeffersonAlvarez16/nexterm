@@ -21,9 +21,14 @@ interface DialogProps {
         "aria-modal"?: boolean;
         /**
          * When false, the dialog only closes via the X button or a change to
-         * the open prop. Backdrop clicks and the Escape key are ignored. Default true.
+         * the open prop. The Escape key is ignored. Default true.
          */
         dismissable?: boolean;
+        /**
+         * Clicking outside closes the dialog. Only for transient surfaces such as
+         * the quick switcher: elsewhere a stray click would lose typed data.
+         */
+        closeOnBackdrop?: boolean;
 }
 
 export function Dialog({
@@ -37,8 +42,10 @@ export function Dialog({
         "aria-label": ariaLabel,
         "aria-modal": ariaModal,
         dismissable = true,
+        closeOnBackdrop = false,
 }: DialogProps) {
         const dialogRef = useRef<HTMLDialogElement>(null);
+        const pressedBackdrop = useRef(false);
 
         // Sync the `open` prop with the native <dialog> modal state.
         // Sync in the same commit: a queued native close event from a previous
@@ -129,10 +136,16 @@ export function Dialog({
                                         onClose();
                                 }
                         }}
+                        onMouseDown={(e) => {
+                                pressedBackdrop.current = e.target === e.currentTarget;
+                        }}
                         onClick={(e) => {
-                                // Close on backdrop click, unless dismissal is disabled.
+                                // Selecting text and releasing outside also reports a click
+                                // on the dialog: require the press to start there too.
                                 if (
                                         dismissable &&
+                                        closeOnBackdrop &&
+                                        pressedBackdrop.current &&
                                         e.target === dialogRef.current
                                 ) {
                                         onClose();

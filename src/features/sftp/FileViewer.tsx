@@ -117,7 +117,6 @@ function renderLineWithMatches(
 
 export function FileViewer({ file, loading, error, onClose, onLoadFullFile }: FileViewerProps) {
   const { t } = useI18n();
-  const overlayRef = useRef<HTMLDivElement>(null);
   const parentRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
@@ -267,13 +266,6 @@ export function FileViewer({ file, loading, error, onClose, onLoadFullFile }: Fi
     }
   }, [file?.content]);
 
-  // ── Close on overlay click ──────────────────────────
-  const handleOverlayClick = (e: React.MouseEvent) => {
-    if (e.target === overlayRef.current) {
-      onClose();
-    }
-  };
-
   // ── Determine error variant ─────────────────────────
   const errorVariant = error
     ? isBinaryError(error)
@@ -289,12 +281,10 @@ export function FileViewer({ file, loading, error, onClose, onLoadFullFile }: Fi
 
   return (
     <div
-      ref={overlayRef}
       className="file-viewer-overlay"
       role="dialog"
       aria-modal="true"
       aria-label={file?.fileName ?? t("viewer.loading")}
-      onClick={handleOverlayClick}
     >
       <div className="file-viewer-modal">
         {/* ── Header ── */}

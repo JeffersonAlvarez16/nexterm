@@ -121,8 +121,8 @@ export function HostKeyDialog({ open, request, onRespond }: HostKeyDialogProps) 
   // ─── CHANGED (different key type): Dangerous — key type AND fingerprint differ ──
   if (isChanged && request.status.type === "changed" && request.status.oldKeyType) {
     return (
-      <div className="hk-overlay" onClick={() => onRespond("reject")}>
-        <div className="hk-modal hk-modal-danger" role="alertdialog" {...modal} onClick={(e) => e.stopPropagation()}>
+      <div className="hk-overlay">
+        <div className="hk-modal hk-modal-danger" role="alertdialog" {...modal}>
           {/* Header */}
           <div className="hk-header hk-header-danger">
             <div className="hk-header-icon hk-icon-danger">
@@ -197,8 +197,8 @@ export function HostKeyDialog({ open, request, onRespond }: HostKeyDialogProps) 
   // ─── CHANGED (same key type): Dangerous fingerprint change ──
   if (isChanged && request.status.type === "changed") {
     return (
-      <div className="hk-overlay" onClick={() => onRespond("reject")}>
-        <div className="hk-modal hk-modal-danger" role="alertdialog" {...modal} onClick={(e) => e.stopPropagation()}>
+      <div className="hk-overlay">
+        <div className="hk-modal hk-modal-danger" role="alertdialog" {...modal}>
           {/* Header */}
           <div className="hk-header hk-header-danger">
             <div className="hk-header-icon hk-icon-danger">
@@ -268,8 +268,8 @@ export function HostKeyDialog({ open, request, onRespond }: HostKeyDialogProps) 
 
   // ─── UNKNOWN: Friendly first-connection flow ────────
   return (
-    <div className="hk-overlay" onClick={() => onRespond("reject")}>
-      <div className="hk-modal" role="dialog" {...modal} onClick={(e) => e.stopPropagation()}>
+    <div className="hk-overlay">
+      <div className="hk-modal" role="dialog" {...modal}>
         {/* Header */}
         <div className="hk-header">
           <div className="hk-header-icon hk-icon-accent">
