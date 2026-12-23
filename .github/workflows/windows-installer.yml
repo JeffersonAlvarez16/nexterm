@@ -1,0 +1,121 @@
+# Builds the Windows installers without publishing a release: the result is an
+# artifact of the run. Releases still come from release.yml.
+#
+# The installers are not code-signed, so SmartScreen warns on first launch.
+name: Windows installer
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/windows-installer.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    name: Build and try the installer
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.5.2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # Updater artifacts need the private updater key, which only releases use.
+      - name: Build installers
+        shell: bash
+        run: pnpm tauri build --bundles nsis,msi --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      - name: Collect installers
+        shell: bash
+        run: |
+          mkdir out
+          cp src-tauri/target/release/bundle/nsis/*.exe src-tauri/target/release/bundle/msi/*.msi out/
+          cd out && sha256sum *.exe *.msi | tee SHA256SUMS.txt
+
+      - name: Upload installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexterm-windows-x64
+          path: out
+          if-no-files-found: error
+
+      - name: Install, open and uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $setup = (Get-ChildItem out/*.exe)[0].FullName
+          $p = Start-Process $setup -ArgumentList "/S" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "installer exit code $($p.ExitCode)" }
+          $dir = Join-Path $env:LOCALAPPDATA "NexTerm"
+          Get-ChildItem $dir | Format-Table Name, Length
+          foreach ($name in "nexterm.exe", "nexterm-mcp.exe") {
+            if (-not (Test-Path (Join-Path $dir $name))) { throw "$name was not installed" }
+          }
+          $app = Start-Process (Join-Path $dir "nexterm.exe") -PassThru
+          Start-Sleep 20
+          $app.Refresh()
+          if ($app.HasExited) { throw "the app closed by itself with code $($app.ExitCode)" }
+          if ($app.MainWindowHandle -eq 0) { throw "the app has no window" }
+          "Window: $($app.MainWindowTitle)"
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $image = New-Object System.Drawing.Bitmap $area.Width, $area.Height
+          [System.Drawing.Graphics]::FromImage($image).CopyFromScreen(0, 0, 0, 0, $image.Size)
+          New-Item -ItemType Directory shot | Out-Null
+          $image.Save((Join-Path $PWD "shot/nexterm.png"))
+          Stop-Process -Id $app.Id -Force
+          Start-Sleep 3
+          Start-Process (Join-Path $dir "uninstall.exe") -ArgumentList "/S" -Wait
+          Start-Sleep 5
+          if (Test-Path (Join-Path $dir "nexterm.exe")) { throw "uninstall left the app behind" }
+
+      - name: Upload screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-screenshot
+          path: shot
+          if-no-files-found: ignore
+
+  tests:
+    name: Rust tests on Windows
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: src-tauri
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Tests
+        run: cargo test --no-fail-fast
