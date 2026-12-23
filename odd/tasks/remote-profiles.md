@@ -16,11 +16,11 @@ The linked phone (Jarvis) must list every saved NexTerm profile, not only the co
 ## Contract (wire version 1, new operations)
 Phone request, first page: `{"type":"request","rid":"p1","op":"profiles.list"}`. Next pages add `"params":{"cursor":"<next>"}`.
 
-Response: `{"type":"response","rid":"p1","result":{"locked":false,"next":null,"profiles":[{"id":"70533dda-8e87-40ab-a78c-356d9875f08a","profileLabel":"Build box","user":"deploy","host":"build.example","port":22,"production":false,"protected":true,"connected":false}]}}`
+Response: `{"type":"response","rid":"p1","result":{"locked":false,"next":null,"profiles":[{"id":"70533dda-8e87-40ab-a78c-356d9875f08a","profileLabel":"Build box","user":"deploy","host":"build.example","port":22,"production":false,"protected":true,"connected":false,"sessions":[]}]}}`
 
 - One row per saved profile and user, in the desktop's order. At most 50 rows per page and within the JSON frame limit. `next` is `null` on the last page or an opaque string of at most 128 characters. A cursor that no longer applies answers `INVALID_PARAMS`: the phone starts again from the first page.
 - `id` is an opaque UUID per device and enablement epoch, stable while profile, user, host, port and environment do not change. It is not a session alias: other operations answer `FORBIDDEN` to it.
-- `profileLabel`, `host` and `user` have at most 128 Unicode scalar values. `production` and `protected` mean the same as in `sessions.list`. `connected` is true when that profile and user have a live session. `locked` is the vault state. Every member is always present.
+- `profileLabel`, `host` and `user` have at most 128 Unicode scalar values. `production` and `protected` mean the same as in `sessions.list`. `connected` is true when that profile and user have a live session. `sessions` lists the `sessions.list` aliases of those live sessions, at most 8, and is empty when `connected` is false: the phone uses it to show each connection once, with its user. `locked` is the vault state. Every member is always present.
 
 Open: `{"type":"request","rid":"o1","op":"session.open","params":{"profile":"<id>"}}`. Success: `{"type":"response","rid":"o1","result":{"session":{…one sessions.list row…}}}`. If that profile and user already have a live session, it returns that one.
 
@@ -36,3 +36,4 @@ Open: `{"type":"request","rid":"o1","op":"session.open","params":{"profile":"<id
 - L1 (user, verbatim): "hay otro error ak vuncular nbextern remoto no le carga todos los perfiles y conexiones sino solo las abiertas y eso esta mal"
 - L2 (user decisions): open closed profiles from the phone: "Sí, con huella en el teléfono"; production and unclassified: "Abrirlos igual, con aviso y huella"; changing Jarvis: "Sí, en una rama aparte". This supersedes the "no new target connections" and "no usernames" limits of docs/REMOTE_CONTROL.md.
 - L3 (decision, conservative reading of S5): a keyboard-interactive server always answers `NEEDS_DESKTOP` with `mfa`, even when it only asks for the saved password.
+- L4 (decision): profile rows carry `sessions` so the phone can match a connected session with its profile and user instead of guessing by name or showing it twice.
