@@ -1,6 +1,7 @@
 // components/ui/Toaster.tsx — Bottom-right toast stack
 
 import { useLayoutEffect, useRef } from "react";
+import { ConnectionErrorMessage } from "../../features/connection/ConnectionErrorMessage";
 import { useToastStore } from "../../stores/toastStore";
 import { useI18n } from "../../lib/i18n";
 
@@ -29,12 +30,20 @@ export function Toaster() {
         >
           <div className="toast-message">
             <span>{toast.message}</span>
-            {toast.diagnostic && (
+            {toast.diagnostic && (toast.retryConnection ? (
+              <ConnectionErrorMessage
+                message={toast.diagnostic}
+                onRetry={() => {
+                  dismissToast(toast.id);
+                  void toast.retryConnection?.();
+                }}
+              />
+            ) : (
               <details>
                 <summary>{t("connection.errorDetails")}</summary>
                 <span>{toast.diagnostic}</span>
               </details>
-            )}
+            ))}
           </div>
           <button
             type="button"

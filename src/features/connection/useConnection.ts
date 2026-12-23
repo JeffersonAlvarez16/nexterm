@@ -12,7 +12,7 @@ import { useToastStore } from "../../stores/toastStore";
 import { useTerminal } from "../terminal/useTerminal";
 import { useI18n } from "../../lib/i18n";
 import { normalizeStartupCommands } from "./startupCommands";
-import { connectionErrorLabel } from "./ConnectionErrorMessage";
+import { connectionErrorLabel, knownHostsPermissionPath } from "./ConnectionErrorMessage";
 import { targetFromProfile, sameConnectionTarget, type ConnectDestination, type ExpectedConnectionTarget } from "./connectionTarget";
 import type {
 	ConnectionProfile,
@@ -78,6 +78,7 @@ interface ConnectionAttempt {
 	phase: "connecting" | "password" | "retryingPassword" | "cancelled";
 	finished: Promise<void>;
 	release: () => void;
+	retry: () => Promise<void>;
 	queueTimeout?: ReturnType<typeof setTimeout>;
 	sessionId?: SessionId;
 	authRequest?: AuthRequest;
@@ -363,6 +364,13 @@ export function useConnection(
 					onVaultLocked?.();
 				} else if ((err instanceof Error ? err.message : msg) === TARGET_CHANGED) {
 					notifyConnectFailure(profile, t("connection.errorTargetChanged"), msg);
+				} else if (knownHostsPermissionPath(msg)) {
+					useToastStore.getState().showToast("error", profile.name, {
+						persistent: true,
+						diagnostic: msg,
+						retryConnection: attempt.retry,
+						dedupeKey: JSON.stringify([profile.id, msg]),
+					});
 				} else if (msg.includes("Password or passphrase required")) {
 					if (!isAttemptTargetCurrent(attempt)) {
 						notifyConnectFailure(profile, t("connection.errorTargetChanged"));
@@ -401,7 +409,7 @@ export function useConnection(
 	);
 
 	const connect = useCallback(
-		async (profileId: string, password?: string, userId?: string, remember = false, destination?: ConnectDestination, displayName?: string, originalSessionId?: SessionId) => {
+		async function startConnect(profileId: string, password?: string, userId?: string, remember = false, destination?: ConnectDestination, displayName?: string, originalSessionId?: SessionId) {
 			if (originalSessionId && !useSessionStore.getState().sessions.has(originalSessionId)) return;
 			const queueKey = originalSessionId ? `session:${originalSessionId}` : `profile:${profileId}`;
 			const bastionSecret = destination?.bastionSecret;
@@ -479,8 +487,11 @@ export function useConnection(
 					? winner.bastionSecret : undefined;
 				let release!: () => void;
 				const finished = new Promise<void>((resolve) => { release = resolve; });
+				const retryDisplayName = winner.displayName;
 				const attempt: ConnectionAttempt = {
-					displayName: winner.displayName,
+					displayName: retryDisplayName,
+					// Consent retries the same login without keeping any typed secrets.
+					retry: () => startConnect(profileId, undefined, user.id, false, undefined, retryDisplayName, originalSessionId),
 					originalSessionId,
 					profile,
 					user,

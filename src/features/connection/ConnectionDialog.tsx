@@ -1309,7 +1309,7 @@ export function ConnectionDialog({
                   {testResult && testResult.tone !== "success" && (
                     <div className="cd-field-error" role="alert">
                       {connectionErrorLabel(testResult.message)
-                        ? <ConnectionErrorMessage message={testResult.message} />
+                        ? <ConnectionErrorMessage message={testResult.message} onRetry={testingUser === null ? () => { void handleTestAndSave(user.id); } : undefined} />
                         : <>{t(TEST_FAILURE_LABELS[testResult.tone])}: {testResult.message}</>}
                     </div>
                   )}

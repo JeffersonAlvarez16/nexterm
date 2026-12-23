@@ -11,6 +11,7 @@ export interface Toast {
   createdAt: number;
   persistent?: boolean;
   diagnostic?: string;
+  retryConnection?: () => Promise<void>;
   dedupeKey?: string;
 }
 
@@ -20,6 +21,7 @@ export interface ToastOptions {
   /** Do not expire automatically; the stack cap still applies. */
   persistent?: boolean;
   diagnostic?: string;
+  retryConnection?: () => Promise<void>;
   /** Replace this notice in place by identity, then move it to newest. */
   dedupeKey?: string;
 }
@@ -61,6 +63,7 @@ export const useToastStore = create<ToastStoreState>()((set, get) => ({
       id, kind, message, createdAt: Date.now(),
       ...(opts?.persistent ? { persistent: true } : {}),
       ...(opts?.diagnostic ? { diagnostic: opts.diagnostic } : {}),
+      ...(opts?.retryConnection ? { retryConnection: opts.retryConnection } : {}),
       ...(opts?.dedupeKey !== undefined ? { dedupeKey: opts.dedupeKey } : {}),
     };
 
