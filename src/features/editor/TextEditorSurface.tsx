@@ -17,7 +17,8 @@ export function TextEditorSurface({ value, label, onChange, autoFocus, readOnly 
   const [viewportHeight, setViewportHeight] = useState(768);
   const lineCount = useMemo(() => {
     let count = 1;
-    for (let at = value.indexOf("\n"); at !== -1; at = value.indexOf("\n", at + 1)) count++;
+    const breaks = /\r\n?|\n/g;
+    while (breaks.test(value)) count++;
     return count;
   }, [value]);
 

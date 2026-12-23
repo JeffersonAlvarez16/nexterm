@@ -20,6 +20,17 @@ it("keeps the line-number gutter bounded and follows the textarea scroll", () =>
   expect(gutter.textContent?.split("\n").length).toBeLessThan(100);
 });
 
+it("numbers CR, CRLF and LF as one logical line break each without changing the draft", () => {
+  const onChange = vi.fn();
+  const { container, rerender } = render(<TextEditorSurface value={"a\rb\r\nc\nd"} label="Mixed endings" onChange={onChange} />);
+  expect(screen.getByRole("textbox", { name:"Mixed endings" })).toHaveValue("a\nb\nc\nd");
+  const numbers = () => container.querySelector(".editor-gutter-line")?.textContent;
+  expect.soft(numbers()).toBe("1\n2\n3\n4");
+  rerender(<TextEditorSurface value={"a\r"} label="Mixed endings" onChange={onChange} />);
+  expect(numbers()).toBe("1\n2");
+  expect(onChange).not.toHaveBeenCalled();
+});
+
 it("keeps long logical lines unwrapped and shares the gutter row height with the textarea", () => {
   const { container } = render(<TextEditorSurface value={`${"long ".repeat(2_000)}\nsecond`} label="Wide editor" onChange={() => {}} />);
   const area = container.querySelector<HTMLElement>(".editor-content-area")!;

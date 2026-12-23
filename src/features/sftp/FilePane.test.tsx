@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { useState } from "react";
 import { I18nProvider } from "../../lib/i18n";
 import type { FileEntry } from "../../lib/types";
 import { FilePane } from "./FilePane";
@@ -89,6 +90,69 @@ describe("FilePane", () => {
         expect(scroller.scrollTop).toBe(0);
         expect(screen.getByText("file-000").closest(".sftp-row")).toHaveClass("sftp-row-focused");
         expect(screen.queryByText("file-299")).toBeNull();
+    });
+
+    it("reveals a previously visible focused row after sorting or refreshing without following it after manual scrolling", () => {
+        const files = Array.from({ length: 300 }, (_, i) => entry(`f${String(i).padStart(3, "0")}`));
+        const onSelectionChange = vi.fn();
+        const onFileAction = vi.fn();
+        const view = (entries: FileEntry[], loading = false) => <I18nProvider>
+            <FilePane source="local" path="/remote" entries={entries} loading={loading} error={null}
+                onNavigate={vi.fn()} onNavigateUp={vi.fn()} onRefresh={vi.fn()}
+                onSelectionChange={onSelectionChange} onFileAction={onFileAction} />
+        </I18nProvider>;
+        const { container, rerender } = render(view(files));
+        const scroller = container.querySelector<HTMLElement>(".sftp-table-body")!;
+        Object.defineProperties(scroller, {
+            scrollHeight: { get: () => Number(scroller.dataset.rows ?? files.length) * 28 },
+            clientHeight: { value: 240 },
+        });
+        scroller.scrollTo = vi.fn(({ top }: ScrollToOptions) => {
+            scroller.scrollTop = top ?? 0;
+            fireEvent.scroll(scroller);
+        }) as typeof scroller.scrollTo;
+        const sort = container.querySelector(".sftp-col-header.sftp-col-name")!;
+        fireEvent.click(screen.getByText("f000"));
+        fireEvent.click(sort);
+        expect.soft(scroller.scrollTop).toBe(300 * 28 - 240);
+        expect.soft(screen.queryByText("f000")?.closest(".sftp-row")).toHaveClass("sftp-row-focused");
+        fireEvent.keyDown(scroller, { key: "Enter" });
+        expect(onFileAction).toHaveBeenCalledExactlyOnceWith({ type: "open", entry: files[0] });
+
+        // A refresh can briefly replace the listing with an empty preview.
+        rerender(view(files, true));
+        scroller.scrollTop = 0;
+        fireEvent.scroll(scroller);
+        scroller.dataset.rows = "301";
+        rerender(view([...files, entry("f300")]));
+        expect.soft(scroller.scrollTop).toBe(301 * 28 - 240);
+        expect.soft(screen.queryByText("f000")?.closest(".sftp-row")).toHaveClass("sftp-row-focused");
+
+        scroller.scrollTop = 1_400;
+        fireEvent.scroll(scroller);
+        fireEvent.click(sort);
+        expect(scroller.scrollTop).toBe(1_400);
+        expect(screen.queryByText("f000")).toBeNull();
+        expect(onSelectionChange).toHaveBeenCalledExactlyOnceWith(new Set([files[0]!.path]));
+    });
+
+    it.each(["local", "remote"] as const)("starts a new selection when the %s shift-click anchor is filtered out", (source) => {
+        const files = ["a.jar", "b.txt", "c.txt", "d.txt"].map(entry);
+        const onSelection = vi.fn();
+        function Pane() {
+            const [query, setQuery] = useState("");
+            const [selected, setSelected] = useState(new Set<string>());
+            return <FilePane source={source} path="/remote" entries={files} loading={false} error={null}
+                onNavigate={vi.fn()} onNavigateUp={vi.fn()} onRefresh={vi.fn()}
+                searchMode="filter" searchQuery={query} onSearchQueryChange={setQuery}
+                selectedEntries={selected} onSelectionChange={next => { setSelected(next); onSelection(next); }} />;
+        }
+        const { container } = render(<I18nProvider><Pane /></I18nProvider>);
+        fireEvent.click(screen.getByText("a.jar"));
+        fireEvent.change(screen.getByPlaceholderText("Filter by name..."), { target: { value: ".txt" } });
+        fireEvent.click(screen.getByText("d.txt"), { shiftKey: true });
+        expect.soft(onSelection).toHaveBeenLastCalledWith(new Set([files[3]!.path]));
+        expect([...container.querySelectorAll(".sftp-row-selected .sftp-file-name")].map(row => row.textContent)).toEqual(["d.txt"]);
     });
 
     it("opens the last clicked row on Enter after clicking an archive and a regular file", () => {
