@@ -730,10 +730,12 @@ mod output_tests {
             // Start the deadline check after observing the first full batch, not
             // at send time (which would include the encrypted transport and IPC).
             assert_eq!(terminal.read_output(OUTPUT_CAP).await, redraw[..OUTPUT_CAP]);
-            let tail =
-                tokio::time::timeout(OUTPUT_INTERVAL * 2, terminal.read_output(1 + echo.len()))
-                    .await
-                    .expect("small redraw never flushed without more SSH data");
+            // Windows timers advance in steps of about 16 ms, so two intervals
+            // are not enough there on a busy machine.
+            let deadline = OUTPUT_INTERVAL * if cfg!(windows) { 10 } else { 2 };
+            let tail = tokio::time::timeout(deadline, terminal.read_output(1 + echo.len()))
+                .await
+                .expect("small redraw never flushed without more SSH data");
             assert_eq!(tail, [b"~", echo.as_slice()].concat());
             assert!(terminal.output.try_recv().is_err());
             terminal.close().await;
