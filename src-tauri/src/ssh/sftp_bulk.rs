@@ -20,9 +20,32 @@ use super::{open_sftp_stream, overwrite};
 
 const WINDOW: usize = 16;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const PROTOCOL_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_REQUEST: u64 = 32 * 1024;
 const MAX_REQUEST: u64 = 64 * 1024;
 const FOLDER_FILES: u64 = 3;
+
+pub(super) enum ReadError {
+    OversizedReply,
+    Sftp(Error),
+    Cancelled,
+    Deadline,
+    Drain,
+}
+
+impl ReadError {
+    fn download_error(self) -> AppError {
+        match self {
+            Self::OversizedReply => {
+                AppError::Sftp("Server returned more SFTP data than requested".into())
+            }
+            Self::Sftp(error) => sftp_error("Failed to read from remote file")(error),
+            Self::Cancelled => AppError::TransferCancelled,
+            Self::Deadline => AppError::Sftp("Timed out reading remote file".into()),
+            Self::Drain => AppError::Sftp("Timed out draining in-flight SFTP requests".into()),
+        }
+    }
+}
 
 pub(super) struct BulkSession {
     session: RawSftpSession,
@@ -41,12 +64,10 @@ fn sftp_error(operation: &str) -> impl FnOnce(Error) -> AppError + '_ {
 
 /// RawSftpSession writes to an independent queue before awaiting the response.
 /// Dropping its request futures does not stop those packets from being sent.
-async fn drain_requests(mut pending: impl Stream + Unpin) -> Result<(), AppError> {
-    tokio::time::timeout(DRAIN_TIMEOUT, async {
-        while pending.next().await.is_some() {}
-    })
-    .await
-    .map_err(|_| AppError::Sftp("Timed out draining in-flight SFTP requests".into()))
+async fn drain_requests(mut pending: impl Stream + Unpin, limit: Duration) -> Result<(), AppError> {
+    tokio::time::timeout(limit, async { while pending.next().await.is_some() {} })
+        .await
+        .map_err(|_| AppError::Sftp("Timed out draining in-flight SFTP requests".into()))
 }
 
 impl BulkSession {
@@ -79,7 +100,7 @@ impl BulkSession {
             .init()
             .await
             .map_err(sftp_error("Failed to initialize SFTP transfer channel"))?;
-        session.set_timeout(30);
+        session.set_timeout(PROTOCOL_TIMEOUT_SECS);
         let mut limits = Limits::default();
         let mut packet_len = None;
         if version
@@ -182,20 +203,19 @@ impl BulkSession {
         &self,
         handle: &SftpHandle,
         start: u64,
+        len: u32,
         stop: &CancellationToken,
-    ) -> Result<Vec<u8>, AppError> {
+    ) -> Result<Vec<u8>, ReadError> {
         let mut data = Vec::new();
-        while data.len() < self.read_len as usize && !stop.is_cancelled() {
-            let remaining = self.read_len - data.len() as u32;
+        while data.len() < len as usize && !stop.is_cancelled() {
+            let remaining = len - data.len() as u32;
             match self
                 .session
                 .read(handle, start + data.len() as u64, remaining)
                 .await
             {
                 Ok(response) if response.data.len() > remaining as usize => {
-                    return Err(AppError::Sftp(
-                        "Server returned more SFTP data than requested".into(),
-                    ));
+                    return Err(ReadError::OversizedReply);
                 }
                 Ok(response) if response.data.is_empty() => break,
                 Ok(response) if data.is_empty() && response.data.len() == remaining as usize => {
@@ -203,10 +223,70 @@ impl BulkSession {
                 }
                 Ok(response) => data.extend_from_slice(&response.data),
                 Err(Error::Status(status)) if status.status_code == StatusCode::Eof => break,
-                Err(error) => return Err(sftp_error("Failed to read from remote file")(error)),
+                Err(error) => return Err(ReadError::Sftp(error)),
             }
         }
         Ok(data)
+    }
+
+    /// Read exactly the stamped size and probe EOF, without speculative reads
+    /// beyond that size. The ordered bounded window shares short-read handling
+    /// with downloads without changing their growth/EOF policy.
+    pub(super) async fn verify_read(
+        &self,
+        handle: &SftpHandle,
+        size: usize,
+        deadline: tokio::time::Instant,
+        cancel: &CancellationToken,
+        mut accept: impl FnMut(usize, &[u8]) -> bool,
+    ) -> Result<bool, ReadError> {
+        let stop = cancel.child_token();
+        let mut pending = FuturesOrdered::new();
+        let result = async {
+            let mut next = 0;
+            let mut consumed = 0;
+            while consumed < size {
+                while next < size && pending.len() < WINDOW && !stop.is_cancelled() {
+                    let len = (size - next).min(self.read_len as usize);
+                    pending.push_back(self.read_range(handle, next as u64, len as u32, &stop));
+                    next += len;
+                }
+                let data = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Err(ReadError::Cancelled),
+                    _ = tokio::time::sleep_until(deadline) => return Err(ReadError::Deadline),
+                    data = pending.next() => data.expect("bytes remaining in verification window")?,
+                };
+                let expected = (size - consumed).min(self.read_len as usize);
+                if data.len() != expected || !accept(consumed, &data) {
+                    return Ok(false);
+                }
+                consumed += expected;
+            }
+            Ok(true)
+        }
+        .await;
+        stop.cancel();
+        // A verifier may close the handle and inspect/restore the same path
+        // next. Wait for each issued READ's full protocol reply budget.
+        drain_requests(pending, Duration::from_secs(PROTOCOL_TIMEOUT_SECS))
+            .await
+            .map_err(|_| ReadError::Drain)?;
+        if !result? {
+            return Ok(false);
+        }
+        if cancel.is_cancelled() {
+            return Err(ReadError::Cancelled);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ReadError::Deadline);
+        }
+        // Once sent, wait for this read's bounded protocol reply before CLOSE.
+        match self.session.read(handle, size as u64, 1).await {
+            Err(Error::Status(status)) if status.status_code == StatusCode::Eof => Ok(true),
+            Err(error) => Err(ReadError::Sftp(error)),
+            Ok(_) => Ok(false),
+        }
     }
 
     pub(super) async fn download(
@@ -231,13 +311,13 @@ impl BulkSession {
             let mut end = first_ranges * step;
             loop {
                 while !stop.is_cancelled() && next < end && pending.len() < WINDOW {
-                    pending.push_back(self.read_range(handle, next, &stop));
+                    pending.push_back(self.read_range(handle, next, self.read_len, &stop));
                     next += step;
                 }
                 let data = tokio::select! {
                     biased;
                     _ = stop.cancelled() => return Err(AppError::TransferCancelled),
-                    data = pending.next() => data.transpose()?,
+                    data = pending.next() => data.transpose().map_err(ReadError::download_error)?,
                 };
                 let Some(data) = data else {
                     // The file grew beyond the original estimate.
@@ -263,7 +343,7 @@ impl BulkSession {
         // Even on EOF some speculative reads can be pending. Do not start
         // more requests (including short-read retries) during the drain.
         stop.cancel();
-        drain_requests(pending).await.and(result)
+        drain_requests(pending, DRAIN_TIMEOUT).await.and(result)
     }
 
     async fn write_chunk(
@@ -278,12 +358,36 @@ impl BulkSession {
         if stop.is_cancelled() {
             return Ok(0);
         }
-        let n = data.len() as u64;
-        self.session
-            .write(handle, offset, data)
+        self.write_confirmed(handle, offset, data)
             .await
-            .map_err(sftp_error("Failed to write to remote file"))?;
+            .map_err(sftp_error("Failed to write to remote file"))
+    }
+
+    // Unlike AsyncWrite::write on a high-level SFTP file, this awaits the
+    // WRITE status, not just enqueueing the request. Callers can count the
+    // bytes (or check the file's contents) only after this succeeds.
+    pub(super) async fn write_confirmed(
+        &self,
+        handle: &SftpHandle,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<u64, Error> {
+        let n = data.len() as u64;
+        self.session.write(handle, offset, data).await?;
         Ok(n)
+    }
+
+    pub(super) fn read_len(&self) -> u32 {
+        self.read_len
+    }
+
+    pub(super) fn write_len(&self, handle: &SftpHandle) -> usize {
+        (self.write_len as u64)
+            .min(
+                self.write_packet_budget
+                    .saturating_sub(handle.as_bytes().len() as u64),
+            )
+            .max(1) as usize
     }
 
     pub(super) async fn upload(
@@ -293,12 +397,7 @@ impl BulkSession {
         cancel: &CancellationToken,
         progress: impl Fn(u64),
     ) -> Result<u64, AppError> {
-        let len = (self.write_len as u64)
-            .min(
-                self.write_packet_budget
-                    .saturating_sub(handle.as_bytes().len() as u64),
-            )
-            .max(1) as usize;
+        let len = self.write_len(handle);
         let stop = cancel.child_token();
         let mut pending = FuturesUnordered::new();
         let result = async {
@@ -328,7 +427,7 @@ impl BulkSession {
         }
         .await;
         stop.cancel();
-        drain_requests(pending).await.and(result)
+        drain_requests(pending, DRAIN_TIMEOUT).await.and(result)
     }
 }
 
@@ -387,6 +486,60 @@ mod tests {
             },
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn verification_waits_for_a_late_read_reply_before_close() {
+        let (stream, mut peer) = tokio::io::duplex(128 * 1024);
+        let client = async {
+            let bulk = BulkSession::initialize(stream).await.unwrap();
+            let handle = bulk.open("file", OpenFlags::READ).await.unwrap();
+            let result = bulk
+                .verify_read(
+                    &handle,
+                    2 * DEFAULT_REQUEST as usize,
+                    tokio::time::Instant::now() + Duration::from_secs(10),
+                    &CancellationToken::new(),
+                    |_, _| false,
+                )
+                .await;
+            bulk.finish(handle, false).await.unwrap();
+            assert!(matches!(result, Ok(false)));
+        };
+        let server = async {
+            init_and_open(&mut peer, OpenFlags::READ).await;
+            let Packet::Read(first) = request(&mut peer).await else {
+                panic!("expected READ")
+            };
+            let Packet::Read(second) = request(&mut peer).await else {
+                panic!("expected READ")
+            };
+            reply(
+                &mut peer,
+                103,
+                Data {
+                    id: first.id,
+                    data: vec![0; first.len as usize],
+                },
+            )
+            .await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(2200), request(&mut peer))
+                    .await
+                    .is_err(),
+                "CLOSE was sent while a verification READ was pending"
+            );
+            status(&mut peer, second.id, StatusCode::Eof).await;
+            let Packet::Close(close) = request(&mut peer).await else {
+                panic!("expected CLOSE")
+            };
+            status(&mut peer, close.id, StatusCode::Ok).await;
+        };
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(client, server);
+        })
+        .await
+        .unwrap();
     }
 
     fn fixture() -> Vec<u8> {

@@ -219,6 +219,7 @@ export function nextRowClickSelection(
     const lastName = remoteEntryName(directory, lastSelected);
     const lastIdx = sortedEntries.findIndex((e) => isCompact(e) ? e[0] === lastName : e.path === lastSelected);
     const curIdx = sortedEntries.findIndex((e) => isCompact(e) ? e[0] === entry.name : e.path === entry.path);
+    if (lastIdx < 0 || curIdx < 0) return new Set([entry.path]);
     const [start, end] =
       lastIdx < curIdx ? [lastIdx, curIdx] : [curIdx, lastIdx];
     const next = new Set(selectedEntries);

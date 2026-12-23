@@ -670,6 +670,7 @@ async fn connect_profile(
     // When the SSH handler's `disconnected()` fires, we update session state
     // and notify the frontend so the UI doesn't stay stuck in "connected".
     let sessions_arc = Arc::clone(&state.sessions);
+    let archives = state.archives.clone();
     let on_event_disconnect = on_event.clone();
     tokio::spawn(async move {
         match channels.disconnect_rx.await {
@@ -686,6 +687,9 @@ async fn connect_profile(
                     session.state = SessionState::Disconnected;
                     session.ssh_handle.take(); // Drop the dead SSH handle
                 }
+
+                drop(sessions);
+                archives.close_session(session_id).await;
 
                 // Notify frontend
                 let _ = on_event_disconnect.send(SessionStateEvent::StateChanged {
@@ -727,6 +731,7 @@ pub async fn disconnect(
         .remove(&session_id)
         .ok_or(AppError::SessionNotFound(session_id))?;
 
+    state.archives.close_session(session_id).await;
     session::disconnect(&mut handle).await?;
 
     tracing::info!("Session {session_id} disconnected");

@@ -20,6 +20,8 @@ export type DocKey = string;
 
 export interface EditorDoc {
   key: DocKey;
+  /** Opaque identity for this open buffer, never its path or contents. */
+  exitId: string;
   sessionId: SessionId;
   source: DocSource;
   path: string;
@@ -96,6 +98,7 @@ export const useEditorStore = create<EditorStoreState>()((set, get) => ({
 
     const newDoc: EditorDoc = {
       key,
+      exitId: crypto.randomUUID(),
       sessionId,
       source,
       path,

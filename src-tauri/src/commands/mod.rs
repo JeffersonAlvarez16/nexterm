@@ -5,6 +5,8 @@
 
 #[cfg(all(desktop, target_os = "macos"))]
 pub(crate) mod agent;
+pub(crate) mod app;
+pub mod archive;
 pub mod connection;
 pub mod docker;
 pub mod edit_hash;

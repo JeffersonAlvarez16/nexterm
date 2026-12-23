@@ -1,9 +1,8 @@
 // features/sftp/RemoteEditCoordinator.tsx — Coordinates remote temp-file edits
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Channel } from "@tauri-apps/api/core";
-import { getCurrentWindow } from "@tauri-apps/api/window";
-import { readTextFile, stat } from "@tauri-apps/plugin-fs";
+import { readTextFile } from "@tauri-apps/plugin-fs";
 import { Dialog } from "../../components/ui/Dialog";
 import { Button } from "../../components/ui/Button";
 import { useI18n } from "../../lib/i18n";
@@ -11,47 +10,19 @@ import { tauriInvoke } from "../../lib/tauri";
 import type { FileContent, TransferEvent } from "../../lib/types";
 import { useRemoteEditStore } from "../../stores/remoteEditStore";
 import { RemoteDiffModal } from "./RemoteDiffModal";
-
-function normalizeMtime(value: unknown): number | null {
-  if (typeof value === "number") return value;
-  if (typeof value === "string") {
-    const parsed = Date.parse(value);
-    return Number.isNaN(parsed) ? null : parsed;
-  }
-  if (value instanceof Date) {
-    return value.getTime();
-  }
-  return null;
-}
-
-async function readLocalVersion(path: string) {
-  const { mtime, size, birthtime, dev, ino } = await stat(path);
-  const hash = await tauriInvoke<string>("edit_temp_file_sha256", { path });
-  const modified = normalizeMtime(mtime);
-  // Compare contents as well as metadata: editors can preserve either one.
-  return {
-    mtime: modified,
-    key: JSON.stringify([modified, size, normalizeMtime(birthtime), dev, ino, hash]),
-  };
-}
+import { readLocalVersion } from "./externalVersion";
+import { useAppExit } from "../lifecycle/exitModel";
 
 export function RemoteEditCoordinator() {
   const { t } = useI18n();
   const sessions = useRemoteEditStore((state) => state.sessions);
   const promptSessionId = useRemoteEditStore((state) => state.promptSessionId);
-  const closingRequested = useRemoteEditStore((state) => state.closingRequested);
+  const appExitPending = useAppExit((state) => state.snapshot !== null);
   const setPromptSessionId = useRemoteEditStore((state) => state.setPromptSessionId);
   const markDirty = useRemoteEditStore((state) => state.markDirty);
   const markSyncing = useRemoteEditStore((state) => state.markSyncing);
   const markSynced = useRemoteEditStore((state) => state.markSynced);
   const updateMtime = useRemoteEditStore((state) => state.updateMtime);
-  const requestCloseProtection = useRemoteEditStore(
-    (state) => state.requestCloseProtection,
-  );
-  const clearCloseProtection = useRemoteEditStore(
-    (state) => state.clearCloseProtection,
-  );
-
   const [actionError, setActionError] = useState<string | null>(null);
   const [diffData, setDiffData] = useState<{
     originalText: string;
@@ -59,10 +30,8 @@ export function RemoteEditCoordinator() {
     fileName: string;
   } | null>(null);
   const [loadingDiff, setLoadingDiff] = useState(false);
-  const knownVersions = useRef(new Map<string, string>());
 
-  const sessionList = useMemo(() => Object.values(sessions), [sessions]);
-  const promptSession = promptSessionId ? sessions[promptSessionId] : null;
+  const promptSession = promptSessionId ? sessions[promptSessionId] ?? null : null;
 
   useEffect(() => {
     setActionError(null);
@@ -74,10 +43,6 @@ export function RemoteEditCoordinator() {
     const pendingPaths = new Set<string>();
     const poll = () => {
       const currentSessions = Object.values(useRemoteEditStore.getState().sessions);
-      const currentPaths = new Set(currentSessions.map((session) => session.localPath));
-      for (const path of knownVersions.current.keys()) {
-        if (!currentPaths.has(path)) knownVersions.current.delete(path);
-      }
       for (const session of currentSessions) {
         if (session.syncing || session.dirty || pendingPaths.has(session.localPath)) continue;
         pendingPaths.add(session.localPath);
@@ -85,15 +50,14 @@ export function RemoteEditCoordinator() {
           .then((version) => {
             // Ignore a read started before the session was removed, edited, or synced.
             if (!active || useRemoteEditStore.getState().sessions[session.id] !== session) return;
-            const known = knownVersions.current.get(session.localPath);
+            const known = session.knownVersion;
             const changed = known !== undefined
               ? version.key !== known
               : session.lastKnownMtime !== null && version.mtime !== session.lastKnownMtime;
             if (changed) {
               markDirty(session.id);
             } else if (known === undefined) {
-              knownVersions.current.set(session.localPath, version.key);
-              updateMtime(session.id, version.mtime);
+              updateMtime(session.id, version.mtime, version.key);
             }
           })
           .catch(() => {
@@ -113,56 +77,6 @@ export function RemoteEditCoordinator() {
     };
   }, [markDirty, updateMtime]);
 
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-
-    void getCurrentWindow()
-      .onCloseRequested((event) => {
-        const hasPending = Object.values(useRemoteEditStore.getState().sessions).some(
-          (session) => session.dirty || session.syncing,
-        );
-        if (!hasPending) return;
-        event.preventDefault();
-        requestCloseProtection();
-        const nextDirty = Object.values(useRemoteEditStore.getState().sessions).find(
-          (session) => session.dirty,
-        );
-        if (nextDirty) {
-          useRemoteEditStore.getState().setPromptSessionId(nextDirty.id);
-        }
-      })
-      .then((fn) => {
-        unlisten = fn;
-      });
-
-    return () => {
-      unlisten?.();
-    };
-  }, [requestCloseProtection]);
-
-  useEffect(() => {
-    if (!closingRequested) return;
-    const nextDirty = sessionList.find((session) => session.dirty);
-    if (nextDirty) {
-      if (promptSessionId !== nextDirty.id) {
-        setPromptSessionId(nextDirty.id);
-      }
-      return;
-    }
-
-    const hasSyncing = sessionList.some((session) => session.syncing);
-    if (hasSyncing) return;
-
-    clearCloseProtection();
-    void getCurrentWindow().close();
-  }, [
-    clearCloseProtection,
-    closingRequested,
-    promptSessionId,
-    sessionList,
-    setPromptSessionId,
-  ]);
-
   const markCurrentSynced = useCallback((
     id: string,
     localPath: string,
@@ -170,14 +84,12 @@ export function RemoteEditCoordinator() {
   ) => {
     const state = useRemoteEditStore.getState();
     if (state.sessions[id]?.localPath !== localPath) return;
-    if (version) knownVersions.current.set(localPath, version.key);
-    else knownVersions.current.delete(localPath);
-    markSynced(id, version?.mtime ?? null);
+    markSynced(id, version?.mtime ?? null, version?.key);
     if (state.promptSessionId === id) setPromptSessionId(null);
   }, [markSynced, setPromptSessionId]);
 
   const handleUpload = useCallback(async () => {
-    if (!promptSession || promptSession.syncing) return;
+    if (useAppExit.getState().snapshot || !promptSession || promptSession.syncing) return;
     const { id, sessionId, localPath, remotePath } = promptSession;
     setActionError(null);
     markSyncing(id, true);
@@ -241,26 +153,19 @@ export function RemoteEditCoordinator() {
   const handleCancel = useCallback(() => {
     setActionError(null);
     setPromptSessionId(null);
-    if (closingRequested) {
-      clearCloseProtection();
-    }
-  }, [clearCloseProtection, closingRequested, setPromptSessionId]);
+  }, [setPromptSessionId]);
 
   return (
     <>
       <Dialog
-        open={promptSession !== null && diffData === null}
+        open={!appExitPending && promptSession !== null && diffData === null}
         onClose={handleCancel}
         title={t("sftp.remoteEdit.title")}
         width="540px"
       >
         {promptSession && (
           <div className="cd-stack">
-            <p>
-              {closingRequested
-                ? t("sftp.remoteEdit.closeMessage")
-                : t("sftp.remoteEdit.message", { name: promptSession.fileName })}
-            </p>
+            <p>{t("sftp.remoteEdit.message", { name: promptSession.fileName })}</p>
 
             {actionError && <div className="error-message" role="alert">{actionError}</div>}
 
@@ -288,7 +193,7 @@ export function RemoteEditCoordinator() {
         )}
       </Dialog>
 
-      {diffData && (
+      {!appExitPending && diffData && (
         <RemoteDiffModal
           open={true}
           fileName={diffData.fileName}

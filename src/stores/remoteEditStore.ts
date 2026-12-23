@@ -4,6 +4,8 @@ import { create } from "zustand";
 
 export interface RemoteEditSession {
   id: string;
+  /** Identity of this temp-file lease, not of the remote path. */
+  exitId?: string;
   sessionId: string;
   remotePath: string;
   localPath: string;
@@ -11,6 +13,8 @@ export interface RemoteEditSession {
   dirty: boolean;
   syncing: boolean;
   lastKnownMtime: number | null;
+  /** Local version last known to match the server. */
+  knownVersion?: string;
 }
 
 interface RemoteEditStoreState {
@@ -21,8 +25,8 @@ interface RemoteEditStoreState {
   removeSession: (id: string) => void;
   markDirty: (id: string) => void;
   markSyncing: (id: string, syncing: boolean) => void;
-  markSynced: (id: string, mtime: number | null) => void;
-  updateMtime: (id: string, mtime: number | null) => void;
+  markSynced: (id: string, mtime: number | null, version?: string) => void;
+  updateMtime: (id: string, mtime: number | null, version?: string) => void;
   setPromptSessionId: (id: string | null) => void;
   requestCloseProtection: () => void;
   clearCloseProtection: () => void;
@@ -38,12 +42,13 @@ export const useRemoteEditStore = create<RemoteEditStoreState>((set) => ({
   closingRequested: false,
 
   upsertSession: (session) =>
-    set((state) => ({
-      sessions: {
-        ...state.sessions,
-        [session.id]: session,
-      },
-    })),
+    set((state) => {
+      const previous = state.sessions[session.id];
+      const same = previous?.localPath === session.localPath ? previous : undefined;
+      const exitId = session.exitId ?? same?.exitId ?? crypto.randomUUID();
+      const knownVersion = session.knownVersion ?? same?.knownVersion;
+      return { sessions: { ...state.sessions, [session.id]: { ...session, exitId, knownVersion } } };
+    }),
 
   removeSession: (id) =>
     set((state) => {
@@ -87,7 +92,7 @@ export const useRemoteEditStore = create<RemoteEditStoreState>((set) => ({
       };
     }),
 
-  markSynced: (id, mtime) =>
+  markSynced: (id, mtime, knownVersion) =>
     set((state) => {
       const current = state.sessions[id];
       if (!current) return state;
@@ -99,12 +104,13 @@ export const useRemoteEditStore = create<RemoteEditStoreState>((set) => ({
             dirty: false,
             syncing: false,
             lastKnownMtime: mtime,
+            knownVersion,
           },
         },
       };
     }),
 
-  updateMtime: (id, mtime) =>
+  updateMtime: (id, mtime, knownVersion) =>
     set((state) => {
       const current = state.sessions[id];
       if (!current) return state;
@@ -114,6 +120,7 @@ export const useRemoteEditStore = create<RemoteEditStoreState>((set) => ({
           [id]: {
             ...current,
             lastKnownMtime: mtime,
+            knownVersion,
           },
         },
       };

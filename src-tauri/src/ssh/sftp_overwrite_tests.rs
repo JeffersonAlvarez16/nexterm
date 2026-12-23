@@ -10,8 +10,9 @@ struct Disk {
     actions: Vec<&'static str>,
 }
 
-struct Server {
+pub(super) struct Server {
     disk: Arc<Mutex<Disk>>,
+    save: Option<super::safe_replace_tests::Fixture>,
     fail_publish: bool,
     fail_restore: bool,
     occupy_on_rejected_publish: bool,
@@ -21,6 +22,10 @@ struct Server {
     replace_stage: bool,
     replace_backup: bool,
     cancel_after_backup: Option<CancellationToken>,
+    hold_backup: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
     reject_write: Option<(
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
@@ -31,6 +36,7 @@ impl Server {
     fn new(disk: Arc<Mutex<Disk>>) -> Self {
         Self {
             disk,
+            save: None,
             fail_publish: false,
             fail_restore: false,
             occupy_on_rejected_publish: false,
@@ -40,8 +46,16 @@ impl Server {
             replace_stage: false,
             replace_backup: false,
             cancel_after_backup: None,
+            hold_backup: None,
             reject_write: None,
         }
+    }
+
+    pub(super) fn for_save(save: super::safe_replace_tests::Fixture) -> Self {
+        let mut server = Self::new(Arc::new(Mutex::new(Disk::default())));
+        (server.posix, server.no_replace) = save.capabilities();
+        server.save = Some(save);
+        server
     }
 }
 
@@ -85,8 +99,11 @@ impl Handler for Server {
         id: u32,
         path: String,
         flags: OpenFlags,
-        _: FileAttributes,
+        attrs: FileAttributes,
     ) -> Result<Handle, StatusCode> {
+        if let Some(save) = &self.save {
+            return save.open(id, path, flags, attrs);
+        }
         let mut disk = self.disk.lock().unwrap();
         if flags.contains(OpenFlags::EXCLUDE) && disk.files.contains_key(&path) {
             return Err(StatusCode::Failure);
@@ -106,6 +123,9 @@ impl Handler for Server {
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, StatusCode> {
+        if let Some(save) = &self.save {
+            return save.write(std::str::from_utf8(path.as_bytes()).unwrap(), offset, data);
+        }
         if let Some((waiting, release)) = self.reject_write.take() {
             waiting.send(()).unwrap();
             release.await.unwrap();
@@ -128,6 +148,9 @@ impl Handler for Server {
         _: u32,
         path: russh_sftp::protocol::SftpHandle,
     ) -> Result<Status, StatusCode> {
+        if let Some(save) = &self.save {
+            return save.close(std::str::from_utf8(path.as_bytes()).unwrap());
+        }
         let mut disk = self.disk.lock().unwrap();
         disk.actions.push("close");
         if self.replace_stage {
@@ -144,6 +167,9 @@ impl Handler for Server {
         id: u32,
         path: russh_sftp::protocol::SftpHandle,
     ) -> Result<Attrs, StatusCode> {
+        if let Some(save) = &self.save {
+            return save.attrs(id, std::str::from_utf8(path.as_bytes()).unwrap(), false);
+        }
         let disk = self.disk.lock().unwrap();
         let file = disk
             .files
@@ -169,7 +195,44 @@ impl Handler for Server {
         self.lstat(id, path).await
     }
 
+    async fn realpath(&mut self, id: u32, path: String) -> Result<Name, StatusCode> {
+        self.save
+            .as_ref()
+            .ok_or(StatusCode::OpUnsupported)?
+            .realpath(id, path)
+    }
+
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        offset: u64,
+        len: u32,
+    ) -> Result<Data, StatusCode> {
+        self.save.as_ref().ok_or(StatusCode::OpUnsupported)?.read(
+            id,
+            std::str::from_utf8(handle.as_bytes()).unwrap(),
+            offset,
+            len,
+        )
+    }
+
+    async fn fsetstat(
+        &mut self,
+        _: u32,
+        handle: SftpHandle,
+        attrs: FileAttributes,
+    ) -> Result<Status, StatusCode> {
+        self.save
+            .as_ref()
+            .ok_or(StatusCode::OpUnsupported)?
+            .set_attrs(std::str::from_utf8(handle.as_bytes()).unwrap(), attrs)
+    }
+
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+        if let Some(save) = &self.save {
+            return save.attrs(id, &path, true);
+        }
         let disk = self.disk.lock().unwrap();
         let file = disk.files.get(&path).ok_or(StatusCode::NoSuchFile)?;
         let (modified, permissions) = match file.as_slice() {
@@ -182,6 +245,37 @@ impl Handler for Server {
     }
 
     async fn rename(&mut self, _: u32, from: String, to: String) -> Result<Status, StatusCode> {
+        let result = self.rename_now(&from, to);
+        if from == DESTINATION && matches!(result, Err(StatusCode::Ok)) {
+            if let Some((moved, release)) = self.hold_backup.take() {
+                moved.send(()).unwrap();
+                release.await.unwrap();
+            }
+        }
+        result
+    }
+
+    async fn extended(
+        &mut self,
+        _: u32,
+        extension: String,
+        data: Vec<u8>,
+    ) -> Result<Packet, StatusCode> {
+        assert!(self.posix);
+        assert_eq!(extension, "posix-rename@openssh.com");
+        self.extended_now(data)
+    }
+
+    async fn remove(&mut self, _: u32, path: String) -> Result<Status, StatusCode> {
+        self.remove_now(path)
+    }
+}
+
+impl Server {
+    fn rename_now(&mut self, from: &str, to: String) -> Result<Status, StatusCode> {
+        if let Some(save) = &self.save {
+            return Err(save.rename(from, &to, false));
+        }
         let mut disk = self.disk.lock().unwrap();
         let (action, reject) = if from == DESTINATION {
             ("backup", false)
@@ -200,7 +294,7 @@ impl Handler for Server {
         if reject || ((action != "restore" || self.no_replace) && disk.files.contains_key(&to)) {
             return Err(StatusCode::PermissionDenied);
         }
-        let data = disk.files.remove(&from).ok_or(StatusCode::NoSuchFile)?;
+        let data = disk.files.remove(from).ok_or(StatusCode::NoSuchFile)?;
         disk.files.insert(to, data);
         if action == "backup" {
             if let Some(cancel) = &self.cancel_after_backup {
@@ -217,14 +311,7 @@ impl Handler for Server {
         Err(StatusCode::Ok)
     }
 
-    async fn extended(
-        &mut self,
-        _: u32,
-        extension: String,
-        data: Vec<u8>,
-    ) -> Result<Packet, StatusCode> {
-        assert!(self.posix);
-        assert_eq!(extension, "posix-rename@openssh.com");
+    fn extended_now(&mut self, data: Vec<u8>) -> Result<Packet, StatusCode> {
         let mut data = data.as_slice();
         let mut string = || {
             let length = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
@@ -233,8 +320,11 @@ impl Handler for Server {
             value
         };
         let (from, to) = (string(), string());
-        assert_eq!(to, DESTINATION);
         assert!(data.is_empty());
+        if let Some(save) = &self.save {
+            return Err(save.rename(from, to, true));
+        }
+        assert_eq!(to, DESTINATION);
         let mut disk = self.disk.lock().unwrap();
         disk.actions.push("posix-rename");
         if self.fail_publish {
@@ -245,7 +335,10 @@ impl Handler for Server {
         Err(StatusCode::Ok)
     }
 
-    async fn remove(&mut self, _: u32, path: String) -> Result<Status, StatusCode> {
+    fn remove_now(&mut self, path: String) -> Result<Status, StatusCode> {
+        if let Some(save) = &self.save {
+            return save.remove(&path);
+        }
         let mut disk = self.disk.lock().unwrap();
         disk.files.remove(&path).ok_or(StatusCode::NoSuchFile)?;
         disk.actions.push(if path.contains(".nexterm-backup-") {
@@ -303,10 +396,117 @@ async fn exercise_upload(
         &progress,
         &cancel,
         false,
+        None,
     )
     .await
     .and_then(|outcome| outcome.into_result(DESTINATION));
     (disk, result)
+}
+
+#[tokio::test]
+async fn native_exit_waits_between_the_two_overwrite_renames() {
+    exercise_native_exit_during_overwrite(false).await;
+    exercise_native_exit_during_overwrite(true).await;
+}
+
+async fn exercise_native_exit_during_overwrite(fail_publish: bool) {
+    use crate::{
+        commands::app::settle_exit,
+        lifecycle::{Phase, Timeout, FRONTEND_GRACE},
+        state::AppState,
+    };
+    let state = AppState::default();
+    let disk = Arc::new(Mutex::new(Disk::default()));
+    disk.lock()
+        .unwrap()
+        .files
+        .insert(DESTINATION.into(), b"old".to_vec());
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    russh_sftp::server::run(server, Server::new(disk.clone())).await;
+    let sftp = SftpSession::new(client).await.unwrap();
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (moved, held) = tokio::sync::oneshot::channel();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let mut handler = Server::new(disk.clone());
+    handler.no_replace = true;
+    handler.hold_backup = Some((moved, wait));
+    handler.fail_publish = fail_publish;
+    russh_sftp::server::run(server, handler).await;
+    let bulk = BulkSession::initialize(client).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("external-edit");
+    tokio::fs::write(&path, b"new").await.unwrap();
+    let file = tokio::fs::File::open(&path).await.unwrap();
+    let channel = Channel::new(|_| Ok(()));
+    let progress = Progress::new(&channel, uuid::Uuid::new_v4(), 3);
+    let cancel = CancellationToken::new();
+    let upload = async {
+        let write = state.work.write(Some(cancel.clone())).unwrap();
+        upload_to_destination(
+            &sftp,
+            Some(&bulk),
+            DESTINATION,
+            file,
+            &progress,
+            &cancel,
+            false,
+            Some(&write),
+        )
+        .await
+    };
+    let quit = async {
+        held.await.unwrap();
+        let first = state.exit.request_quit().unwrap();
+        let Timeout::Native(review) = state.exit.timeout(
+            first.id,
+            Phase::Review,
+            std::time::Instant::now() + FRONTEND_GRACE,
+            || false,
+        ) else {
+            panic!("expected native review");
+        };
+        let id = review.request.id;
+        assert!(state
+            .exit
+            .answer_if(id, true, true, || {
+                state.work.seal();
+                true
+            })
+            .is_some());
+        assert!(state.work.write(None).is_err());
+        assert!(!cancel.is_cancelled(), "must not cancel between renames");
+        let ready = async {
+            settle_exit(&state).await;
+            assert!(state.exit.ready(id, vec![], vec![]));
+        };
+        tokio::pin!(ready);
+        let early = tokio::time::timeout(Duration::from_millis(30), &mut ready)
+            .await
+            .is_ok();
+        assert!(!disk.lock().unwrap().files.contains_key(DESTINATION));
+        release.send(()).unwrap();
+        if !early {
+            ready.await;
+        }
+        early
+    };
+    let (result, early) =
+        tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(upload, quit) })
+            .await
+            .unwrap();
+    assert!(!early, "Ready while the destination was absent");
+    let disk = disk.lock().unwrap();
+    assert_eq!(result.is_err(), fail_publish);
+    assert_eq!(
+        disk.files.get(DESTINATION).unwrap(),
+        if fail_publish { b"old" } else { b"new" }
+    );
+    assert_eq!(disk.files.len(), 1);
+    assert!(disk
+        .actions
+        .windows(2)
+        .any(|actions| actions == ["backup", "publish"]));
+    assert_eq!(disk.actions.contains(&"restore"), fail_publish);
 }
 
 #[tokio::test]
@@ -332,7 +532,16 @@ async fn sequential_upload_does_not_credit_a_held_and_rejected_write() {
     });
     let progress = Progress::new(&channel, uuid::Uuid::nil(), 13);
     let cancel = CancellationToken::new();
-    let upload = upload_to_destination(&sftp, None, DESTINATION, file, &progress, &cancel, true);
+    let upload = upload_to_destination(
+        &sftp,
+        None,
+        DESTINATION,
+        file,
+        &progress,
+        &cancel,
+        true,
+        None,
+    );
     let during_write = async {
         received.await.unwrap();
         // The shared-session path only stages new files. Model a destination
@@ -438,6 +647,7 @@ async fn small_new_upload_does_not_probe_and_overwrites_reuse_negotiation() {
     let probes = std::cell::Cell::new(0);
     let backend = UploadBackend {
         cache: &cache,
+        exit_write: None,
         open: |_: CancellationToken| async {
             probes.set(probes.get() + 1);
             let (client, server) = tokio::io::duplex(64 * 1024);
@@ -522,6 +732,7 @@ async fn folder_unavailable_rename_only_refuses_existing_files() {
         let cache = UploadChannelCache::default();
         let backend = UploadBackend {
             cache: &cache,
+            exit_write: None,
             open: |_: CancellationToken| async {
                 probes.set(probes.get() + 1);
                 Ok(None)

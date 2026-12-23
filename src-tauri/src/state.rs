@@ -96,6 +96,9 @@ pub struct AppState {
     /// Only for session lookup and bookkeeping. Release before acquiring a
     /// session's SSH lock or awaiting I/O.
     pub sessions: SharedSessions,
+    pub(crate) archives: crate::archive::store::Store,
+    pub(crate) exit: crate::lifecycle::Gate,
+    pub(crate) work: crate::lifecycle::work::Work,
     pub profiles: Arc<Mutex<Vec<ConnectionProfile>>>,
     #[cfg(all(desktop, target_os = "macos"))]
     pub(crate) agents: tokio::sync::OnceCell<Arc<crate::remote::agent::Service>>,
@@ -146,13 +149,17 @@ pub struct AppState {
 
 impl Default for AppState {
     fn default() -> Self {
+        let work = crate::lifecycle::work::Work::default();
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            archives: Default::default(),
+            exit: Default::default(),
             profiles: Arc::default(),
             #[cfg(all(desktop, target_os = "macos"))]
             agents: Default::default(),
             #[cfg(all(desktop, unix))]
-            remote: Default::default(),
+            remote: Arc::new(crate::remote::RemoteAccess::with_exit_work(work.clone())),
+            work,
             vault: Arc::new(Mutex::new(None)),
             // The SSH credential vault never idle-locks (timeout 0): only the
             // independent password store enforces an inactivity lock. Locking

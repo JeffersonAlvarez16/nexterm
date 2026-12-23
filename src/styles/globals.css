@@ -2551,6 +2551,7 @@ body {
 }
 
 .editor-content-area {
+	--editor-padding-block: 8px;
 	flex: 1;
 	min-height: 0;
 	display: flex;
@@ -2569,17 +2570,16 @@ body {
 	color: var(--text-faint);
 	font-family: var(--font-mono);
 	font-size: var(--fs-body); /* 13px — matches textarea */
-	line-height: 1.5; /* matches textarea line-height */
+	line-height: var(--editor-line-height);
 	text-align: right;
 	padding-right: 6px;
-	padding-top: 8px;
+	padding-top: var(--editor-padding-block);
 	box-sizing: border-box;
 }
 
 .editor-gutter-line {
 	display: block;
-	line-height: 1.5;
-	font-size: var(--fs-body);
+	white-space: pre;
 }
 
 /* ── Textarea ── */
@@ -2593,9 +2593,10 @@ body {
 	color: var(--text-primary);
 	font-family: var(--font-mono);
 	font-size: var(--fs-body); /* 13px */
-	line-height: 1.5;
-	padding: 8px 16px;
+	line-height: var(--editor-line-height);
+	padding: var(--editor-padding-block) 16px;
 	box-sizing: border-box;
+	overflow: auto;
 	tab-size: 2;
 	caret-color: var(--accent);
 }

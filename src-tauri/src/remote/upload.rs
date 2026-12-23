@@ -127,6 +127,11 @@ pub(super) async fn start(
         .clone()
         .try_acquire_owned()
         .map_err(|_| Code::Backpressure)?;
+    let write = gate
+        .policy
+        .work
+        .write(Some(fence.stop.clone()))
+        .map_err(|_| Code::Canceled)?;
     let (input, receive) = mpsc::channel(16);
     let upload = Upload {
         fence: fence.clone(),
@@ -145,8 +150,10 @@ pub(super) async fn start(
             id,
             events,
             receive,
+            write,
         };
         let result = worker.run(target).await;
+        drop(worker.write);
         // Publication may finish even after the phone disconnects.
         let outcome = match &result {
             Ok(published) if published.cleanup_warning => LocalResult::CleanupWarning.into(),
@@ -172,6 +179,7 @@ struct Worker {
     id: u32,
     events: Events,
     receive: mpsc::Receiver<Vec<u8>>,
+    write: crate::lifecycle::work::Write,
 }
 
 impl Worker {
@@ -361,6 +369,7 @@ impl Worker {
         };
         if let Some(attrs) = original.filter(|_| !atomic) {
             let original = overwrite::FileStamp::from_attrs(&attrs).ok_or(Code::SftpFailed)?;
+            let _publication = self.write.publish().map_err(|_| Code::Canceled)?;
             // A cancel or revocation during the backup rename still permits
             // recovery, but must stop publication before it is dispatched.
             return match overwrite::replace(sftp, from, stamp, to, original, rename, || {
@@ -388,6 +397,7 @@ impl Worker {
             return Err(UploadFailure::identity_unknown(None));
         }
         self.active()?;
+        let _publication = self.write.publish().map_err(|_| Code::Canceled)?;
         // Once dispatched, await the commit result even if the phone cancels.
         let commit = if hardlink {
             sftp.hardlink(from, to).await.map(drop)

@@ -1,12 +1,15 @@
 // features/updater/useUpdater.ts — Auto-update lifecycle hook
 //
-// Wraps @tauri-apps/plugin-updater and @tauri-apps/plugin-process.
+// Uses the updater's check resource and the application exit coordinator.
 // Provides checkForUpdate, downloadAndInstall, and dismissUpdate actions.
 // Check errors are swallowed silently (REQ-1). Download errors go to store.
 
 import { useCallback } from "react";
 import { check } from "@tauri-apps/plugin-updater";
-import { relaunch } from "@tauri-apps/plugin-process";
+import { Channel } from "@tauri-apps/api/core";
+import type { DownloadEvent } from "@tauri-apps/plugin-updater";
+import { tauriInvoke } from "../../lib/tauri";
+import type { ExitRequest } from "../lifecycle/exitModel";
 import { useUpdateStore } from "../../stores/updateStore";
 import type { UpdateInfo } from "../../stores/updateStore";
 
@@ -61,15 +64,23 @@ export function useUpdater(): UseUpdater {
   }, [setStatus, setUpdateInfo]);
 
   const downloadAndInstall = useCallback(async () => {
-    const update = pendingUpdate;
-    if (!update) return;
+    if (!pendingUpdate && useUpdateStore.getState().status !== "error") return;
 
     try {
       setStatus("downloading");
+      // A retained backend error survives a page reload, but its updater
+      // resource does not. Resolve a fresh signed-update resource on retry.
+      const update = pendingUpdate ?? await check();
+      if (!update) {
+        setStatus("idle");
+        return;
+      }
+      pendingUpdate = update;
       let totalBytes = 0;
       let downloadedBytes = 0;
 
-      await update.downloadAndInstall((event) => {
+      const onProgress = new Channel<DownloadEvent>();
+      onProgress.onmessage = (event) => {
         switch (event.event) {
           case "Started":
             totalBytes = event.data.contentLength ?? 0;
@@ -81,13 +92,13 @@ export function useUpdater(): UseUpdater {
             setProgress(downloadedBytes, totalBytes || null);
             break;
           case "Finished":
-            // Installation complete — will relaunch shortly
+            // Download complete; installation waits for exit authorization.
             break;
         }
-      });
-
-      setStatus("installing");
-      await relaunch();
+      };
+      await tauriInvoke<ExitRequest>("app_prepare_update", { rid: update.rid, onProgress });
+      // The exit state owns the installing transition and restart result.
+      // This IPC reply can arrive after a fast cancel or installer failure.
     } catch (err) {
       // REQ-3: Download failure shows error with retry option
       setError(err instanceof Error ? err.message : String(err));

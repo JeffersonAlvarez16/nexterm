@@ -377,7 +377,7 @@ impl HostVerifier {
         Self::load_at(&known_hosts_path(), host, port)
     }
 
-    fn load_at(path: &Path, host: &str, port: u16) -> Result<Self, AppError> {
+    pub(super) fn load_at(path: &Path, host: &str, port: u16) -> Result<Self, AppError> {
         let contents = read_known_hosts(path)
             .map_err(|error| AppError::Other(format!("Could not read known_hosts: {error}")))?;
         let db = parse_known_hosts_str(&contents);

@@ -35,6 +35,8 @@ import { useRemoteAvailability } from "./features/remote/useRemoteAvailability";
 import { AgentApprovalDialog } from "./features/agents/AgentApprovalDialog";
 import "./styles/agents.css";
 import { RemoteEditCoordinator } from "./features/sftp/RemoteEditCoordinator";
+import { ArchiveCloseCoordinator, protectArchiveClose } from "./features/archive/ArchiveCloseCoordinator";
+import { AppExitCoordinator } from "./features/lifecycle/AppExitCoordinator";
 import { FileEditor } from "./features/editor/FileEditor";
 import { hasCompletedOnboarding, OnboardingTour } from "./components/ui/OnboardingTour";
 import { Button } from "./components/ui/Button";
@@ -314,6 +316,9 @@ function App() {
 		<>
 			<AppContent agentApprovalOpen={agentApprovalOpen} />
 			<AgentApprovalDialog onPendingChange={setAgentApprovalOpen} />
+			<UpdateDialog />
+			<CriticalUpdateScreen />
+			<AppExitCoordinator />
 		</>
 	);
 }
@@ -544,7 +549,8 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 
 	const handleDisconnect = useCallback(
 		(sessionId: string) => {
-			void disconnect(sessionId);
+			const close = () => { void disconnect(sessionId); };
+			if (!protectArchiveClose("session", close, sessionId)) close();
 		},
 		[disconnect],
 	);
@@ -687,7 +693,10 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 										</Button>
 										<Button
 											variant="ghost"
-											onClick={() => removeSession(activeSession.id)}
+											onClick={() => {
+												const close = () => removeSession(activeSession.id);
+												if (!protectArchiveClose("session", close, activeSession.id)) close();
+											}}
 										>
 											{t("session.close")}
 										</Button>
@@ -789,10 +798,8 @@ function AppContent({ agentApprovalOpen }: { agentApprovalOpen: boolean }) {
 				onCancel={cancelConnect}
 			/>
 
-			{/* Update modals */}
-			<UpdateDialog />
-			<CriticalUpdateScreen />
 			<RemoteEditCoordinator />
+			<ArchiveCloseCoordinator />
 
 			<StartupCommandsDialog
 				open={startupPreview !== null}

@@ -1,8 +1,8 @@
 //! Opt-in, local OpenSSH interoperability check. No system configuration or
 //! authentication data is used or changed by the fixture.
 
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{Read, Write};
+use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -14,6 +14,7 @@ use russh::keys::ssh_key::{
 use tokio::sync::mpsc;
 
 use crate::profile::{ConnectionProfile, JumpAuthConfig, ProxyJumpConfig};
+use crate::ssh::sftp::safe_replace::{replace, Confirmations, Outcome, Replacement};
 use crate::ssh::{exec, keys, known_hosts, session, sftp, terminal};
 use crate::state::SessionHandle;
 
@@ -342,9 +343,45 @@ async fn openssh_loopback_interop() {
     let path = path.to_str().unwrap();
     files.write(path, b"SFTP fixture").await.unwrap();
     assert_eq!(files.read(path).await.unwrap(), b"SFTP fixture");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let mut running_reader = std::fs::File::open(path).unwrap();
+    let link = home.join("sftp-link");
+    symlink("sftp-probe", &link).unwrap();
+    let opened_canonical = files.canonicalize(path).await.unwrap();
+    let stream = sftp::open_sftp_stream(ssh, &handle.cancel_token)
+        .await
+        .unwrap();
+    let outcome = replace(
+        stream,
+        Replacement {
+            path: link.to_str().unwrap(),
+            opened_canonical_path: Some(std::str::from_utf8(opened_canonical.as_bytes()).unwrap()),
+            opened: b"SFTP fixture",
+            new: b"updated fixture",
+            confirmations: Confirmations::default(),
+        },
+        |_| {},
+        &handle.cancel_token,
+    )
+    .await;
+    let Outcome::Saved { backup_path } = outcome else {
+        panic!("OpenSSH safe replacement: {outcome:?}")
+    };
+    assert_eq!(files.read(path).await.unwrap(), b"updated fixture");
+    assert_eq!(files.read(&backup_path).await.unwrap(), b"SFTP fixture");
+    assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("sftp-probe"));
+    for saved_path in [path, backup_path.as_str()] {
+        assert_eq!(
+            std::fs::metadata(saved_path).unwrap().permissions().mode() & 0o7777,
+            0o640
+        );
+    }
+    let mut old_contents = Vec::new();
+    running_reader.read_to_end(&mut old_contents).unwrap();
+    assert_eq!(old_contents, b"SFTP fixture");
     files.remove_file(path).await.unwrap();
     files.close().await.unwrap();
-    println!("OpenSSH: SFTP round trip OK");
+    println!("OpenSSH: SFTP round trip and atomic save through a symlink OK");
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let ipc = tauri::ipc::Channel::new(move |body: tauri::ipc::InvokeResponseBody| {
@@ -379,6 +416,7 @@ async fn openssh_loopback_interop() {
     .await
     .unwrap();
     println!("OpenSSH: interactive PTY exit 7 OK");
+    crate::commands::archive::tests::real_sshd_round_trip(home, handle).await;
 
     std::fs::write(
         &known_hosts,
