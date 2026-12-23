@@ -3,6 +3,7 @@ use super::{
     audit::{Audit, Event as AuditEvent, Outcome},
     auth_peer::Peer,
     flow::WINDOW,
+    pairing::Gate,
     policy::{OpenError, Policy, SessionView, Share},
     sftp::{self, Download},
     terminal::{self, Input, Output, Pty},
@@ -15,14 +16,13 @@ use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     future::{pending, poll_fn, Future},
     io,
-    pin::Pin,
     sync::Arc,
     task::Poll,
     time::Duration,
 };
 use tokio::{
     io::{self as transport, AsyncRead, AsyncWrite, AsyncWriteExt},
-    sync::mpsc,
+    sync::{mpsc, oneshot},
     time::{sleep_until, timeout, timeout_at, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -60,7 +60,7 @@ enum ListProjection {
 impl ListProjection {
     async fn reply(
         self,
-        gate: &super::pairing::Gate,
+        gate: &Gate,
         device: Uuid,
         stop: &CancellationToken,
         rid: String,
@@ -82,6 +82,35 @@ impl ListProjection {
         match result {
             Ok((bytes, shares)) => Packet(bytes, Effect::Projection(shares)),
             Err(code) => Packet::response(rid, Err(code)),
+        }
+    }
+}
+
+struct ProjectionJob {
+    list: ListProjection,
+    gate: Arc<Gate>,
+    device: Uuid,
+    stop: CancellationToken,
+    rid: String,
+    reply: oneshot::Sender<Packet>,
+}
+
+async fn project_lists(mut jobs: mpsc::Receiver<ProjectionJob>) {
+    while let Some(ProjectionJob {
+        list,
+        gate,
+        device,
+        stop,
+        rid,
+        mut reply,
+    }) = jobs.recv().await
+    {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => {},
+            // The drive loop also discards pending lists before a fatal write.
+            _ = reply.closed() => {},
+            packet = list.reply(&gate, device, &stop, rid) => { let _ = reply.send(packet); }
         }
     }
 }
@@ -318,10 +347,16 @@ async fn run_inner(
     receive: &mut Sink<'_>,
     security: Option<Peer>,
 ) {
+    let (projection_jobs, jobs) = mpsc::channel(MAX_CONTROLS);
+    // Keep projections as a sibling of drive, not a branch inside it. A
+    // dispatch resolving a session may queue behind a listing on the same
+    // mutex. Poll both even while dispatch is parked, and drop both with the
+    // link. No detached listing task has to be joined or aborted.
     tokio::select! {
         biased;
         _ = stop.cancelled() => {},
-        _ = drive(stream, channels, receive, security) => {},
+        _ = project_lists(jobs) => {},
+        _ = drive(stream, channels, receive, security, projection_jobs) => {},
     }
 }
 
@@ -342,9 +377,10 @@ async fn drive(
     mut channels: Channels,
     receive: &mut Sink<'_>,
     mut security: Option<Peer>,
+    projection_jobs: mpsc::Sender<ProjectionJob>,
 ) {
     let guard = security.as_ref().map(Peer::guard);
-    let mut app = Application::default();
+    let mut app = Application::new(projection_jobs);
     let live = || {
         guard
             .as_ref()
@@ -395,12 +431,12 @@ async fn drive(
                 }
                 reply = async {
                     match app.projections.front_mut() {
-                        Some(list) => list.as_mut().await,
+                        Some(reply) => reply.await,
                         None => pending().await,
                     }
                 } => {
                     app.projections.pop_front();
-                    if let Err(code) = writer.respond(reply) {
+                    if let Err(code) = reply.map_err(|_| Code::Canceled).and_then(|packet| writer.respond(packet)) {
                         break 'connection code;
                     }
                 }
@@ -601,12 +637,18 @@ async fn dispatch(
                     if app.projections.len() == MAX_CONTROLS {
                         Err(Code::Backpressure)
                     } else {
-                        let stop = peer.stop();
-                        // A contended snapshot must not keep the reader from
-                        // processing cancel, ping or EOF. Preserve list order.
-                        app.projections.push_back(Box::pin(async move {
-                            list.reply(&gate, device, &stop, rid).await
-                        }));
+                        let (reply, pending) = oneshot::channel();
+                        app.projection_jobs
+                            .try_send(ProjectionJob {
+                                list,
+                                gate,
+                                device,
+                                stop: peer.stop(),
+                                rid,
+                                reply,
+                            })
+                            .map_err(|_| Code::Backpressure)?;
+                        app.projections.push_back(pending);
                         return Ok(None);
                     }
                 }
@@ -911,7 +953,9 @@ impl Drop for PendingOpen {
 
 struct Application {
     open: Option<PendingOpen>,
-    projections: VecDeque<Pin<Box<dyn Future<Output = Packet> + Send>>>,
+    projection_jobs: mpsc::Sender<ProjectionJob>,
+    // Counts queued, executing and completed-but-not-yet-dequeued listings.
+    projections: VecDeque<oneshot::Receiver<Packet>>,
     ptys: BTreeMap<u32, Pty>,
     downloads: BTreeMap<u32, Download>,
     uploads: BTreeMap<u32, Upload>,
@@ -924,13 +968,14 @@ struct Application {
     events: mpsc::Receiver<(u32, Output)>,
 }
 
-impl Default for Application {
-    fn default() -> Self {
+impl Application {
+    fn new(projection_jobs: mpsc::Sender<ProjectionJob>) -> Self {
         let (sender, events) = mpsc::channel(8);
         let (file_sender, file_events) = mpsc::channel(8);
         let (upload_sender, upload_events) = mpsc::channel(8);
         Self {
             open: None,
+            projection_jobs,
             projections: VecDeque::new(),
             uploads: BTreeMap::new(),
             upload_sender,
@@ -944,9 +989,7 @@ impl Default for Application {
             events,
         }
     }
-}
 
-impl Application {
     fn announced(&self, id: u32) -> Result<&Pty, Code> {
         self.ptys
             .get(&id)

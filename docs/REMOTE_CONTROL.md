@@ -640,11 +640,18 @@ keyboard-interactive exchange, even if the target or bastion would ask no questi
 The phone does not supply answers or connection configuration. No desktop prompt is queued, no trust or credential is saved, and no
 server text or internal details are returned.
 
-`BACKPRESSURE` means this device already has an open pending. The desktop ends a pending
-open after 60 seconds with `TIMEOUT`; the phone waits up to 75 seconds and continues sending
-pings while it waits. A list request waiting for a snapshot does not block pings,
-cancellation, or the open deadline. `{"type":"cancel","rid":"o1"}` cancels a pending
-open and returns `{"type":"response","rid":"o1","error":{"code":"CANCELED"}}`.
+For `session.open`, `BACKPRESSURE` means this device already has an open pending.
+The desktop ends a pending open after 60 seconds with `TIMEOUT`; the phone waits up to
+75 seconds and continues sending pings while it waits.
+
+The link queues up to 16 pending `sessions.list` and `profiles.list` requests combined;
+excess list requests get `BACKPRESSURE`. Accepted lists reply in request order with their
+own `rid`. A list waiting for a snapshot makes progress independently of request dispatch,
+including terminal and SFTP requests waiting for a session lookup. Queued and active lists
+are discarded on link loss or revocation.
+
+`{"type":"cancel","rid":"o1"}` cancels a pending open and returns
+`{"type":"response","rid":"o1","error":{"code":"CANCELED"}}`.
 The attempt is also canceled on link loss, device revocation, disable, vault lock or reset,
 or profile edit or deletion. A late connection is closed, not registered.
 

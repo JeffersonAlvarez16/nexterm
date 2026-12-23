@@ -86,6 +86,13 @@ struct State {
     shares: BTreeMap<(Uuid, Uuid), Share>, // (device, local session)
 }
 
+#[cfg(test)]
+pub(super) struct SessionWaitProbe {
+    pub(super) queued: tokio::sync::oneshot::Sender<()>,
+    // The receiver closes when the observed lock future finishes or is dropped.
+    pub(super) lifetime: tokio::sync::oneshot::Sender<()>,
+}
+
 pub(super) struct Policy {
     pub(super) sessions: SharedSessions,
     pub(super) work: crate::lifecycle::work::Work,
@@ -93,6 +100,8 @@ pub(super) struct Policy {
     state: Mutex<State>,
     #[cfg(test)]
     pub(super) open_session_wait: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    #[cfg(test)]
+    pub(super) session_wait_probes: Mutex<BTreeMap<&'static str, SessionWaitProbe>>,
     #[cfg(test)]
     pub(super) fixture: Mutex<BTreeMap<Uuid, super::n3_tests::TestSsh>>,
     #[cfg(test)]
@@ -113,6 +122,8 @@ impl Policy {
             state: Mutex::default(),
             #[cfg(test)]
             open_session_wait: Mutex::default(),
+            #[cfg(test)]
+            session_wait_probes: Mutex::default(),
             #[cfg(test)]
             fixture: Mutex::default(),
             #[cfg(test)]
@@ -173,7 +184,10 @@ impl Policy {
         device: Uuid,
         stop: &CancellationToken,
     ) -> (Vec<SessionView>, Vec<Share>) {
-        let sessions = self.sessions.lock().await;
+        let sessions = self.sessions.lock();
+        #[cfg(test)]
+        let sessions = self.probe_session_wait("list", sessions);
+        let sessions = sessions.await;
         let mut state = self.state.lock().unwrap();
         // A revoke that wins this lock must not be followed by new aliases from
         // an already-canceled link.
@@ -258,7 +272,10 @@ impl Policy {
             .await
             .as_ref()
             .is_some_and(Vault::is_unlocked);
-        let sessions = self.sessions.lock().await;
+        let sessions = self.sessions.lock();
+        #[cfg(test)]
+        let sessions = self.probe_session_wait("profiles", sessions);
+        let sessions = sessions.await;
         let _authorized = gate.state()?;
         if stop.is_cancelled() {
             return Err(Code::Canceled);
@@ -452,12 +469,36 @@ impl Policy {
         .await
     }
 
+    #[cfg(test)]
+    async fn probe_session_wait<F: std::future::Future>(
+        &self,
+        caller: &'static str,
+        lock: F,
+    ) -> F::Output {
+        tokio::pin!(lock);
+        let mut lifetime = None;
+        std::future::poll_fn(|cx| {
+            let result = lock.as_mut().poll(cx);
+            if result.is_pending() && lifetime.is_none() {
+                if let Some(probe) = self.session_wait_probes.lock().unwrap().remove(caller) {
+                    lifetime = Some(probe.lifetime);
+                    let _ = probe.queued.send(());
+                }
+            }
+            result
+        })
+        .await
+    }
+
     pub(super) async fn resolve(
         &self,
         device: Uuid,
         alias: Uuid,
     ) -> Result<(Share, Target, String), Code> {
-        let sessions = self.sessions.lock().await;
+        let sessions = self.sessions.lock();
+        #[cfg(test)]
+        let sessions = self.probe_session_wait("resolve", sessions);
+        let sessions = sessions.await;
         let share = self
             .state
             .lock()

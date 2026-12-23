@@ -974,6 +974,184 @@ async fn contended_open_can_be_cancelled_while_a_profile_list_waits() {
     assert!(desktop.app.sessions.lock().await.is_empty());
 }
 
+fn observe_sessions_wait(
+    policy: &policy::Policy,
+    caller: &'static str,
+) -> (oneshot::Receiver<()>, oneshot::Receiver<()>) {
+    let (queued, pending) = oneshot::channel();
+    let (lifetime, stopped) = oneshot::channel();
+    policy
+        .session_wait_probes
+        .lock()
+        .unwrap()
+        .insert(caller, policy::SessionWaitProbe { queued, lifetime });
+    (pending, stopped)
+}
+
+async fn sessions_list_and_alias_lookup_share_a_contended_inventory(op: &str, params: Value) {
+    let desktop = Desktop::new().await;
+    let device = desktop.pair().await;
+    let mut phone = authenticate(&desktop, &device).await;
+    let gate = desktop.app.remote.gate().await.unwrap();
+    let sessions = desktop.app.sessions.lock().await;
+    let (listing_waiting, _) = observe_sessions_wait(&gate.policy, "list");
+    let (lookup_waiting, _) = observe_sessions_wait(&gate.policy, "resolve");
+
+    send(
+        &mut phone,
+        json!({"type":"request","rid":"inventory","op":"sessions.list"}),
+    )
+    .await;
+    timeout(Duration::from_secs(2), listing_waiting)
+        .await
+        .expect("list behind sessions mutex")
+        .unwrap();
+    assert_eq!(
+        request(&mut phone, json!({"type":"ping"})).await,
+        json!({"type":"pong"})
+    );
+    send(
+        &mut phone,
+        json!({"type":"request","rid":"missing","op":op,"params":params}),
+    )
+    .await;
+    timeout(Duration::from_secs(2), lookup_waiting)
+        .await
+        .expect("lookup queued behind list")
+        .unwrap();
+    drop(sessions);
+
+    let replies = [
+        read_control(&mut phone).await,
+        read_control(&mut phone).await,
+    ];
+    assert!(
+        replies.contains(&json!({"type":"response","rid":"inventory","result":{"sessions":[]}}))
+    );
+    assert!(replies.contains(&error("missing", "FORBIDDEN")));
+    assert_eq!(
+        request(&mut phone, json!({"type":"ping"})).await,
+        json!({"type":"pong"})
+    );
+    assert!(desktop.app.sessions.lock().await.is_empty());
+    assert!(!desktop.app.work.review(|_| true).1);
+}
+
+#[tokio::test]
+async fn queued_sessions_list_does_not_block_terminal_alias_lookup() {
+    sessions_list_and_alias_lookup_share_a_contended_inventory(
+        "terminal.open",
+        json!({"session":Uuid::new_v4(),"cols":80,"rows":24}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn queued_sessions_list_does_not_block_sftp_alias_lookup() {
+    sessions_list_and_alias_lookup_share_a_contended_inventory(
+        "sftp.list",
+        json!({"session":Uuid::new_v4(),"path":"/"}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn queued_sessions_list_does_not_block_upload_alias_lookup() {
+    sessions_list_and_alias_lookup_share_a_contended_inventory(
+        "sftp.upload",
+        json!({"session":Uuid::new_v4(),"path":"/fixture.txt","size":0}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn pending_lists_keep_fifo_order_and_the_per_link_bound() {
+    let desktop = Desktop::new().await;
+    let device = desktop.pair().await;
+    let mut phone = authenticate(&desktop, &device).await;
+    let gate = desktop.app.remote.gate().await.unwrap();
+    let sessions = desktop.app.sessions.lock().await;
+    let (waiting, _) = observe_sessions_wait(&gate.policy, "list");
+    for index in 0..16 {
+        let op = if index % 2 == 0 {
+            "sessions.list"
+        } else {
+            "profiles.list"
+        };
+        send(
+            &mut phone,
+            json!({"type":"request","rid":format!("list-{index}"),"op":op}),
+        )
+        .await;
+    }
+    timeout(Duration::from_secs(2), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        list(&mut phone, "extra").await,
+        error("extra", "BACKPRESSURE")
+    );
+    drop(sessions);
+    for index in 0..16 {
+        let result = if index % 2 == 0 {
+            json!({"sessions":[]})
+        } else {
+            json!({"locked":false,"next":null,"profiles":[]})
+        };
+        assert_eq!(
+            read_control(&mut phone).await,
+            json!({"type":"response","rid":format!("list-{index}"),"result":result})
+        );
+    }
+    assert_eq!(
+        list(&mut phone, "released").await,
+        json!({"type":"response","rid":"released","result":{"locked":false,"next":null,"profiles":[]}})
+    );
+}
+
+#[tokio::test]
+async fn revoke_and_link_loss_drop_the_waiting_listing_before_unlock() {
+    for (caller, op, revoke) in [
+        ("list", "sessions.list", true),
+        ("profiles", "profiles.list", false),
+    ] {
+        let desktop = Desktop::new().await;
+        let device = desktop.pair().await;
+        let mut phone = authenticate(&desktop, &device).await;
+        let gate = desktop.app.remote.gate().await.unwrap();
+        let sessions = desktop.app.sessions.lock().await;
+        let (waiting, stopped) = observe_sessions_wait(&gate.policy, caller);
+        send(
+            &mut phone,
+            json!({"type":"request","rid":"waiting","op":op}),
+        )
+        .await;
+        timeout(Duration::from_secs(2), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            request(&mut phone, json!({"type":"ping"})).await,
+            json!({"type":"pong"})
+        );
+        if revoke {
+            desktop.app.remote.revoke(device.id).await.unwrap();
+        } else {
+            phone.shutdown().await.unwrap();
+        }
+        eof(&mut phone).await;
+        assert!(timeout(Duration::from_secs(2), stopped)
+            .await
+            .expect("listing dropped with link")
+            .is_err());
+        // Drop was observed while the session lock was still held, so the
+        // listing cannot have made progress by producing a snapshot.
+        assert!(sessions.is_empty());
+        assert!(!desktop.app.work.review(|_| true).1);
+    }
+}
+
 #[tokio::test]
 async fn session_open_times_out_at_sixty_seconds_without_timing_out_the_phone() {
     let desktop = Desktop::new().await;
