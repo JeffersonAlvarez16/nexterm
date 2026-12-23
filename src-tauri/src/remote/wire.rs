@@ -23,6 +23,10 @@ pub(super) enum Code {
     DeviceBusy,
     Forbidden,
     SessionGone,
+    ProfileGone,
+    VaultLocked,
+    NeedsDesktop,
+    ConnectFailed,
     InvalidParams,
     TerminalFailed,
     SftpFailed,
@@ -58,7 +62,8 @@ pub(super) enum Control {
         bytes: NonZeroU32,
     },
     Cancel {
-        channel: NonZeroU32,
+        channel: Option<NonZeroU32>,
+        rid: Option<String>,
     },
     Close {
         channel: NonZeroU32,

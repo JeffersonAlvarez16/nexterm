@@ -45,7 +45,7 @@ fn get_app_data_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
 
 /// Build vault key in the new format: `{profile_id}:{user_id}:{cred_type}`.
 /// If `user_id` is None, falls back to the legacy format `{profile_id}:{cred_type}`.
-pub(super) fn vault_key(
+pub(crate) fn vault_key(
     profile_id: &Uuid,
     user_id: Option<&Uuid>,
     credential_type: &str,
@@ -184,6 +184,8 @@ pub(crate) async fn lock_vault_at(state: &AppState) {
         vault.lock();
     }
     *vault_guard = None;
+    #[cfg(all(desktop, unix))]
+    state.auto_lock.cancel_connections();
 }
 
 #[tauri::command]
@@ -221,6 +223,8 @@ pub(crate) async fn reset_vault_at(state: &AppState, data_dir: &Path) -> Result<
             vault.lock();
         }
         *vault_guard = None;
+        #[cfg(all(desktop, unix))]
+        state.auto_lock.cancel_connections();
         Ok(())
     };
     #[cfg(all(desktop, unix))]

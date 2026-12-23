@@ -1,25 +1,28 @@
 //! Transport-independent v1 desktop peer. Negotiation is not authentication.
 use super::{
-    audit::Event as AuditEvent,
+    audit::{Audit, Event as AuditEvent, Outcome},
     auth_peer::Peer,
     flow::WINDOW,
-    policy::Share,
+    pairing::Gate,
+    policy::{OpenError, Policy, SessionView, Share},
     sftp::{self, Download},
     terminal::{self, Input, Output, Pty},
     upload::{self, Upload},
     wire::{self, Control, Frame, ReadError, DATA_OFFSET, VERSION},
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     future::{pending, poll_fn, Future},
     io,
+    sync::Arc,
     task::Poll,
     time::Duration,
 };
 use tokio::{
     io::{self as transport, AsyncRead, AsyncWrite, AsyncWriteExt},
-    sync::mpsc,
+    sync::{mpsc, oneshot},
     time::{sleep_until, timeout, timeout_at, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -30,6 +33,87 @@ pub(super) use super::{flow::Channels, wire::Code};
 const MAX_CONTROLS: usize = 16;
 const IO_DEADLINE: Duration = Duration::from_secs(5);
 const FRAME_DEADLINE: Duration = Duration::from_secs(30);
+const OPEN_DEADLINE: Duration = Duration::from_secs(60);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListProfiles {
+    #[serde(default, deserialize_with = "list_cursor")]
+    cursor: Option<Uuid>,
+}
+
+fn list_cursor<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Uuid>, D::Error> {
+    Uuid::deserialize(input).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenProfile {
+    profile: Uuid,
+}
+
+enum ListProjection {
+    Sessions,
+    Profiles(ListProfiles),
+}
+
+impl ListProjection {
+    async fn reply(
+        self,
+        gate: &Gate,
+        device: Uuid,
+        stop: &CancellationToken,
+        rid: String,
+    ) -> Packet {
+        let result = match self {
+            Self::Sessions => {
+                let (sessions, shares) = gate.policy.list(device, stop).await;
+                wire::bounded_control(
+                    json!({"type":"response","rid":rid,"result":{"sessions":sessions}}),
+                )
+                .map(|bytes| (bytes, shares))
+            }
+            Self::Profiles(params) => {
+                gate.policy
+                    .profiles(gate, device, stop, &rid, params.cursor)
+                    .await
+            }
+        };
+        match result {
+            Ok((bytes, shares)) => Packet(bytes, Effect::Projection(shares)),
+            Err(code) => Packet::response(rid, Err(code)),
+        }
+    }
+}
+
+struct ProjectionJob {
+    list: ListProjection,
+    gate: Arc<Gate>,
+    device: Uuid,
+    stop: CancellationToken,
+    rid: String,
+    reply: oneshot::Sender<Packet>,
+}
+
+async fn project_lists(mut jobs: mpsc::Receiver<ProjectionJob>) {
+    while let Some(ProjectionJob {
+        list,
+        gate,
+        device,
+        stop,
+        rid,
+        mut reply,
+    }) = jobs.recv().await
+    {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => {},
+            // The drive loop also discards pending lists before a fatal write.
+            _ = reply.closed() => {},
+            packet = list.reply(&gate, device, &stop, rid) => { let _ = reply.send(packet); }
+        }
+    }
+}
 
 // True means this chunk's capacity can be re-granted now; false means the
 // downstream sink has accepted the chunk but still occupies that capacity.
@@ -61,6 +145,19 @@ impl Packet {
             Ok(value) => json!({"type":"response","rid":rid,"result":value}),
             Err(code) => json!({"type":"response","rid":rid,"error":{"code":code}}),
         })
+    }
+
+    fn opened(rid: String, result: OpenResult) -> Self {
+        match result {
+            Ok((session, share)) => Self(
+                wire::control(json!({"type":"response","rid":rid,"result":{"session":session}})),
+                Effect::Projection(vec![share]),
+            ),
+            Err(OpenError(code, Some(reason))) => Self::json(
+                json!({"type":"response","rid":rid,"error":{"code":code,"reason":reason}}),
+            ),
+            Err(OpenError(code, None)) => Self::response(rid, Err(code)),
+        }
     }
 
     fn credit(id: u32, bytes: u32) -> Self {
@@ -250,10 +347,16 @@ async fn run_inner(
     receive: &mut Sink<'_>,
     security: Option<Peer>,
 ) {
+    let (projection_jobs, jobs) = mpsc::channel(MAX_CONTROLS);
+    // Keep projections as a sibling of drive, not a branch inside it. A
+    // dispatch resolving a session may queue behind a listing on the same
+    // mutex. Poll both even while dispatch is parked, and drop both with the
+    // link. No detached listing task has to be joined or aborted.
     tokio::select! {
         biased;
         _ = stop.cancelled() => {},
-        _ = drive(stream, channels, receive, security) => {},
+        _ = project_lists(jobs) => {},
+        _ = drive(stream, channels, receive, security, projection_jobs) => {},
     }
 }
 
@@ -274,9 +377,10 @@ async fn drive(
     mut channels: Channels,
     receive: &mut Sink<'_>,
     mut security: Option<Peer>,
+    projection_jobs: mpsc::Sender<ProjectionJob>,
 ) {
     let guard = security.as_ref().map(Peer::guard);
-    let mut app = Application::default();
+    let mut app = Application::new(projection_jobs);
     let live = || {
         guard
             .as_ref()
@@ -312,6 +416,28 @@ async fn drive(
                     {
                         Ok(()) => break,
                         Err(code) => break 'connection code,
+                    }
+                }
+                result = async {
+                    match app.open.as_mut() {
+                        Some(open) => (&mut open.task).await.unwrap_or_else(|_| Err(Code::ConnectFailed.into())),
+                        None => pending().await,
+                    }
+                } => {
+                    let open = app.open.take().expect("completed pending open");
+                    if let Err(code) = writer.respond(open.finish(result)) {
+                        break 'connection code;
+                    }
+                }
+                reply = async {
+                    match app.projections.front_mut() {
+                        Some(reply) => reply.await,
+                        None => pending().await,
+                    }
+                } => {
+                    app.projections.pop_front();
+                    if let Err(code) = reply.map_err(|_| Code::Canceled).and_then(|packet| writer.respond(packet)) {
+                        break 'connection code;
                     }
                 }
                 Some((id, event)) = app.events.recv() => {
@@ -425,6 +551,8 @@ async fn drive(
     // on every poll, including a fatal writer finishing a partial frame.
     app.ptys.clear();
     app.uploads.clear();
+    app.open.take();
+    app.projections.clear();
     let _ = while_live(&live, writer.fatal(&mut tx, error)).await;
 }
 
@@ -467,7 +595,9 @@ async fn dispatch(
                 return Err(Code::ProtocolError);
             }
             let event = AuditEvent::operation(&op);
-            let session = event.and_then(|_| params.get("session")?.as_str()?.parse::<Uuid>().ok());
+            let session = event
+                .filter(|_| op != "session.open")
+                .and_then(|_| params.get("session")?.as_str()?.parse::<Uuid>().ok());
             let Some((peer, device)) = security.as_ref().and_then(|p| p.device().map(|id| (p, id)))
             else {
                 if let (Some(peer), Some(event)) = (security, event) {
@@ -493,16 +623,50 @@ async fn dispatch(
             };
             let params = Value::Object(params);
             let result = match op.as_str() {
-                "sessions.list" => {
-                    let (sessions, shares) = gate.policy.list(device, &peer.stop()).await;
-                    let reply = wire::bounded_control(json!({
-                        "type":"response","rid":rid,"result":{"sessions":sessions}
-                    }));
-                    return Ok(Some(match reply {
-                        Ok(bytes) => Packet(bytes, Effect::Projection(shares)),
-                        Err(code) => Packet::response(rid, Err(code)),
-                    }));
+                "sessions.list" | "profiles.list" => {
+                    let list = if op == "sessions.list" {
+                        ListProjection::Sessions
+                    } else {
+                        match serde_json::from_value(params) {
+                            Ok(params) => ListProjection::Profiles(params),
+                            Err(_) => {
+                                return Ok(Some(Packet::response(rid, Err(Code::InvalidParams))))
+                            }
+                        }
+                    };
+                    if app.projections.len() == MAX_CONTROLS {
+                        Err(Code::Backpressure)
+                    } else {
+                        let (reply, pending) = oneshot::channel();
+                        app.projection_jobs
+                            .try_send(ProjectionJob {
+                                list,
+                                gate,
+                                device,
+                                stop: peer.stop(),
+                                rid,
+                                reply,
+                            })
+                            .map_err(|_| Code::Backpressure)?;
+                        app.projections.push_back(pending);
+                        return Ok(None);
+                    }
                 }
+                "session.open" if app.open.is_some() => Err(Code::Backpressure),
+                "session.open" => match serde_json::from_value::<OpenProfile>(params) {
+                    Ok(params) => {
+                        app.open = Some(PendingOpen::start(
+                            gate,
+                            rid,
+                            audit,
+                            device,
+                            peer.stop().child_token(),
+                            params.profile,
+                        ));
+                        return Ok(None);
+                    }
+                    Err(_) => Err(Code::InvalidParams),
+                },
                 "terminal.open" => match serde_json::from_value(params) {
                     Ok(params) => match channels.open() {
                         Ok(id) => {
@@ -615,7 +779,34 @@ async fn dispatch(
             }
             Packet::error(Code::Unauthenticated)
         }
-        Frame::Control(control @ (Control::Cancel { channel } | Control::Close { channel })) => {
+        Frame::Control(Control::Cancel {
+            channel: None,
+            rid: Some(rid),
+        }) => {
+            if security.as_ref().is_none_or(|p| p.device().is_none()) {
+                return Ok(Some(Packet::error(Code::Unauthenticated)));
+            }
+            if rid.is_empty() || rid.len() > 64 {
+                return Err(Code::ProtocolError);
+            }
+            if let Some(open) = app
+                .open
+                .as_ref()
+                .filter(|open| open.rid.as_ref() == Some(&rid))
+            {
+                // The worker reports the outcome. If publication already won,
+                // a cancel must not claim the desktop session was not opened.
+                open.stop.cancel();
+            }
+            return Ok(None);
+        }
+        Frame::Control(
+            control @ (Control::Cancel {
+                channel: Some(channel),
+                rid: None,
+            }
+            | Control::Close { channel }),
+        ) => {
             if channels.provisioned() || security.as_ref().is_some_and(|p| p.device().is_some()) {
                 let id = channel.get();
                 let code = matches!(control, Control::Cancel { .. }).then_some(Code::Canceled);
@@ -647,6 +838,7 @@ async fn dispatch(
                 Packet::error(Code::Unauthenticated)
             }
         }
+        Frame::Control(Control::Cancel { .. }) => return Err(Code::ProtocolError),
         Frame::Data(id, sequence, data) => {
             let len = data.len() as u32;
             if security.is_some() {
@@ -688,7 +880,82 @@ async fn dispatch(
     Ok(Some(reply))
 }
 
+type OpenResult = Result<(SessionView, Share), OpenError>;
+
+struct PendingOpen {
+    rid: Option<String>,
+    audit: Arc<Audit>,
+    device: Uuid,
+    stop: CancellationToken,
+    task: tokio::task::JoinHandle<OpenResult>,
+}
+
+impl PendingOpen {
+    fn start(
+        gate: Arc<super::pairing::Gate>,
+        rid: String,
+        audit: Arc<Audit>,
+        device: Uuid,
+        stop: CancellationToken,
+        profile: Uuid,
+    ) -> Self {
+        let deadline = Instant::now() + OPEN_DEADLINE;
+        let worker_stop = stop.clone();
+        // Even an unrelated dispatch awaiting application state must not park
+        // this deadline or the cleanup of a canceled connection.
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = worker_stop.cancelled() => Err(Code::Canceled.into()),
+                result = timeout_at(deadline, Policy::open(&gate, device, &worker_stop, profile, deadline)) => {
+                    result.unwrap_or_else(|_| Err(Code::Timeout.into()))
+                }
+            }
+        });
+        Self {
+            rid: Some(rid),
+            audit,
+            device,
+            stop,
+            task,
+        }
+    }
+
+    fn finish(mut self, result: OpenResult) -> Packet {
+        let code = result.as_ref().err().map(|error| error.0);
+        let local = result.as_ref().ok().map(|(_, share)| share.local);
+        self.audit.record(
+            AuditEvent::SessionOpen,
+            Some(self.device),
+            local,
+            Outcome::from_error(code),
+        );
+        Packet::opened(self.rid.take().expect("pending request id"), result)
+    }
+}
+
+impl Drop for PendingOpen {
+    fn drop(&mut self) {
+        // Dropping a JoinHandle alone would detach it. The link owns this job
+        // until publication, including on transport EOF and listener shutdown.
+        self.stop.cancel();
+        self.task.abort();
+        if self.rid.is_some() {
+            self.audit.record(
+                AuditEvent::SessionOpen,
+                Some(self.device),
+                None,
+                Code::Canceled,
+            );
+        }
+    }
+}
+
 struct Application {
+    open: Option<PendingOpen>,
+    projection_jobs: mpsc::Sender<ProjectionJob>,
+    // Counts queued, executing and completed-but-not-yet-dequeued listings.
+    projections: VecDeque<oneshot::Receiver<Packet>>,
     ptys: BTreeMap<u32, Pty>,
     downloads: BTreeMap<u32, Download>,
     uploads: BTreeMap<u32, Upload>,
@@ -701,12 +968,15 @@ struct Application {
     events: mpsc::Receiver<(u32, Output)>,
 }
 
-impl Default for Application {
-    fn default() -> Self {
+impl Application {
+    fn new(projection_jobs: mpsc::Sender<ProjectionJob>) -> Self {
         let (sender, events) = mpsc::channel(8);
         let (file_sender, file_events) = mpsc::channel(8);
         let (upload_sender, upload_events) = mpsc::channel(8);
         Self {
+            open: None,
+            projection_jobs,
+            projections: VecDeque::new(),
             uploads: BTreeMap::new(),
             upload_sender,
             upload_events,
@@ -719,9 +989,7 @@ impl Default for Application {
             events,
         }
     }
-}
 
-impl Application {
     fn announced(&self, id: u32) -> Result<&Pty, Code> {
         self.ptys
             .get(&id)

@@ -3,6 +3,8 @@
 mod n5_tests;
 #[path = "n6_tests.rs"]
 mod n6_tests;
+#[path = "profiles_tests.rs"]
+mod profiles_tests;
 
 use super::{
     protocol_tests::{control, read_control},
@@ -33,9 +35,13 @@ impl Desktop {
     async fn new() -> Self {
         let (_dir, data) = data();
         let store = Arc::new(device_store::MemoryStore::default());
+        let app = AppState::default();
         let app = AppState {
-            remote: Arc::new(RemoteAccess::with_store(store.clone())),
-            ..AppState::default()
+            remote: Arc::new(RemoteAccess {
+                work: app.work.clone(),
+                ..RemoteAccess::with_store(store.clone())
+            }),
+            ..app
         };
         assert!(matches!(
             app.remote
@@ -57,6 +63,9 @@ impl Desktop {
             pairing_changed: Arc::default(),
             store,
         };
+        let mut connector = crate::commands::connection::RemoteConnector::new(&this.app, |_, _| {});
+        connector.known_hosts = this.data.join("test-known-hosts");
+        this.app.remote.configure_connector(connector);
         this.enable().await;
         this
     }

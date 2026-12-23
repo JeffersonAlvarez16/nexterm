@@ -44,6 +44,7 @@ pub struct SshClientHandler {
     pub host: String,
     pub port: u16,
     pub(super) host_verifier: Option<known_hosts::HostVerifier>,
+    non_interactive: bool,
 
     /// Bridge for host key verification dialog with frontend
     pub host_key_bridge: HostKeyVerificationBridge,
@@ -92,6 +93,7 @@ impl SshClientHandler {
             host,
             port,
             host_verifier: None,
+            non_interactive: false,
             host_key_bridge: HostKeyVerificationBridge {
                 request_tx: Some(request_tx),
                 response_rx: Some(response_rx),
@@ -103,6 +105,12 @@ impl SshClientHandler {
         };
 
         (handler, request_rx, response_tx, registry, disconnect_rx)
+    }
+
+    pub(super) fn disable_desktop_prompts(&mut self) {
+        self.non_interactive = true;
+        self.host_key_bridge.request_tx = None;
+        self.host_key_bridge.response_rx = None;
     }
 
     #[cfg(test)]
@@ -164,6 +172,9 @@ impl Handler for SshClientHandler {
             HostKeyStatus::Unknown { .. } | HostKeyStatus::Changed { .. } => {
                 // Need user confirmation — bridge to frontend
                 self.last_host_key_status = Some(status.clone());
+                if self.non_interactive {
+                    return Ok(false);
+                }
 
                 // Send the verification request
                 let request = HostKeyVerificationRequest {
@@ -279,8 +290,15 @@ impl Handler for SshClientHandler {
         &mut self,
         reason: DisconnectReason<Self::Error>,
     ) -> Result<(), Self::Error> {
-        let reason_str = format!("{:?}", reason);
-        tracing::info!("SSH disconnected: {reason_str}");
+        let reason_str = if self.non_interactive {
+            // The reason can contain server-controlled text; it isn't needed
+            // to update the desktop or reply on the phone link.
+            "SSH disconnected".to_owned()
+        } else {
+            let detail = format!("{:?}", reason);
+            tracing::info!("SSH disconnected: {detail}");
+            detail
+        };
 
         // Notify the command layer about the disconnect
         if let Some(tx) = self.disconnect_tx.take() {

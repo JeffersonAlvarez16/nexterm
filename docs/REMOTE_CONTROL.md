@@ -18,16 +18,17 @@ or phone, approves devices, authorizes operations, and owns the upstream SSH con
 ```text
 Android launcher → JSch / SSH to Mac → nexterm-remote-bridge → Unix socket → NexTerm
                                                                             │
-                                                         existing SSH session to target
+                                                     desktop-owned SSH session to target
                                                              ├─ new phone-owned PTY
                                                              └─ SFTP subsystem
 ```
 
-- v1: list all connected NexTerm sessions; open a dedicated interactive PTY on
-  an already-connected target; browse, stat, download, and upload individual files via
-  that target's SFTP subsystem. Show progress, support cancel, and confirm overwrites.
-- Keep desktop PTYs private. No new target connections, arbitrary exec API, tunnel control,
-  metrics, screen sharing, recursive transfers, or desktop filesystem access in v1. Tunnels
+- v1: list all saved profiles by user, list connected sessions, and open a saved profile
+  without desktop interaction when trust and credentials are already in place. On a live
+  connection, open a dedicated interactive PTY or browse, stat, download, and upload
+  individual files via SFTP. Show progress, support cancel, and confirm overwrites.
+- Keep desktop PTYs private. No arbitrary targets or exec API, tunnel control, metrics,
+  screen sharing, recursive transfers, or desktop filesystem access in v1. Tunnels
   and metrics remain future S35 work; each needs its own scopes and review.
 - No HTTP/TCP listener, PWA, new mobile app, cloud relay, or additional Tailscale service.
   The launcher repository is `/Users/desarrollo/Documents/TWS/launcher`. Future launcher
@@ -200,8 +201,8 @@ is sent over a previously open connection that bypassed verification.
 
 The **Remote access** panel contains an enable/disable switch, **Pair phone**
 with a QR, paired phones with **Revoke**, and active phone terminals with **Close terminal**.
-Revoking a device invalidates its challenges and session aliases, disconnects it, closes its PTYs,
-and cancels its transfers. Re-pairing uses a new key. Global disable, vault reset, or quit
+Revoking a device invalidates its challenges and aliases, disconnects it, closes its PTYs,
+and cancels its transfers and pending session open. Re-pairing uses a new key. Global disable, vault reset, or quit
 invalidate the current epoch for all devices. Vault reset removes the device keys and
 revocations from the registry, leaving an empty marker so an old Keychain item cannot be
 re-imported, and turns off the saved preference. Quit leaves it unchanged. Manual/idle vault lock
@@ -226,19 +227,21 @@ New enrollment waits until the vault migration is complete.
 
 ## Authorization and production safety
 
-Every authenticated paired phone gets the four scopes below for every connected session,
-including sessions connected later. Existing paired phones get the same default automatically;
-there is no session-share configuration to migrate and no need to pair again.
+Every authenticated paired phone gets the scopes below for saved profiles and live
+sessions, including sessions connected later. Existing paired phones get the same default
+without migrating shares or pairing again.
 
-Dispatch a closed set of typed operations. Check device authentication, live session alias,
+Dispatch a closed set of typed operations. Check device authentication, the typed alias,
 session and connection generations, enablement epoch, and resource ownership on each
-operation, including data frames and before side effects or delivery. Return only opaque
-session aliases, profile labels, hosts, and environment badges. Do not expose host
-credentials, SSH config, usernames, or vault/password store state.
+operation, including data frames and before side effects or delivery. The profile list adds
+SSH usernames, ports, connection status, and the SSH vault's locked flag. It never exposes
+credentials, SSH configuration, startup commands, vault records, or password-store state.
 
 | Scope | Operations | Limits |
 | --- | --- | --- |
-| `sessions.read` | `sessions.list` | All connected sessions with a live SSH connection. |
+| `profiles.read` | `profiles.list` | Saved profiles by SSH user, paginated; available with the vault locked. |
+| `sessions.read` | `sessions.list` | All connected sessions with a live SSH connection; unchanged for older phones. |
+| `sessions.open` | `session.open`, `cancel` request control | Saved targets only; unlocked vault, pre-existing trust and credentials, one pending open per device. |
 | `terminal.use` | `terminal.open`, input data, `terminal.resize`, `terminal.close` | A new PTY on the existing SSH connection; one authenticated writer, owning device only; no desktop PTY attach, shell startup command or remote exec. |
 | `sftp.read` | `sftp.list`, `sftp.stat`, `sftp.download` | Metadata and regular-file reads with the connected session's SSH identity. |
 | `sftp.write` | `sftp.upload` | Regular files only. Replacing an existing file requires explicit `overwrite:true`. |
@@ -248,9 +251,10 @@ The desktop projects its profile's `environment` as the `protected` flag describ
 L18 supersedes S37's and L14's desktop approval requirements: an authenticated phone
 can open a terminal, download, or upload (including an explicit overwrite) in any listed
 session without desktop approval. Pairing still requires one tap on the desktop.
-Before sending `terminal.open`, `sftp.download`, or `sftp.upload` for a protected session,
-the phone shows `Esto es PRODUCCIÓN` before requiring biometrics. Require biometrics for
-every new terminal and upload, even on unprotected sessions. For any overwrite, confirm
+Before sending `session.open`, `terminal.open`, `sftp.download`, or `sftp.upload` for a protected
+target, the phone shows `Esto es PRODUCCIÓN` (the existing warning for unclassified targets)
+before requiring biometrics. Require biometrics for every session open, new terminal and
+upload, even on unprotected targets. For any overwrite, confirm
 the specific destination on the phone before biometrics. Listing and stat need neither
 an operation warning nor biometrics. These user-presence controls are phone-side only;
 the wire carries no biometric proof or operation approval field.
@@ -588,6 +592,68 @@ is insignificant to receivers):
 00 00 00 dc 01 | {"result":{"sessions":[{"host":"build.example","id":"70533dda-8e87-40ab-a78c-356d9875f08a","production":false,"profileLabel":"Build box","protected":true,"sftpRead":true,"sftpWrite":true}]},"rid":"s1","type":"response"}
 00 00 00 30 01 | {"channel":1,"code":"CANCELED","type":"closed"}
 ```
+
+### Saved profiles and non-interactive session open (v1)
+
+The desktop loads saved profiles independently of the vault and the window. A newer
+phone that receives `UNSUPPORTED` for `profiles.list` falls back to `sessions.list`.
+The connected-session operation and its rows are unchanged.
+
+```json
+{"type":"request","rid":"p1","op":"profiles.list"}
+{"type":"response","rid":"p1","result":{"locked":false,"next":null,"profiles":[{"id":"70533dda-8e87-40ab-a78c-356d9875f08a","profileLabel":"Build box","user":"deploy","host":"build.example","port":22,"production":false,"protected":true,"connected":false,"sessions":[]}]}}
+```
+
+- One row per saved profile and user, in desktop order. Every member is present.
+  `profileLabel`, `user` and `host` are limited to 128 Unicode scalar values;
+  the environment flags use the same definitions as `sessions.list`.
+- At most 50 rows per page and within the JSON frame limit. `next` is `null` on the last
+  page, otherwise pass it back as `"params":{"cursor":"<next>"}`. Cursors are opaque strings
+  up to 128 characters. A stale or invalid cursor yields `INVALID_PARAMS`; start again.
+- The profile `id` is an opaque UUID scoped to the device and enablement epoch. It stays
+  stable while the profile, user, host, port and environment identities stay the same.
+  It is not a session alias; session-scoped operations reject it with `FORBIDDEN`.
+- `connected` means a live session matches the saved profile ID, user ID, host, port,
+  and SSH username. `sessions` is empty if there is no match; otherwise it contains up
+  to eight of the same device session aliases as `sessions.list`. If the saved destination
+  changes, the old connection remains visible in `sessions.list`, not under the edited row.
+
+```json
+{"type":"request","rid":"o1","op":"session.open","params":{"profile":"70533dda-8e87-40ab-a78c-356d9875f08a"}}
+{"type":"response","rid":"o1","result":{"session":{"id":"b3484dcb-42b9-4bde-bab7-5af5afa48fb0","profileLabel":"Build box","host":"build.example","production":false,"protected":true,"sftpRead":true,"sftpWrite":true}}}
+```
+
+An existing live session is reused only if it matches the profile row as described above.
+Otherwise the desktop opens
+and registers a standard SSH session using its saved configuration. The window discovers
+it without selecting a tab, taking focus or running or previewing startup commands.
+Production and unclassified profiles use the same backend flow as other profiles.
+
+Errors have the standard response envelope. `VAULT_LOCKED` means unlock on the desktop;
+`PROFILE_GONE` means the saved profile or user changed or was deleted, so list again;
+`FORBIDDEN` means an unknown alias; `INVALID_PARAMS` means malformed parameters;
+`CONNECT_FAILED` covers network, rejected login or bastion failures. `NEEDS_DESKTOP` has a
+`reason` beside `code`: `host_key` (unknown or changed key), `credentials` (missing
+password or passphrase), `mfa` (keyboard-interactive or an additional authentication factor),
+or `known_hosts` (read permission denied). A phone-opened connection never starts a
+keyboard-interactive exchange, even if the target or bastion would ask no questions.
+The phone does not supply answers or connection configuration. No desktop prompt is queued, no trust or credential is saved, and no
+server text or internal details are returned.
+
+For `session.open`, `BACKPRESSURE` means this device already has an open pending.
+The desktop ends a pending open after 60 seconds with `TIMEOUT`; the phone waits up to
+75 seconds and continues sending pings while it waits.
+
+The link queues up to 16 pending `sessions.list` and `profiles.list` requests combined;
+excess list requests get `BACKPRESSURE`. Accepted lists reply in request order with their
+own `rid`. A list waiting for a snapshot makes progress independently of request dispatch,
+including terminal and SFTP requests waiting for a session lookup. Queued and active lists
+are discarded on link loss or revocation.
+
+`{"type":"cancel","rid":"o1"}` cancels a pending open and returns
+`{"type":"response","rid":"o1","error":{"code":"CANCELED"}}`.
+The attempt is also canceled on link loss, device revocation, disable, vault lock or reset,
+or profile edit or deletion. A late connection is closed, not registered.
 
 ### SFTP browse and download (N5)
 

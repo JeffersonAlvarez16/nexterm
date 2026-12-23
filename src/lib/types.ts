@@ -76,8 +76,10 @@ export type SessionState =
 
 export interface SessionInfo {
   id: SessionId;
+  profileId: string;
   profileName: string;
   host: string;
+  port: number;
   userId: string;
   username: string;
   state: SessionState;

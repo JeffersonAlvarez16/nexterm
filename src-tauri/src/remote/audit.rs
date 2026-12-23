@@ -26,6 +26,8 @@ pub(super) enum Event {
     Revoke,
     Pairing,
     Authenticate,
+    #[serde(rename = "session.open")]
+    SessionOpen,
     #[serde(rename = "terminal.open")]
     TerminalOpen,
     #[serde(rename = "terminal.close")]
@@ -43,6 +45,7 @@ pub(super) enum Event {
 impl Event {
     pub(super) fn operation(op: &str) -> Option<Self> {
         Some(match op {
+            "session.open" => Self::SessionOpen,
             "terminal.open" => Self::TerminalOpen,
             "sftp.list" => Self::List,
             "sftp.stat" => Self::Stat,

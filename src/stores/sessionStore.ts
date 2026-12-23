@@ -43,7 +43,7 @@ interface SessionStoreState {
   activeSessionId: string | null;
   startupPreview: StartupPreview | null;
 
-  addSession: (session: SessionEntry) => void;
+  addSession: (session: SessionEntry, options?: { adopt?: boolean }) => void;
   removeSession: (sessionId: string) => void;
   setActiveSession: (sessionId: string | null) => void;
   updateSessionState: (sessionId: string, state: SessionState) => void;
@@ -73,21 +73,23 @@ export const useSessionStore = create<SessionStoreState>((set) => ({
   activeSessionId: null,
   startupPreview: null,
 
-  addSession: (session) =>
+  addSession: (session, { adopt = false } = {}) =>
     set((state) => {
+      // Discovery may race a desktop connect completing its normal setup.
+      if (adopt && state.sessions.has(session.id)) return state;
       const next = new Map(state.sessions);
       next.set(session.id, session);
       // Ensure the workspace snapshot exists so panel/terminal state is ready.
       useWorkspaceStore
         .getState()
         .getOrCreateWorkspace(session.profileId, session.userId);
+      // Adoption is not a new desktop connect. Don't schedule a new login or
+      // a startup preview at the next application launch for a phone-opened tab.
+      if (adopt) return { sessions: next };
       useWorkspaceStore
         .getState()
         .addOpenSession(session.profileId, session.userId);
-      return {
-        sessions: next,
-        activeSessionId: session.id,
-      };
+      return { sessions: next, activeSessionId: session.id };
     }),
 
   removeSession: (sessionId) =>
