@@ -35,3 +35,4 @@ Open: `{"type":"request","rid":"o1","op":"session.open","params":{"profile":"<id
 ## Log
 - L1 (user, verbatim): "hay otro error ak vuncular nbextern remoto no le carga todos los perfiles y conexiones sino solo las abiertas y eso esta mal"
 - L2 (user decisions): open closed profiles from the phone: "Sí, con huella en el teléfono"; production and unclassified: "Abrirlos igual, con aviso y huella"; changing Jarvis: "Sí, en una rama aparte". This supersedes the "no new target connections" and "no usernames" limits of docs/REMOTE_CONTROL.md.
+- L3 (decision, conservative reading of S5): a keyboard-interactive server always answers `NEEDS_DESKTOP` with `mfa`, even when it only asks for the saved password.
