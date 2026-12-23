@@ -1,8 +1,8 @@
 // features/sftp/RemoteEditCoordinator.tsx — Coordinates remote temp-file edits
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Channel } from "@tauri-apps/api/core";
-import { readTextFile, stat } from "@tauri-apps/plugin-fs";
+import { readTextFile } from "@tauri-apps/plugin-fs";
 import { Dialog } from "../../components/ui/Dialog";
 import { Button } from "../../components/ui/Button";
 import { useI18n } from "../../lib/i18n";
@@ -10,30 +10,8 @@ import { tauriInvoke } from "../../lib/tauri";
 import type { FileContent, TransferEvent } from "../../lib/types";
 import { useRemoteEditStore } from "../../stores/remoteEditStore";
 import { RemoteDiffModal } from "./RemoteDiffModal";
+import { readLocalVersion } from "./externalVersion";
 import { useAppExit } from "../lifecycle/exitModel";
-
-function normalizeMtime(value: unknown): number | null {
-  if (typeof value === "number") return value;
-  if (typeof value === "string") {
-    const parsed = Date.parse(value);
-    return Number.isNaN(parsed) ? null : parsed;
-  }
-  if (value instanceof Date) {
-    return value.getTime();
-  }
-  return null;
-}
-
-async function readLocalVersion(path: string) {
-  const { mtime, size, birthtime, dev, ino } = await stat(path);
-  const hash = await tauriInvoke<string>("edit_temp_file_sha256", { path });
-  const modified = normalizeMtime(mtime);
-  // Compare contents as well as metadata: editors can preserve either one.
-  return {
-    mtime: modified,
-    key: JSON.stringify([modified, size, normalizeMtime(birthtime), dev, ino, hash]),
-  };
-}
 
 export function RemoteEditCoordinator() {
   const { t } = useI18n();
@@ -52,7 +30,6 @@ export function RemoteEditCoordinator() {
     fileName: string;
   } | null>(null);
   const [loadingDiff, setLoadingDiff] = useState(false);
-  const knownVersions = useRef(new Map<string, string>());
 
   const promptSession = promptSessionId ? sessions[promptSessionId] ?? null : null;
 
@@ -66,10 +43,6 @@ export function RemoteEditCoordinator() {
     const pendingPaths = new Set<string>();
     const poll = () => {
       const currentSessions = Object.values(useRemoteEditStore.getState().sessions);
-      const currentPaths = new Set(currentSessions.map((session) => session.localPath));
-      for (const path of knownVersions.current.keys()) {
-        if (!currentPaths.has(path)) knownVersions.current.delete(path);
-      }
       for (const session of currentSessions) {
         if (session.syncing || session.dirty || pendingPaths.has(session.localPath)) continue;
         pendingPaths.add(session.localPath);
@@ -77,15 +50,14 @@ export function RemoteEditCoordinator() {
           .then((version) => {
             // Ignore a read started before the session was removed, edited, or synced.
             if (!active || useRemoteEditStore.getState().sessions[session.id] !== session) return;
-            const known = knownVersions.current.get(session.localPath);
+            const known = session.knownVersion;
             const changed = known !== undefined
               ? version.key !== known
               : session.lastKnownMtime !== null && version.mtime !== session.lastKnownMtime;
             if (changed) {
               markDirty(session.id);
             } else if (known === undefined) {
-              knownVersions.current.set(session.localPath, version.key);
-              updateMtime(session.id, version.mtime);
+              updateMtime(session.id, version.mtime, version.key);
             }
           })
           .catch(() => {
@@ -112,9 +84,7 @@ export function RemoteEditCoordinator() {
   ) => {
     const state = useRemoteEditStore.getState();
     if (state.sessions[id]?.localPath !== localPath) return;
-    if (version) knownVersions.current.set(localPath, version.key);
-    else knownVersions.current.delete(localPath);
-    markSynced(id, version?.mtime ?? null);
+    markSynced(id, version?.mtime ?? null, version?.key);
     if (state.promptSessionId === id) setPromptSessionId(null);
   }, [markSynced, setPromptSessionId]);
 

@@ -11,6 +11,7 @@ import { archiveCloseResults, CloseSaveResults } from "../archive/ArchiveCloseCo
 import { hasPendingArchiveWork, loseArchive, useArchiveState } from "../archive/archiveModel";
 import { useAppExit, type ExitSnapshot, type ExitState } from "./exitModel";
 import { exitWork, reportExitWork } from "./exitWork";
+import { externalEditsUnchanged } from "../sftp/externalVersion";
 
 /** The backend owns the request ID and waits for all teardown. The webview
  * decides only whether that current request can discard frontend work. */
@@ -41,6 +42,7 @@ export function AppExitCoordinator() {
   const reviewId = useRef<string | undefined>(undefined);
   const sent = useRef<string | undefined>(undefined);
   const [error, setError] = useState<string>();
+  const [externalChanged, setExternalChanged] = useState<string>();
 
   useEffect(() => {
     let live = true;
@@ -82,6 +84,7 @@ export function AppExitCoordinator() {
   useEffect(reportExitWork, []);
 
   if (id && phase === "review" && needsReview) reviewId.current = id;
+  if (id && externalChanged === id) reviewId.current = id;
   const review = !!id && reviewId.current === id;
 
   // Events can be replayed when the window is focused or reloaded. Only act
@@ -124,8 +127,17 @@ export function AppExitCoordinator() {
 
   useEffect(() => {
     if (!snapshot || snapshot.native || error) return;
-    if (snapshot.phase === "review" && !review) submit(snapshot, "auto");
+    let live = true;
+    if (snapshot.phase === "review" && !review) {
+      if (!Object.keys(useRemoteEditStore.getState().sessions).length) submit(snapshot, "auto");
+      else void externalEditsUnchanged().then(unchanged => {
+        if (!live) return;
+        if (unchanged) submit(snapshot, "auto");
+        else setExternalChanged(snapshot.request.id);
+      });
+    }
     if (snapshot.phase === "ready" && !snapshot.reports.length) submit(snapshot, "finish");
+    return () => { live = false; };
   }, [snapshot, review, error]);
 
   if (!snapshot || (snapshot.native && (phase === "review" || phase === "ready"))) return null;
@@ -140,7 +152,7 @@ export function AppExitCoordinator() {
         {editorDirty && <p>{t("appExit.editorWork")}</p>}
         {(editorSaving || writing) && <p>{t("appExit.remoteWrites")}</p>}
         {unknownWork && <p>{t("appExit.unknownWork")}</p>}
-        {externalPending && <p>{t("appExit.externalWork")}</p>}
+        {(externalPending || externalChanged === id) && <p>{t("appExit.externalWork")}</p>}
         {syncing && <p role="status">{t("appExit.waitExternal")}</p>}
         <CloseSaveResults results={existingOutcomes} recovery={recovery} />
       </> : ready ? <CloseSaveResults results={snapshot.reports} recovery={recovery} />

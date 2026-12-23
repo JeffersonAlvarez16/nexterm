@@ -15,7 +15,8 @@ import { useUpdateStore } from "../../stores/updateStore";
 import { buildDocKey, useEditorStore } from "../../stores/editorStore";
 import { currentArchive, updateArchive, type ArchiveView, type Entry, type SaveOutcome } from "./archiveModel";
 
-const { listenExit } = vi.hoisted(() => ({ listenExit: vi.fn() }));
+const { listenExit, stat } = vi.hoisted(() => ({ listenExit: vi.fn(), stat: vi.fn() }));
+vi.mock("@tauri-apps/plugin-fs", () => ({ readTextFile: vi.fn(), stat }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: listenExit }));
 vi.mock("../../lib/tauri", () => ({ tauriInvoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ Channel: class {} }));
@@ -121,6 +122,36 @@ it.each(["local", "remote"] as const)("reviews an unsaved ordinary %s document a
   fireEvent.click(dialog.getByRole("button", { name:"Cancel" }));
   expect(invoke).toHaveBeenCalledWith("app_answer_exit", { requestId:"ordinary-editor", allow:false });
   expect(useEditorStore.getState().docs.get(key)?.content).toBe("unsaved text");
+});
+
+it.each(["unchanged", "saved after the last poll", "unreadable", "never checked"] as const)("checks an external edit again when leaving: %s", async state => {
+  await setup(false);
+  let hash = "first";
+  const known = invoke.getMockImplementation()!;
+  invoke.mockImplementation(async (command, args) => {
+    if (command !== "edit_temp_file_sha256") return known(command, args);
+    if (state === "unreadable" && hash !== "first") throw new Error("gone");
+    return hash;
+  });
+  stat.mockResolvedValue({ mtime:new Date(1), size:1, birthtime:null, dev:1, ino:1 });
+  act(() => useRemoteEditStore.getState().upsertSession({ id:"ext", sessionId, remotePath:"/other", localPath:"/tmp/fixture", fileName:"fixture", dirty:false, syncing:false, lastKnownMtime:null }));
+  if (state !== "never checked") {
+    const { readLocalVersion } = await import("../sftp/externalVersion");
+    const version = await readLocalVersion("/tmp/fixture");
+    act(() => useRemoteEditStore.getState().updateMtime("ext", version.mtime, version.key));
+  }
+  if (state !== "unchanged") hash = "second";
+  const request = { id:"quit-external", kind:"quit" } as const;
+  await act(async () => { exitEvent({ request, phase:"review", reports:[] }); });
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+  const approved = expect.objectContaining({ requestId:request.id, allow:true });
+  if (state === "unchanged") {
+    expect(invoke).toHaveBeenCalledWith("app_answer_exit", approved);
+  } else {
+    expect(invoke).not.toHaveBeenCalledWith("app_answer_exit", approved);
+    expect(screen.getByRole("dialog", { name:"Close NexTerm?" })).toHaveTextContent(/external editor/i);
+  }
+  act(() => exitEvent(null));
 });
 
 it("reviews one exit ID and cancelling leaves archive drafts and IDs intact", async () => {

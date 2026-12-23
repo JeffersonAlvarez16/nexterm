@@ -54,7 +54,7 @@ Fields are camelCase. `chain` is the list of entry ids from the outer archive to
 - T1 — S1-S13 — explorer and technical design D1-D7 — done
 - T2 — S6, S8, S11, D1-D3 — archive engine — done: c8c8406, 1eda4d0, 66742f4
 - T3 — S9, D4, D5 — safe replacement over SFTP — done: 8029dd4, 833ed3c, db12c14; two review rounds (L6, L7), last fixes checked again in T6
-- T4 — S3-S7, S10, D6, D7, commands contract — commands 1eda4d0; integration with T3 and T5, faster writes and end-to-end test in progress
+- T4 — S3-S7, S10, D6, D7, commands contract — done: 1eda4d0, d11a972, 878421f, 126e03a
 - T5 — S3-S7, S10, S12, S13 — interface — done: b8f37e0, a9dea03
 - T6 — S8, S9, S11 — independent review of the whole feature, PR and CI — pending
 
@@ -74,3 +74,4 @@ Fields are camelCase. `chain` is the list of entry ids from the outer archive to
 - L12 (parent, checked): extraction works on a real exFAT volume. 15 of 16 command tests pass with TMPDIR there; the other one requires an exclusive rename, which exFAT on macOS does not offer, so the app uses the exclusive create.
 - L13 (review of 4eb0c01 and the exFAT change: approved). Four minor points fixed in ecdd9e6: focus kept visible after sorting, only visible files are acted on, range anchor in the archive list, lone CR in the line numbers.
 - L14 (review of the exit in 5772f0e, changes required). Accepted: Dock quit and logout, authorization per request, waits for archive saves, failed installation. Open: E1 the native dialog can leave during the upload of a file edited with an external program, E2 after a webview reload unknown work counts as clean, E3 Retry after a reload does nothing, E4 unsaved text of the ordinary editor is not asked about (already so in 0.6.0; added to the scope by the parent because of S7).
+- L15 (review of de5be16): E1-E4 confirmed as fixed. New finding E5: the automatic exit trusted the last 1.5 s poll of a file open in an external program, and there is no poll while the vault is locked. Fixed by the parent: the files are read again when leaving, and a changed, unreadable or never checked file asks first (AppExitExternalEdit.test.tsx, ArchiveCloseCoordinator.test.tsx; 3 cases failed before the fix).
